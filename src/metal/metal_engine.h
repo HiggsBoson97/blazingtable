@@ -13,6 +13,10 @@
 
 namespace bt {
 
+// Locate spatial_kernels.metallib across dev builds, Homebrew Cellar (../share/blazingtable),
+// Blazingtable.app/Contents/Resources, and $BLAZINGTABLE_METALLIB.
+std::string resolve_metallib_path(const std::string& explicit_hint = "");
+
 #ifdef __OBJC__
 class MetalEngine {
  public:

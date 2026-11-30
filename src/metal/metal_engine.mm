@@ -1,6 +1,10 @@
 #import "metal/metal_engine.h"
 #import <Foundation/Foundation.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -9,6 +13,38 @@
 #include <vector>
 
 namespace bt {
+
+std::string resolve_metallib_path(const std::string& explicit_hint) {
+  auto exists = [](const std::string& p) -> bool {
+    return !p.empty() && access(p.c_str(), R_OK) == 0;
+  };
+  if (exists(explicit_hint)) return explicit_hint;
+  if (const char* env = std::getenv("BLAZINGTABLE_METALLIB")) {
+    if (exists(env)) return std::string(env);
+  }
+
+  std::string exe_dir = ".";
+  char raw_buf[4096];
+  uint32_t sz = sizeof(raw_buf);
+  if (_NSGetExecutablePath(raw_buf, &sz) == 0) {
+    char resolved[PATH_MAX];
+    std::string exe_path = realpath(raw_buf, resolved) ? std::string(resolved) : std::string(raw_buf);
+    auto slash = exe_path.rfind('/');
+    if (slash != std::string::npos) exe_dir = exe_path.substr(0, slash);
+  }
+
+  const std::string candidates[] = {
+      exe_dir + "/spatial_kernels.metallib",
+      exe_dir + "/../share/blazingtable/spatial_kernels.metallib",
+      exe_dir + "/../Resources/spatial_kernels.metallib",
+      "/opt/homebrew/share/blazingtable/spatial_kernels.metallib",
+      "/usr/local/share/blazingtable/spatial_kernels.metallib",
+  };
+  for (const auto& c : candidates) {
+    if (exists(c)) return c;
+  }
+  return explicit_hint.empty() ? (exe_dir + "/spatial_kernels.metallib") : explicit_hint;
+}
 
 namespace {
 

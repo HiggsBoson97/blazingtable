@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
 
     bt::MetalEngine eng;
     std::string err;
-    if (!eng.init(exe_dir() + "/spatial_kernels.metallib", err)) {
+    if (!eng.init(bt::resolve_metallib_path(), err)) {
       std::fprintf(stderr, "init error: %s\n", err.c_str());
       return 2;
     }

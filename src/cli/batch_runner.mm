@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
       jobs.push_back(std::move(j));
     }
 
-    const std::string metallib = exe_dir() + "/spatial_kernels.metallib";
+    const std::string metallib = bt::resolve_metallib_path();
     const bool do_export = (ext != "none");
     const bt::ExportFormat fmt = do_export ? bt::detect_export_format("x." + ext) : bt::ExportFormat::JPEG_HW;
     const bool is16 = (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);

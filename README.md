@@ -4,9 +4,37 @@
 
 Blazingtable is an ambitious clean-sheet rewrite of the darktable pixel pipeline directly on Apple Silicon hardware — eliminating GTK, Cairo, X11, OpenGL, OpenCL, CPU pixel-pipe islands, and host↔device memory copies in favor of Unified Memory zero-copy buffers, single-dispatch SRAM demosaicing, runtime MSL shader-graph fusion, the 16-core Apple Neural Engine, and hardware Media Engine / NEON export.
 
-> **Version:** `v0.1.0` (Initial Public Preview)
-> **Target Platform:** Apple Silicon macOS (arm64, Metal 4 / macOS 26+)
+> **Version:** `v0.1.1` (One-Command Packaging, Native `Blazingtable.app` Bundle & Auto-Located Metal Library)
+> **Target Platform:** Apple Silicon macOS (arm64, M1/M2/M3/M4)
 > **Coexistence:** 100% isolated from stock `darktable.app` — separate binaries, zero shared config/cache/SQLite files.
+
+---
+
+## Quick Install (One Command, Side-by-Side Safe)
+
+### Option 1 — Prebuilt Apple Silicon Binary (Fastest, No Xcode Needed)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/HiggsBoson97/blazingtable/main/install.sh | sh
+```
+
+*(Pass `INSTALL_APP=1` to also install `/Applications/Blazingtable.app`, or `PREFIX=/usr/local` to choose the install prefix. Requires `libraw`, `pugixml`, and `jpeg-turbo` via Homebrew.)*
+
+### Option 2 — Homebrew Formula (Builds Cleanly & Resolves All Dependencies)
+
+```bash
+brew tap HiggsBoson97/blazingtable https://github.com/HiggsBoson97/blazingtable && brew install blazingtable
+```
+
+*(Or from a local checkout: `brew install --build-from-source ./Formula/blazingtable.rb`)*
+
+### Option 3 — Local Developer Build (One Command)
+
+```bash
+make test          # Build + forbidden-library audit + 24 MP smoke test
+make install       # Install CLIs + metallib into ~/.local/bin
+make install-app   # Install /Applications/Blazingtable.app
+```
 
 ---
 
@@ -74,42 +102,32 @@ We keep this section brutally honest so both humans and AI agents know exactly w
 
 ---
 
-## Building & Running (Side-by-Side Safe with Darktable)
-
-### Prerequisites
+## Building From Source (Manual)
 
 ```bash
-brew install cmake ninja libraw libpng libtiff jpeg-turbo
+brew install cmake ninja libraw pugixml libpng jpeg-turbo
+make               # Builds CLIs + Blazingtable.app
+make install       # Installs into ~/.local/bin + ~/.local/share/blazingtable
+make install-app   # Installs /Applications/Blazingtable.app
 ```
-
-### Build
-
-```bash
-cmake -S . -B build -G Ninja
-cmake --build build
-```
-
-This produces four standalone binaries inside `build/` (safe to symlink into `/opt/homebrew/bin` without touching `/Applications/darktable.app` or `~/.config/darktable`):
-
-- `build/blazingtable-cli` — Single-image CLI processor (emits JSON telemetry)
-- `build/blazingtable-batch` — 3-stage pipelined batch processor
-- `build/blazingtable-bench` — Interactive scrub + roofline + export benchmark
-- `build/Blazingtable` — Native SwiftUI + Metal 4 desktop app
 
 ### CLI Examples
 
 ```bash
+# Check version
+blazingtable-cli --version
+
 # Process a RAW file with a darktable .xmp sidecar to JPEG/HEIC/PNG/TIFF
-./build/blazingtable-cli photo.ARW edit.xmp output.jpg
+blazingtable-cli photo.ARW edit.xmp output.jpg
 
 # Enable Apple Neural Engine subject mask and Display P3 output
-./build/blazingtable-cli photo.ARW edit.xmp output.heic --ane --p3
+blazingtable-cli photo.ARW edit.xmp output.heic --ane --p3
 
 # Fast viewport render (2560x1440)
-./build/blazingtable-cli photo.ARW edit.xmp preview.jpg --vp 2560x1440
+blazingtable-cli photo.ARW edit.xmp preview.jpg --vp 2560x1440
 
-# Launch the native Metal 4 viewer
-./build/Blazingtable photo.ARW edit.xmp
+# Launch the native macOS app bundle
+open /Applications/Blazingtable.app
 ```
 
 ---

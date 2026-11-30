@@ -6,12 +6,23 @@ This file is the authoritative contract for AI coding agents and photo-editing a
 
 ## 1. Mission & Non-Negotiable Architecture
 
-Blazingtable's goal is to make the **entire** darktable RAW image processing experience **100% Apple Silicon native** — zero hybrid slow paths, zero GTK/Cairo/X11/OpenGL/OpenCL/ONNX Runtime fallback islands.
+Blazingtable's goal is to **fully deprecate stock darktable** on Apple Silicon by making the **entire** modern RAW image processing + AI pipeline **100% Apple Silicon native** — zero hybrid slow paths, zero GTK/Cairo/X11/OpenGL/OpenCL/ONNX Runtime fallback islands.
+
+### Architectural Decisions Locked In
+
+1. **Stock Darktable Is Deprecated as a Runtime Dependency**:
+   Blazingtable is the primary engine. All 4 AI capabilities (promptable SAM 2.1 object masking, RawNIND RAW denoise, NIND RGB denoise + DWT detail recovery, RealPLKSR / MetalFX upscaling) MUST be ported to run **100% natively inside Blazingtable** (Apple Neural Engine CoreML `MLProgram` + macOS Vision + Metal 4 over zero-copy `IOSurface`), with their outputs seamlessly integrated into the live pixelpipe and saved non-destructively in `.xmp`.
+2. **Drop Deprecated Legacy Darktable Modules**:
+   Any module explicitly discouraged/deprecated by modern darktable documentation (legacy display-referred modules such as `basecurve`, `filmic` v1–v3, `velvia`, `zone`, `shadhi`, `relight`, `bloom`, etc.) is **dropped** — do not waste effort porting them. Focus 100% on porting every modern scene-referred, geometry, lens, mask, and creative IOP to native Metal 4.
+3. **Local Gitignored Reference Oracle (`.oracle/`)**:
+   A local upstream darktable 5.7.0 checkout/build may be kept in `.oracle/` (strictly gitignored in `.gitignore`) for reading exact IOP math, struct layouts, and running `parity_check` — never committed to git.
+4. **Declarative JSON Edit-Spec ↔ `.xmp` Compiler**:
+   First-class bidirectional JSON ↔ `.xmp` compiler (for autonomous photo-editing agents) must be thoroughly tested against binary struct packing, `modversion`, multi-instance priority, and round-trip fidelity.
 
 ### Hard Invariants (Checked on Every Release)
 
 1. **Zero Forbidden Libraries (`otool -L` Gate)**:
-   Every compiled binary (`blazingtable-cli`, `blazingtable-batch`, `blazingtable-bench`, `Blazingtable`) MUST have **0** dynamic links to:
+   Every compiled binary (`blazingtable-cli`, `blazingtable-batch`, `blazingtable-bench`, `Blazingtable.app/Contents/MacOS/Blazingtable`) MUST have **0** dynamic links to:
    `gtk`, `gdk`, `cairo`, `pango`, `glib`, `X11`, `OpenGL`, `OpenCL`, `onnx`, `lensfun`, `gphoto`, `flickcurl`, `colord`.
 2. **Zero-Copy Unified Memory**:
    Sensor buffers and intermediate textures live in Apple Silicon Unified Memory (`MTLResourceStorageModeShared` / `IOSurface`). Never add redundant CPU↔GPU copies or CPU pixel-pipe islands.
@@ -24,7 +35,7 @@ Blazingtable's goal is to make the **entire** darktable RAW image processing exp
 6. **Side-by-Side Isolation**:
    Blazingtable MUST NEVER mutate `/Applications/darktable.app`, `~/.config/darktable`, `~/.cache/darktable`, or darktable's SQLite databases.
 7. **Privacy & Repository Hygiene**:
-   NEVER commit personal RAW files, user directories, `/Volumes/...` paths, `/Users/...` paths, or generated binary artifacts (`.dng`, `.png`, `.jpg`, `.heic`, `.tiff`). Sanitize all benchmark JSONs before committing.
+   NEVER commit personal RAW files, user directories, `/Volumes/...` paths, `/Users/...` paths, `.oracle/`, or generated binary artifacts (`.dng`, `.png`, `.jpg`, `.heic`, `.tiff`). Sanitize all benchmark JSONs before committing. Use GitHub noreply commit emails.
 
 ---
 
@@ -73,19 +84,9 @@ Do NOT accumulate multiple unrelated improvement packages on an unversioned `mai
 ## 4. Build & Quick Verification Commands
 
 ```bash
-# Configure & build
-cmake -S . -B build -G Ninja
-cmake --build build
-
-# Forbidden library audit (must print PASS for all 4 binaries)
-for b in blazingtable-cli blazingtable-bench blazingtable-batch Blazingtable; do
-  hits=$(otool -L "build/$b" | grep -iE 'gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord' || true)
-  [ -z "$hits" ] && echo "PASS $b" || { echo "FAIL $b: $hits"; exit 1; }
-done
-
-# Synthetic 24 MP smoke test
-./build/gen_torture_dng /tmp/bt_test.dng 6000 4000
-./build/blazingtable-cli /tmp/bt_test.dng bench/stacks/torture_multi_tier.xmp /tmp/bt_out.jpg
-./build/blazingtable-bench /tmp/bt_test.dng bench/stacks/torture_multi_tier.xmp 20
-rm -f /tmp/bt_test.dng /tmp/bt_out.jpg
+make            # Build all CLIs, Metal library, and Blazingtable.app
+make test       # Run otool -L forbidden-library audit + 24 MP CLI & bench smoke test
+make install    # Install CLIs + metallib into ~/.local (or PREFIX=/usr/local)
+make install-app # Install /Applications/Blazingtable.app
+make package    # Produce universal arm64 release tarball + SHA256 in dist/
 ```

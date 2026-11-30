@@ -57,11 +57,10 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         bt_default_params(&params)
 
-        // Locate spatial_kernels.metallib beside executable
+        // Auto-locate spatial_kernels.metallib (dev build, Homebrew share/, or .app Resources/)
         let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-        let metallib = exeDir.appendingPathComponent("spatial_kernels.metallib").path
-        guard let eng = bt_create(metallib) else {
-            NSLog("Failed to initialize MetalEngine with %@", metallib)
+        guard let eng = bt_create(nil) else {
+            NSLog("Failed to initialize MetalEngine (spatial_kernels.metallib not found)")
             NSApp.terminate(nil)
             return
         }

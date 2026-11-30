@@ -91,7 +91,8 @@ extern "C" {
 bt_engine_t* bt_create(const char* metallib_path) {
   auto* e = new bt_engine_t();
   std::string err;
-  if (!e->engine.init(metallib_path ? metallib_path : "spatial_kernels.metallib", err)) {
+  const std::string resolved = bt::resolve_metallib_path(metallib_path ? metallib_path : "");
+  if (!e->engine.init(resolved, err)) {
     std::fprintf(stderr, "[blazingtable] init error: %s\n", err.c_str());
     delete e;
     return nullptr;

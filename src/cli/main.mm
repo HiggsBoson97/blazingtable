@@ -24,14 +24,35 @@ static std::string exe_dir() {
   return ".";
 }
 
+#ifndef BLAZINGTABLE_VERSION
+#define BLAZINGTABLE_VERSION "0.1.1"
+#endif
+
+static void print_usage(const char* prog) {
+  std::fprintf(stderr,
+               "blazingtable %s — Native Apple Silicon Metal 4 + ANE RAW processor\n"
+               "usage: %s <raw> [sidecar.xmp] <out.(png|tif|heic|jpg)> "
+               "[--fused=1|0] [--ane] [--p3] [--vp WxH]\n"
+               "       %s --version | --help\n",
+               BLAZINGTABLE_VERSION, prog, prog);
+}
+
 int main(int argc, char** argv) {
   const double t_boot = now_ms();
   @autoreleasepool {
+    for (int i = 1; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--version" || a == "-v") {
+        std::printf("blazingtable %s\n", BLAZINGTABLE_VERSION);
+        return 0;
+      }
+      if (a == "--help" || a == "-h") {
+        print_usage(argv[0]);
+        return 0;
+      }
+    }
     if (argc < 3) {
-      std::fprintf(stderr,
-                   "usage: %s <raw.dng> [sidecar.xmp] <out.(png|tif|heic|jpg)> "
-                   "[--fused=1|0] [--ane] [--p3] [--vp WxH]\n",
-                   argv[0]);
+      print_usage(argv[0]);
       return 1;
     }
 
@@ -66,9 +87,9 @@ int main(int argc, char** argv) {
 
     bt::MetalEngine engine;
     std::string err;
-    std::string lib_path = exe_dir() + "/spatial_kernels.metallib";
+    std::string lib_path = bt::resolve_metallib_path();
     if (!engine.init(lib_path, err)) {
-      std::fprintf(stderr, "Metal init failed: %s\n", err.c_str());
+      std::fprintf(stderr, "Metal init failed (%s): %s\n", lib_path.c_str(), err.c_str());
       return 2;
     }
     const double init_ms = now_ms() - t_boot;

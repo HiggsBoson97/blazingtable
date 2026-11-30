@@ -1,0 +1,48 @@
+VERSION := $(shell awk '/project.*VERSION/{for(i=1;i<=NF;i++)if($$i=="VERSION"){print $$(i+1);exit}}' CMakeLists.txt)
+PREFIX  ?= $(HOME)/.local
+APP_DIR ?= /Applications
+BUILD   ?= build
+NATIVE  ?= ON
+
+.PHONY: all build install install-app test audit package clean
+
+all: build
+
+build:
+	cmake -S . -B $(BUILD) -G Ninja -DBLAZINGTABLE_NATIVE_CPU=$(NATIVE)
+	cmake --build $(BUILD)
+
+install: build
+	cmake --install $(BUILD) --prefix "$(PREFIX)"
+	@echo "Installed blazingtable $(VERSION) to $(PREFIX)/bin"
+
+install-app: build
+	rm -rf "$(APP_DIR)/Blazingtable.app"
+	cp -R "$(BUILD)/Blazingtable.app" "$(APP_DIR)/Blazingtable.app"
+	@echo "Installed $(APP_DIR)/Blazingtable.app"
+
+audit: build
+	@for b in blazingtable-cli blazingtable-bench blazingtable-batch Blazingtable.app/Contents/MacOS/Blazingtable; do \
+	  hits=$$(otool -L "$(BUILD)/$$b" | grep -iE 'gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord' || true); \
+	  if [ -n "$$hits" ]; then echo "FAIL $$b: $$hits"; exit 1; else echo "PASS $$b: 0 forbidden libraries"; fi; \
+	done
+
+test: audit
+	./$(BUILD)/blazingtable-cli --version
+	./$(BUILD)/gen_torture_dng /tmp/bt_make_test.dng 6000 4000
+	./$(BUILD)/blazingtable-cli /tmp/bt_make_test.dng bench/stacks/torture_multi_tier.xmp /tmp/bt_make_out.jpg
+	./$(BUILD)/blazingtable-bench /tmp/bt_make_test.dng bench/stacks/torture_multi_tier.xmp /tmp 15
+	rm -f /tmp/bt_make_test.dng /tmp/bt_make_out.jpg
+
+package:
+	cmake -S . -B $(BUILD)-release -G Ninja -DBLAZINGTABLE_NATIVE_CPU=OFF
+	cmake --build $(BUILD)-release
+	rm -rf dist/stage dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz*
+	cmake --install $(BUILD)-release --prefix "$(CURDIR)/dist/stage"
+	mkdir -p dist
+	tar -C dist/stage -czf "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz" .
+	shasum -a 256 "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz" > "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz.sha256"
+	cat "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz.sha256"
+
+clean:
+	rm -rf $(BUILD) $(BUILD)-release dist

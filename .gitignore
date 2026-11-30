@@ -1,10 +1,14 @@
-# Build artifacts
+# Build & packaging artifacts
 build/
 build-*/
+dist/
 *.air
 *.metallib
 *.o
 *.a
+
+# Local gitignored upstream darktable 5.7.0 reference oracle (never committed)
+.oracle/
 
 # Generated benchmark corpora, RAW files, and exported images (never commit personal media or huge binaries)
 bench/corpus/
