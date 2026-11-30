@@ -4,7 +4,7 @@ APP_DIR ?= /Applications
 BUILD   ?= build
 NATIVE  ?= ON
 
-.PHONY: all build install install-app test audit package clean
+.PHONY: all build install install-app install-skill test audit package clean
 
 all: build
 
@@ -20,6 +20,12 @@ install-app: build
 	rm -rf "$(APP_DIR)/Blazingtable.app"
 	cp -R "$(BUILD)/Blazingtable.app" "$(APP_DIR)/Blazingtable.app"
 	@echo "Installed $(APP_DIR)/Blazingtable.app"
+
+install-skill:
+	mkdir -p "$(HOME)/.empryo/skills"
+	rm -rf "$(HOME)/.empryo/skills/blazingtable-cli"
+	cp -R "skills/blazingtable-cli" "$(HOME)/.empryo/skills/blazingtable-cli"
+	@echo "Installed skill to $(HOME)/.empryo/skills/blazingtable-cli"
 
 audit: build
 	@for b in blazingtable-cli blazingtable-bench blazingtable-batch Blazingtable.app/Contents/MacOS/Blazingtable; do \

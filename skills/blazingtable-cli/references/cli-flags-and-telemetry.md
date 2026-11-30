@@ -1,0 +1,101 @@
+# CLI Flags, `--core --conf`, Exit Codes & Telemetry Reference (v0.4.0)
+
+Load this reference when mapping full `darktable-cli` invocations, batch directories, `.dtstyle` lookups, ICC profiles, exit codes, or parsing `--log-json`.
+
+## Complete Flag Reference
+
+### Positional & Batch Input/Output
+- `blazingtable-cli <input_file|input_dir> [sidecar.xmp] <output_file|output_dir>`
+- `--import <file|dir>` — Add input image or folder (repeatable; supports mixed RAW + HEIC/JPG/PNG/TIFF in one Metal engine init).
+- `--out-ext <ext>` — Output extension (`jpg`, `png`, `tif`, `heic`) when destination is a directory, or overrides single-file extension.
+- `--overwrite` — Explicitly overwrite existing output (native default; never silently renames to `_01`).
+- `--no-sidecar-autoload` — Disable automatic pickup of `<input>.xmp`.
+
+### Standard `darktable-cli` Flags
+- `--width <px>`, `--height <px>` — Bounding box max dimensions (`0` = full resolution; never upscales unless `--upscale true`).
+- `--hq <0|1|false|true>` — Accepted; Blazingtable always runs pure FP32 HQ.
+- `--upscale <0|1|false|true>` — Allow scaling above source dimensions (default: `false`).
+- `--apply-custom-presets <0|1|false|true>` — Accepted for drop-in compatibility.
+- `--export_masks <0|1|false|true>` — Export every evaluated module mask as `<output_stem>_<op>_<instance>_mask.png` (16-bit grayscale PNG).
+- `--style <name|path.dtstyle>` — Apply darktable XML `.dtstyle` file. Search order: explicit path → `<name>.dtstyle` → `$BLAZINGTABLE_STYLES/<name>.dtstyle` → `~/.local/share/blazingtable/styles/<name>.dtstyle`.
+- `--style-overwrite` — Replace existing history with the style instead of appending.
+- `--icc-type <type>` — `SRGB`, `DISPLAYP3`, `ADOBERGB`, `REC2020`, `LIN_REC2020`, `NONE`. Run `--help icc-type` for live list.
+- `--icc-file <path.icc|.icm>` — Load custom ICC profile natively via Apple ColorSync (`CGColorSpaceCreateWithICCData`, zero `lcms2`).
+- `--icc-intent <intent>` — `PERCEPTUAL`, `RELATIVE_COLORIMETRIC`, `SATURATION`, `ABSOLUTE_COLORIMETRIC`, `LAST`. Run `--help icc-intent` for live list.
+- `--bpp <8|16>` — Deprecated compatibility flag (mapped to `png/bpp` and `tiff/bpp` with warning).
+- `--library <path>` — Accepted as isolated no-op (Blazingtable never touches darktable SQLite DBs).
+- `--verbose`, `--version` (`-v`), `--help` (`-h`) `[icc-type|icc-intent]`.
+- `--luacmd <cmd>` — **Fails loudly (`exit 2`, `UNSUPPORTED_FLAG`)**.
+
+### `--core` & `--conf` Keys
+Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdir`, `--library`, `-d pipe|perf|all`, `--conf key=value`):
+- `plugins/imageio/format/jpeg/quality=<1..100>` (default `95`)
+- `plugins/imageio/format/png/bpp=<8|16>` (default `16`)
+- `plugins/imageio/format/tiff/bpp=<8|16>` (default `16`)
+- `plugins/darkroom/rasterfile/root=<dir>` (overrides root folder stored in `rasterfile` v1 params)
+- `opencl`, `opencl_device_priority`, `worker_threads` — accepted cleanly.
+- Any unknown `--conf` key emits a structured `UNKNOWN_CONF_KEY` warning (never silently dropped).
+
+### Native Blazingtable Compiler, Diagnostic & AI Flags
+- `--edit-json <spec.json>` — Compile declarative JSON edit spec → `PipeState` (+ optional `write_xmp`) and render.
+- `--dump-xmp-json <file.xmp>` — Decompile binary `.xmp` to readable JSON (instant pre-init).
+- `--validate <file.xmp|spec.json>` — Validate syntax, supported ops, masks, raster paths, and `iop_order_list` in `< 6 ms` without waking Metal.
+- `--print-schema` — Emit JSON Schema for `--edit-json`.
+- `--list-ai-models` — List all 4 AI tasks, active backends, and CoreML search dirs (`$BLAZINGTABLE_MODELS`, `~/.local/share/blazingtable/models`, `/opt/homebrew/share/blazingtable/models`).
+- `--log-json` / `--compat-report` — Machine-readable JSON telemetry to stdout (single object for 1 file, `{"ok":true,"count":N,"items":[...]}` for batch).
+- `--on-unsupported=<error|warn|ignore>` — Default `error`.
+- `--dt-target <5.6|5.7>` — Target XMP struct version for `write_xmp`.
+- `--compat-exit-codes` — Collapse all non-zero exit codes to `1`.
+- `--ai-mask <subject|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`, `--ai-raw-denoise [0..1]`, `--ai-denoise [0..1]`, `--ai-detail <0..1>`, `--ai-upscale <2|4>`.
+- `--p3`, `--vp <WxH>`, `--quality <0..1>`, `--no-fusion`.
+
+## Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success (or valid in `--validate`) |
+| `2` | CLI / argument / missing input / `--validate` failure (fast pre-init, `< 10 ms`) |
+| `3` | XMP / JSON / style / raster dimension validation error |
+| `4` | Metal init, image decode, GPU execution, or export failure |
+
+## `--log-json` Schema (Single-File Output)
+
+```json
+{
+  "ok": true,
+  "version": "0.4.0",
+  "input": "...",
+  "output": "...",
+  "is_rgb_input": false,
+  "fp32_pipeline": true,
+  "geometry": {
+    "raw_width": 6048, "raw_height": 4024,
+    "rawprepare_width": 6024, "rawprepare_height": 4024,
+    "exif_width": 6024, "exif_height": 4024,
+    "exif_orientation": 8,
+    "out_width": 935, "out_height": 1400
+  },
+  "audit": {"nan_count": 0, "inf_count": 0},
+  "timing_ms": {"load": 31.2, "gpu": 6.5, "export": 1.8, "total": 237.1},
+  "dispatches": 10,
+  "fused_ops": 7,
+  "mask_passes": 1,
+  "ai": {
+    "used": true,
+    "mask_backend": "apple_vision_instance_ane",
+    "mask_ms": 121.1,
+    "raw_denoise_backend": "metal4_bayer_vst_fp32",
+    "rgb_denoise_backend": "metal4_opponent_dwt_fp32",
+    "upscale_backend": ""
+  },
+  "exposure_instances": 2,
+  "colorbalancergb_instances": 1,
+  "rasterfiles": 0,
+  "opaque_entries": 0,
+  "warnings": []
+}
+```
+
+## High-Throughput Pipelined Batch Binary (`blazingtable-batch`)
+
+For 50–1000+ RAW exports with overlapping CPU LibRaw decode + dual-lane Metal GPU + NEON JPEG/HEIF export, use the companion `blazingtable-batch` binary installed alongside `blazingtable-cli`.
