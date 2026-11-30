@@ -1,0 +1,12 @@
+{
+  "cold_init_ms": 28.93,
+  "raw_load_ms": 69.47,
+  "cold_to_first_frame_ms": 135.69,
+  "retina_2560_fused": {"first_ms": 37.29, "p50_ms": 1.22, "p95_ms": 1.24, "p99_ms": 1.32, "fps_p50": 822.8, "fps_p99": 759.4, "dispatches": 1, "fused_ops": 7, "mask_passes": 0, "cpu_islands": 0},
+  "retina_4k_fused": {"first_ms": 66.08, "p50_ms": 2.06, "p95_ms": 2.34, "p99_ms": 3.20, "fps_p50": 486.3, "fps_p99": 312.8, "dispatches": 1, "fused_ops": 7, "mask_passes": 0, "cpu_islands": 0},
+  "retina_4k_unfused": {"p50_ms": 11.53, "p99_ms": 11.80, "dispatches": 8},
+  "full_res_fused": {"width": 6024, "height": 4024, "gpu_ms": 58.98, "wall_ms": 106.63, "dispatches": 11, "fused_ops": 7, "cpu_islands": 0, "host_device_copies": 0},
+  "media_engine": {"heif_export_ms": 144.57, "jpeg_export_ms": 169.39, "cull_preview_ms": 118.98},
+  "ane_coreml": {"used_ane": true, "ane_ms": 100.37, "frame_with_ane_ms": 212.28},
+  "peak_rss_mb": 114.0
+}

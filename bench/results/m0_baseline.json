@@ -1,0 +1,2056 @@
+{
+  "milestone": "M0",
+  "baseline_binary": "darktable-cli (stock darktable 5.7.0 arm64)",
+  "roofline": {
+    "device": "Apple M4",
+    "unified_memory": true,
+    "recommended_vram_mb": 12124,
+    "bw_24mp_ms": 9.629,
+    "unified_bw_gbs": 79.76,
+    "unfused_15_24mp_ms": 143.641,
+    "fused_15_24mp_ms": 9.72,
+    "fusion_speedup_24mp": 14.78,
+    "unfused_15_4k_ms": 49.379,
+    "fused_15_4k_ms": 3.049,
+    "fusion_speedup_4k": 16.19,
+    "fp32_tflops": 3.39,
+    "fp16_tflops": 3.61,
+    "cmdbuf_overhead_us": 15.8,
+    "cpu_memcpy_24mp_ms": 38.14
+  },
+  "symbol_audits": [
+    {
+      "binary": "m4_roofline",
+      "linked_count": 6,
+      "forbidden_hits": [],
+      "clean": true
+    },
+    {
+      "binary": "gen_torture_dng",
+      "linked_count": 2,
+      "forbidden_hits": [],
+      "clean": true
+    },
+    {
+      "binary": "parity_check",
+      "linked_count": 4,
+      "forbidden_hits": [],
+      "clean": true
+    },
+    {
+      "binary": "darktable-cli",
+      "linked_count": 61,
+      "forbidden_hits": [
+        "/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.1.dylib",
+        "/opt/homebrew/opt/libomp/lib/libomp.dylib",
+        "/opt/homebrew/opt/gtk+3/lib/libgtk-3.0.dylib",
+        "/opt/homebrew/opt/gtk+3/lib/libgdk-3.0.dylib",
+        "/opt/homebrew/opt/cairo/lib/libcairo-gobject.2.dylib",
+        "/opt/homebrew/opt/cairo/lib/libcairo.2.dylib",
+        "/opt/homebrew/opt/gdk-pixbuf/lib/libgdk_pixbuf-2.0.0.dylib",
+        "/opt/homebrew/opt/gtk-mac-integration/lib/libgtkmacintegration-gtk3.4.dylib"
+      ],
+      "clean": false
+    }
+  ],
+  "benchmarks": {
+    "24mp_clean_base": {
+      "raw": "torture_24mp.dng",
+      "xmp": "clean_base.xmp",
+      "cpu": {
+        "mode": "cpu",
+        "rc": 0,
+        "wall_ms": 8312.1,
+        "startup_ms": 2268.3,
+        "raw_load_ms": 11.0,
+        "pipe_ms": 2950.0,
+        "peak_rss_mb": 2954.0,
+        "module_count": 11,
+        "cpu_island_count": 0,
+        "cpu_islands": [],
+        "top_modules": [
+          {
+            "module": "filmicrgb",
+            "wall_ms": 1884.0,
+            "cpu_ms": 11531.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 749.0,
+            "cpu_ms": 6376.0,
+            "device": "CPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 117.0,
+            "cpu_ms": 926.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 63.0,
+            "cpu_ms": 410.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 44.0,
+            "cpu_ms": 316.0,
+            "device": "CPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 39.0,
+            "cpu_ms": 241.0,
+            "device": "CPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 16.0,
+            "cpu_ms": 15.0,
+            "device": "CPU"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 13.0,
+            "cpu_ms": 44.0,
+            "device": "CPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 10.0,
+            "cpu_ms": 64.0,
+            "device": "CPU"
+          },
+          {
+            "module": "rawprepare",
+            "wall_ms": 8.0,
+            "cpu_ms": 43.0,
+            "device": "CPU"
+          }
+        ],
+        "all_modules": [
+          {
+            "module": "rawprepare",
+            "wall_ms": 8.0,
+            "cpu_ms": 43.0,
+            "device": "CPU"
+          },
+          {
+            "module": "temperature",
+            "wall_ms": 7.0,
+            "cpu_ms": 9.0,
+            "device": "CPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 16.0,
+            "cpu_ms": 15.0,
+            "device": "CPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 39.0,
+            "cpu_ms": 241.0,
+            "device": "CPU"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 13.0,
+            "cpu_ms": 44.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 44.0,
+            "cpu_ms": 316.0,
+            "device": "CPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 117.0,
+            "cpu_ms": 926.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 749.0,
+            "cpu_ms": 6376.0,
+            "device": "CPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 1884.0,
+            "cpu_ms": 11531.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 63.0,
+            "cpu_ms": 410.0,
+            "device": "CPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 10.0,
+            "cpu_ms": 64.0,
+            "device": "CPU"
+          }
+        ],
+        "output_exists": true
+      },
+      "opencl": {
+        "mode": "opencl",
+        "rc": 0,
+        "wall_ms": 12141.4,
+        "startup_ms": 4132.8,
+        "raw_load_ms": 17.0,
+        "pipe_ms": 4242.0,
+        "peak_rss_mb": 1275.4,
+        "module_count": 11,
+        "cpu_island_count": 0,
+        "cpu_islands": [],
+        "top_modules": [
+          {
+            "module": "filmicrgb",
+            "wall_ms": 3522.0,
+            "cpu_ms": 31.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 207.0,
+            "cpu_ms": 76.0,
+            "device": "GPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 105.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 87.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 73.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "rawprepare",
+            "wall_ms": 63.0,
+            "cpu_ms": 70.0,
+            "device": "GPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 61.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 50.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 23.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 22.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          }
+        ],
+        "all_modules": [
+          {
+            "module": "rawprepare",
+            "wall_ms": 63.0,
+            "cpu_ms": 70.0,
+            "device": "GPU"
+          },
+          {
+            "module": "temperature",
+            "wall_ms": 9.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 73.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 105.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 50.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 22.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 61.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 87.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 3522.0,
+            "cpu_ms": 31.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 207.0,
+            "cpu_ms": 76.0,
+            "device": "GPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 23.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          }
+        ],
+        "output_exists": true
+      },
+      "opencl_vs_cpu_parity": {
+        "width": 5964,
+        "height": 3980,
+        "mean_de2000": 0.637582,
+        "p95_de2000": 1.863002,
+        "p99_de2000": 2.20176,
+        "max_de2000": 9.700348,
+        "psnr_db": 36.965,
+        "max_channel_diff": 0.258824,
+        "pass": false
+      }
+    },
+    "24mp_torture_multi_tier": {
+      "raw": "torture_24mp.dng",
+      "xmp": "torture_multi_tier.xmp",
+      "cpu": {
+        "mode": "cpu",
+        "rc": 0,
+        "wall_ms": 17722.5,
+        "startup_ms": 3423.4,
+        "raw_load_ms": 25.0,
+        "pipe_ms": 12270.0,
+        "peak_rss_mb": 6189.2,
+        "module_count": 16,
+        "cpu_island_count": 0,
+        "cpu_islands": [],
+        "top_modules": [
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 3425.0,
+            "cpu_ms": 25025.0,
+            "device": "CPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 3150.0,
+            "cpu_ms": 25166.0,
+            "device": "CPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 1749.0,
+            "cpu_ms": 12040.0,
+            "device": "CPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 1342.0,
+            "cpu_ms": 10368.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 1331.0,
+            "cpu_ms": 10125.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 794.0,
+            "cpu_ms": 6545.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 108.0,
+            "cpu_ms": 840.0,
+            "device": "CPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 105.0,
+            "cpu_ms": 248.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 65.0,
+            "cpu_ms": 415.0,
+            "device": "CPU"
+          },
+          {
+            "module": "toneequal",
+            "wall_ms": 51.0,
+            "cpu_ms": 310.0,
+            "device": "CPU"
+          }
+        ],
+        "all_modules": [
+          {
+            "module": "rawprepare",
+            "wall_ms": 14.0,
+            "cpu_ms": 45.0,
+            "device": "CPU"
+          },
+          {
+            "module": "temperature",
+            "wall_ms": 21.0,
+            "cpu_ms": 8.0,
+            "device": "CPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 22.0,
+            "cpu_ms": 17.0,
+            "device": "CPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 105.0,
+            "cpu_ms": 248.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 3425.0,
+            "cpu_ms": 25025.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 1331.0,
+            "cpu_ms": 10125.0,
+            "device": "CPU"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 42.0,
+            "cpu_ms": 194.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "toneequal",
+            "wall_ms": 51.0,
+            "cpu_ms": 310.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 43.0,
+            "cpu_ms": 315.0,
+            "device": "CPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 3150.0,
+            "cpu_ms": 25166.0,
+            "device": "CPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 108.0,
+            "cpu_ms": 840.0,
+            "device": "CPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 1342.0,
+            "cpu_ms": 10368.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 794.0,
+            "cpu_ms": 6545.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 1749.0,
+            "cpu_ms": 12040.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 65.0,
+            "cpu_ms": 415.0,
+            "device": "CPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 7.0,
+            "cpu_ms": 58.0,
+            "device": "CPU"
+          }
+        ],
+        "output_exists": true
+      },
+      "opencl": {
+        "mode": "opencl",
+        "rc": 0,
+        "wall_ms": 17777.4,
+        "startup_ms": 2510.5,
+        "raw_load_ms": 12.0,
+        "pipe_ms": 13390.0,
+        "peak_rss_mb": 2113.4,
+        "module_count": 16,
+        "cpu_island_count": 1,
+        "cpu_islands": [
+          "toneequal"
+        ],
+        "top_modules": [
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 4552.0,
+            "cpu_ms": 36.0,
+            "device": "GPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 3698.0,
+            "cpu_ms": 35.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 2664.0,
+            "cpu_ms": 40.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 660.0,
+            "cpu_ms": 6.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 587.0,
+            "cpu_ms": 8.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 300.0,
+            "cpu_ms": 90.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 235.0,
+            "cpu_ms": 89.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 148.0,
+            "cpu_ms": 63.0,
+            "device": "GPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 147.0,
+            "cpu_ms": 55.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 99.0,
+            "cpu_ms": 45.0,
+            "device": "GPU"
+          }
+        ],
+        "all_modules": [
+          {
+            "module": "rawprepare",
+            "wall_ms": 34.0,
+            "cpu_ms": 42.0,
+            "device": "GPU"
+          },
+          {
+            "module": "temperature",
+            "wall_ms": 11.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 89.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 37.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 4552.0,
+            "cpu_ms": 36.0,
+            "device": "GPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 587.0,
+            "cpu_ms": 8.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 300.0,
+            "cpu_ms": 90.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "toneequal",
+            "wall_ms": 89.0,
+            "cpu_ms": 356.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 99.0,
+            "cpu_ms": 45.0,
+            "device": "GPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 3698.0,
+            "cpu_ms": 35.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 147.0,
+            "cpu_ms": 55.0,
+            "device": "GPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 660.0,
+            "cpu_ms": 6.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 235.0,
+            "cpu_ms": 89.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 2664.0,
+            "cpu_ms": 40.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 148.0,
+            "cpu_ms": 63.0,
+            "device": "GPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 23.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          }
+        ],
+        "output_exists": true
+      },
+      "opencl_vs_cpu_parity": {
+        "width": 5964,
+        "height": 3980,
+        "mean_de2000": 0.884533,
+        "p95_de2000": 2.264637,
+        "p99_de2000": 2.713675,
+        "max_de2000": 14.135753,
+        "psnr_db": 33.883,
+        "max_channel_diff": 0.313726,
+        "pass": false
+      }
+    },
+    "24mp_official_67mod": {
+      "raw": "torture_24mp.dng",
+      "xmp": "darktable_official_42.xmp",
+      "cpu": {
+        "mode": "cpu",
+        "rc": 0,
+        "wall_ms": 27370.0,
+        "startup_ms": 2273.6,
+        "raw_load_ms": 10.0,
+        "pipe_ms": 21467.0,
+        "peak_rss_mb": 6972.4,
+        "module_count": 66,
+        "cpu_island_count": 0,
+        "cpu_islands": [],
+        "top_modules": [
+          {
+            "module": "diffuse",
+            "wall_ms": 4224.0,
+            "cpu_ms": 25389.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 3084.0,
+            "cpu_ms": 25877.0,
+            "device": "CPU"
+          },
+          {
+            "module": "nlmeans",
+            "wall_ms": 1829.0,
+            "cpu_ms": 14951.0,
+            "device": "CPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 1680.0,
+            "cpu_ms": 11951.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 1437.0,
+            "cpu_ms": 10272.0,
+            "device": "CPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 1391.0,
+            "cpu_ms": 10072.0,
+            "device": "CPU"
+          },
+          {
+            "module": "bilateral",
+            "wall_ms": 1305.0,
+            "cpu_ms": 6602.0,
+            "device": "CPU with tiling"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 807.0,
+            "cpu_ms": 6650.0,
+            "device": "CPU"
+          },
+          {
+            "module": "blurs",
+            "wall_ms": 617.0,
+            "cpu_ms": 4955.0,
+            "device": "CPU"
+          },
+          {
+            "module": "censorize",
+            "wall_ms": 424.0,
+            "cpu_ms": 2446.0,
+            "device": "CPU, blended on CPU"
+          }
+        ],
+        "all_modules": [
+          {
+            "module": "rawprepare",
+            "wall_ms": 11.0,
+            "cpu_ms": 49.0,
+            "device": "CPU"
+          },
+          {
+            "module": "temperature",
+            "wall_ms": 6.0,
+            "cpu_ms": 8.0,
+            "device": "CPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 16.0,
+            "cpu_ms": 15.0,
+            "device": "CPU"
+          },
+          {
+            "module": "cacorrect",
+            "wall_ms": 84.0,
+            "cpu_ms": 477.0,
+            "device": "CPU"
+          },
+          {
+            "module": "hotpixels",
+            "wall_ms": 8.0,
+            "cpu_ms": 38.0,
+            "device": "CPU"
+          },
+          {
+            "module": "rawdenoise",
+            "wall_ms": 61.0,
+            "cpu_ms": 344.0,
+            "device": "CPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 48.0,
+            "cpu_ms": 247.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 3084.0,
+            "cpu_ms": 25877.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 1437.0,
+            "cpu_ms": 10272.0,
+            "device": "CPU"
+          },
+          {
+            "module": "bilateral",
+            "wall_ms": 1305.0,
+            "cpu_ms": 6602.0,
+            "device": "CPU with tiling"
+          },
+          {
+            "module": "lens",
+            "wall_ms": 10.0,
+            "cpu_ms": 36.0,
+            "device": "CPU"
+          },
+          {
+            "module": "hazeremoval",
+            "wall_ms": 276.0,
+            "cpu_ms": 1366.0,
+            "device": "CPU"
+          },
+          {
+            "module": "cacorrectrgb",
+            "wall_ms": 329.0,
+            "cpu_ms": 2142.0,
+            "device": "CPU"
+          },
+          {
+            "module": "ashift",
+            "wall_ms": 88.0,
+            "cpu_ms": 654.0,
+            "device": "CPU"
+          },
+          {
+            "module": "liquify",
+            "wall_ms": 31.0,
+            "cpu_ms": 125.0,
+            "device": "CPU"
+          },
+          {
+            "module": "retouch",
+            "wall_ms": 408.0,
+            "cpu_ms": 2153.0,
+            "device": "CPU"
+          },
+          {
+            "module": "retouch.1",
+            "wall_ms": 48.0,
+            "cpu_ms": 122.0,
+            "device": "CPU"
+          },
+          {
+            "module": "retouch.2",
+            "wall_ms": 22.0,
+            "cpu_ms": 113.0,
+            "device": "CPU"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 9.0,
+            "cpu_ms": 61.0,
+            "device": "CPU"
+          },
+          {
+            "module": "toneequal",
+            "wall_ms": 47.0,
+            "cpu_ms": 292.0,
+            "device": "CPU"
+          },
+          {
+            "module": "crop",
+            "wall_ms": 12.0,
+            "cpu_ms": 40.0,
+            "device": "CPU"
+          },
+          {
+            "module": "graduatednd",
+            "wall_ms": 10.0,
+            "cpu_ms": 72.0,
+            "device": "CPU"
+          },
+          {
+            "module": "profile_gamma",
+            "wall_ms": 14.0,
+            "cpu_ms": 91.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 43.0,
+            "cpu_ms": 303.0,
+            "device": "CPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 4224.0,
+            "cpu_ms": 25389.0,
+            "device": "CPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 146.0,
+            "cpu_ms": 917.0,
+            "device": "CPU"
+          },
+          {
+            "module": "censorize",
+            "wall_ms": 424.0,
+            "cpu_ms": 2446.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "blurs",
+            "wall_ms": 617.0,
+            "cpu_ms": 4955.0,
+            "device": "CPU"
+          },
+          {
+            "module": "nlmeans",
+            "wall_ms": 1829.0,
+            "cpu_ms": 14951.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorchecker",
+            "wall_ms": 150.0,
+            "cpu_ms": 1270.0,
+            "device": "CPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 1391.0,
+            "cpu_ms": 10072.0,
+            "device": "CPU"
+          },
+          {
+            "module": "lowpass",
+            "wall_ms": 142.0,
+            "cpu_ms": 1025.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "highpass",
+            "wall_ms": 119.0,
+            "cpu_ms": 759.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "sharpen",
+            "wall_ms": 29.0,
+            "cpu_ms": 216.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colormapping",
+            "wall_ms": 98.0,
+            "cpu_ms": 703.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorbalance",
+            "wall_ms": 167.0,
+            "cpu_ms": 1389.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 807.0,
+            "cpu_ms": 6650.0,
+            "device": "CPU"
+          },
+          {
+            "module": "rgbcurve",
+            "wall_ms": 11.0,
+            "cpu_ms": 62.0,
+            "device": "CPU"
+          },
+          {
+            "module": "rgblevels",
+            "wall_ms": 13.0,
+            "cpu_ms": 78.0,
+            "device": "CPU"
+          },
+          {
+            "module": "basecurve",
+            "wall_ms": 12.0,
+            "cpu_ms": 80.0,
+            "device": "CPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 1680.0,
+            "cpu_ms": 11951.0,
+            "device": "CPU"
+          },
+          {
+            "module": "filmicrgb.1",
+            "wall_ms": 86.0,
+            "cpu_ms": 663.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colisa",
+            "wall_ms": 53.0,
+            "cpu_ms": 359.0,
+            "device": "CPU"
+          },
+          {
+            "module": "tonecurve",
+            "wall_ms": 77.0,
+            "cpu_ms": 593.0,
+            "device": "CPU"
+          },
+          {
+            "module": "levels",
+            "wall_ms": 13.0,
+            "cpu_ms": 89.0,
+            "device": "CPU"
+          },
+          {
+            "module": "shadhi",
+            "wall_ms": 106.0,
+            "cpu_ms": 778.0,
+            "device": "CPU"
+          },
+          {
+            "module": "bilat",
+            "wall_ms": 278.0,
+            "cpu_ms": 1242.0,
+            "device": "CPU"
+          },
+          {
+            "module": "bilat.1",
+            "wall_ms": 36.0,
+            "cpu_ms": 258.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorcorrection",
+            "wall_ms": 10.0,
+            "cpu_ms": 62.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorcontrast",
+            "wall_ms": 9.0,
+            "cpu_ms": 63.0,
+            "device": "CPU"
+          },
+          {
+            "module": "velvia",
+            "wall_ms": 29.0,
+            "cpu_ms": 190.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorzones",
+            "wall_ms": 102.0,
+            "cpu_ms": 720.0,
+            "device": "CPU"
+          },
+          {
+            "module": "bloom",
+            "wall_ms": 101.0,
+            "cpu_ms": 648.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorize",
+            "wall_ms": 29.0,
+            "cpu_ms": 193.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "lowlight",
+            "wall_ms": 66.0,
+            "cpu_ms": 488.0,
+            "device": "CPU"
+          },
+          {
+            "module": "monochrome",
+            "wall_ms": 76.0,
+            "cpu_ms": 543.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "grain",
+            "wall_ms": 262.0,
+            "cpu_ms": 2065.0,
+            "device": "CPU"
+          },
+          {
+            "module": "soften",
+            "wall_ms": 266.0,
+            "cpu_ms": 1853.0,
+            "device": "CPU"
+          },
+          {
+            "module": "splittoning",
+            "wall_ms": 20.0,
+            "cpu_ms": 127.0,
+            "device": "CPU"
+          },
+          {
+            "module": "vignette",
+            "wall_ms": 43.0,
+            "cpu_ms": 317.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorreconstruct",
+            "wall_ms": 85.0,
+            "cpu_ms": 616.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 21.0,
+            "cpu_ms": 140.0,
+            "device": "CPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 9.0,
+            "cpu_ms": 65.0,
+            "device": "CPU"
+          },
+          {
+            "module": "dither",
+            "wall_ms": 209.0,
+            "cpu_ms": 208.0,
+            "device": "CPU"
+          },
+          {
+            "module": "borders",
+            "wall_ms": 21.0,
+            "cpu_ms": 82.0,
+            "device": "CPU"
+          },
+          {
+            "module": "watermark",
+            "wall_ms": 176.0,
+            "cpu_ms": 128.0,
+            "device": "CPU"
+          }
+        ],
+        "output_exists": true
+      },
+      "opencl": {
+        "mode": "opencl",
+        "rc": 0,
+        "wall_ms": 27519.5,
+        "startup_ms": 2437.8,
+        "raw_load_ms": 52.0,
+        "pipe_ms": 21525.0,
+        "peak_rss_mb": 4760.2,
+        "module_count": 66,
+        "cpu_island_count": 9,
+        "cpu_islands": [
+          "cacorrect",
+          "hotpixels",
+          "rawdenoise",
+          "cacorrectrgb",
+          "toneequal",
+          "bilat",
+          "grain",
+          "dither",
+          "watermark"
+        ],
+        "top_modules": [
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 3811.0,
+            "cpu_ms": 25.0,
+            "device": "GPU"
+          },
+          {
+            "module": "nlmeans",
+            "wall_ms": 3542.0,
+            "cpu_ms": 25.0,
+            "device": "GPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 3146.0,
+            "cpu_ms": 22.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 1975.0,
+            "cpu_ms": 19.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "bilateral",
+            "wall_ms": 1147.0,
+            "cpu_ms": 6953.0,
+            "device": "CPU with tiling"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 564.0,
+            "cpu_ms": 3.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "retouch",
+            "wall_ms": 513.0,
+            "cpu_ms": 165.0,
+            "device": "GPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 502.0,
+            "cpu_ms": 5.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "hazeremoval",
+            "wall_ms": 394.0,
+            "cpu_ms": 216.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorreconstruct",
+            "wall_ms": 356.0,
+            "cpu_ms": 2.0,
+            "device": "GPU"
+          }
+        ],
+        "all_modules": [
+          {
+            "module": "rawprepare",
+            "wall_ms": 29.0,
+            "cpu_ms": 25.0,
+            "device": "GPU"
+          },
+          {
+            "module": "temperature",
+            "wall_ms": 7.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 6.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "cacorrect",
+            "wall_ms": 75.0,
+            "cpu_ms": 443.0,
+            "device": "CPU"
+          },
+          {
+            "module": "hotpixels",
+            "wall_ms": 9.0,
+            "cpu_ms": 30.0,
+            "device": "CPU"
+          },
+          {
+            "module": "rawdenoise",
+            "wall_ms": 55.0,
+            "cpu_ms": 347.0,
+            "device": "CPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 54.0,
+            "cpu_ms": 17.0,
+            "device": "GPU"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 3811.0,
+            "cpu_ms": 25.0,
+            "device": "GPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 502.0,
+            "cpu_ms": 5.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "bilateral",
+            "wall_ms": 1147.0,
+            "cpu_ms": 6953.0,
+            "device": "CPU with tiling"
+          },
+          {
+            "module": "lens",
+            "wall_ms": 108.0,
+            "cpu_ms": 44.0,
+            "device": "GPU"
+          },
+          {
+            "module": "hazeremoval",
+            "wall_ms": 394.0,
+            "cpu_ms": 216.0,
+            "device": "GPU"
+          },
+          {
+            "module": "cacorrectrgb",
+            "wall_ms": 313.0,
+            "cpu_ms": 1844.0,
+            "device": "CPU"
+          },
+          {
+            "module": "ashift",
+            "wall_ms": 96.0,
+            "cpu_ms": 42.0,
+            "device": "GPU"
+          },
+          {
+            "module": "liquify",
+            "wall_ms": 36.0,
+            "cpu_ms": 38.0,
+            "device": "GPU"
+          },
+          {
+            "module": "retouch",
+            "wall_ms": 513.0,
+            "cpu_ms": 165.0,
+            "device": "GPU"
+          },
+          {
+            "module": "retouch.1",
+            "wall_ms": 189.0,
+            "cpu_ms": 134.0,
+            "device": "GPU"
+          },
+          {
+            "module": "retouch.2",
+            "wall_ms": 41.0,
+            "cpu_ms": 9.0,
+            "device": "GPU"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 25.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "toneequal",
+            "wall_ms": 68.0,
+            "cpu_ms": 324.0,
+            "device": "CPU"
+          },
+          {
+            "module": "crop",
+            "wall_ms": 85.0,
+            "cpu_ms": 38.0,
+            "device": "GPU"
+          },
+          {
+            "module": "graduatednd",
+            "wall_ms": 19.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "profile_gamma",
+            "wall_ms": 35.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 19.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 3146.0,
+            "cpu_ms": 22.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 98.0,
+            "cpu_ms": 44.0,
+            "device": "GPU"
+          },
+          {
+            "module": "censorize",
+            "wall_ms": 350.0,
+            "cpu_ms": 2348.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "blurs",
+            "wall_ms": 320.0,
+            "cpu_ms": 40.0,
+            "device": "GPU"
+          },
+          {
+            "module": "nlmeans",
+            "wall_ms": 3542.0,
+            "cpu_ms": 25.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorchecker",
+            "wall_ms": 39.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 564.0,
+            "cpu_ms": 3.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "lowpass",
+            "wall_ms": 266.0,
+            "cpu_ms": 43.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "highpass",
+            "wall_ms": 111.0,
+            "cpu_ms": 2.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "sharpen",
+            "wall_ms": 69.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colormapping",
+            "wall_ms": 234.0,
+            "cpu_ms": 2.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorbalance",
+            "wall_ms": 58.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 64.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "rgbcurve",
+            "wall_ms": 58.0,
+            "cpu_ms": 2.0,
+            "device": "GPU"
+          },
+          {
+            "module": "rgblevels",
+            "wall_ms": 51.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "basecurve",
+            "wall_ms": 43.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 1975.0,
+            "cpu_ms": 19.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "filmicrgb.1",
+            "wall_ms": 74.0,
+            "cpu_ms": 1.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "colisa",
+            "wall_ms": 119.0,
+            "cpu_ms": 50.0,
+            "device": "GPU"
+          },
+          {
+            "module": "tonecurve",
+            "wall_ms": 19.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "levels",
+            "wall_ms": 32.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "shadhi",
+            "wall_ms": 130.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "bilat",
+            "wall_ms": 274.0,
+            "cpu_ms": 1229.0,
+            "device": "CPU"
+          },
+          {
+            "module": "bilat.1",
+            "wall_ms": 267.0,
+            "cpu_ms": 39.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorcorrection",
+            "wall_ms": 27.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorcontrast",
+            "wall_ms": 27.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "velvia",
+            "wall_ms": 29.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorzones",
+            "wall_ms": 37.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "bloom",
+            "wall_ms": 283.0,
+            "cpu_ms": 2.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorize",
+            "wall_ms": 60.0,
+            "cpu_ms": 1.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "lowlight",
+            "wall_ms": 35.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "monochrome",
+            "wall_ms": 144.0,
+            "cpu_ms": 1.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "grain",
+            "wall_ms": 248.0,
+            "cpu_ms": 1977.0,
+            "device": "CPU"
+          },
+          {
+            "module": "soften",
+            "wall_ms": 165.0,
+            "cpu_ms": 42.0,
+            "device": "GPU"
+          },
+          {
+            "module": "splittoning",
+            "wall_ms": 29.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "vignette",
+            "wall_ms": 42.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorreconstruct",
+            "wall_ms": 356.0,
+            "cpu_ms": 2.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 21.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 19.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "dither",
+            "wall_ms": 234.0,
+            "cpu_ms": 211.0,
+            "device": "CPU"
+          },
+          {
+            "module": "borders",
+            "wall_ms": 105.0,
+            "cpu_ms": 44.0,
+            "device": "GPU"
+          },
+          {
+            "module": "watermark",
+            "wall_ms": 109.0,
+            "cpu_ms": 168.0,
+            "device": "CPU"
+          }
+        ],
+        "output_exists": true
+      },
+      "opencl_vs_cpu_parity": {
+        "width": 6554,
+        "height": 4591,
+        "mean_de2000": 17.805585,
+        "p95_de2000": 55.414536,
+        "p99_de2000": 80.678955,
+        "max_de2000": 91.422417,
+        "psnr_db": 11.751,
+        "max_channel_diff": 0.905882,
+        "pass": false
+      }
+    },
+    "60mp_torture_multi_tier": {
+      "raw": "torture_60mp.dng",
+      "xmp": "torture_multi_tier.xmp",
+      "cpu": {
+        "mode": "cpu",
+        "rc": 0,
+        "wall_ms": 43134.5,
+        "startup_ms": 2348.8,
+        "raw_load_ms": 131.0,
+        "pipe_ms": 36894.0,
+        "peak_rss_mb": 8385.2,
+        "module_count": 16,
+        "cpu_island_count": 0,
+        "cpu_islands": [],
+        "top_modules": [
+          {
+            "module": "diffuse",
+            "wall_ms": 14623.0,
+            "cpu_ms": 107090.0,
+            "device": "CPU with tiling"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 7277.0,
+            "cpu_ms": 64442.0,
+            "device": "CPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 4560.0,
+            "cpu_ms": 32488.0,
+            "device": "CPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 4243.0,
+            "cpu_ms": 26633.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 3230.0,
+            "cpu_ms": 26238.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 2015.0,
+            "cpu_ms": 16758.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 275.0,
+            "cpu_ms": 2253.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 166.0,
+            "cpu_ms": 1079.0,
+            "device": "CPU"
+          },
+          {
+            "module": "toneequal",
+            "wall_ms": 123.0,
+            "cpu_ms": 814.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 102.0,
+            "cpu_ms": 820.0,
+            "device": "CPU"
+          }
+        ],
+        "all_modules": [
+          {
+            "module": "rawprepare",
+            "wall_ms": 17.0,
+            "cpu_ms": 119.0,
+            "device": "CPU"
+          },
+          {
+            "module": "temperature",
+            "wall_ms": 11.0,
+            "cpu_ms": 26.0,
+            "device": "CPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 40.0,
+            "cpu_ms": 38.0,
+            "device": "CPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 92.0,
+            "cpu_ms": 630.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 7277.0,
+            "cpu_ms": 64442.0,
+            "device": "CPU"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 3230.0,
+            "cpu_ms": 26238.0,
+            "device": "CPU"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 94.0,
+            "cpu_ms": 504.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "toneequal",
+            "wall_ms": 123.0,
+            "cpu_ms": 814.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 102.0,
+            "cpu_ms": 820.0,
+            "device": "CPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 14623.0,
+            "cpu_ms": 107090.0,
+            "device": "CPU with tiling"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 275.0,
+            "cpu_ms": 2253.0,
+            "device": "CPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 4243.0,
+            "cpu_ms": 26633.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 2015.0,
+            "cpu_ms": 16758.0,
+            "device": "CPU, blended on CPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 4560.0,
+            "cpu_ms": 32488.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 166.0,
+            "cpu_ms": 1079.0,
+            "device": "CPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 25.0,
+            "cpu_ms": 165.0,
+            "device": "CPU"
+          }
+        ],
+        "output_exists": true
+      },
+      "opencl": {
+        "mode": "opencl",
+        "rc": 0,
+        "wall_ms": 42525.9,
+        "startup_ms": 2421.4,
+        "raw_load_ms": 130.0,
+        "pipe_ms": 36495.0,
+        "peak_rss_mb": 5063.8,
+        "module_count": 16,
+        "cpu_island_count": 1,
+        "cpu_islands": [
+          "toneequal"
+        ],
+        "top_modules": [
+          {
+            "module": "diffuse",
+            "wall_ms": 14890.0,
+            "cpu_ms": 94.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 9469.0,
+            "cpu_ms": 50.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 6693.0,
+            "cpu_ms": 70.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 1972.0,
+            "cpu_ms": 11.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 1310.0,
+            "cpu_ms": 13.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 532.0,
+            "cpu_ms": 189.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 449.0,
+            "cpu_ms": 183.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 290.0,
+            "cpu_ms": 124.0,
+            "device": "GPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 231.0,
+            "cpu_ms": 101.0,
+            "device": "GPU"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 231.0,
+            "cpu_ms": 101.0,
+            "device": "GPU"
+          }
+        ],
+        "all_modules": [
+          {
+            "module": "rawprepare",
+            "wall_ms": 61.0,
+            "cpu_ms": 68.0,
+            "device": "GPU"
+          },
+          {
+            "module": "temperature",
+            "wall_ms": 11.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "highlights",
+            "wall_ms": 14.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          },
+          {
+            "module": "demosaic",
+            "wall_ms": 71.0,
+            "cpu_ms": 1.0,
+            "device": "GPU"
+          },
+          {
+            "module": "denoiseprofile",
+            "wall_ms": 9469.0,
+            "cpu_ms": 50.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "denoiseprofile.1",
+            "wall_ms": 1310.0,
+            "cpu_ms": 13.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "exposure",
+            "wall_ms": 532.0,
+            "cpu_ms": 189.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "toneequal",
+            "wall_ms": 191.0,
+            "cpu_ms": 876.0,
+            "device": "CPU"
+          },
+          {
+            "module": "colorin",
+            "wall_ms": 231.0,
+            "cpu_ms": 101.0,
+            "device": "GPU"
+          },
+          {
+            "module": "diffuse",
+            "wall_ms": 14890.0,
+            "cpu_ms": 94.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "channelmixerrgb",
+            "wall_ms": 231.0,
+            "cpu_ms": 101.0,
+            "device": "GPU"
+          },
+          {
+            "module": "atrous",
+            "wall_ms": 1972.0,
+            "cpu_ms": 11.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "colorbalancergb",
+            "wall_ms": 449.0,
+            "cpu_ms": 183.0,
+            "device": "GPU, blended on GPU"
+          },
+          {
+            "module": "filmicrgb",
+            "wall_ms": 6693.0,
+            "cpu_ms": 70.0,
+            "device": "GPU with tiling"
+          },
+          {
+            "module": "colorout",
+            "wall_ms": 290.0,
+            "cpu_ms": 124.0,
+            "device": "GPU"
+          },
+          {
+            "module": "finalscale",
+            "wall_ms": 47.0,
+            "cpu_ms": 0.0,
+            "device": "GPU"
+          }
+        ],
+        "output_exists": true
+      },
+      "opencl_vs_cpu_parity": {
+        "width": 9468,
+        "height": 6316,
+        "mean_de2000": 0.897344,
+        "p95_de2000": 2.251184,
+        "p99_de2000": 2.717531,
+        "max_de2000": 10.380242,
+        "psnr_db": 33.899,
+        "max_channel_diff": 0.270588,
+        "pass": false
+      }
+    }
+  }
+}

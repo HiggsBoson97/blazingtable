@@ -1,0 +1,13 @@
+{
+  "photos_ok": 100, "photos_total": 100, "workers": 1, "export_ext": "none",
+  "wall_total_ms": 10716.3, "wall_total_s": 10.716, "amortized_ms_per_photo": 107.16, "photos_per_sec": 9.33,
+  "avg_load_ms": 70.13, "avg_gpu_ms": 35.29, "avg_pipe_ms": 36.65, "avg_export_ms": 0.00,
+  "peak_rss_mb": 161.2,
+  "workflows": [
+    {"wf": 1, "n": 20, "avg_load_ms": 71.20, "avg_gpu_ms": 37.91, "avg_pipe_ms": 40.10, "avg_export_ms": 0.00, "avg_total_ms": 111.32},
+    {"wf": 2, "n": 20, "avg_load_ms": 70.16, "avg_gpu_ms": 38.02, "avg_pipe_ms": 39.44, "avg_export_ms": 0.00, "avg_total_ms": 109.62},
+    {"wf": 3, "n": 20, "avg_load_ms": 70.41, "avg_gpu_ms": 27.63, "avg_pipe_ms": 28.67, "avg_export_ms": 0.00, "avg_total_ms": 99.10},
+    {"wf": 4, "n": 20, "avg_load_ms": 69.40, "avg_gpu_ms": 48.32, "avg_pipe_ms": 49.37, "avg_export_ms": 0.00, "avg_total_ms": 118.80},
+    {"wf": 5, "n": 20, "avg_load_ms": 69.46, "avg_gpu_ms": 24.54, "avg_pipe_ms": 25.70, "avg_export_ms": 0.00, "avg_total_ms": 95.19}
+  ]
+}

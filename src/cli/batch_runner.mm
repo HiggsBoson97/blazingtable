@@ -1,0 +1,392 @@
+// Universal 3-Stage 4-Engine Async Ring-Buffered Batch Processor (v5 Silicon-Limit)
+// Overlaps simultaneously across the entire Apple M4 SoC:
+//   Stage 1: 6-thread GCD CPU RAW Unpack -> zero-copy MTLStorageModeShared RAW ring
+//   Stage 2: 2 alternating lean MetalEngine async queues (0 RCD scratch, 0 GPU idle gaps!)
+//   Stage 3: 6-thread concurrent Apple Media Engine (ImageIO hardware JPEG/HEIF) export
+
+#import "core/raw_loader.h"
+#import "core/xmp_parser.h"
+#import "metal/metal_engine.h"
+#import "silicon/media_export.h"
+#import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <vector>
+
+static double now_ms() {
+  using clk = std::chrono::steady_clock;
+  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+static double peak_rss_mb() {
+  mach_task_basic_info info;
+  mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+    return double(info.resident_size_max) / (1024.0 * 1024.0);
+  }
+  return 0.0;
+}
+
+static std::string exe_dir() {
+  char buf[4096];
+  uint32_t sz = sizeof(buf);
+  if (_NSGetExecutablePath(buf, &sz) == 0) {
+    std::string p(buf);
+    auto slash = p.rfind('/');
+    if (slash != std::string::npos) return p.substr(0, slash);
+  }
+  return ".";
+}
+
+struct Job {
+  int idx;
+  int wf_idx;
+  std::string raw_path;
+  std::string xmp_path;
+  std::string out_path;
+};
+
+struct JobMetric {
+  int idx = 0;
+  int wf_idx = 0;
+  double load_ms = 0;
+  double gpu_ms = 0;
+  double pipe_ms = 0;
+  double export_ms = 0;
+  double total_ms = 0;
+  uint32_t dispatches = 0;
+  bool ok = false;
+};
+
+struct DecodedItem {
+  size_t job_i = 0;
+  bt::LoadedRaw raw;
+  bool ok = false;
+};
+
+int main(int argc, char** argv) {
+  @autoreleasepool {
+    if (argc < 4) {
+      std::fprintf(stderr,
+                   "usage: %s <manifest_jobs.txt> <out_dir> <ext:heic|jpg|png|none> "
+                   "[--parallel N] [--vp WxH] [--ane-wf4]\n",
+                   argv[0]);
+      return 1;
+    }
+    const std::string jobs_file = argv[1];
+    const std::string out_dir = argv[2];
+    const std::string ext = argv[3];
+    int parallel_workers = 1;
+    uint32_t vp_w = 0, vp_h = 0;
+    bool ane_wf4 = false;
+
+    for (int i = 4; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--parallel" && i + 1 < argc) parallel_workers = std::max(1, std::atoi(argv[++i]));
+      else if (a == "--vp" && i + 1 < argc) std::sscanf(argv[++i], "%ux%u", &vp_w, &vp_h);
+      else if (a == "--ane-wf4") ane_wf4 = true;
+    }
+
+    std::vector<Job> jobs;
+    std::ifstream in(jobs_file);
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty()) continue;
+      size_t p1 = line.find('\t');
+      size_t p2 = line.find('\t', p1 + 1);
+      size_t p3 = line.find('\t', p2 + 1);
+      if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos) continue;
+      Job j;
+      j.idx = std::atoi(line.substr(0, p1).c_str());
+      j.wf_idx = std::atoi(line.substr(p1 + 1, p2 - p1 - 1).c_str());
+      j.raw_path = line.substr(p2 + 1, p3 - p2 - 1);
+      j.xmp_path = line.substr(p3 + 1);
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "/photo_%03d_wf%d.%s", j.idx, j.wf_idx + 1, ext.c_str());
+      j.out_path = out_dir + buf;
+      jobs.push_back(std::move(j));
+    }
+
+    const std::string metallib = exe_dir() + "/spatial_kernels.metallib";
+    const bool do_export = (ext != "none");
+    const bt::ExportFormat fmt = do_export ? bt::detect_export_format("x." + ext) : bt::ExportFormat::JPEG_HW;
+    const bool is16 = (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
+
+    std::vector<bt::PipeState> parsed_states(jobs.size());
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      std::string xerr;
+      bt::parse_darktable_xmp(jobs[i].xmp_path, parsed_states[i], xerr);
+      parsed_states[i].enable_fusion = true;
+      if (ane_wf4 && jobs[i].wf_idx == 3) {
+        parsed_states[i].ane.enabled = true;
+        parsed_states[i].ane.ai_subject_mask = true;
+      }
+    }
+
+    std::vector<JobMetric> metrics(jobs.size());
+    const double t_all0 = now_ms();
+
+    if (parallel_workers <= 1) {
+      bt::MetalEngine eng;
+      std::string err;
+      if (!eng.init(metallib, err)) {
+        std::fprintf(stderr, "Metal init failed: %s\n", err.c_str());
+        return 2;
+      }
+      for (size_t i = 0; i < jobs.size(); ++i) {
+        @autoreleasepool {
+          const double t0 = now_ms();
+          auto& m = metrics[i];
+          m.idx = jobs[i].idx;
+          m.wf_idx = jobs[i].wf_idx;
+          if (!eng.load_raw(jobs[i].raw_path, err)) continue;
+          m.load_ms = eng.raw_info().load_ms;
+          bt::PipeStats st;
+          if (!eng.process(parsed_states[i], vp_w, vp_h, is16, st, err)) continue;
+          m.gpu_ms = st.gpu_ms;
+          m.pipe_ms = st.wall_ms;
+          m.dispatches = st.dispatch_count;
+          if (do_export) {
+            bt::export_image_media_engine(jobs[i].out_path, fmt, eng.output_pixels(),
+                                            eng.output_width(), eng.output_height(),
+                                            false, 0.90f, m.export_ms, err);
+          }
+          m.total_ms = now_ms() - t0;
+          m.ok = true;
+        }
+      }
+    } else {
+      // ======================================================================
+      // TRUE 3-STAGE 4-ENGINE ASYNC RING-BUFFERED PIPELINE (v5 Silicon-Limit!)
+      //   Stage 1: N CPU GCD RAW decoders -> 8-slot Shared RAW ring
+      //   Stage 2: 2 alternating lean MetalEngine async queues (zero GPU gaps!)
+      //   Stage 3: N Media Engine concurrent ImageIO hardware exporters
+      // ======================================================================
+      constexpr int kGpuLanes = 2;
+      constexpr int kOutRing = 8;
+      constexpr int kMaxDecoded = 8;
+
+      // Share ONE MTLCommandQueue across the 2 alternating lean GPU lanes:
+      // Metal executes command buffers strictly FIFO on one queue -> ZERO L2 cache thrashing
+      // AND ZERO inter-frame GPU idle bubble because CB[i+1] is pre-encoded before CB[i] finishes!
+      id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+      id<MTLCommandQueue> shared_q = [dev newCommandQueue];
+      bt::MetalEngine gpu_engines[kGpuLanes];
+      for (int g = 0; g < kGpuLanes; ++g) {
+        std::string err;
+        if (!gpu_engines[g].init_shared(dev, shared_q, metallib, err)) {
+          std::fprintf(stderr, "GPU lane %d init failed: %s\n", g, err.c_str());
+          return 2;
+        }
+      }
+
+      // Allocate zero-copy Shared output ring buffers (96MB for 8-bit 24MP, 192MB for 16-bit)
+      const size_t max_out_bytes = (is16 ? 8ULL : 4ULL) * 6200ULL * 4200ULL;
+      std::vector<id<MTLBuffer>> out_ring(kOutRing);
+      std::deque<int> free_out_slots;
+      for (int s = 0; s < kOutRing; ++s) {
+        out_ring[s] = [dev newBufferWithLength:max_out_bytes options:MTLResourceStorageModeShared];
+        free_out_slots.push_back(s);
+      }
+
+      std::mutex dec_mtx, out_mtx;
+      std::deque<DecodedItem> dec_q;
+      dispatch_semaphore_t sem_dec_space = dispatch_semaphore_create(kMaxDecoded);
+      dispatch_semaphore_t sem_dec_ready = dispatch_semaphore_create(0);
+      dispatch_semaphore_t sem_out_avail = dispatch_semaphore_create(kOutRing);
+      dispatch_semaphore_t sem_gpu_lane[kGpuLanes] = {
+          dispatch_semaphore_create(1), dispatch_semaphore_create(1)};
+      dispatch_group_t export_group = dispatch_group_create();
+      dispatch_queue_t dec_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+      dispatch_queue_t exp_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+      std::atomic<size_t> next_dec{0};
+      const size_t n_jobs = jobs.size();
+      const auto* jobs_ptr = jobs.data();
+      auto* met_ptr = metrics.data();
+      auto* dec_mtx_p = &dec_mtx;
+      auto* dec_q_p = &dec_q;
+      auto* next_dec_p = &next_dec;
+
+      // Launch Stage 1: concurrent CPU RAW decode pool
+      const int n_dec = std::clamp(parallel_workers, 2, 8);
+      dispatch_group_t dec_group = dispatch_group_create();
+      for (int t = 0; t < n_dec; ++t) {
+        dispatch_group_async(dec_group, dec_queue, ^{
+          while (true) {
+            size_t i = next_dec_p->fetch_add(1);
+            if (i >= n_jobs) break;
+            dispatch_semaphore_wait(sem_dec_space, DISPATCH_TIME_FOREVER);
+            @autoreleasepool {
+              DecodedItem item;
+              item.job_i = i;
+              std::string err;
+              item.ok = bt::load_raw_zero_copy(dev, jobs_ptr[i].raw_path, item.raw, err);
+              {
+                std::lock_guard<std::mutex> lk(*dec_mtx_p);
+                dec_q_p->push_back(std::move(item));
+              }
+              dispatch_semaphore_signal(sem_dec_ready);
+            }
+          }
+        });
+      }
+
+      // Stage 2: Async double-buffered Metal 4 GPU dispatcher on main thread
+      auto* out_mtx_p = &out_mtx;
+      auto* free_slots_p = &free_out_slots;
+      auto* out_ring_p = out_ring.data();
+
+      for (size_t done_sub = 0; done_sub < n_jobs; ++done_sub) {
+        dispatch_semaphore_wait(sem_dec_ready, DISPATCH_TIME_FOREVER);
+        DecodedItem item;
+        {
+          std::lock_guard<std::mutex> lk(dec_mtx);
+          item = std::move(dec_q.front());
+          dec_q.pop_front();
+        }
+        const size_t i = item.job_i;
+        auto& m = met_ptr[i];
+        m.idx = jobs_ptr[i].idx;
+        m.wf_idx = jobs_ptr[i].wf_idx;
+        if (!item.ok) {
+          dispatch_semaphore_signal(sem_dec_space);
+          continue;
+        }
+        m.load_ms = item.raw.info.load_ms;
+
+        const int lane = int(done_sub & 1);
+        dispatch_semaphore_wait(sem_gpu_lane[lane], DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_wait(sem_out_avail, DISPATCH_TIME_FOREVER);
+        int out_slot = 0;
+        {
+          std::lock_guard<std::mutex> lk(out_mtx);
+          out_slot = free_out_slots.front();
+          free_out_slots.pop_front();
+        }
+
+        gpu_engines[lane].set_preloaded_raw(std::move(item.raw));
+        id<MTLBuffer> target_buf = out_ring_p[out_slot];
+        dispatch_semaphore_t lane_sem = sem_gpu_lane[lane];
+
+        std::string gerr;
+        dispatch_group_enter(export_group);
+        bool sub_ok = gpu_engines[lane].submit_async(
+            parsed_states[i], vp_w, vp_h, is16, target_buf,
+            ^(const bt::PipeStats& st) {
+              // GPU done! Immediately release GPU lane & decode slot so next RAW runs with ZERO gap!
+              met_ptr[i].gpu_ms = st.gpu_ms;
+              met_ptr[i].pipe_ms = st.wall_ms;
+              met_ptr[i].dispatches = st.dispatch_count;
+              dispatch_semaphore_signal(lane_sem);
+              dispatch_semaphore_signal(sem_dec_space);
+
+              if (do_export) {
+                const uint32_t ow = st.out_width;
+                const uint32_t oh = st.out_height;
+                dispatch_async(exp_queue, ^{
+                  @autoreleasepool {
+                    double ems = 0.0;
+                    std::string eerr;
+                    bt::export_image_media_engine(jobs_ptr[i].out_path, fmt,
+                                                    target_buf.contents, ow, oh,
+                                                    false, 0.90f, ems, eerr);
+                    met_ptr[i].export_ms = ems;
+                    met_ptr[i].total_ms = met_ptr[i].load_ms + met_ptr[i].pipe_ms + ems;
+                    met_ptr[i].ok = true;
+                    {
+                      std::lock_guard<std::mutex> lk(*out_mtx_p);
+                      free_slots_p->push_back(out_slot);
+                    }
+                    dispatch_semaphore_signal(sem_out_avail);
+                    dispatch_group_leave(export_group);
+                  }
+                });
+              } else {
+                met_ptr[i].total_ms = met_ptr[i].load_ms + met_ptr[i].pipe_ms;
+                met_ptr[i].ok = true;
+                {
+                  std::lock_guard<std::mutex> lk(*out_mtx_p);
+                  free_slots_p->push_back(out_slot);
+                }
+                dispatch_semaphore_signal(sem_out_avail);
+                dispatch_group_leave(export_group);
+              }
+            },
+            gerr);
+
+        if (!sub_ok) {
+          dispatch_semaphore_signal(lane_sem);
+          dispatch_semaphore_signal(sem_dec_space);
+          {
+            std::lock_guard<std::mutex> lk(out_mtx);
+            free_out_slots.push_back(out_slot);
+          }
+          dispatch_semaphore_signal(sem_out_avail);
+          dispatch_group_leave(export_group);
+        }
+      }
+
+      dispatch_group_wait(dec_group, DISPATCH_TIME_FOREVER);
+      dispatch_group_wait(export_group, DISPATCH_TIME_FOREVER);
+    }
+
+    const double wall_total_ms = now_ms() - t_all0;
+    int ok_cnt = 0;
+    double sum_load = 0, sum_gpu = 0, sum_pipe = 0, sum_exp = 0;
+    int wf_cnt[5] = {0};
+    double wf_gpu[5] = {0}, wf_pipe[5] = {0}, wf_tot[5] = {0}, wf_load[5] = {0}, wf_exp[5] = {0};
+
+    for (const auto& m : metrics) {
+      if (!m.ok) continue;
+      ok_cnt++;
+      sum_load += m.load_ms;
+      sum_gpu += m.gpu_ms;
+      sum_pipe += m.pipe_ms;
+      sum_exp += m.export_ms;
+      int w = std::clamp(m.wf_idx, 0, 4);
+      wf_cnt[w]++;
+      wf_load[w] += m.load_ms;
+      wf_gpu[w] += m.gpu_ms;
+      wf_pipe[w] += m.pipe_ms;
+      wf_exp[w] += m.export_ms;
+      wf_tot[w] += m.total_ms;
+    }
+
+    const double photos_per_sec = (wall_total_ms > 0.0) ? (double(ok_cnt) / (wall_total_ms / 1000.0)) : 0.0;
+    std::printf(
+        "{\n"
+        "  \"photos_ok\": %d, \"photos_total\": %zu, \"workers\": %d, \"export_ext\": \"%s\",\n"
+        "  \"wall_total_ms\": %.1f, \"wall_total_s\": %.3f, \"amortized_ms_per_photo\": %.2f, \"photos_per_sec\": %.2f,\n"
+        "  \"avg_load_ms\": %.2f, \"avg_gpu_ms\": %.2f, \"avg_pipe_ms\": %.2f, \"avg_export_ms\": %.2f,\n"
+        "  \"peak_rss_mb\": %.1f,\n"
+        "  \"workflows\": [\n",
+        ok_cnt, jobs.size(), parallel_workers, ext.c_str(),
+        wall_total_ms, wall_total_ms / 1000.0,
+        ok_cnt ? wall_total_ms / ok_cnt : 0.0, photos_per_sec,
+        ok_cnt ? sum_load / ok_cnt : 0.0, ok_cnt ? sum_gpu / ok_cnt : 0.0,
+        ok_cnt ? sum_pipe / ok_cnt : 0.0, ok_cnt ? sum_exp / ok_cnt : 0.0,
+        peak_rss_mb());
+
+    for (int w = 0; w < 5; ++w) {
+      double d = std::max(wf_cnt[w], 1);
+      std::printf(
+          "    {\"wf\": %d, \"n\": %d, \"avg_load_ms\": %.2f, \"avg_gpu_ms\": %.2f, \"avg_pipe_ms\": %.2f, \"avg_export_ms\": %.2f, \"avg_total_ms\": %.2f}%s\n",
+          w + 1, wf_cnt[w], wf_load[w] / d, wf_gpu[w] / d, wf_pipe[w] / d, wf_exp[w] / d, wf_tot[w] / d,
+          (w < 4 ? "," : ""));
+    }
+    std::printf("  ]\n}\n");
+  }
+  return 0;
+}

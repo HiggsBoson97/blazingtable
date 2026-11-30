@@ -1,0 +1,38 @@
+# Build artifacts
+build/
+build-*/
+*.air
+*.metallib
+*.o
+*.a
+
+# Generated benchmark corpora, RAW files, and exported images (never commit personal media or huge binaries)
+bench/corpus/
+*.dng
+*.DNG
+*.arw
+*.ARW
+*.cr2
+*.CR2
+*.cr3
+*.CR3
+*.nef
+*.NEF
+*.raf
+*.RAF
+*.orf
+*.ORF
+*.rw2
+*.RW2
+*.png
+*.jpg
+*.jpeg
+*.heic
+*.tif
+*.tiff
+
+# macOS / IDE
+.DS_Store
+*.swp
+.vscode/
+.idea/
