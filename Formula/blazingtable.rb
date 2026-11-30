@@ -1,8 +1,8 @@
 class Blazingtable < Formula
   desc "Native Apple Silicon (Metal 4 + ANE + Media Engine) RAW processor for darktable .xmp"
   homepage "https://github.com/HiggsBoson97/blazingtable"
-  url "https://github.com/HiggsBoson97/blazingtable/archive/refs/tags/v0.1.1.tar.gz"
-  sha256 "ff95c99e4dd4808938cfa9e38d6d06d08c5604496caff5cb5a070e1ab2b794a6"
+  url "https://github.com/HiggsBoson97/blazingtable/archive/refs/tags/v0.2.0.tar.gz"
+  sha256 "47059f5de56f4d69621fe5ac4f4e2d979a391e2f17b59a8a2707557975f9afb8"
   license "GPL-3.0-or-later"
   head "https://github.com/HiggsBoson97/blazingtable.git", branch: "main"
 
