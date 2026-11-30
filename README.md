@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/HiggsBoson97/blazingtable/main/inst
 ### Option 2 — Homebrew Formula (Builds Cleanly & Resolves All Dependencies)
 
 ```bash
-brew tap HiggsBoson97/blazingtable https://github.com/HiggsBoson97/blazingtable && brew install blazingtable
+brew tap HiggsBoson97/blazingtable https://github.com/HiggsBoson97/blazingtable && brew trust higgsboson97/blazingtable && brew install blazingtable
 ```
 
 *(Or from a local checkout: `brew install --build-from-source ./Formula/blazingtable.rb`)*
