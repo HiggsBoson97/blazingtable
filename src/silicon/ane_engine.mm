@@ -80,9 +80,13 @@ std::string list_ai_models_json() {
   const bool has_nind = !nind.empty();
   const bool has_plksr = !plksr2.empty() || !plksr4.empty();
 
+#ifndef BLAZINGTABLE_VERSION
+#define BLAZINGTABLE_VERSION "0.4.0"
+#endif
+
   std::ostringstream os;
   os << "{\n"
-     << "  \"version\": \"0.3.0\",\n"
+     << "  \"version\": \"" << BLAZINGTABLE_VERSION << "\",\n"
      << "  \"onnx_runtime\": false,\n"
      << "  \"apple_silicon_native\": true,\n"
      << "  \"search_dirs\": [";

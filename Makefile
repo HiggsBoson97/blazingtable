@@ -32,6 +32,7 @@ test: audit
 	./$(BUILD)/blazingtable-cli --list-ai-models
 	python3 bench/test_v020.py
 	python3 bench/test_v030.py
+	python3 bench/test_oracle_matrix.py
 	./$(BUILD)/gen_torture_dng /tmp/bt_make_test.dng 6000 4000
 	./$(BUILD)/blazingtable-bench /tmp/bt_make_test.dng bench/stacks/torture_multi_tier.xmp /tmp 15
 	rm -f /tmp/bt_make_test.dng

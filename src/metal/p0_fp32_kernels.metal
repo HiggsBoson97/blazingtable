@@ -300,69 +300,42 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 1: LPF on [1..30, 1..22]
+  // Step 1: Exact darktable LPF on [1..30, 1..22]
   for (uint k = ltid; k < 30u * 22u; k += TGS) {
     const int lx = int(k % 30u) + 1;
     const int ly = int(k / 30u) + 1;
     const int o = ly * TW + lx;
-    const float lpf = 0.25f * cfa[o]
-                    + 0.125f * (cfa[o - TW] + cfa[o - 1] + cfa[o + 1] + cfa[o + TW])
-                    + 0.0625f * (cfa[o - TW - 1] + cfa[o - TW + 1] + cfa[o + TW - 1] + cfa[o + TW + 1]);
-    tmpA[o] = lpf;
+    tmpA[o] = cfa[o]
+            + 0.5f * (cfa[o - TW] + cfa[o + TW] + cfa[o - 1] + cfa[o + 1])
+            + 0.25f * (cfa[o - TW - 1] + cfa[o - TW + 1] + cfa[o + TW - 1] + cfa[o + TW + 1]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 2: VH_dir on [4..27, 4..19]
+  // Step 2: Exact darktable VH_dir on [4..27, 4..19]
   constexpr float eps = 1e-5f;
   constexpr float epssq = 1e-10f;
   for (uint k = ltid; k < 24u * 16u; k += TGS) {
     const int lx = int(k % 24u) + 4;
     const int ly = int(k / 24u) + 4;
     const int o = ly * TW + lx;
-    const int w2 = 2 * TW, w3 = 3 * TW, w4 = 4 * TW;
-    const float c = cfa[o];
-    const float V_Stat = max(epssq,
-      -18.0f * c * (cfa[o - TW] + cfa[o + TW] + cfa[o - w2] + cfa[o + w2])
-      - 2.0f * c * (cfa[o - w3] + cfa[o + w3])
-      + 38.0f * c * c
-      + 22.0f * (cfa[o - TW] * cfa[o - TW] + cfa[o + TW] * cfa[o + TW])
-      + 17.0f * (cfa[o - w2] * cfa[o - w2] + cfa[o + w2] * cfa[o + w2])
-      + (cfa[o - w3] * cfa[o - w3] + cfa[o + w3] * cfa[o + w3])
-      - 26.0f * cfa[o - TW] * cfa[o + TW]
-      - 10.0f * (cfa[o - TW] * cfa[o - w2] + cfa[o + TW] * cfa[o + w2])
-      + 8.0f * (cfa[o - TW] * cfa[o + w2] + cfa[o + TW] * cfa[o - w2])
-      - 4.0f * (cfa[o - TW] * cfa[o - w3] + cfa[o + TW] * cfa[o + w3])
-      + 4.0f * (cfa[o - TW] * cfa[o + w3] + cfa[o + TW] * cfa[o - w3])
-      - 22.0f * cfa[o - w2] * cfa[o + w2]
-      + 4.0f * (cfa[o - w2] * cfa[o - w3] + cfa[o + w2] * cfa[o + w3])
-      - 2.0f * (cfa[o - w2] * cfa[o + w3] + cfa[o + w2] * cfa[o - w3])
-      + 0.5f * (cfa[o - w4] * cfa[o - w4] + cfa[o + w4] * cfa[o + w4]));
-    const float H_Stat = max(epssq,
-      -18.0f * c * (cfa[o - 1] + cfa[o + 1] + cfa[o - 2] + cfa[o + 2])
-      - 2.0f * c * (cfa[o - 3] + cfa[o + 3])
-      + 38.0f * c * c
-      + 22.0f * (cfa[o - 1] * cfa[o - 1] + cfa[o + 1] * cfa[o + 1])
-      + 17.0f * (cfa[o - 2] * cfa[o - 2] + cfa[o + 2] * cfa[o + 2])
-      + (cfa[o - 3] * cfa[o - 3] + cfa[o + 3] * cfa[o + 3])
-      - 26.0f * cfa[o - 1] * cfa[o + 1]
-      - 10.0f * (cfa[o - 1] * cfa[o - 2] + cfa[o + 1] * cfa[o + 2])
-      + 8.0f * (cfa[o - 1] * cfa[o + 2] + cfa[o + 1] * cfa[o - 2])
-      - 4.0f * (cfa[o - 1] * cfa[o - 3] + cfa[o + 1] * cfa[o + 3])
-      + 4.0f * (cfa[o - 1] * cfa[o + 3] + cfa[o + 1] * cfa[o - 3])
-      - 22.0f * cfa[o - 2] * cfa[o + 2]
-      + 4.0f * (cfa[o - 2] * cfa[o - 3] + cfa[o + 2] * cfa[o + 3])
-      - 2.0f * (cfa[o - 2] * cfa[o + 3] + cfa[o + 2] * cfa[o - 3])
-      + 0.5f * (cfa[o - 4] * cfa[o - 4] + cfa[o + 4] * cfa[o + 4]));
-    const float V_Central = sqf(cfa[o - TW] - cfa[o + TW]);
-    const float H_Central = sqf(cfa[o - 1] - cfa[o + 1]);
-    vh[o] = (V_Stat + V_Central) / (V_Stat + H_Stat + V_Central + H_Central);
+    auto vd = [&](int p) -> float {
+      return sqf(cfa[p - 3 * TW] - cfa[p - TW] - cfa[p + TW] + cfa[p + 3 * TW]
+                 - 3.0f * (cfa[p - 2 * TW] + cfa[p + 2 * TW]) + 6.0f * cfa[p]);
+    };
+    auto hd = [&](int p) -> float {
+      return sqf(cfa[p - 3] - cfa[p - 1] - cfa[p + 1] + cfa[p + 3]
+                 - 3.0f * (cfa[p - 2] + cfa[p + 2]) + 6.0f * cfa[p]);
+    };
+    const float V_Stat = max(epssq, vd(o - TW) + vd(o) + vd(o + TW));
+    const float H_Stat = max(epssq, hd(o - 1) + hd(o) + hd(o + 1));
+    vh[o] = V_Stat / (V_Stat + H_Stat);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 3: Green at R/B on [5..26, 5..18]
-  for (uint k = ltid; k < 22u * 14u; k += TGS) {
-    const int lx = int(k % 22u) + 5;
-    const int ly = int(k / 22u) + 5;
+  // Step 3: Exact darktable Green at R/B on [4..27, 4..19]
+  for (uint k = ltid; k < 24u * 16u; k += TGS) {
+    const int lx = int(k % 24u) + 4;
+    const int ly = int(k / 24u) + 4;
     const uint ch = cfa_col(uint(lx), uint(ly), pat);
     if (ch == 1u) continue;
     const int o = ly * TW + lx;
@@ -370,48 +343,64 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
     const float vhc = vh[o];
     const float vhn = 0.25f * (vh[o - TW - 1] + vh[o - TW + 1] + vh[o + TW - 1] + vh[o + TW + 1]);
     const float vhd = (fabs(0.5f - vhc) < fabs(0.5f - vhn)) ? vhn : vhc;
-    const float lpf = tmpA[o];
+    const float lfpi = tmpA[o];
     const float cfai = cfa[o];
     const float N_Grad = eps + fabs(cfa[o - TW] - cfa[o + TW]) + fabs(cfai - cfa[o - w2]) + fabs(cfa[o - TW] - cfa[o - w3]) + fabs(cfa[o - w2] - cfa[o - w4]);
-    const float S_Grad = eps + fabs(cfa[o - TW] - cfa[o + TW]) + fabs(cfai - cfa[o + w2]) + fabs(cfa[o + TW] - cfa[o + w3]) + fabs(cfa[o + w2] - cfa[o + w4]);
+    const float S_Grad = eps + fabs(cfa[o + TW] - cfa[o - TW]) + fabs(cfai - cfa[o + w2]) + fabs(cfa[o + TW] - cfa[o + w3]) + fabs(cfa[o + w2] - cfa[o + w4]);
     const float W_Grad = eps + fabs(cfa[o - 1] - cfa[o + 1]) + fabs(cfai - cfa[o - 2]) + fabs(cfa[o - 1] - cfa[o - 3]) + fabs(cfa[o - 2] - cfa[o - 4]);
-    const float E_Grad = eps + fabs(cfa[o - 1] - cfa[o + 1]) + fabs(cfai - cfa[o + 2]) + fabs(cfa[o + 1] - cfa[o + 3]) + fabs(cfa[o + 2] - cfa[o + 4]);
-    const float N_Est = cfa[o - TW] + cfa[o - TW] * (lpf - tmpA[o - w2]) / (lpf + tmpA[o - w2] + eps);
-    const float S_Est = cfa[o + TW] + cfa[o + TW] * (lpf - tmpA[o + w2]) / (lpf + tmpA[o + w2] + eps);
-    const float W_Est = cfa[o - 1]  + cfa[o - 1]  * (lpf - tmpA[o - 2])  / (lpf + tmpA[o - 2]  + eps);
-    const float E_Est = cfa[o + 1]  + cfa[o + 1]  * (lpf - tmpA[o + 2])  / (lpf + tmpA[o + 2]  + eps);
+    const float E_Grad = eps + fabs(cfa[o + 1] - cfa[o - 1]) + fabs(cfai - cfa[o + 2]) + fabs(cfa[o + 1] - cfa[o + 3]) + fabs(cfa[o + 2] - cfa[o + 4]);
+    const float N_Est = cfa[o - TW] * (lfpi + lfpi) / (eps + lfpi + tmpA[o - w2]);
+    const float S_Est = cfa[o + TW] * (lfpi + lfpi) / (eps + lfpi + tmpA[o + w2]);
+    const float W_Est = cfa[o - 1]  * (lfpi + lfpi) / (eps + lfpi + tmpA[o - 2]);
+    const float E_Est = cfa[o + 1]  * (lfpi + lfpi) / (eps + lfpi + tmpA[o + 2]);
     const float V_Est = (S_Grad * N_Est + N_Grad * S_Est) / (N_Grad + S_Grad);
-    const float H_Est = (E_Grad * W_Est + W_Grad * E_Est) / (W_Grad + E_Grad);
+    const float H_Est = (W_Grad * E_Est + E_Grad * W_Est) / (E_Grad + W_Grad);
     rgb1[o] = max(0.0f, mix(V_Est, H_Est, clamp(vhd, 0.0f, 1.0f)));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.0: Exact darktable P/Q diagonal high-pass diff on [3..28, 3..20]
-  for (uint k = ltid; k < 26u * 18u; k += TGS) {
-    const int lx = int(k % 26u) + 3;
-    const int ly = int(k / 26u) + 3;
+  // Step 4.0: Exact darktable odd-column P/Q diagonal high-pass diff on [3..28, 3..20]
+  for (uint k = ltid; k < 13u * 18u; k += TGS) {
+    const int lx = 3 + int((k % 13u) * 2u);
+    const int ly = 3 + int(k / 13u);
     const int o = ly * TW + lx;
-    const int w2 = 2 * TW;
-    const float p_v = sqf(cfa[o - w2 - 2] - cfa[o - TW - 1] - cfa[o + TW + 1] + cfa[o + w2 + 2]
-                          - 3.0f * (cfa[o - TW - 1] + cfa[o + TW + 1]) + 6.0f * cfa[o]);
-    const float q_v = sqf(cfa[o - w2 + 2] - cfa[o - TW + 1] - cfa[o + TW - 1] + cfa[o + w2 - 2]
-                          - 3.0f * (cfa[o - TW + 1] + cfa[o + TW - 1]) + 6.0f * cfa[o]);
-    tmpA[o] = p_v;
-    tmpB[o] = q_v;
+    const int w2 = 2 * TW, w3 = 3 * TW;
+    tmpA[o] = sqf((cfa[o - w3 - 3] - cfa[o - TW - 1] - cfa[o + TW + 1] + cfa[o + w3 + 3])
+                  - 3.0f * (cfa[o - w2 - 2] + cfa[o + w2 + 2]) + 6.0f * cfa[o]);
+    tmpB[o] = sqf((cfa[o - w3 + 3] - cfa[o - TW + 1] - cfa[o + TW - 1] + cfa[o + w3 - 3])
+                  - 3.0f * (cfa[o - w2 + 2] + cfa[o + w2 - 2]) + 6.0f * cfa[o]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.1 + 4.2: Opposite R/B at B/R sites on [6..25, 6..17] (exact darktable gradients!)
-  for (uint k = ltid; k < 20u * 12u; k += TGS) {
-    const int lx = int(k % 20u) + 6;
-    const int ly = int(k / 20u) + 6;
+  // Step 4.1: Exact darktable odd-column PQ_dir on [4..27, 4..19] stored into cfa[]
+  for (uint k = ltid; k < 24u * 16u; k += TGS) {
+    const int lx = int(k % 24u) + 4;
+    const int ly = int(k / 24u) + 4;
+    const uint ch = cfa_col(uint(lx), uint(ly), pat);
+    if (ch == 1u) continue;
+    const int o = ly * TW + lx;
+    const int o_c = ly * TW + (lx | 1);
+    const int o_u0 = (ly - 1) * TW + (((lx - 1) & ~1) | 1);
+    const int o_u1 = o_u0 + 2;
+    const int o_d0 = (ly + 1) * TW + (((lx - 1) & ~1) | 1);
+    const int o_d1 = o_d0 + 2;
+    const float P_Stat = max(epssq, tmpA[o_u0] + tmpA[o_c] + tmpA[o_d1]);
+    const float Q_Stat = max(epssq, tmpB[o_u1] + tmpB[o_c] + tmpB[o_d0]);
+    cfa[o] = P_Stat / (P_Stat + Q_Stat);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Step 4.2: Opposite R/B at B/R sites on [5..26, 5..18] (exact darktable gradients + pqn sharpening!)
+  for (uint k = ltid; k < 22u * 14u; k += TGS) {
+    const int lx = int(k % 22u) + 5;
+    const int ly = int(k / 22u) + 5;
     const uint ch = cfa_col(uint(lx), uint(ly), pat);
     if (ch == 1u) continue;
     const int o = ly * TW + lx;
     const int w2 = 2 * TW, w3 = 3 * TW;
-    const float P_Stat = max(epssq, tmpA[o - TW - 1] + tmpA[o] + tmpA[o + TW + 1]);
-    const float Q_Stat = max(epssq, tmpB[o - TW + 1] + tmpB[o] + tmpB[o + TW - 1]);
-    const float pqd = P_Stat / (P_Stat + Q_Stat);
+    const float pqc = cfa[o];
+    const float pqn = 0.25f * (cfa[o - TW - 1] + cfa[o - TW + 1] + cfa[o + TW - 1] + cfa[o + TW + 1]);
+    const float pqd = (fabs(0.5f - pqc) < fabs(0.5f - pqn)) ? pqn : pqc;
     const float g = rgb1[o];
     threadgroup float* rgbc = (ch == 0u) ? rgb2 : rgb0;
     const float NW = rgbc[o - TW - 1] - rgb1[o - TW - 1];

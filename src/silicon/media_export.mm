@@ -17,7 +17,22 @@ static double now_ms() {
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
 
-static CGColorSpaceRef create_cg_colorspace(OutputColorSpace cs) {
+static CGColorSpaceRef create_cg_colorspace(OutputColorSpace cs,
+                                            const std::string& icc_file_path,
+                                            std::string& err) {
+  if (!icc_file_path.empty()) {
+    NSData* iccData = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:icc_file_path.c_str()]];
+    if (!iccData || iccData.length == 0) {
+      err = "Failed to read custom ICC profile file: " + icc_file_path;
+      return nullptr;
+    }
+    CGColorSpaceRef custom = CGColorSpaceCreateWithICCData((__bridge CFDataRef)iccData);
+    if (!custom) {
+      err = "Invalid ICC profile data in: " + icc_file_path;
+      return nullptr;
+    }
+    return custom;
+  }
   switch (cs) {
     case OutputColorSpace::DisplayP3:
       return CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
@@ -28,6 +43,15 @@ static CGColorSpaceRef create_cg_colorspace(OutputColorSpace cs) {
     case OutputColorSpace::SRGB:
     default:
       return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  }
+}
+
+static CGColorRenderingIntent to_cg_intent(int32_t intent) {
+  switch (intent) {
+    case 1: return kCGRenderingIntentRelativeColorimetric;
+    case 2: return kCGRenderingIntentSaturation;
+    case 3: return kCGRenderingIntentAbsoluteColorimetric;
+    default: return kCGRenderingIntentPerceptual;
   }
 }
 }  // namespace
@@ -51,11 +75,13 @@ bool export_image_media_engine(const std::string& out_path,
                                OutputColorSpace color_space,
                                float quality,
                                double& out_ms,
-                               std::string& err) {
+                               std::string& err,
+                               const std::string& icc_file_path,
+                               int32_t rendering_intent) {
   const double t0 = now_ms();
 
-  // ARM64 NEON SIMD libjpeg-turbo fast path for sRGB JPEG; use ImageIO when non-sRGB ICC must be embedded
-  if (fmt == ExportFormat::JPEG_HW && color_space == OutputColorSpace::SRGB) {
+  // ARM64 NEON SIMD libjpeg-turbo fast path for sRGB JPEG; use ImageIO when non-sRGB / custom ICC must be embedded
+  if (fmt == ExportFormat::JPEG_HW && color_space == OutputColorSpace::SRGB && icc_file_path.empty()) {
     thread_local tjhandle tj = tjInitCompress();
     if (tj) {
       unsigned char* jpegBuf = nullptr;
@@ -85,14 +111,18 @@ bool export_image_media_engine(const std::string& out_path,
     const size_t bpr = size_t(width) * (is16 ? 8 : 4);
     const size_t total = bpr * height;
 
-    CGColorSpaceRef cs = create_cg_colorspace(color_space);
+    CGColorSpaceRef cs = create_cg_colorspace(color_space, icc_file_path, err);
+    if (!cs) {
+      out_ms = now_ms() - t0;
+      return false;
+    }
     CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, pixels, total, nullptr);
     CGBitmapInfo bi = is16
         ? CGBitmapInfo(uint32_t(kCGImageAlphaNoneSkipLast) | uint32_t(kCGBitmapByteOrder16Little))
         : CGBitmapInfo(uint32_t(kCGImageAlphaNoneSkipLast) | uint32_t(kCGBitmapByteOrderDefault));
 
     CGImageRef cgImg = CGImageCreate(
-        width, height, bpc, bpp, bpr, cs, bi, prov, nullptr, false, kCGRenderingIntentDefault);
+        width, height, bpc, bpp, bpr, cs, bi, prov, nullptr, false, to_cg_intent(rendering_intent));
     CGDataProviderRelease(prov);
     CGColorSpaceRelease(cs);
 

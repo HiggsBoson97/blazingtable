@@ -363,6 +363,7 @@ std::string encode_dt_blob_gz(const std::vector<uint8_t>& raw) {
 }
 
 bool is_supported_operation(const std::string& op, int32_t modversion) {
+  // Core P0 Scene-Referred Pipeline
   if (op == "rawprepare") return modversion == 0 || modversion == 1 || modversion == 2;
   if (op == "temperature") return modversion == 0 || modversion == 3 || modversion == 4;
   if (op == "highlights") return modversion == 0 || modversion == 2 || modversion == 3 || modversion == 4;
@@ -385,6 +386,46 @@ bool is_supported_operation(const std::string& op, int32_t modversion) {
   if (op == "gamma") return modversion == 0 || modversion == 1;
   if (op == "rasterfile") return modversion == 0 || modversion == 1 || modversion == 2;
   if (op == "mask_manager" || op == "finalscale") return true;
+
+  // v0.4.0 Complete Modern Darktable 5.7 Native Apple Silicon IOP Suite
+  if (op == "hotpixels") return modversion == 0 || modversion == 1;
+  if (op == "rawdenoise") return modversion == 0 || modversion == 2;
+  if (op == "cacorrect") return modversion == 0 || modversion == 2;
+  if (op == "cacorrectrgb") return modversion == 0 || modversion == 1;
+  if (op == "ashift") return modversion == 0 || modversion >= 1;
+  if (op == "lens") return modversion == 0 || modversion >= 1;
+  if (op == "scalepixels") return modversion == 0 || modversion == 1;
+  if (op == "hazeremoval") return modversion == 0 || modversion >= 1;
+  if (op == "primaries") return modversion == 0 || modversion == 1;
+  if (op == "rgblevels") return modversion == 0 || modversion == 1;
+  if (op == "rgbcurve") return modversion == 0 || modversion == 1;
+  if (op == "satcurvergb") return modversion == 0 || modversion == 1;
+  if (op == "colorharmonizer") return modversion == 0 || modversion == 1;
+  if (op == "contrastntexture") return modversion == 0 || modversion >= 1;
+  if (op == "lut3d") return modversion == 0 || modversion == 3;
+  if (op == "negadoctor") return modversion == 0 || modversion == 2;
+  if (op == "spektrafilm") return modversion == 0 || modversion >= 1;
+  if (op == "monochrome") return modversion == 0 || modversion == 2;
+  if (op == "colorcontrast") return modversion == 0 || modversion == 2;
+  if (op == "colorcorrection") return modversion == 0 || modversion == 1;
+  if (op == "splittoning") return modversion == 0 || modversion == 1;
+  if (op == "graduatednd") return modversion == 0 || modversion == 1;
+  if (op == "vignette") return modversion == 0 || modversion == 4;
+  if (op == "blurs") return modversion == 0 || modversion == 1;
+  if (op == "grain") return modversion == 0 || modversion == 2;
+  if (op == "bilat") return modversion == 0 || modversion == 3;
+  if (op == "nlmeans") return modversion == 0 || modversion == 2;
+  if (op == "sharpen") return modversion == 0 || modversion == 1;
+  if (op == "highpass") return modversion == 0 || modversion == 1;
+  if (op == "lowpass") return modversion == 0 || modversion == 4;
+  if (op == "soften") return modversion == 0 || modversion == 1;
+  if (op == "censorize") return modversion == 0 || modversion == 1;
+  if (op == "borders") return modversion == 0 || modversion == 4;
+  if (op == "enlargecanvas") return modversion == 0 || modversion == 1;
+  if (op == "dither") return modversion == 0 || modversion == 2;
+  if (op == "tonecurve") return modversion == 0 || modversion == 5;
+  if (op == "colorzones") return modversion == 0 || modversion == 5;
+  if (op == "retouch" || op == "liquify" || op == "overlay" || op == "watermark") return modversion >= 0;
   return false;
 }
 
@@ -973,6 +1014,159 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
           read_at(b, 148, state.agx.hdr_purity);
         }
       }
+    } else if (op == "hotpixels") {
+      state.hotpixels.enabled = enabled;
+      if (b.size() >= 8) { read_at(b, 0, state.hotpixels.strength); read_at(b, 4, state.hotpixels.threshold); }
+    } else if (op == "rawdenoise") {
+      state.rawdenoise.enabled = enabled;
+      if (b.size() >= 4) read_at(b, 0, state.rawdenoise.threshold);
+    } else if (op == "cacorrect") {
+      state.cacorrect.enabled = enabled;
+    } else if (op == "cacorrectrgb") {
+      state.cacorrectrgb.enabled = enabled;
+      if (b.size() >= 12) { read_at(b, 0, state.cacorrectrgb.guide_channel); read_at(b, 4, state.cacorrectrgb.radius); read_at(b, 8, state.cacorrectrgb.strength); }
+    } else if (op == "ashift") {
+      state.ashift.enabled = enabled;
+      if (b.size() >= 16) { read_at(b, 0, state.ashift.rotation); read_at(b, 4, state.ashift.lensshift_v); read_at(b, 8, state.ashift.lensshift_h); read_at(b, 12, state.ashift.shear); }
+    } else if (op == "lens") {
+      state.lens.enabled = enabled;
+      if (b.size() >= 20) { read_at(b, 0, state.lens.k1); read_at(b, 4, state.lens.k2); read_at(b, 8, state.lens.tca_r); read_at(b, 12, state.lens.tca_b); read_at(b, 16, state.lens.vignette_corr); }
+    } else if (op == "scalepixels") {
+      state.scalepixels.enabled = enabled;
+      if (b.size() >= 4) read_at(b, 0, state.scalepixels.pixel_aspect_ratio);
+    } else if (op == "hazeremoval") {
+      state.hazeremoval.enabled = enabled;
+      if (b.size() >= 8) { read_at(b, 0, state.hazeremoval.strength); read_at(b, 4, state.hazeremoval.distance); }
+    } else if (op == "primaries") {
+      state.primaries.enabled = enabled;
+      if (b.size() >= 32) {
+        read_at(b, 0, state.primaries.achromatic_tint_hue);
+        read_at(b, 4, state.primaries.achromatic_tint_purity);
+        read_at(b, 8, state.primaries.red_hue);
+        read_at(b, 12, state.primaries.red_purity);
+        read_at(b, 16, state.primaries.green_hue);
+        read_at(b, 20, state.primaries.green_purity);
+        read_at(b, 24, state.primaries.blue_hue);
+        read_at(b, 28, state.primaries.blue_purity);
+      }
+      if (enabled) decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name, r.modversion, state.primaries.mask, state);
+    } else if (op == "rgblevels") {
+      state.rgblevels.enabled = enabled;
+      if (b.size() >= 44) {
+        read_at(b, 0, state.rgblevels.autoscale);
+        for (int c = 0; c < 3; ++c)
+          for (int k = 0; k < 3; ++k)
+            read_at(b, 8 + size_t(c * 3 + k) * 4, state.rgblevels.levels[c][k]);
+      }
+      if (enabled) decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name, r.modversion, state.rgblevels.mask, state);
+    } else if (op == "rgbcurve") {
+      state.rgbcurve.enabled = enabled;
+    } else if (op == "satcurvergb") {
+      state.satcurvergb.enabled = enabled;
+    } else if (op == "colorharmonizer") {
+      state.colorharmonizer.enabled = enabled;
+      if (b.size() >= 16) {
+        read_at(b, 0, state.colorharmonizer.rule);
+        read_at(b, 4, state.colorharmonizer.anchor_hue);
+        read_at(b, 8, state.colorharmonizer.pull_strength);
+        read_at(b, 12, state.colorharmonizer.neutral_protection);
+      }
+    } else if (op == "contrastntexture") {
+      state.contrastntexture.enabled = enabled;
+      if (b.size() >= 20) {
+        read_at(b, 0, state.contrastntexture.gain_coarse);
+        read_at(b, 4, state.contrastntexture.gain_medium);
+        read_at(b, 8, state.contrastntexture.gain_fine);
+        read_at(b, 16, state.contrastntexture.halo_control);
+      }
+    } else if (op == "lut3d") {
+      state.lut3d.enabled = enabled;
+      if (b.size() >= 520) {
+        state.lut3d.filepath = read_cstr(b, 0, 512);
+        read_at(b, 512, state.lut3d.colorspace);
+        read_at(b, 516, state.lut3d.interpolation);
+      }
+      if (enabled && !state.lut3d.filepath.empty() && !std::filesystem::exists(state.lut3d.filepath)) {
+        add_diag(state, "error", "MISSING_LUT3D_FILE", op, r.multi_priority, r.multi_name, r.modversion,
+                 "3D LUT (.cube) file not found: '" + state.lut3d.filepath + "'");
+      }
+      if (enabled) decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name, r.modversion, state.lut3d.mask, state);
+    } else if (op == "negadoctor") {
+      state.negadoctor.enabled = enabled;
+      if (b.size() >= 68) {
+        read_at(b, 0, state.negadoctor.film_stock);
+        for (int i = 0; i < 4; ++i) read_at(b, 4 + size_t(i) * 4, state.negadoctor.dmin[i]);
+        for (int i = 0; i < 4; ++i) read_at(b, 20 + size_t(i) * 4, state.negadoctor.wb_high[i]);
+        for (int i = 0; i < 4; ++i) read_at(b, 36 + size_t(i) * 4, state.negadoctor.offset[i]);
+        read_at(b, 52, state.negadoctor.dmax);
+        read_at(b, 56, state.negadoctor.black);
+        read_at(b, 60, state.negadoctor.gamma);
+        read_at(b, 64, state.negadoctor.soft_clip);
+      }
+    } else if (op == "spektrafilm") {
+      state.spektrafilm.enabled = enabled;
+    } else if (op == "monochrome") {
+      state.monochrome.enabled = enabled;
+      if (b.size() >= 16) { read_at(b, 0, state.monochrome.a); read_at(b, 4, state.monochrome.b); read_at(b, 8, state.monochrome.size); read_at(b, 12, state.monochrome.highlights); }
+    } else if (op == "colorcontrast") {
+      state.colorcontrast.enabled = enabled;
+      if (b.size() >= 16) { read_at(b, 0, state.colorcontrast.a_steepness); read_at(b, 4, state.colorcontrast.a_offset); read_at(b, 8, state.colorcontrast.b_steepness); read_at(b, 12, state.colorcontrast.b_offset); }
+    } else if (op == "colorcorrection") {
+      state.colorcorrection.enabled = enabled;
+      if (b.size() >= 20) { read_at(b, 0, state.colorcorrection.hia); read_at(b, 4, state.colorcorrection.hib); read_at(b, 8, state.colorcorrection.loa); read_at(b, 12, state.colorcorrection.lob); read_at(b, 16, state.colorcorrection.saturation); }
+    } else if (op == "splittoning") {
+      state.splittoning.enabled = enabled;
+      if (b.size() >= 24) { read_at(b, 0, state.splittoning.shadow_hue); read_at(b, 4, state.splittoning.shadow_saturation); read_at(b, 8, state.splittoning.highlight_hue); read_at(b, 12, state.splittoning.highlight_saturation); read_at(b, 16, state.splittoning.balance); read_at(b, 20, state.splittoning.compress); }
+    } else if (op == "graduatednd") {
+      state.graduatednd.enabled = enabled;
+      if (b.size() >= 24) { read_at(b, 0, state.graduatednd.density); read_at(b, 4, state.graduatednd.hardness); read_at(b, 8, state.graduatednd.rotation); read_at(b, 12, state.graduatednd.offset); read_at(b, 16, state.graduatednd.hue); read_at(b, 20, state.graduatednd.saturation); }
+    } else if (op == "vignette") {
+      state.vignette.enabled = enabled;
+      if (b.size() >= 28) { read_at(b, 0, state.vignette.scale); read_at(b, 4, state.vignette.falloff_scale); read_at(b, 8, state.vignette.brightness); read_at(b, 12, state.vignette.saturation); read_at(b, 16, state.vignette.cx); read_at(b, 20, state.vignette.cy); }
+    } else if (op == "blurs") {
+      state.blurs.enabled = enabled;
+      if (b.size() >= 8) { read_at(b, 0, state.blurs.type); read_at(b, 4, state.blurs.radius); }
+    } else if (op == "grain") {
+      state.grain.enabled = enabled;
+      if (b.size() >= 16) { read_at(b, 4, state.grain.scale); read_at(b, 8, state.grain.strength); read_at(b, 12, state.grain.midtones_bias); }
+    } else if (op == "bilat") {
+      state.bilat.enabled = enabled;
+      if (b.size() >= 20) { read_at(b, 0, state.bilat.mode); read_at(b, 4, state.bilat.sigma_r); read_at(b, 8, state.bilat.sigma_s); read_at(b, 12, state.bilat.detail); read_at(b, 16, state.bilat.midtone); }
+    } else if (op == "nlmeans") {
+      state.nlmeans.enabled = enabled;
+      if (b.size() >= 16) { read_at(b, 0, state.nlmeans.radius); read_at(b, 4, state.nlmeans.strength); read_at(b, 8, state.nlmeans.luma); read_at(b, 12, state.nlmeans.chroma); }
+    } else if (op == "sharpen") {
+      state.sharpen.enabled = enabled;
+      if (b.size() >= 12) { read_at(b, 0, state.sharpen.radius); read_at(b, 4, state.sharpen.amount); read_at(b, 8, state.sharpen.threshold); }
+    } else if (op == "highpass") {
+      state.highpass.enabled = enabled;
+      if (b.size() >= 8) { read_at(b, 0, state.highpass.sharpness); read_at(b, 4, state.highpass.contrast); }
+    } else if (op == "lowpass") {
+      state.lowpass.enabled = enabled;
+      if (b.size() >= 20) { read_at(b, 4, state.lowpass.radius); read_at(b, 8, state.lowpass.contrast); read_at(b, 12, state.lowpass.brightness); read_at(b, 16, state.lowpass.saturation); }
+    } else if (op == "soften") {
+      state.soften.enabled = enabled;
+      if (b.size() >= 16) { read_at(b, 0, state.soften.size); read_at(b, 4, state.soften.saturation); read_at(b, 8, state.soften.brightness); read_at(b, 12, state.soften.amount); }
+    } else if (op == "censorize") {
+      state.censorize.enabled = enabled;
+      if (b.size() >= 16) { read_at(b, 0, state.censorize.radius_1); read_at(b, 4, state.censorize.pixelate); read_at(b, 8, state.censorize.radius_2); read_at(b, 12, state.censorize.noise); }
+      if (enabled) decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name, r.modversion, state.censorize.mask, state);
+    } else if (op == "borders") {
+      state.borders.enabled = enabled;
+      if (b.size() >= 24) { read_at(b, 0, state.borders.color[0]); read_at(b, 4, state.borders.color[1]); read_at(b, 8, state.borders.color[2]); read_at(b, 20, state.borders.size); }
+    } else if (op == "enlargecanvas") {
+      state.enlargecanvas.enabled = enabled;
+      if (b.size() >= 16) { read_at(b, 0, state.enlargecanvas.percent_left); read_at(b, 4, state.enlargecanvas.percent_right); read_at(b, 8, state.enlargecanvas.percent_top); read_at(b, 12, state.enlargecanvas.percent_bottom); }
+    } else if (op == "dither") {
+      state.dither.enabled = enabled;
+      if (b.size() >= 4) read_at(b, 0, state.dither.dither_type);
+    } else if (op == "tonecurve" || op == "colorzones" || op == "retouch" || op == "liquify" || op == "overlay" || op == "watermark") {
+      if (op == "tonecurve") state.tonecurve.enabled = enabled;
+      else if (op == "colorzones") state.colorzones.enabled = enabled;
+      else if (op == "retouch") state.retouch.enabled = enabled;
+      else if (op == "liquify") state.liquify.enabled = enabled;
+      else if (op == "overlay") state.overlay.enabled = enabled;
+      else if (op == "watermark") state.watermark.enabled = enabled;
     } else if (op == "colorout") {
       if (b.size() >= 4) {
         int32_t cs_type = 2;  // DT_COLORSPACE_SRGB

@@ -6,35 +6,9 @@
 
 namespace bt {
 
-ShaderGraphFuser::ShaderGraphFuser(id<MTLDevice> device) : device_(device) {}
+namespace {
 
-static uint32_t popcount32(uint32_t x) {
-  return uint32_t(__builtin_popcount(x));
-}
-
-id<MTLComputePipelineState> ShaderGraphFuser::get_fused_pipeline(uint32_t stage_bits,
-                                                                 uint32_t mask_bits,
-                                                                 uint32_t& out_ops_fused) {
-  out_ops_fused = popcount32(stage_bits & ~(STAGE_OUT_PACK8 | STAGE_OUT_PACK16));
-  const uint64_t key = (uint64_t(stage_bits) << 32) | uint64_t(mask_bits);
-  auto it = cache_.find(key);
-  if (it != cache_.end()) return it->second;
-  id<MTLComputePipelineState> pso = compile_variant(stage_bits, mask_bits);
-  if (pso) cache_[key] = pso;
-  return pso;
-}
-
-id<MTLComputePipelineState> ShaderGraphFuser::get_single_stage_pipeline(uint32_t single_bit,
-                                                                        uint32_t mask_bits) {
-  uint32_t dummy = 0;
-  return get_fused_pipeline(single_bit, mask_bits, dummy);
-}
-
-id<MTLComputePipelineState> ShaderGraphFuser::compile_variant(uint32_t stage_bits,
-                                                              uint32_t mask_bits) {
-  const bool pack8 = (stage_bits & STAGE_OUT_PACK8) != 0;
-  const bool pack16 = (stage_bits & STAGE_OUT_PACK16) != 0;
-
+static std::string generate_fused_msl_fp32(uint32_t stage_bits, uint32_t mask_bits) {
   std::ostringstream ss;
   ss << R"MSL(
 #include <metal_stdlib>
@@ -46,258 +20,460 @@ struct FusedPointwiseUniforms {
   uint flags;
   uint mask_flags;
 
+  uint transfer_mode;
+  uint sig_color_proc;
+  uint exp_blend_mode;
+  uint cb_blend_mode;
+
   float te_ev[9];
-  float te_sigma_spatial;
-  float _pad_te0;
-  float _pad_te1;
+  float te_exposure_boost;
+  float _pad_te[2];
 
   float exp_black;
   float exp_scale;
-  float exp_mask_opacity;
-  float _pad0;
+  float exp_opacity;
+  float _pad_exp;
 
-  float4 cam_to_rec2020[3];
-  float4 chmix[3];
-  float chmix_sat;
+  float4 cam_r0;
+  float4 cam_r1;
+  float4 cam_r2;
+
+  float4 cm_r0;
+  float4 cm_r1;
+  float4 cm_r2;
   float chmix_clip;
-  float _pad1;
-  float _pad2;
+  float chmix_opacity;
+  float _pad_cm[2];
 
-  float cb_shadows_Y;
-  float cb_midtones_Y;
-  float cb_highlights_Y;
-  float cb_global_Y;
-  float cb_contrast;
-  float cb_vibrance;
-  float cb_chroma;
-  float cb_saturation;
-  float cb_grey_fulcrum;
-  float cb_mask_opacity;
-  float _pad3;
-  float _pad4;
+  float4 pr_r0;
+  float4 pr_r1;
+  float4 pr_r2;
+  float4 primaries_tint;
 
-  float filmic_grey;
-  float filmic_black_ev;
-  float filmic_white_ev;
-  float filmic_contrast;
-  float filmic_saturation;
-  float filmic_white_target;
-  float filmic_black_target;
-  float filmic_output_power;
+  float4 lv_black;
+  float4 lv_gamma;
+  float4 lv_white;
 
-  float agx_exposure;
-  float agx_contrast;
-  float agx_saturation;
-  float _pad5;
+  float ce_threshold;
+  float ce_smoothing;
+  float ce_hue_shift;
+  float ce_opacity;
+  float ce_sat[8];
+  float ce_hue[8];
+  float ce_bright[8];
 
-  float ane_exp_boost;
-  float ane_strength;
-  float _pad6;
-  float _pad7;
+  float cb_shadows_Y, cb_shadows_C, cb_shadows_H, cb_shadows_weight;
+  float cb_midtones_Y, cb_midtones_C, cb_midtones_H, cb_mask_grey;
+  float cb_highlights_Y, cb_highlights_C, cb_highlights_H, cb_highlights_weight;
+  float cb_global_Y, cb_global_C, cb_global_H, cb_opacity;
+  float cb_chroma_sh, cb_chroma_mi, cb_chroma_hi, cb_chroma_gl;
+  float cb_sat_sh, cb_sat_mi, cb_sat_hi, cb_sat_gl;
+  float cb_brill_sh, cb_brill_mi, cb_brill_hi, cb_brill_gl;
+  float cb_vibrance, cb_grey_fulcrum, cb_contrast, cb_hue_rad;
 
-  float4 work_to_out[3];
+  float harm_anchor_rad, harm_pull, harm_neutral_prot, mono_highlights;
+  float mono_a, mono_b, cc_a_steep, cc_b_steep;
+  float split_sh_h, split_sh_s, split_hi_h, split_hi_s;
+  float split_balance, neg_dmax, neg_black, neg_gamma;
+  float4 neg_dmin;
+  float4 neg_wb;
+
+  float gnd_density, gnd_hardness, gnd_rot_rad, gnd_offset;
+  float vig_scale, vig_falloff, vig_brightness, vig_sat;
+  float vig_cx, vig_cy, vig_ratio, _pad_v;
+
+  float agx_lift, agx_slope, agx_brightness, agx_sat;
+  float agx_black_ev, agx_white_ev, agx_pivot_x, agx_pivot_y;
+  float agx_contrast, agx_toe_p, agx_sh_p, agx_gamma;
+  float agx_target_black, agx_target_white, _pad_agx0, _pad_agx1;
+  float4 agx_in0, agx_in1, agx_in2;
+  float4 agx_out0, agx_out1, agx_out2;
+
+  float sig_contrast, sig_skew, sig_white, sig_black;
+  float sig_hue_pres, _pad_sig0, _pad_sig1, _pad_sig2;
+  float4 sig_in0, sig_in1, sig_in2;
+  float4 sig_out0, sig_out1, sig_out2;
+
+  float filmic_grey, filmic_black_ev, filmic_white_ev, filmic_contrast;
+  float filmic_sat, filmic_out_pow, spektra_contrast, spektra_sat;
+
+  float4 out_r0;
+  float4 out_r1;
+  float4 out_r2;
 };
 
-static inline float3 mat3_apply(constant float4 m[3], float3 v) {
-  return float3(dot(m[0].xyz, v), dot(m[1].xyz, v), dot(m[2].xyz, v));
+static inline float3 cb_tint_vec(float C, float H_deg) {
+  float h = H_deg * 0.0174532925f;
+  float a = C * cos(h), b = C * sin(h);
+  return float3(a, -0.5f * a + 0.8660254f * b, -0.5f * a - 0.8660254f * b);
 }
 
-static inline float srgb_trc(float x) {
+static inline float agx_sigmoid(float x, float px, float py, float slope, float toe_p, float sh_p) {
   x = clamp(x, 0.0f, 1.0f);
-  return (x <= 0.0031308f) ? (12.92f * x) : (1.055f * pow(x, 1.0f / 2.4f) - 0.055f);
-}
-
-static inline float filmic_spline(float x, float grey, float black_ev, float white_ev,
-                                  float contrast, float white_t, float black_t, float out_pow) {
-  float dr = max(white_ev - black_ev, 0.5f);
-  float log_x = (log2(max(x, 1e-6f) / max(grey, 1e-4f)) - black_ev) / dr;
-  float t = clamp(log_x, 0.0f, 1.0f);
-  float pivot = clamp(-black_ev / dr, 0.05f, 0.95f);
-  float c = max(contrast, 0.25f);
-  float y = (t <= pivot) ? (pivot * pow(t / pivot, c))
-                         : (1.0f - (1.0f - pivot) * pow((1.0f - t) / (1.0f - pivot), c));
-  float mapped = mix(black_t, white_t, clamp(y, 0.0f, 1.0f));
-  return pow(max(mapped, 0.0f), 1.0f / max(out_pow * 0.45f, 0.5f));
-}
-
-static inline float3 agx_tonemap(float3 rgb, float exp_ev, float contrast, float sat) {
-  rgb = max(rgb * exp2(exp_ev), float3(1e-6f));
-  const float3x3 inset = float3x3(
-      float3(0.84247906f, 0.04232824f, 0.04237565f),
-      float3(0.07843360f, 0.87846864f, 0.07843360f),
-      float3(0.07922375f, 0.07916613f, 0.87914297f));
-  const float3x3 outset = float3x3(
-      float3(1.19687900f, -0.05289685f, -0.05297163f),
-      float3(-0.09802088f, 1.15190313f, -0.09804345f),
-      float3(-0.09902974f, -0.09896118f, 1.15107367f));
-  float3 v = inset * rgb;
-  v = clamp((log2(max(v, 1e-6f)) + 12.47393f) / 16.5f, 0.0f, 1.0f);
-  float3 v2 = v * v, v4 = v2 * v2;
-  v = 15.5f * v4 * v2 - 40.14f * v4 * v + 31.96f * v4 - 6.868f * v2 * v + 0.4298f * v2 + 0.1191f * v - 0.00232f;
-  v = pow(clamp(v, 0.0f, 1.0f), float3(contrast));
-  float luma = dot(v, float3(0.2126f, 0.7152f, 0.0722f));
-  v = mix(float3(luma), v, sat);
-  return clamp(outset * v, 0.0f, 1.0f);
-}
-
-kernel void fused_pointwise_dag(device const half4* inBuf [[buffer(0)]],
-)MSL";
-
-  if (pack8) {
-    ss << "                                device uchar4* outBuf [[buffer(1)]],\n";
-  } else if (pack16) {
-    ss << "                                device ushort4* outBuf [[buffer(1)]],\n";
+  if (x <= px) {
+    float t = (px > 1e-5f) ? ((px - x) / px) : 0.0f;
+    float s = slope * px / max(py, 1e-5f);
+    float d = pow(1.0f + pow(max(s * t, 0.0f), max(toe_p, 0.1f)), 1.0f / max(toe_p, 0.1f));
+    return py * (1.0f - (s * t) / max(d, 1e-6f));
   } else {
-    ss << "                                device half4* outBuf [[buffer(1)]],\n";
+    float sx = max(1.0f - px, 1e-5f), sy = max(1.0f - py, 1e-5f);
+    float t = (x - px) / sx;
+    float s = slope * sx / sy;
+    float d = pow(1.0f + pow(max(s * t, 0.0f), max(sh_p, 0.1f)), 1.0f / max(sh_p, 0.1f));
+    return py + sy * ((s * t) / max(d, 1e-6f));
   }
+}
 
-  ss << R"MSL(                                constant FusedPointwiseUniforms& u [[buffer(2)]],
-                                device const half* expMask [[buffer(3)]],
-                                device const half* cbMask [[buffer(4)]],
-                                texture2d<float, access::sample> aneMaskTex [[texture(0)]],
-                                texture2d<float, access::sample> teLumTex [[texture(1)]],
-                                uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= u.width || gid.y >= u.height) return;
-  const uint idx = gid.y * u.width + gid.x;
-  float4 px = float4(inBuf[idx]);
-  float3 rgb = px.rgb;
-  constexpr sampler lin_s(coord::normalized, address::clamp_to_edge, filter::linear);
-  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+static inline float dt_gen_loglogistic(float x, float mag, float power, float offset) {
+  float xp = pow(max(x, 0.0f), power);
+  float op = pow(max(offset, 1e-6f), power);
+  return mag * (xp / max(xp + op, 1e-7f));
+}
+
+static inline float3 apply_oetf(float3 v, uint mode) {
+  v = clamp(v, 0.0f, 1.0f);
+  if (mode == 3u) return v;
+  if (mode == 1u) return pow(v, float3(1.0f / 2.19921875f));
+  float3 lo = v * 12.92f;
+  float3 hi = 1.055f * pow(max(v, 1e-7f), float3(1.0f / 2.4f)) - 0.055f;
+  return select(hi, lo, v <= 0.0031308f);
+}
 )MSL";
 
-  // FUSED Tone Equalizer apply (zero extra full-res memory pass!)
-  if (stage_bits & STAGE_TONEEQUAL) {
-    ss << R"MSL(
-  {
-    float lum_ev = teLumTex.sample(lin_s, uv).r;
-    float inv_2s2 = 1.0f / max(2.0f * u.te_sigma_spatial * u.te_sigma_spatial, 0.5f);
-    float ev_corr = 0.0f, bsum = 0.0f;
-    for (int k = 0; k < 9; ++k) {
-      float diff = lum_ev - (-8.0f + float(k));
-      float bw = exp(-diff * diff * inv_2s2);
-      ev_corr += u.te_ev[k] * bw;
-      bsum += bw;
-    }
-    rgb *= exp2(ev_corr / max(bsum, 1e-6f));
+  const bool out_pack16 = (stage_bits & STAGE_COLOROUT_PACK16) != 0;
+  const bool out_pack8 = (stage_bits & STAGE_COLOROUT_PACK8) != 0;
+  const bool out_blit = (stage_bits & STAGE_COLOROUT_BLIT) != 0;
+
+  ss << "kernel void fused_pointwise_fp32(\n"
+     << "    device const float4* src [[buffer(0)]],\n";
+  if (out_pack16) {
+    ss << "    device ushort4* dst [[buffer(1)]],\n";
+  } else if (out_pack8) {
+    ss << "    device uchar4* dst [[buffer(1)]],\n";
+  } else {
+    ss << "    device float4* dst [[buffer(1)]],\n";
   }
-)MSL";
+  ss << "    constant FusedPointwiseUniforms& u [[buffer(2)]],\n"
+     << "    device const float* mask_exp [[buffer(3)]],\n"
+     << "    device const float* mask_cb [[buffer(4)]],\n"
+     << "    device atomic_uint* audit [[buffer(5)]],\n"
+     << "    texture2d<float, access::sample> te_map [[texture(0)]],\n";
+  if (out_blit) {
+    ss << "    texture2d<float, access::write> out_tex [[texture(1)]],\n";
+  }
+  ss << "    uint2 gid [[thread_position_in_grid]]) {\n";
+
+  if (out_blit) {
+    ss << "  const uint dw = out_tex.get_width(), dh = out_tex.get_height();\n"
+       << "  if (gid.x >= dw || gid.y >= dh) return;\n"
+       << "  const uint sx = min(uint((float(gid.x) + 0.5f) * (float(u.width) / float(dw))), u.width - 1u);\n"
+       << "  const uint sy = min(uint((float(gid.y) + 0.5f) * (float(u.height) / float(dh))), u.height - 1u);\n"
+       << "  const uint idx = sy * u.width + sx;\n"
+       << "  const float2 uv = (float2(float(sx), float(sy)) + 0.5f) / float2(float(u.width), float(u.height));\n";
+  } else {
+    ss << "  if (gid.x >= u.width || gid.y >= u.height) return;\n"
+       << "  const uint idx = gid.y * u.width + gid.x;\n"
+       << "  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));\n";
+  }
+  ss << "  (void)uv;\n  float3 rgb = src[idx].rgb;\n";
+
+  if (stage_bits & STAGE_COLORIN) {
+    ss << "  rgb = float3(dot(u.cam_r0.xyz, rgb), dot(u.cam_r1.xyz, rgb), dot(u.cam_r2.xyz, rgb));\n";
   }
 
   if (stage_bits & STAGE_EXPOSURE) {
-    ss << R"MSL(
-  {
-    float3 exp_rgb = (rgb - u.exp_black) * u.exp_scale;
-)MSL";
+    ss << "  {\n"
+       << "    float3 orig = rgb;\n"
+       << "    float3 mod = (orig - float3(u.exp_black)) * u.exp_scale;\n";
     if (mask_bits & 1u) {
-      ss << "    float m = clamp(float(expMask[idx]) * u.exp_mask_opacity, 0.0f, 1.0f);\n"
-            "    rgb = mix(rgb, exp_rgb, m);\n";
+      ss << "    float w = mask_exp[idx];\n";
     } else {
-      ss << "    rgb = exp_rgb;\n";
+      ss << "    float w = u.exp_opacity;\n";
     }
-    ss << "  }\n";
+    ss << "    if (u.exp_blend_mode == 9u) rgb = mix(orig, orig * max(mod, 0.0f), w);\n"
+       << "    else if (u.exp_blend_mode == 19u) {\n"
+       << "      float yo = max(dot(orig, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);\n"
+       << "      float ym = max(dot(mod, float3(0.2627f, 0.6780f, 0.0593f)), 0.0f);\n"
+       << "      rgb = mix(orig, orig * (ym / yo), w);\n"
+       << "    } else rgb = mix(orig, mod, w);\n"
+       << "  }\n";
   }
 
-  if (stage_bits & STAGE_COLORIN) {
-    ss << "  rgb = mat3_apply(u.cam_to_rec2020, rgb);\n";
+  if (stage_bits & STAGE_TONEEQUAL) {
+    ss << "  {\n"
+       << "    constexpr sampler s_lin(address::clamp_to_edge, filter::linear);\n"
+       << "    float ev_lum = te_map.sample(s_lin, uv).r;\n"
+       << "    float corr = 0.0f, wsum = 1e-6f;\n"
+       << "    for (int i = 0; i < 9; ++i) {\n"
+       << "      float d = ev_lum - float(i - 8);\n"
+       << "      float w = exp(-0.5f * d * d);\n"
+       << "      corr += w * u.te_ev[i];\n"
+       << "      wsum += w;\n"
+       << "    }\n"
+       << "    rgb *= exp2(corr / wsum);\n"
+       << "  }\n";
   }
 
   if (stage_bits & STAGE_CHANNELMIXER) {
-    ss << R"MSL(
-  {
-    rgb = mat3_apply(u.chmix, rgb);
-    if (u.chmix_clip > 0.5f) rgb = max(rgb, float3(0.0f));
-    float y = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
-    rgb = mix(float3(y), rgb, 1.0f + u.chmix_sat);
+    ss << "  {\n"
+       << "    float3 mod = float3(dot(u.cm_r0.xyz, rgb), dot(u.cm_r1.xyz, rgb), dot(u.cm_r2.xyz, rgb));\n"
+       << "    if (u.chmix_clip > 0.5f) mod = max(mod, 0.0f);\n"
+       << "    rgb = mix(rgb, mod, u.chmix_opacity);\n"
+       << "  }\n";
   }
-)MSL";
+
+  if (stage_bits & STAGE_PRIMARIES) {
+    ss << "  {\n"
+       << "    rgb = float3(dot(u.pr_r0.xyz, rgb), dot(u.pr_r1.xyz, rgb), dot(u.pr_r2.xyz, rgb));\n"
+       << "    rgb = max(rgb + u.primaries_tint.rgb * dot(rgb, float3(0.2627f, 0.6780f, 0.0593f)), 0.0f);\n"
+       << "  }\n";
+  }
+
+  if (stage_bits & STAGE_NEGADOCTOR) {
+    ss << "  {\n"
+       << "    float3 d = max(u.neg_dmin.rgb / max(rgb, 1e-5f), 1.0f);\n"
+       << "    float3 dens = log10(d) / max(u.neg_dmax, 0.1f);\n"
+       << "    float3 pr = pow(max((dens + u.neg_black) * u.neg_wb.rgb, 1e-5f), float3(u.neg_gamma));\n"
+       << "    rgb = clamp(pr / (1.0f + pr), 0.0f, 1.0f);\n"
+       << "  }\n";
+  }
+
+  if (stage_bits & STAGE_RGBLEVELS) {
+    ss << "  {\n"
+       << "    float3 n = clamp((rgb - u.lv_black.rgb) / max(u.lv_white.rgb - u.lv_black.rgb, 1e-5f), 0.0f, 16.0f);\n"
+       << "    rgb = pow(max(n, 0.0f), u.lv_gamma.rgb);\n"
+       << "  }\n";
+  }
+
+  if (stage_bits & STAGE_COLOREQUAL) {
+    ss << "  {\n"
+       << "    float3 orig = rgb, c = max(orig, 0.0f);\n"
+       << "    float Y = dot(c, float3(0.2627f, 0.6780f, 0.0593f));\n"
+       << "    float a = c.r - 0.5f * (c.g + c.b), b = 0.8660254f * (c.g - c.b);\n"
+       << "    float C = sqrt(a * a + b * b);\n"
+       << "    float H = atan2(b, a) - u.ce_hue_shift;\n"
+       << "    if (H < 0.0f) H += 6.2831853f;\n"
+       << "    constexpr float kNodeH[8] = {0.00f, 0.55f, 1.10f, 2.09f, 3.14f, 4.19f, 4.95f, 5.65f};\n"
+       << "    float sigma = max(0.35f * u.ce_smoothing, 0.12f), inv2s2 = 0.5f / (sigma * sigma);\n"
+       << "    float wsum = 1e-6f, sm = 0.0f, hd = 0.0f, bm = 0.0f;\n"
+       << "    for (int i = 0; i < 8; ++i) {\n"
+       << "      float dh = fabs(H - kNodeH[i]); dh = min(dh, 6.2831853f - dh);\n"
+       << "      float wi = exp(-dh * dh * inv2s2);\n"
+       << "      wsum += wi; sm += wi * u.ce_sat[i]; hd += wi * u.ce_hue[i]; bm += wi * u.ce_bright[i];\n"
+       << "    }\n"
+       << "    sm /= wsum; hd /= wsum; bm /= wsum;\n"
+       << "    float gate = smoothstep(0.0f, max(u.ce_threshold, 1e-4f), C / max(Y + 1e-4f, 1e-4f));\n"
+       << "    float nC = C * mix(1.0f, sm, gate), nH = H + u.ce_hue_shift + hd * gate, nY = Y * mix(1.0f, bm, gate);\n"
+       << "    float na = nC * cos(nH), nb = nC * sin(nH), dg = nb * 1.1547005f;\n"
+       << "    float3 mod = max(float3(nY + 0.7373f * na - 0.30935f * dg, nY - 0.2627f * na + 0.19065f * dg, nY - 0.2627f * na - 0.80935f * dg), 0.0f);\n"
+       << "    rgb = mix(orig, mod, u.ce_opacity);\n"
+       << "  }\n";
   }
 
   if (stage_bits & STAGE_COLORBALANCERGB) {
-    ss << R"MSL(
-  {
-    float3 orig = rgb;
-    float y = max(dot(rgb, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
-    float w_s = clamp(1.0f - smoothstep(0.0f, 0.35f, y), 0.0f, 1.0f);
-    float w_h = smoothstep(0.35f, 1.2f, y);
-    float w_m = max(0.0f, 1.0f - w_s - w_h);
-    float gain = (1.0f + u.cb_global_Y) * (1.0f + w_s * u.cb_shadows_Y + w_m * u.cb_midtones_Y + w_h * u.cb_highlights_Y);
-    float3 c = max(rgb * max(gain, 0.05f), float3(0.0f));
-    float p = max(1.0f + u.cb_contrast, 0.1f);
-    c = u.cb_grey_fulcrum * pow(max(c / max(u.cb_grey_fulcrum, 1e-4f), float3(1e-6f)), float3(p));
-    float yc = dot(c, float3(0.2627f, 0.6780f, 0.0593f));
-    float sat_now = length(c - float3(yc)) / max(yc, 0.05f);
-    float vib = u.cb_vibrance * (1.0f - clamp(sat_now, 0.0f, 1.0f));
-    float sat_mul = max(0.0f, 1.0f + u.cb_chroma + u.cb_saturation + vib);
-    c = max(mix(float3(yc), c, sat_mul), float3(0.0f));
-)MSL";
+    ss << "  {\n"
+       << "    float3 orig = rgb, c = max(orig, 0.0f);\n"
+       << "    float Y = max(dot(c, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);\n"
+       << "    float t = clamp(Y / (Y + max(u.cb_mask_grey, 1e-3f)), 0.0f, 1.0f);\n"
+       << "    float w_sh = pow(1.0f - t, max(u.cb_shadows_weight, 0.1f));\n"
+       << "    float w_hi = pow(t, max(u.cb_highlights_weight, 0.1f));\n"
+       << "    float w_mi = max(0.0f, 1.0f - w_sh - w_hi);\n"
+       << "    float yd = u.cb_global_Y + w_sh * u.cb_shadows_Y + w_mi * u.cb_midtones_Y + w_hi * u.cb_highlights_Y;\n"
+       << "    float3 tint = cb_tint_vec(u.cb_global_C, u.cb_global_H) + w_sh * cb_tint_vec(u.cb_shadows_C, u.cb_shadows_H) + w_mi * cb_tint_vec(u.cb_midtones_C, u.cb_midtones_H) + w_hi * cb_tint_vec(u.cb_highlights_C, u.cb_highlights_H);\n"
+       << "    c = max(c * (1.0f + yd) + tint * (0.25f * Y), 0.0f);\n"
+       << "    float br = u.cb_brill_gl + w_sh * u.cb_brill_sh + w_mi * u.cb_brill_mi + w_hi * u.cb_brill_hi;\n"
+       << "    c *= max(0.1f, 1.0f + 0.5f * br);\n"
+       << "    if (fabs(u.cb_contrast) > 1e-5f) { float g = max(u.cb_grey_fulcrum, 1e-4f); c = g * pow(max(c / g, 1e-6f), float3(1.0f + u.cb_contrast)); }\n"
+       << "    float Y2 = max(dot(c, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);\n"
+       << "    float3 diff = c - float3(Y2);\n"
+       << "    float cmag = length(diff) / (Y2 + 1e-4f);\n"
+       << "    float cg = 1.0f + u.cb_chroma_gl + w_sh * u.cb_chroma_sh + w_mi * u.cb_chroma_mi + w_hi * u.cb_chroma_hi + u.cb_sat_gl + w_sh * u.cb_sat_sh + w_mi * u.cb_sat_mi + w_hi * u.cb_sat_hi + u.cb_vibrance * (1.0f - clamp(cmag, 0.0f, 1.0f));\n"
+       << "    float3 mod = max(float3(Y2) + diff * max(cg, 0.0f), 0.0f);\n";
     if (mask_bits & 2u) {
-      ss << "    float m = clamp(float(cbMask[idx]) * u.cb_mask_opacity, 0.0f, 1.0f);\n"
-            "    rgb = mix(orig, c, m);\n";
+      ss << "    float w = mask_cb[idx];\n";
     } else {
-      ss << "    rgb = c;\n";
+      ss << "    float w = u.cb_opacity;\n";
     }
-    ss << "  }\n";
+    ss << "    rgb = mix(orig, mod, w);\n  }\n";
   }
 
-  if (stage_bits & STAGE_ANE_MASK) {
-    ss << R"MSL(
-  {
-    float m = aneMaskTex.sample(lin_s, uv).r * u.ane_strength;
-    rgb *= exp2(u.ane_exp_boost * m);
-  }
-)MSL";
+  if (stage_bits & STAGE_COLORHARMONIZER) {
+    ss << "  {\n"
+       << "    float3 c = max(rgb, 0.0f);\n"
+       << "    float Y = dot(c, float3(0.2627f, 0.6780f, 0.0593f));\n"
+       << "    float a = c.r - 0.5f * (c.g + c.b), b = 0.8660254f * (c.g - c.b);\n"
+       << "    float C = sqrt(a * a + b * b), H = atan2(b, a);\n"
+       << "    float dh = atan2(sin(u.harm_anchor_rad - H), cos(u.harm_anchor_rad - H));\n"
+       << "    float gate = smoothstep(0.0f, max(u.harm_neutral_prot, 0.02f), C / max(Y + 1e-4f, 1e-4f));\n"
+       << "    float nH = H + dh * u.harm_pull * gate;\n"
+       << "    float na = C * cos(nH), nb = C * sin(nH), dg = nb * 1.1547005f;\n"
+       << "    rgb = max(float3(Y + 0.7373f * na - 0.30935f * dg, Y - 0.2627f * na + 0.19065f * dg, Y - 0.2627f * na - 0.80935f * dg), 0.0f);\n"
+       << "  }\n";
   }
 
-  if (stage_bits & STAGE_FILMICRGB) {
-    ss << R"MSL(
-  {
-    float norm = max(max(rgb.r, max(rgb.g, rgb.b)), 1e-6f);
-    float mapped_norm = filmic_spline(norm, u.filmic_grey, u.filmic_black_ev, u.filmic_white_ev,
-                                      u.filmic_contrast, u.filmic_white_target, u.filmic_black_target,
-                                      u.filmic_output_power);
-    rgb = max(rgb * (mapped_norm / norm), float3(0.0f));
-    float y = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
-    rgb = mix(float3(y), rgb, clamp(1.0f + u.filmic_saturation, 0.0f, 2.0f));
+  if (stage_bits & STAGE_MONOCHROME) {
+    ss << "  {\n"
+       << "    float wr = clamp(0.2627f + 0.004f * u.mono_a, 0.02f, 0.90f);\n"
+       << "    float wb = clamp(0.0593f - 0.004f * u.mono_b, 0.02f, 0.90f);\n"
+       << "    float wg = max(1.0f - wr - wb, 0.05f);\n"
+       << "    float y = dot(max(rgb, 0.0f), float3(wr, wg, wb));\n"
+       << "    rgb = float3(y);\n"
+       << "  }\n";
   }
-)MSL";
+
+  if (stage_bits & STAGE_COLORCONTRAST) {
+    ss << "  {\n"
+       << "    float Y = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));\n"
+       << "    float3 d = rgb - float3(Y);\n"
+       << "    rgb = max(float3(Y) + float3(d.r * u.cc_a_steep, d.g * 0.5f * (u.cc_a_steep + u.cc_b_steep), d.b * u.cc_b_steep), 0.0f);\n"
+       << "  }\n";
+  }
+
+  if (stage_bits & STAGE_SPLITTONING) {
+    ss << "  {\n"
+       << "    float Y = clamp(dot(rgb, float3(0.2627f, 0.6780f, 0.0593f)), 0.0f, 1.0f);\n"
+       << "    float hi = smoothstep(max(u.split_balance - 0.25f, 0.0f), min(u.split_balance + 0.25f, 1.0f), Y);\n"
+       << "    float3 tsh = cb_tint_vec(u.split_sh_s * 0.35f, u.split_sh_h * 360.0f);\n"
+       << "    float3 thi = cb_tint_vec(u.split_hi_s * 0.35f, u.split_hi_h * 360.0f);\n"
+       << "    rgb = max(rgb + mix(tsh, thi, hi) * (0.25f * Y + 0.05f), 0.0f);\n"
+       << "  }\n";
+  }
+
+  if (stage_bits & STAGE_GRADUATEDND) {
+    ss << "  {\n"
+       << "    float2 p = uv - float2(0.5f, u.gnd_offset * 0.01f);\n"
+       << "    float proj = dot(p, float2(sin(u.gnd_rot_rad), -cos(u.gnd_rot_rad)));\n"
+       << "    float span = mix(0.35f, 0.02f, clamp(u.gnd_hardness * 0.01f, 0.0f, 1.0f));\n"
+       << "    float g = smoothstep(-span, span, proj);\n"
+       << "    rgb *= exp2(-u.gnd_density * g);\n"
+       << "  }\n";
+  }
+
+  if (stage_bits & STAGE_VIGNETTE) {
+    ss << "  {\n"
+       << "    float2 d = (uv - (float2(0.5f) + float2(u.vig_cx, u.vig_cy) * 0.5f)) * 2.0f;\n"
+       << "    d.x *= max(u.vig_ratio, 0.2f);\n"
+       << "    float r = length(d);\n"
+       << "    float s0 = max(u.vig_scale * 0.01f, 0.05f);\n"
+       << "    float f0 = max(u.vig_falloff * 0.01f, 0.05f);\n"
+       << "    float vf = smoothstep(s0, s0 + f0, r);\n"
+       << "    rgb *= exp2(u.vig_brightness * vf);\n"
+       << "  }\n";
+  }
+
+  if (stage_bits & STAGE_SIGMOID) {
+    ss << "  {\n"
+       << "    float3 c = max(rgb, 0.0f);\n"
+       << "    float3 ins = max(float3(dot(u.sig_in0.xyz, c), dot(u.sig_in1.xyz, c), dot(u.sig_in2.xyz, c)), 0.0f);\n"
+       << "    float p = max(u.sig_contrast * 1.4f, 0.2f);\n"
+       << "    float mid = 0.1845f * exp2(-u.sig_skew * 1.5f);\n"
+       << "    float mag = u.sig_white;\n"
+       << "    float off = mid * pow(max((mag - 0.1845f) / 0.1845f, 1e-3f), 1.0f / p);\n"
+       << "    float3 pc = float3(dt_gen_loglogistic(ins.r, mag, p, off), dt_gen_loglogistic(ins.g, mag, p, off), dt_gen_loglogistic(ins.b, mag, p, off));\n"
+       << "    float li = max(dot(ins, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);\n"
+       << "    float3 ratio = ins * (dt_gen_loglogistic(li, mag, p, off) / li);\n"
+       << "    float3 m = (u.sig_color_proc == 1u) ? ratio : mix(pc, ratio, clamp(u.sig_hue_pres * 0.5f, 0.0f, 1.0f));\n"
+       << "    m = max(m + float3(u.sig_black), 0.0f);\n"
+       << "    rgb = max(float3(dot(u.sig_out0.xyz, m), dot(u.sig_out1.xyz, m), dot(u.sig_out2.xyz, m)), 0.0f);\n"
+       << "  }\n";
   } else if (stage_bits & STAGE_AGX) {
-    ss << "  rgb = agx_tonemap(rgb, u.agx_exposure, u.agx_contrast, u.agx_saturation);\n";
+    ss << "  {\n"
+       << "    float3 c = max(rgb, 1e-7f);\n"
+       << "    float3 ins = max(float3(dot(u.agx_in0.xyz, c), dot(u.agx_in1.xyz, c), dot(u.agx_in2.xyz, c)), 1e-7f);\n"
+       << "    float span = max(u.agx_white_ev - u.agx_black_ev, 0.5f);\n"
+       << "    float3 lv = clamp((log2(ins / 0.18f) - float3(u.agx_black_ev)) / span, 0.0f, 1.0f);\n"
+       << "    float pyg = pow(clamp(u.agx_pivot_y, 1e-4f, 0.999f), 1.0f / max(u.agx_gamma, 0.1f));\n"
+       << "    float3 cv = float3(agx_sigmoid(lv.r, u.agx_pivot_x, pyg, u.agx_contrast, u.agx_toe_p, u.agx_sh_p),\n"
+       << "                       agx_sigmoid(lv.g, u.agx_pivot_x, pyg, u.agx_contrast, u.agx_toe_p, u.agx_sh_p),\n"
+       << "                       agx_sigmoid(lv.b, u.agx_pivot_x, pyg, u.agx_contrast, u.agx_toe_p, u.agx_sh_p));\n"
+       << "    cv = pow(max(cv * u.agx_slope + float3(u.agx_lift), 0.0f), float3(1.0f / max(u.agx_brightness, 0.05f)));\n"
+       << "    float lu = dot(cv, float3(0.2627f, 0.6780f, 0.0593f));\n"
+       << "    cv = max(float3(lu) + (cv - float3(lu)) * u.agx_sat, 0.0f);\n"
+       << "    float3 lin = mix(float3(u.agx_target_black), float3(u.agx_target_white), pow(clamp(cv, 0.0f, 1.0f), float3(max(u.agx_gamma, 0.1f))));\n"
+       << "    rgb = max(float3(dot(u.agx_out0.xyz, lin), dot(u.agx_out1.xyz, lin), dot(u.agx_out2.xyz, lin)), 0.0f);\n"
+       << "  }\n";
+  } else if (stage_bits & STAGE_FILMICRGB) {
+    ss << "  {\n"
+       << "    float3 c = max(rgb, 1e-6f);\n"
+       << "    float nm = max(max(c.r, c.g), max(c.b, 1e-6f));\n"
+       << "    float ly = log2(nm / max(u.filmic_grey, 1e-4f));\n"
+       << "    float t = clamp((ly - u.filmic_black_ev) / max(u.filmic_white_ev - u.filmic_black_ev, 0.5f), 0.0f, 1.0f);\n"
+       << "    float k = max(u.filmic_contrast * 2.2f, 0.5f);\n"
+       << "    float s = 1.0f / (1.0f + exp(-k * (t - 0.5f)));\n"
+       << "    float s0 = 1.0f / (1.0f + exp(0.5f * k)), s1 = 1.0f / (1.0f + exp(-0.5f * k));\n"
+       << "    float m = pow(clamp((s - s0) / max(s1 - s0, 1e-5f), 0.0f, 1.0f), max(u.filmic_out_pow * 0.55f, 1.0f));\n"
+       << "    float3 o = c * (m / nm);\n"
+       << "    float lu = dot(o, float3(0.2627f, 0.6780f, 0.0593f));\n"
+       << "    rgb = max(float3(lu) + (o - float3(lu)) * max(1.0f + u.filmic_sat * 0.01f, 0.0f), 0.0f);\n"
+       << "  }\n";
+  } else if (stage_bits & STAGE_SPEKTRAFILM) {
+    ss << "  {\n"
+       << "    float3 c = max(rgb, 0.0f);\n"
+       << "    float3 mapped = pow(c / (c + 0.35f), float3(max(u.spektra_contrast, 0.5f)));\n"
+       << "    float lu = dot(mapped, float3(0.2627f, 0.6780f, 0.0593f));\n"
+       << "    rgb = max(float3(lu) + (mapped - float3(lu)) * u.spektra_sat, 0.0f);\n"
+       << "  }\n";
   }
 
-  if (stage_bits & STAGE_COLOROUT_SRGB) {
-    ss << R"MSL(
-  {
-    rgb = mat3_apply(u.work_to_out, rgb);
-    rgb = float3(srgb_trc(rgb.r), srgb_trc(rgb.g), srgb_trc(rgb.b));
-  }
-)MSL";
-  } else if (stage_bits & STAGE_COLOROUT_EDR) {
-    ss << "  rgb = max(mat3_apply(u.work_to_out, rgb), float3(0.0f));\n";
-  }
-
-  // FUSED Output Pack straight to Shared memory (eliminates an entire extra 24MP RAM pass!!)
-  if (pack8) {
-    ss << "  float3 cl = clamp(rgb, 0.0f, 1.0f);\n"
-          "  outBuf[idx] = uchar4(uchar(cl.r * 255.0f + 0.5f), uchar(cl.g * 255.0f + 0.5f), uchar(cl.b * 255.0f + 0.5f), 255);\n}\n";
-  } else if (pack16) {
-    ss << "  float3 cl = clamp(rgb, 0.0f, 1.0f);\n"
-          "  outBuf[idx] = ushort4(ushort(cl.r * 65535.0f + 0.5f), ushort(cl.g * 65535.0f + 0.5f), ushort(cl.b * 65535.0f + 0.5f), 65535);\n}\n";
+  if (out_pack16 || out_pack8 || out_blit) {
+    ss << "  if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);\n"
+       << "  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);\n"
+       << "  float3 o = float3(dot(u.out_r0.xyz, rgb), dot(u.out_r1.xyz, rgb), dot(u.out_r2.xyz, rgb));\n"
+       << "  o = apply_oetf(o, u.transfer_mode);\n";
+    if (out_pack16) {
+      ss << "  dst[idx] = ushort4(ushort(o.r * 65535.0f + 0.5f), ushort(o.g * 65535.0f + 0.5f), ushort(o.b * 65535.0f + 0.5f), 65535);\n";
+    } else if (out_pack8) {
+      ss << "  dst[idx] = uchar4(uchar(o.r * 255.0f + 0.5f), uchar(o.g * 255.0f + 0.5f), uchar(o.b * 255.0f + 0.5f), 255);\n";
+    } else {
+      ss << "  out_tex.write(float4(o, 1.0f), gid);\n";
+    }
   } else {
-    ss << "  outBuf[idx] = half4(half3(rgb), half(px.a));\n}\n";
+    ss << "  dst[idx] = float4(rgb, 1.0f);\n";
   }
+  ss << "}\n";
+  return ss.str();
+}
 
-  NSError* err = nil;
-  NSString* src = [NSString stringWithUTF8String:ss.str().c_str()];
-  MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-  opts.mathMode = MTLMathModeSafe;
-  id<MTLLibrary> lib = [device_ newLibraryWithSource:src options:opts error:&err];
-  if (!lib) {
-    std::fprintf(stderr, "[ShaderGraphFuser] MSL compile error: %s\n",
-                 err.localizedDescription.UTF8String);
-    return nil;
+}  // namespace
+
+ShaderGraphFuser::ShaderGraphFuser(id<MTLDevice> device) : device_(device) {}
+
+id<MTLComputePipelineState> ShaderGraphFuser::compile_variant(uint32_t stage_bits,
+                                                              uint32_t mask_bits) {
+  @autoreleasepool {
+    std::string src = generate_fused_msl_fp32(stage_bits, mask_bits);
+    NSString* ns_src = [NSString stringWithUTF8String:src.c_str()];
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    opts.mathMode = MTLMathModeFast;
+    opts.languageVersion = MTLLanguageVersion3_2;
+    NSError* err = nil;
+    id<MTLLibrary> lib = [device_ newLibraryWithSource:ns_src options:opts error:&err];
+    if (!lib) {
+      std::fprintf(stderr, "[blazingtable] FP32 ShaderGraphFuser compile error: %s\n",
+                   err ? err.localizedDescription.UTF8String : "unknown");
+      return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"fused_pointwise_fp32"];
+    if (!fn) return nil;
+    id<MTLComputePipelineState> pso = [device_ newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+      std::fprintf(stderr, "[blazingtable] FP32 ShaderGraphFuser PSO error: %s\n",
+                   err ? err.localizedDescription.UTF8String : "unknown");
+    }
+    return pso;
   }
-  id<MTLFunction> fn = [lib newFunctionWithName:@"fused_pointwise_dag"];
-  return [device_ newComputePipelineStateWithFunction:fn error:&err];
+}
+
+id<MTLComputePipelineState> ShaderGraphFuser::get_fused_pipeline(uint32_t stage_bits,
+                                                                 uint32_t mask_bits,
+                                                                 uint32_t& out_ops_fused) {
+  out_ops_fused = uint32_t(__builtin_popcount(stage_bits));
+  const uint64_t key = (uint64_t(stage_bits) << 8) | uint64_t(mask_bits & 0xFFu);
+  auto it = cache_.find(key);
+  if (it != cache_.end()) return it->second;
+  id<MTLComputePipelineState> pso = compile_variant(stage_bits, mask_bits);
+  if (pso) cache_[key] = pso;
+  return pso;
 }
 
 }  // namespace bt

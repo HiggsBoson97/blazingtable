@@ -17,15 +17,18 @@ enum class ExportFormat {
 
 // Exports directly from a zero-copy MTLStorageModeShared buffer using Apple ImageIO
 // (hardware Media Engine for HEIF, NEON libjpeg-turbo for JPEG, ImageIO for 8/16-bit PNG/TIFF).
+// Supports custom .icc/.icm profiles natively via Apple ColorSync (zero lcms2!).
 bool export_image_media_engine(const std::string& out_path,
                                ExportFormat fmt,
-                               const void* pixels,  // uint16 RGBA for 16-bit, uint8 RGBA for 8-bit
+                               const void* pixels,
                                uint32_t width,
                                uint32_t height,
                                OutputColorSpace color_space,
                                float quality,
                                double& out_ms,
-                               std::string& err);
+                               std::string& err,
+                               const std::string& icc_file_path = "",
+                               int32_t rendering_intent = 0);
 
 // Convenience overload preserving v0.1.x signature
 inline bool export_image_media_engine(const std::string& out_path,

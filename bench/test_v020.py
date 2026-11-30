@@ -265,10 +265,10 @@ def main():
               rc5 != 0 and any(d["code"] == "INVALID_BLENDIF_ZERO_FILLED" for d in j5["diagnostics"]),
               f"rc={rc5}, codes={[d['code'] for d in j5['diagnostics']]}")
 
-        # Trap 6 + Control: Enabled unknown op fails; disabled unknown op passes cleanly!
+        # Trap 6 + Control: Enabled deprecated legacy op fails; disabled legacy ops pass cleanly!
         x6_err = tmp / "trap6_enabled_unknown.xmp"
         x6_err.write_text(make_minimal_xmp(
-            '<rdf:li darktable:num="0" darktable:operation="retouch" darktable:enabled="1" darktable:modversion="3" darktable:params="0000"/>'
+            '<rdf:li darktable:num="0" darktable:operation="globaltonemap" darktable:enabled="1" darktable:modversion="3" darktable:params="0000"/>'
         ))
         rc6e, out6e, _, _ = run([str(BT_CLI), "--validate", str(x6_err)])
         j6e = json.loads(out6e)

@@ -438,13 +438,339 @@ enum class OutputColorSpace : uint32_t {
   DisplayP3 = 1,
   AdobeRGB = 2,
   Rec2020 = 3,
+  CustomICC = 4,
 };
 
 struct ColorOutParams {
   OutputColorSpace color_space = OutputColorSpace::SRGB;
-  int32_t intent = 0;  // 0=perceptual, 1=relative_colorimetric
+  int32_t intent = 0;  // 0=perceptual, 1=relative_colorimetric, 2=saturation, 3=absolute_colorimetric
+  std::string icc_file;
   bool display_p3 = false;
   bool edr_linear = false;
+};
+
+// =============================================================================
+// v0.4.0 Complete Modern Darktable 5.7 IOP Suite Structs (Native Metal 4 FP32)
+// =============================================================================
+
+struct HotPixelsParams {
+  bool enabled = false;
+  float strength = 0.25f;
+  float threshold = 0.05f;
+  bool permissive = false;
+};
+
+struct RawDenoiseParams {
+  bool enabled = false;
+  float threshold = 0.01f;
+};
+
+struct CaCorrectParams {
+  bool enabled = false;
+  bool avoidshift = false;
+  int32_t iterations = 1;
+};
+
+struct CaCorrectRgbParams {
+  bool enabled = false;
+  int32_t guide_channel = 1;  // 1=G
+  float radius = 8.0f;
+  float strength = 1.0f;
+  int32_t mode = 0;
+};
+
+struct AShiftParams {
+  bool enabled = false;
+  float rotation = 0.0f;      // degrees
+  float lensshift_v = 0.0f;   // vertical keystone [-1..1]
+  float lensshift_h = 0.0f;   // horizontal keystone [-1..1]
+  float shear = 0.0f;
+};
+
+struct LensParams {
+  bool enabled = false;
+  float k1 = 0.0f;            // native Brown-Conrady radial distortion (no lensfun!)
+  float k2 = 0.0f;
+  float tca_r = 1.0f;
+  float tca_b = 1.0f;
+  float vignette_corr = 0.0f; // positive brightens corners
+};
+
+struct ScalePixelsParams {
+  bool enabled = false;
+  float pixel_aspect_ratio = 1.0f;
+};
+
+struct HazeRemovalParams {
+  bool enabled = false;
+  float strength = 0.5f;
+  float distance = 0.2f;
+};
+
+struct PrimariesParams {
+  bool enabled = false;
+  float achromatic_tint_hue = 0.0f;
+  float achromatic_tint_purity = 0.0f;
+  float red_hue = 0.0f, red_purity = 0.0f;
+  float green_hue = 0.0f, green_purity = 0.0f;
+  float blue_hue = 0.0f, blue_purity = 0.0f;
+  ModuleMask mask;
+};
+
+struct RgbLevelsParams {
+  bool enabled = false;
+  int32_t autoscale = 1;       // 1=linked, 0=independent
+  float levels[3][3] = {       // [channel][black, gray, white]
+      {0.0f, 0.5f, 1.0f},
+      {0.0f, 0.5f, 1.0f},
+      {0.0f, 0.5f, 1.0f},
+  };
+  ModuleMask mask;
+};
+
+struct RgbCurveParams {
+  bool enabled = false;
+  int32_t autoscale = 1;
+  std::vector<std::pair<float, float>> nodes[3];  // R/linked, G, B
+  ModuleMask mask;
+};
+
+struct SatCurveRgbParams {
+  bool enabled = false;
+  std::vector<std::pair<float, float>> nodes;
+  ModuleMask mask;
+};
+
+struct ColorHarmonizerParams {
+  bool enabled = false;
+  int32_t rule = 0;
+  float anchor_hue = 0.0f;     // degrees
+  float pull_strength = 0.25f;
+  float neutral_protection = 0.1f;
+  ModuleMask mask;
+};
+
+struct ContrastNTextureParams {
+  bool enabled = false;
+  float gain_coarse = 1.0f;
+  float gain_medium = 1.0f;
+  float gain_fine = 1.0f;
+  float halo_control = 0.5f;
+  ModuleMask mask;
+};
+
+struct Lut3DParams {
+  bool enabled = false;
+  std::string filepath;
+  int32_t colorspace = 0;      // 0=sRGB, 1=AdobeRGB, 2=Rec2020
+  int32_t interpolation = 0;
+  ModuleMask mask;
+};
+
+struct NegadoctorParams {
+  bool enabled = false;
+  int32_t film_stock = 0;      // 0=color, 1=B&W
+  float dmin[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float wb_high[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float offset[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float dmax = 1.0f;
+  float black = -0.05f;
+  float gamma = 4.0f;
+  float soft_clip = 0.75f;
+  float exposure = 1.0f;
+};
+
+struct SpektraFilmParams {
+  bool enabled = false;
+  float contrast = 1.15f;
+  float saturation = 1.05f;
+  float warmth = 0.0f;
+};
+
+struct MonochromeParams {
+  bool enabled = false;
+  float a = 0.0f;
+  float b = 0.0f;
+  float size = 2.0f;
+  float highlights = 0.0f;
+  ModuleMask mask;
+};
+
+struct ColorContrastParams {
+  bool enabled = false;
+  float a_steepness = 1.0f;
+  float a_offset = 0.0f;
+  float b_steepness = 1.0f;
+  float b_offset = 0.0f;
+  ModuleMask mask;
+};
+
+struct ColorCorrectionParams {
+  bool enabled = false;
+  float hia = 0.0f, hib = 0.0f, loa = 0.0f, lob = 0.0f;
+  float saturation = 1.0f;
+  ModuleMask mask;
+};
+
+struct SplitToningParams {
+  bool enabled = false;
+  float shadow_hue = 0.0f, shadow_saturation = 0.0f;
+  float highlight_hue = 0.2f, highlight_saturation = 0.0f;
+  float balance = 0.5f;
+  float compress = 33.0f;
+  ModuleMask mask;
+};
+
+struct GraduatedNDParams {
+  bool enabled = false;
+  float density = 1.0f;        // EV stops
+  float hardness = 0.0f;       // 0..100
+  float rotation = 0.0f;       // degrees
+  float offset = 50.0f;        // percent 0..100
+  float hue = 0.0f;
+  float saturation = 0.0f;
+  ModuleMask mask;
+};
+
+struct VignetteParams {
+  bool enabled = false;
+  float scale = 80.0f;         // percent
+  float falloff_scale = 50.0f; // percent
+  float brightness = -1.0f;    // EV
+  float saturation = 0.0f;
+  float cx = 0.0f, cy = 0.0f;  // offset from center [-1..1]
+  float ratio = 1.0f;
+  ModuleMask mask;
+};
+
+struct BlursParams {
+  bool enabled = false;
+  int32_t type = 2;            // 0=lens, 1=motion, 2=gaussian
+  int32_t radius = 4;
+  float angle = 0.0f;
+  ModuleMask mask;
+};
+
+struct GrainParams {
+  bool enabled = false;
+  float scale = 1600.0f;       // ISO coarseness
+  float strength = 25.0f;      // 0..100
+  float midtones_bias = 1.0f;
+  ModuleMask mask;
+};
+
+struct BilatParams {
+  bool enabled = false;
+  int32_t mode = 1;            // 1=local laplacian
+  float sigma_r = 0.5f;
+  float sigma_s = 0.5f;
+  float detail = 0.25f;
+  float midtone = 0.5f;
+  ModuleMask mask;
+};
+
+struct NlMeansParams {
+  bool enabled = false;
+  float radius = 2.0f;
+  float strength = 50.0f;
+  float luma = 0.5f;
+  float chroma = 1.0f;
+  ModuleMask mask;
+};
+
+struct SharpenParams {
+  bool enabled = false;
+  float radius = 2.0f;
+  float amount = 0.5f;
+  float threshold = 0.5f;
+  ModuleMask mask;
+};
+
+struct HighpassParams {
+  bool enabled = false;
+  float sharpness = 50.0f;
+  float contrast = 50.0f;
+  ModuleMask mask;
+};
+
+struct LowpassParams {
+  bool enabled = false;
+  float radius = 10.0f;
+  float contrast = 1.0f;
+  float brightness = 0.0f;
+  float saturation = 1.0f;
+  ModuleMask mask;
+};
+
+struct SoftenParams {
+  bool enabled = false;
+  float size = 50.0f;
+  float saturation = 100.0f;
+  float brightness = 0.33f;
+  float amount = 50.0f;
+  ModuleMask mask;
+};
+
+struct CensorizeParams {
+  bool enabled = false;
+  float radius_1 = 5.0f;
+  float pixelate = 12.0f;
+  float radius_2 = 0.0f;
+  float noise = 0.0f;
+  ModuleMask mask;
+};
+
+struct BordersParams {
+  bool enabled = false;
+  float color[3] = {1.0f, 1.0f, 1.0f};
+  float size = 0.05f;          // normalized border width [0..0.5]
+};
+
+struct EnlargeCanvasParams {
+  bool enabled = false;
+  float percent_left = 0.0f;
+  float percent_right = 0.0f;
+  float percent_top = 0.0f;
+  float percent_bottom = 0.0f;
+  float color[3] = {0.0f, 0.0f, 0.0f};
+};
+
+struct DitherParams {
+  bool enabled = false;
+  int32_t dither_type = 0;
+  float damping = -200.0f;
+};
+
+struct ToneCurveParams {
+  bool enabled = false;
+  std::vector<std::pair<float, float>> nodes;
+  ModuleMask mask;
+};
+
+struct ColorZonesParams {
+  bool enabled = false;
+  float sat_boost[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  ModuleMask mask;
+};
+
+struct RetouchParams {
+  bool enabled = false;
+  int32_t algorithm = 0;
+  ModuleMask mask;
+};
+
+struct LiquifyParams {
+  bool enabled = false;
+};
+
+struct OverlayParams {
+  bool enabled = false;
+  float opacity = 100.0f;
+};
+
+struct WatermarkParams {
+  bool enabled = false;
+  float opacity = 100.0f;
 };
 
 struct IopOrderEntry {
@@ -495,6 +821,53 @@ struct PipeState {
   AgXParams agx;
   AneAiParams ane;
   ColorOutParams colorout;
+
+  // v0.4.0 Complete Modern Darktable 5.7 IOP Suite
+  HotPixelsParams hotpixels;
+  RawDenoiseParams rawdenoise;
+  CaCorrectParams cacorrect;
+  CaCorrectRgbParams cacorrectrgb;
+  AShiftParams ashift;
+  LensParams lens;
+  ScalePixelsParams scalepixels;
+  HazeRemovalParams hazeremoval;
+  PrimariesParams primaries;
+  RgbLevelsParams rgblevels;
+  RgbCurveParams rgbcurve;
+  SatCurveRgbParams satcurvergb;
+  ColorHarmonizerParams colorharmonizer;
+  ContrastNTextureParams contrastntexture;
+  Lut3DParams lut3d;
+  NegadoctorParams negadoctor;
+  SpektraFilmParams spektrafilm;
+  MonochromeParams monochrome;
+  ColorContrastParams colorcontrast;
+  ColorCorrectionParams colorcorrection;
+  SplitToningParams splittoning;
+  GraduatedNDParams graduatednd;
+  VignetteParams vignette;
+  BlursParams blurs;
+  GrainParams grain;
+  BilatParams bilat;
+  NlMeansParams nlmeans;
+  SharpenParams sharpen;
+  HighpassParams highpass;
+  LowpassParams lowpass;
+  SoftenParams soften;
+  CensorizeParams censorize;
+  BordersParams borders;
+  EnlargeCanvasParams enlargecanvas;
+  DitherParams dither;
+  ToneCurveParams tonecurve;
+  ColorZonesParams colorzones;
+  RetouchParams retouch;
+  LiquifyParams liquify;
+  OverlayParams overlay;
+  WatermarkParams watermark;
+
+  // darktable-cli --export_masks support
+  bool export_masks = false;
+  std::string export_masks_prefix;
 
   // Multi-instance stacks (executed in order; if non-empty, supersedes singletons!)
   std::vector<RasterFileInstance> rasterfiles;

@@ -10,90 +10,132 @@
 
 namespace bt {
 
-// Uniform block passed to the runtime-compiled fused pointwise Metal kernel (half4 I/O!).
-// Includes FUSED Tone Equalizer 9-band exposure compensation AND FUSED 8-bit/16-bit packing!
+// =============================================================================
+// Blazingtable v0.4.0 — Pure FP32 Runtime MSL Shader-Graph Fuser Uniforms
+// Collapses ALL contiguous pointwise FP32 stages (colorin, toneequal apply,
+// exposure, channelmixerrgb, primaries, rgblevels, colorequal, colorbalancergb,
+// colorharmonizer, negadoctor, monochrome, colorcontrast, splittoning,
+// graduatednd, vignette, agx/sigmoid/filmicrgb/spektrafilm, colorout + OETF +
+// atomic NaN/Inf audit + 8/16-bit pack or drawable blit) into ONE single
+// runtime-compiled Metal 4 kernel!
+// =============================================================================
 struct FusedPointwiseUniforms {
   uint32_t width;
   uint32_t height;
-  uint32_t flags;        // bitmask of enabled pointwise stages
-  uint32_t mask_flags;   // bit0=has_exp_mask, bit1=has_cb_mask, bit2=has_ane_mask
+  uint32_t flags;          // bitmask of enabled pointwise stages
+  uint32_t mask_flags;     // bit0=exp_mask, bit1=cb_mask
 
-  // Tone Equalizer (fused apply from 1/4-res guided lum map!)
+  uint32_t transfer_mode;  // 0=sRGB, 1=AdobeRGB, 2=Rec2020, 3=linear
+  uint32_t sig_color_proc; // 0=per_channel, 1=rgb_ratio
+  uint32_t exp_blend_mode;
+  uint32_t cb_blend_mode;
+
+  // Tone Equalizer (fused apply from 1/4-res guided lum texture!)
   float te_ev[9];
-  float te_sigma_spatial;
-  float _pad_te0;
-  float _pad_te1;
+  float te_exposure_boost;
+  float _pad_te[2];
 
   // Exposure
   float exp_black;
   float exp_scale;
-  float exp_mask_opacity;
-  float _pad0;
+  float exp_opacity;
+  float _pad_exp;
 
   // ColorIn (cam -> Rec2020) as 3 float4 rows
   float cam_to_rec2020[12];
 
-  // ChannelMixerRGB (3x3) + saturation
+  // ChannelMixerRGB (3x3 CAT16 + mixer)
   float chmix[12];
-  float chmix_sat;
   float chmix_clip;
-  float _pad1;
-  float _pad2;
+  float chmix_opacity;
+  float _pad_cm[2];
 
-  // ColorBalanceRGB
-  float cb_shadows_Y;
-  float cb_midtones_Y;
-  float cb_highlights_Y;
-  float cb_global_Y;
-  float cb_contrast;
-  float cb_vibrance;
-  float cb_chroma;
-  float cb_saturation;
-  float cb_grey_fulcrum;
-  float cb_mask_opacity;
-  float _pad3;
-  float _pad4;
+  // Primaries (3x3 inset/rotation matrix + tint)
+  float primaries_mat[12];
+  float primaries_tint[4];
 
-  // FilmicRGB
-  float filmic_grey;
-  float filmic_black_ev;
-  float filmic_white_ev;
-  float filmic_contrast;
-  float filmic_saturation;
-  float filmic_white_target;
-  float filmic_black_target;
-  float filmic_output_power;
+  // RGBLevels ([r,g,b] black, gamma, white)
+  float lv_black[4];
+  float lv_gamma[4];
+  float lv_white[4];
 
-  // AgX
-  float agx_exposure;
-  float agx_contrast;
-  float agx_saturation;
-  float _pad5;
+  // ColorEqual v4 (8-node polar UCS)
+  float ce_threshold;
+  float ce_smoothing;
+  float ce_hue_shift;
+  float ce_opacity;
+  float ce_sat[8];
+  float ce_hue[8];
+  float ce_bright[8];
 
-  // ANE AI Subject Mask boost
-  float ane_exp_boost;
-  float ane_strength;
-  float _pad6;
-  float _pad7;
+  // ColorBalanceRGB v5 (full 4-ways + brilliance + vibrance + contrast)
+  float cb_shadows_Y, cb_shadows_C, cb_shadows_H, cb_shadows_weight;
+  float cb_midtones_Y, cb_midtones_C, cb_midtones_H, cb_mask_grey;
+  float cb_highlights_Y, cb_highlights_C, cb_highlights_H, cb_highlights_weight;
+  float cb_global_Y, cb_global_C, cb_global_H, cb_opacity;
+  float cb_chroma_sh, cb_chroma_mi, cb_chroma_hi, cb_chroma_gl;
+  float cb_sat_sh, cb_sat_mi, cb_sat_hi, cb_sat_gl;
+  float cb_brill_sh, cb_brill_mi, cb_brill_hi, cb_brill_gl;
+  float cb_vibrance, cb_grey_fulcrum, cb_contrast, cb_hue_rad;
 
-  // ColorOut (Rec2020 -> sRGB or Display P3) as 3 float4 rows
+  // ColorHarmonizer / Monochrome / ColorContrast / SplitToning / Negadoctor
+  float harm_anchor_rad, harm_pull, harm_neutral_prot, mono_highlights;
+  float mono_a, mono_b, cc_a_steep, cc_b_steep;
+  float split_sh_h, split_sh_s, split_hi_h, split_hi_s;
+  float split_balance, neg_dmax, neg_black, neg_gamma;
+  float neg_dmin[4];
+  float neg_wb[4];
+
+  // GraduatedND & Vignette
+  float gnd_density, gnd_hardness, gnd_rot_rad, gnd_offset;
+  float vig_scale, vig_falloff, vig_brightness, vig_sat;
+  float vig_cx, vig_cy, vig_ratio, _pad_v;
+
+  // AgX v7/v8
+  float agx_lift, agx_slope, agx_brightness, agx_sat;
+  float agx_black_ev, agx_white_ev, agx_pivot_x, agx_pivot_y;
+  float agx_contrast, agx_toe_p, agx_sh_p, agx_gamma;
+  float agx_target_black, agx_target_white, _pad_agx0, _pad_agx1;
+  float agx_inset[12];
+  float agx_outset[12];
+
+  // Sigmoid v3/v4
+  float sig_contrast, sig_skew, sig_white, sig_black;
+  float sig_hue_pres, _pad_sig0, _pad_sig1, _pad_sig2;
+  float sig_inset[12];
+  float sig_outset[12];
+
+  // FilmicRGB / SpektraFilm
+  float filmic_grey, filmic_black_ev, filmic_white_ev, filmic_contrast;
+  float filmic_sat, filmic_out_pow, spektra_contrast, spektra_sat;
+
+  // ColorOut (Rec2020 -> Output Space) as 3 float4 rows
   float work_to_out[12];
 };
 
 enum FusedStageBits : uint32_t {
-  STAGE_TONEEQUAL = 1u << 0,
-  STAGE_EXPOSURE = 1u << 1,
-  STAGE_COLORIN = 1u << 2,
-  STAGE_CHANNELMIXER = 1u << 3,
-  STAGE_COLORBALANCERGB = 1u << 4,
-  STAGE_FILMICRGB = 1u << 5,
-  STAGE_AGX = 1u << 6,
-  STAGE_ANE_MASK = 1u << 7,
-  STAGE_COLOROUT_SRGB = 1u << 8,
-  STAGE_COLOROUT_EDR = 1u << 9,
-  // Output pack modes fused straight into the same kernel (eliminates extra pack pass!)
-  STAGE_OUT_PACK8 = 1u << 10,
-  STAGE_OUT_PACK16 = 1u << 11,
+  STAGE_COLORIN          = 1u << 0,
+  STAGE_EXPOSURE         = 1u << 1,
+  STAGE_TONEEQUAL        = 1u << 2,
+  STAGE_CHANNELMIXER     = 1u << 3,
+  STAGE_PRIMARIES        = 1u << 4,
+  STAGE_RGBLEVELS        = 1u << 5,
+  STAGE_COLOREQUAL       = 1u << 6,
+  STAGE_COLORBALANCERGB  = 1u << 7,
+  STAGE_COLORHARMONIZER  = 1u << 8,
+  STAGE_NEGADOCTOR       = 1u << 9,
+  STAGE_MONOCHROME       = 1u << 10,
+  STAGE_COLORCONTRAST    = 1u << 11,
+  STAGE_SPLITTONING      = 1u << 12,
+  STAGE_GRADUATEDND      = 1u << 13,
+  STAGE_VIGNETTE         = 1u << 14,
+  STAGE_SIGMOID          = 1u << 15,
+  STAGE_AGX              = 1u << 16,
+  STAGE_FILMICRGB        = 1u << 17,
+  STAGE_SPEKTRAFILM      = 1u << 18,
+  STAGE_COLOROUT_PACK16  = 1u << 19,
+  STAGE_COLOROUT_PACK8   = 1u << 20,
+  STAGE_COLOROUT_BLIT    = 1u << 21,
 };
 
 #ifdef __OBJC__
@@ -104,9 +146,6 @@ class ShaderGraphFuser {
   id<MTLComputePipelineState> get_fused_pipeline(uint32_t stage_bits,
                                                  uint32_t mask_bits,
                                                  uint32_t& out_ops_fused);
-
-  id<MTLComputePipelineState> get_single_stage_pipeline(uint32_t single_bit,
-                                                        uint32_t mask_bits);
 
   size_t cache_size() const { return cache_.size(); }
 

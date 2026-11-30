@@ -968,7 +968,7 @@ std::string emit_darktable_xmp(const PipeState& state,
 
   std::ostringstream doc;
   doc << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Blazingtable 0.3.0\">\n"
+      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Blazingtable 0.4.0\">\n"
       << " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
       << "  <rdf:Description rdf:about=\"\"\n"
       << "    xmlns:darktable=\"http://darktable.sf.net/\"\n"
@@ -1439,6 +1439,198 @@ bool compile_edit_json(const std::string& json_text,
           for (int i = 0; i < 4; ++i) out_state.ane.mask.box[i] = float(bx->arr[i].num);
         }
       }
+    } else if (op == "hotpixels") {
+      out_state.hotpixels.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.hotpixels.strength = params->get_f("strength", 0.25f);
+        out_state.hotpixels.threshold = params->get_f("threshold", 0.05f);
+      }
+    } else if (op == "rawdenoise") {
+      out_state.rawdenoise.enabled = enabled;
+      if (params && params->is_obj()) out_state.rawdenoise.threshold = params->get_f("threshold", 0.01f);
+    } else if (op == "cacorrect" || op == "cacorrectrgb") {
+      out_state.cacorrectrgb.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.cacorrectrgb.radius = params->get_f("radius", 8.0f);
+        out_state.cacorrectrgb.strength = params->get_f("strength", 1.0f);
+      }
+    } else if (op == "ashift") {
+      out_state.ashift.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.ashift.rotation = params->get_f("rotation", 0.0f);
+        out_state.ashift.lensshift_v = params->get_f("lensshift_v", 0.0f);
+        out_state.ashift.lensshift_h = params->get_f("lensshift_h", 0.0f);
+        out_state.ashift.shear = params->get_f("shear", 0.0f);
+      }
+    } else if (op == "lens") {
+      out_state.lens.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.lens.k1 = params->get_f("k1", 0.0f);
+        out_state.lens.k2 = params->get_f("k2", 0.0f);
+        out_state.lens.tca_r = params->get_f("tca_r", 1.0f);
+        out_state.lens.tca_b = params->get_f("tca_b", 1.0f);
+        out_state.lens.vignette_corr = params->get_f("vignette_corr", 0.0f);
+      }
+    } else if (op == "hazeremoval") {
+      out_state.hazeremoval.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.hazeremoval.strength = params->get_f("strength", 0.5f);
+        out_state.hazeremoval.distance = params->get_f("distance", 0.2f);
+      }
+    } else if (op == "primaries") {
+      out_state.primaries.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.primaries.achromatic_tint_hue = params->get_f("achromatic_tint_hue", 0.0f);
+        out_state.primaries.achromatic_tint_purity = params->get_f("achromatic_tint_purity", 0.0f);
+        out_state.primaries.red_hue = params->get_f("red_hue", 0.0f);
+        out_state.primaries.red_purity = params->get_f("red_purity", 0.0f);
+        out_state.primaries.green_hue = params->get_f("green_hue", 0.0f);
+        out_state.primaries.green_purity = params->get_f("green_purity", 0.0f);
+        out_state.primaries.blue_hue = params->get_f("blue_hue", 0.0f);
+        out_state.primaries.blue_purity = params->get_f("blue_purity", 0.0f);
+      }
+    } else if (op == "rgblevels") {
+      out_state.rgblevels.enabled = enabled;
+      if (params && params->is_obj()) {
+        float bl = params->get_f("black", 0.0f), gr = params->get_f("gray", 0.5f), wh = params->get_f("white", 1.0f);
+        for (int c = 0; c < 3; ++c) {
+          out_state.rgblevels.levels[c][0] = bl;
+          out_state.rgblevels.levels[c][1] = gr;
+          out_state.rgblevels.levels[c][2] = wh;
+        }
+      }
+    } else if (op == "colorharmonizer") {
+      out_state.colorharmonizer.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.colorharmonizer.anchor_hue = params->get_f("anchor_hue", 0.0f);
+        out_state.colorharmonizer.pull_strength = params->get_f("pull_strength", 0.25f);
+        out_state.colorharmonizer.neutral_protection = params->get_f("neutral_protection", 0.1f);
+      }
+    } else if (op == "contrastntexture") {
+      out_state.contrastntexture.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.contrastntexture.gain_coarse = params->get_f("gain_coarse", 1.0f);
+        out_state.contrastntexture.gain_medium = params->get_f("gain_medium", 1.0f);
+        out_state.contrastntexture.gain_fine = params->get_f("gain_fine", 1.0f);
+      }
+    } else if (op == "lut3d") {
+      out_state.lut3d.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.lut3d.filepath = params->get_s("filepath", "");
+        out_state.lut3d.colorspace = params->get_i("colorspace", 0);
+      }
+      if (mask) parse_json_mask(*mask, exif_orient, out_state.lut3d.mask, out_state.diagnostics, ptr + "/mask");
+    } else if (op == "negadoctor") {
+      out_state.negadoctor.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.negadoctor.dmax = params->get_f("dmax", 1.0f);
+        out_state.negadoctor.black = params->get_f("black", -0.05f);
+        out_state.negadoctor.gamma = params->get_f("gamma", 4.0f);
+      }
+    } else if (op == "spektrafilm") {
+      out_state.spektrafilm.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.spektrafilm.contrast = params->get_f("contrast", 1.15f);
+        out_state.spektrafilm.saturation = params->get_f("saturation", 1.05f);
+      }
+    } else if (op == "monochrome") {
+      out_state.monochrome.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.monochrome.a = params->get_f("a", 0.0f);
+        out_state.monochrome.b = params->get_f("b", 0.0f);
+      }
+    } else if (op == "colorcontrast") {
+      out_state.colorcontrast.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.colorcontrast.a_steepness = params->get_f("a_steepness", 1.0f);
+        out_state.colorcontrast.b_steepness = params->get_f("b_steepness", 1.0f);
+      }
+    } else if (op == "splittoning") {
+      out_state.splittoning.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.splittoning.shadow_hue = params->get_f("shadow_hue", 0.0f);
+        out_state.splittoning.shadow_saturation = params->get_f("shadow_saturation", 0.0f);
+        out_state.splittoning.highlight_hue = params->get_f("highlight_hue", 0.2f);
+        out_state.splittoning.highlight_saturation = params->get_f("highlight_saturation", 0.0f);
+        out_state.splittoning.balance = params->get_f("balance", 0.5f);
+      }
+    } else if (op == "graduatednd") {
+      out_state.graduatednd.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.graduatednd.density = params->get_f("density", 1.0f);
+        out_state.graduatednd.hardness = params->get_f("hardness", 0.0f);
+        out_state.graduatednd.rotation = params->get_f("rotation", 0.0f);
+        out_state.graduatednd.offset = params->get_f("offset", 50.0f);
+      }
+    } else if (op == "vignette") {
+      out_state.vignette.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.vignette.scale = params->get_f("scale", 80.0f);
+        out_state.vignette.falloff_scale = params->get_f("falloff_scale", 50.0f);
+        out_state.vignette.brightness = params->get_f("brightness", -1.0f);
+        out_state.vignette.ratio = params->get_f("ratio", 1.0f);
+      }
+    } else if (op == "blurs") {
+      out_state.blurs.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.blurs.type = params->get_i("type", 2);
+        out_state.blurs.radius = params->get_i("radius", 4);
+        out_state.blurs.angle = params->get_f("angle", 0.0f);
+      }
+    } else if (op == "grain") {
+      out_state.grain.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.grain.scale = params->get_f("scale", 1600.0f);
+        out_state.grain.strength = params->get_f("strength", 25.0f);
+        out_state.grain.midtones_bias = params->get_f("midtones_bias", 1.0f);
+      }
+    } else if (op == "bilat") {
+      out_state.bilat.enabled = enabled;
+      if (params && params->is_obj()) out_state.bilat.detail = params->get_f("detail", 0.25f);
+    } else if (op == "nlmeans") {
+      out_state.nlmeans.enabled = enabled;
+      if (params && params->is_obj()) out_state.nlmeans.strength = params->get_f("strength", 50.0f);
+    } else if (op == "sharpen") {
+      out_state.sharpen.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.sharpen.radius = params->get_f("radius", 2.0f);
+        out_state.sharpen.amount = params->get_f("amount", 0.5f);
+        out_state.sharpen.threshold = params->get_f("threshold", 0.5f);
+      }
+    } else if (op == "highpass") {
+      out_state.highpass.enabled = enabled;
+      if (params && params->is_obj()) out_state.highpass.contrast = params->get_f("contrast", 50.0f);
+    } else if (op == "lowpass") {
+      out_state.lowpass.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.lowpass.radius = params->get_f("radius", 10.0f);
+        out_state.lowpass.contrast = params->get_f("contrast", 1.0f);
+      }
+    } else if (op == "soften") {
+      out_state.soften.enabled = enabled;
+      if (params && params->is_obj()) out_state.soften.amount = params->get_f("amount", 50.0f);
+    } else if (op == "censorize") {
+      out_state.censorize.enabled = enabled;
+      if (params && params->is_obj()) out_state.censorize.pixelate = params->get_f("pixelate", 12.0f);
+      if (mask) parse_json_mask(*mask, exif_orient, out_state.censorize.mask, out_state.diagnostics, ptr + "/mask");
+    } else if (op == "borders") {
+      out_state.borders.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.borders.size = params->get_f("size", 0.05f);
+        out_state.borders.color[0] = params->get_f("r", 1.0f);
+        out_state.borders.color[1] = params->get_f("g", 1.0f);
+        out_state.borders.color[2] = params->get_f("b", 1.0f);
+      }
+    } else if (op == "enlargecanvas") {
+      out_state.enlargecanvas.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.enlargecanvas.percent_left = params->get_f("percent_left", 0.0f);
+        out_state.enlargecanvas.percent_right = params->get_f("percent_right", 0.0f);
+        out_state.enlargecanvas.percent_top = params->get_f("percent_top", 0.0f);
+        out_state.enlargecanvas.percent_bottom = params->get_f("percent_bottom", 0.0f);
+      }
+    } else if (op == "dither") {
+      out_state.dither.enabled = enabled;
     } else if (enabled) {
       DiagnosticIssue d;
       d.severity = (opts.unsupported_policy == UnsupportedPolicy::Error) ? "error" : "warning";
@@ -1523,7 +1715,7 @@ std::string format_diagnostics_json(const std::vector<DiagnosticIssue>& diags,
 std::string get_edit_json_schema() {
   return R"JSON({
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Blazingtable Declarative Edit Spec v0.3.0",
+  "title": "Blazingtable Declarative Edit Spec v0.4.0",
   "type": "object",
   "properties": {
     "base_xmp": { "type": "string", "description": "Optional darktable .xmp sidecar to inherit before applying ops/patches" },

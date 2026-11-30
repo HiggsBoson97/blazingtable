@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.3.0 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.4.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,13 +51,15 @@ include_directories(
 )
 link_directories(${HOMEBREW_PREFIX}/lib)
 
-# Compile ALL Metal 4 compute kernels (spatial + P0 FP32 + AI FP32) into spatial_kernels.metallib
+# Compile ALL Metal 4 compute kernels (spatial + P0 FP32 + AI FP32 + modern IOPs FP32) into spatial_kernels.metallib
 set(METAL_SPATIAL_SRC ${CMAKE_SOURCE_DIR}/src/metal/spatial_kernels.metal)
 set(METAL_P0_SRC      ${CMAKE_SOURCE_DIR}/src/metal/p0_fp32_kernels.metal)
 set(METAL_AI_SRC      ${CMAKE_SOURCE_DIR}/src/metal/ai_fp32_kernels.metal)
+set(METAL_MOD_SRC     ${CMAKE_SOURCE_DIR}/src/metal/modern_iops_fp32.metal)
 set(METAL_SPATIAL_AIR ${CMAKE_BINARY_DIR}/spatial_kernels.air)
 set(METAL_P0_AIR      ${CMAKE_BINARY_DIR}/p0_fp32_kernels.air)
 set(METAL_AI_AIR      ${CMAKE_BINARY_DIR}/ai_fp32_kernels.air)
+set(METAL_MOD_AIR     ${CMAKE_BINARY_DIR}/modern_iops_fp32.air)
 set(METAL_LIB         ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
 
 add_custom_command(
@@ -82,9 +84,16 @@ add_custom_command(
 )
 
 add_custom_command(
+  OUTPUT ${METAL_MOD_AIR}
+  COMMAND xcrun -sdk macosx metal -O3 -std=metal3.2 -c ${METAL_MOD_SRC} -o ${METAL_MOD_AIR}
+  DEPENDS ${METAL_MOD_SRC}
+  COMMENT "Compiling Metal FP32 Modern IOP kernels (modern_iops_fp32.metal)"
+)
+
+add_custom_command(
   OUTPUT ${METAL_LIB}
-  COMMAND xcrun -sdk macosx metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} -o ${METAL_LIB}
-  DEPENDS ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR}
+  COMMAND xcrun -sdk macosx metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} -o ${METAL_LIB}
+  DEPENDS ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR}
   COMMENT "Linking spatial_kernels.metallib"
 )
 
@@ -95,6 +104,7 @@ add_library(blazingtable_core STATIC
   src/core/raw_loader.mm
   src/core/xmp_parser.cpp
   src/core/xmp_codec.cpp
+  src/core/lut_style_loader.cpp
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
   src/silicon/ane_engine.mm
