@@ -1,10 +1,16 @@
 #include "core/xmp_parser.h"
+#include "core/raw_loader.h"
 #include <pugixml.hpp>
 #include <zlib.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <sstream>
 #include <unordered_map>
 #include <vector>
 
@@ -48,7 +54,255 @@ static std::vector<uint8_t> decode_base64(const char* s, size_t len) {
   return out;
 }
 
-static std::vector<uint8_t> decode_dt_blob(const std::string& input) {
+static std::string encode_base64(const uint8_t* data, size_t len) {
+  static constexpr char kEnc[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  uint32_t val = 0;
+  int valb = -6;
+  for (size_t i = 0; i < len; ++i) {
+    val = (val << 8) + data[i];
+    valb += 8;
+    while (valb >= 0) {
+      out.push_back(kEnc[(val >> valb) & 0x3F]);
+      valb -= 6;
+    }
+  }
+  if (valb > -6) out.push_back(kEnc[((val << 8) >> (valb + 8)) & 0x3F]);
+  while (out.size() % 4) out.push_back('=');
+  return out;
+}
+
+template <typename T>
+static bool read_at(const std::vector<uint8_t>& b, size_t off, T& dst) {
+  if (off + sizeof(T) > b.size()) return false;
+  std::memcpy(&dst, b.data() + off, sizeof(T));
+  return true;
+}
+
+static std::string read_cstr(const std::vector<uint8_t>& b, size_t off, size_t max_len) {
+  if (off >= b.size()) return {};
+  size_t avail = std::min(max_len, b.size() - off);
+  size_t n = 0;
+  while (n < avail && b[off + n] != 0) ++n;
+  return std::string(reinterpret_cast<const char*>(b.data() + off), n);
+}
+
+struct GroupChildRef {
+  int32_t formid = 0;
+  uint32_t state = MASK_STATE_USE | MASK_STATE_UNION;
+  float opacity = 1.0f;
+};
+
+struct ParsedMaskEntry {
+  int32_t id = 0;
+  int32_t type = 0;
+  std::vector<MaskShape> shapes;
+  std::vector<GroupChildRef> children;
+};
+
+static void add_diag(PipeState& state,
+                     const std::string& severity,
+                     const std::string& code,
+                     const std::string& op,
+                     int32_t inst,
+                     const std::string& multi_name,
+                     int32_t modver,
+                     const std::string& msg) {
+  DiagnosticIssue d;
+  d.severity = severity;
+  d.code = code;
+  d.operation = op;
+  d.instance = inst;
+  d.multi_name = multi_name;
+  d.modversion = modver;
+  d.message = msg;
+  state.diagnostics.push_back(std::move(d));
+}
+
+static void decode_blendop_full(const std::string& blob_str,
+                                const std::unordered_map<int32_t, ParsedMaskEntry>& masks,
+                                const std::string& op_name,
+                                int32_t inst,
+                                const std::string& multi_name,
+                                int32_t modver,
+                                ModuleMask& out,
+                                PipeState& state) {
+  out = ModuleMask{};
+  if (blob_str.empty()) return;
+  auto b = decode_dt_blob(blob_str);
+  if (b.size() < 28) return;
+
+  out.has_blend = true;
+  auto& bp = out.blend;
+  read_at(b, 0, bp.mask_mode);
+  read_at(b, 4, bp.blend_cst);
+  read_at(b, 8, bp.blend_mode);
+  read_at(b, 12, bp.blend_parameter);
+  read_at(b, 16, bp.opacity);
+  read_at(b, 20, bp.mask_combine);
+  read_at(b, 24, bp.mask_id);
+  if (b.size() >= 68) {
+    read_at(b, 28, bp.blendif);
+    read_at(b, 32, bp.feathering_radius);
+    read_at(b, 36, bp.feathering_guide);
+    read_at(b, 40, bp.blur_radius);
+    read_at(b, 44, bp.contrast);
+    read_at(b, 48, bp.brightness);
+    read_at(b, 52, bp.details);
+    read_at(b, 56, bp.feather_version);
+    read_at(b, 60, bp.mask_lock);
+    read_at(b, 64, bp.blend_mask_id);
+  }
+  if (b.size() >= 324) {
+    std::memcpy(bp.blendif_parameters.data(), b.data() + 68, 64 * sizeof(float));
+  }
+  if (b.size() >= 388) {
+    std::memcpy(bp.blendif_boost_factors.data(), b.data() + 324, 16 * sizeof(float));
+  }
+  if (b.size() >= 420) {
+    bp.raster_mask_source = read_cstr(b, 388, 20);
+    read_at(b, 408, bp.raster_mask_instance);
+    read_at(b, 412, bp.raster_mask_id);
+    int32_t rinv = 0;
+    read_at(b, 416, rinv);
+    bp.raster_mask_invert = (rinv != 0);
+  }
+
+  if (bp.mask_mode == 0) return;
+
+  out.opacity = std::clamp(bp.opacity / 100.0f, 0.0f, 1.0f);
+  out.invert = (bp.mask_combine & 1u) != 0;
+
+  // Trap #1: Drawn mask mode active -> mask_id MUST exist in masks_history
+  if (bp.mask_mode & 2u) {
+    if (bp.mask_id <= 0 || masks.find(bp.mask_id) == masks.end()) {
+      add_diag(state, "error", "MISSING_MASK_ID", op_name, inst, multi_name, modver,
+               "Drawn mask references mask_id=" + std::to_string(bp.mask_id) +
+               " which is not present in darktable:masks_history");
+    } else {
+      const auto& me = masks.at(bp.mask_id);
+      out.enabled = true;
+      for (const auto& s : me.shapes) out.shapes.push_back(s);
+      for (const auto& ch : me.children) {
+        auto cit = masks.find(ch.formid);
+        if (cit == masks.end()) {
+          add_diag(state, "error", "MISSING_MASK_ID", op_name, inst, multi_name, modver,
+                   "Mask group " + std::to_string(bp.mask_id) +
+                   " references child formid=" + std::to_string(ch.formid) +
+                   " not present in darktable:masks_history");
+          continue;
+        }
+        for (auto s : cit->second.shapes) {
+          s.state = ch.state;
+          s.opacity = std::clamp(ch.opacity, 0.0f, 1.0f);
+          s.invert = (ch.state & MASK_STATE_INVERSE) != 0;
+          out.shapes.push_back(std::move(s));
+        }
+      }
+    }
+  }
+
+  // Trap #5: Parametric mask active -> check blendif channels & boost/parameter sanity
+  if (bp.mask_mode & 4u) {
+    out.enabled = true;
+    out.parametric.enabled = true;
+    const uint32_t active_channels = bp.blendif & 0x7FFFu;
+    if (active_channels != 0) {
+      // Check for the infamous zero-filled blendop bug:
+      // If active parametric bits are set AND all blendif_parameters for active channels are 0,0,0,0
+      // AND all boost factors are 0 (or NaN), fail loudly instead of silently killing the mask!
+      bool any_nonzero_param = false;
+      bool any_nonzero_boost = false;
+      for (int c = 0; c < 15; ++c) {
+        if (!(active_channels & (1u << c))) continue;
+        float p0 = bp.blendif_parameters[c * 4 + 0];
+        float p1 = bp.blendif_parameters[c * 4 + 1];
+        float p2 = bp.blendif_parameters[c * 4 + 2];
+        float p3 = bp.blendif_parameters[c * 4 + 3];
+        if (p0 != 0.0f || p1 != 0.0f || p2 != 0.0f || p3 != 0.0f) any_nonzero_param = true;
+        if (bp.blendif_boost_factors[c] != 0.0f) any_nonzero_boost = true;
+      }
+      // Also check explicit zero-filled boost trap when boost is required:
+      // In darktable 5.6, Jz/Cz/hz channels with zero-filled blendop have all-zero parameters [0,0,0,0]
+      // which matches nothing (0% mask)!
+      if (!any_nonzero_param && !any_nonzero_boost) {
+        add_diag(state, "error", "INVALID_BLENDIF_ZERO_FILLED", op_name, inst, multi_name, modver,
+                 "Parametric mask has active blendif channels (0x" +
+                 std::to_string(active_channels) +
+                 ") with all-zero blendif_parameters and blendif_boost_factors (degenerate zero-filled blendop)");
+      }
+      // Populate legacy ParametricMask convenience fields from GRAY_in(0) or Jz_in(8)
+      int lc = (active_channels & (1u << 8)) ? 8 : 0;
+      out.parametric.l_min = bp.blendif_parameters[lc * 4 + 0];
+      out.parametric.l_low = bp.blendif_parameters[lc * 4 + 1];
+      out.parametric.l_high = bp.blendif_parameters[lc * 4 + 2];
+      out.parametric.l_max = bp.blendif_parameters[lc * 4 + 3];
+    }
+  }
+
+  // Raster mask mode
+  if (bp.mask_mode & 8u) {
+    out.enabled = true;
+  }
+}
+
+static std::vector<IopOrderEntry> parse_iop_order_list(const std::string& list_str) {
+  std::vector<IopOrderEntry> out;
+  std::vector<std::string> tokens;
+  std::stringstream ss(list_str);
+  std::string tok;
+  while (std::getline(ss, tok, ',')) {
+    size_t a = tok.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) continue;
+    size_t b = tok.find_last_not_of(" \t\r\n");
+    tokens.push_back(tok.substr(a, b - a + 1));
+  }
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    const std::string& t = tokens[i];
+    auto colon = t.find(':');
+    if (colon != std::string::npos) {
+      IopOrderEntry e;
+      e.operation = t.substr(0, colon);
+      e.instance = std::atoi(t.substr(colon + 1).c_str());
+      if (!e.operation.empty()) out.push_back(std::move(e));
+    } else if (i + 1 < tokens.size() && !tokens[i + 1].empty() &&
+               (std::isdigit(uint8_t(tokens[i + 1][0])) || tokens[i + 1][0] == '-')) {
+      // Exact darktable format: "op,instance,op,instance,..."
+      IopOrderEntry e;
+      e.operation = t;
+      e.instance = std::atoi(tokens[i + 1].c_str());
+      out.push_back(std::move(e));
+      ++i;
+    } else {
+      out.push_back({t, 0});
+    }
+  }
+  return out;
+}
+
+static std::string resolve_raster_path(const RasterFileInstance& rf,
+                                       const XmpParseOptions& opts) {
+  namespace fs = std::filesystem;
+  std::string dir = !opts.raster_root_override.empty() ? opts.raster_root_override : rf.path;
+  if (!dir.empty() && !rf.file.empty()) {
+    fs::path p = fs::path(dir) / rf.file;
+    if (fs::exists(p)) return p.string();
+    return p.string();
+  }
+  if (!rf.file.empty()) {
+    fs::path f(rf.file);
+    if (f.is_absolute()) return f.string();
+    if (!opts.base_dir.empty()) return (fs::path(opts.base_dir) / f).string();
+    return f.string();
+  }
+  return {};
+}
+
+}  // namespace
+
+std::vector<uint8_t> decode_dt_blob(const std::string& input) {
   if (input.empty()) return {};
   if (input.size() >= 4 && input[0] == 'g' && input[1] == 'z') {
     int factor = std::clamp((input[2] - '0') * 10 + (input[3] - '0'), 1, 99);
@@ -67,7 +321,6 @@ static std::vector<uint8_t> decode_dt_blob(const std::string& input) {
     }
     return {};
   }
-  // Hex encoding
   std::vector<uint8_t> out;
   out.reserve(input.size() / 2);
   auto hex = [](char c) -> int {
@@ -84,80 +337,92 @@ static std::vector<uint8_t> decode_dt_blob(const std::string& input) {
   return out;
 }
 
-template <typename T>
-static bool read_at(const std::vector<uint8_t>& b, size_t off, T& dst) {
-  if (off + sizeof(T) > b.size()) return false;
-  std::memcpy(&dst, b.data() + off, sizeof(T));
-  return true;
+std::string encode_dt_blob_hex(const std::vector<uint8_t>& raw) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(raw.size() * 2);
+  for (uint8_t byte : raw) {
+    out.push_back(kHex[(byte >> 4) & 0xF]);
+    out.push_back(kHex[byte & 0xF]);
+  }
+  return out;
 }
 
-struct ParsedMaskEntry {
-  int32_t id = 0;
-  int32_t type = 0;
-  std::vector<MaskShape> shapes;
-  std::vector<int32_t> child_ids;
-};
-
-static void decode_blendop(const std::string& blob_str,
-                           const std::unordered_map<int32_t, ParsedMaskEntry>& masks,
-                           ModuleMask& out) {
-  auto b = decode_dt_blob(blob_str);
-  if (b.size() < 28) return;
-  uint32_t mask_mode = 0;
-  float opacity = 100.0f;
-  int32_t mask_id = 0;
-  // Exact darktable dt_develop_blend_params_t layout (src/develop/blend.h:180):
-  // 0: mask_mode, 4: blend_cst, 8: blend_mode, 12: blend_parameter, 16: opacity, 20: mask_combine, 24: mask_id
-  read_at(b, 0, mask_mode);
-  read_at(b, 16, opacity);
-  read_at(b, 24, mask_id);
-  if (mask_mode == 0) return;
-  out.opacity = std::clamp(opacity / 100.0f, 0.0f, 1.0f);
-  if ((mask_mode & 2u) && mask_id != 0) {
-    auto it = masks.find(mask_id);
-    if (it != masks.end()) {
-      out.enabled = true;
-      for (const auto& s : it->second.shapes) out.shapes.push_back(s);
-      for (int32_t cid : it->second.child_ids) {
-        auto cit = masks.find(cid);
-        if (cit != masks.end()) {
-          for (const auto& s : cit->second.shapes) out.shapes.push_back(s);
-        }
-      }
-    }
+std::string encode_dt_blob_gz(const std::vector<uint8_t>& raw) {
+  if (raw.empty()) return {};
+  uLongf comp_len = compressBound(uLong(raw.size()));
+  std::vector<uint8_t> comp(comp_len);
+  if (compress2(comp.data(), &comp_len, raw.data(), uLong(raw.size()), Z_DEFAULT_COMPRESSION) != Z_OK) {
+    return encode_dt_blob_hex(raw);
   }
-  if (mask_mode & 4u) {
-    out.enabled = true;
-    out.parametric.enabled = true;
-  }
+  comp.resize(comp_len);
+  int factor = std::clamp(int((raw.size() + comp_len - 1) / std::max<uLongf>(1, comp_len)) + 1, 2, 99);
+  char prefix[8];
+  std::snprintf(prefix, sizeof(prefix), "gz%02d", factor);
+  return std::string(prefix) + encode_base64(comp.data(), comp.size());
 }
 
-}  // namespace
+bool is_supported_operation(const std::string& op, int32_t modversion) {
+  if (op == "rawprepare") return modversion == 0 || modversion == 1 || modversion == 2;
+  if (op == "temperature") return modversion == 0 || modversion == 3 || modversion == 4;
+  if (op == "highlights") return modversion == 0 || modversion == 2 || modversion == 3 || modversion == 4;
+  if (op == "demosaic") return modversion == 0 || modversion == 3 || modversion == 4 || modversion == 5 || modversion == 6;
+  if (op == "flip") return modversion == 0 || modversion == 2;
+  if (op == "crop") return modversion == 0 || modversion == 1 || modversion == 2 || modversion == 3;
+  if (op == "exposure") return modversion == 0 || modversion == 6 || modversion == 7;
+  if (op == "colorin") return modversion == 0 || modversion == 6 || modversion == 7;
+  if (op == "channelmixerrgb") return modversion == 0 || modversion == 3 || modversion == 4;
+  if (op == "toneequal") return modversion == 0 || modversion == 2;
+  if (op == "denoiseprofile") return modversion == 0 || modversion == 11 || modversion == 12;
+  if (op == "diffuse") return modversion == 0 || modversion == 2;
+  if (op == "atrous") return modversion == 0 || modversion == 2;
+  if (op == "colorequal") return modversion == 0 || modversion == 4;
+  if (op == "colorbalancergb") return modversion == 0 || modversion == 4 || modversion == 5;
+  if (op == "filmicrgb") return modversion == 0 || modversion == 4 || modversion == 5 || modversion == 6;
+  if (op == "sigmoid") return modversion == 0 || modversion == 3 || modversion == 4;
+  if (op == "agx") return modversion == 0 || modversion == 7 || modversion == 8;
+  if (op == "colorout") return modversion == 0 || modversion == 5;
+  if (op == "gamma") return modversion == 0 || modversion == 1;
+  if (op == "rasterfile") return modversion == 0 || modversion == 1 || modversion == 2;
+  if (op == "mask_manager" || op == "finalscale") return true;
+  return false;
+}
 
-bool parse_darktable_xmp(const std::string& xmp_path,
-                         PipeState& state,
-                         std::string& err) {
-  pugi::xml_document doc;
-  pugi::xml_parse_result res = doc.load_file(xmp_path.c_str());
-  if (!res) {
-    err = std::string("XMP parse failed: ") + res.description();
-    return false;
-  }
-
-  // Reset optional modules before replaying XMP history
+static bool parse_xmp_doc(const pugi::xml_document& doc,
+                          PipeState& state,
+                          std::string& err,
+                          const XmpParseOptions& opts) {
+  // Reset mutable pipeline state before replaying history
   state.denoiseprofile.enabled = false;
   state.toneequal.enabled = false;
   state.diffuse.enabled = false;
   state.atrous.enabled = false;
   state.channelmixerrgb.enabled = false;
+  state.colorequal.enabled = false;
   state.colorbalancergb.enabled = false;
   state.filmicrgb.enabled = false;
+  state.sigmoid.enabled = false;
   state.agx.enabled = false;
+  state.crop.enabled = false;
+  state.rasterfiles.clear();
+  state.exposure_instances.clear();
+  state.colorbalancergb_instances.clear();
+  state.iop_order_list.clear();
+  state.opaque_entries.clear();
+  state.diagnostics.clear();
 
   pugi::xml_node desc = doc.select_node("//*[local-name()='Description']").node();
   if (!desc) {
     err = "No rdf:Description in XMP";
+    add_diag(state, "error", "XMP_NO_DESCRIPTION", "", 0, "", 0, err);
     return false;
+  }
+
+  state.history_end = desc.attribute("darktable:history_end").as_int(-1);
+  state.iop_order_version = desc.attribute("darktable:iop_order_version").as_int(4);
+  const std::string order_list_str = desc.attribute("darktable:iop_order_list").as_string("");
+  if (!order_list_str.empty()) {
+    state.iop_order_list = parse_iop_order_list(order_list_str);
   }
 
   // 1. Parse masks_history
@@ -173,14 +438,17 @@ bool parse_darktable_xmp(const std::string& xmp_path,
     if (me.type & 4) {
       // Group: array of { int formid; int parentid; int state; float opacity; } (16 bytes each)
       for (int i = 0; i < nb && size_t(i + 1) * 16 <= pts.size(); ++i) {
-        int32_t formid = 0;
-        read_at(pts, size_t(i) * 16, formid);
-        if (formid != 0) me.child_ids.push_back(formid);
+        GroupChildRef ch;
+        read_at(pts, size_t(i) * 16 + 0, ch.formid);
+        read_at(pts, size_t(i) * 16 + 8, ch.state);
+        read_at(pts, size_t(i) * 16 + 12, ch.opacity);
+        if (ch.formid != 0) me.children.push_back(ch);
       }
     } else if ((me.type & 32) && pts.size() >= 24) {
-      // Ellipse: center[2], radius[2], rotation, border, flags
+      // Ellipse: center[2], radius[2], rotation(deg), border, flags
       MaskShape s;
       s.kind = MaskShapeKind::Ellipse;
+      s.form_id = me.id;
       read_at(pts, 0, s.cx);
       read_at(pts, 4, s.cy);
       read_at(pts, 8, s.rx);
@@ -189,39 +457,39 @@ bool parse_darktable_xmp(const std::string& xmp_path,
       read_at(pts, 16, deg);
       s.rotation = deg * 3.14159265f / 180.0f;
       read_at(pts, 20, s.feather);
-      s.rx = std::max(0.01f, s.rx);
-      s.ry = std::max(0.01f, s.ry);
-      s.feather = std::clamp(s.feather, 0.005f, 0.5f);
+      s.rx = std::max(0.002f, s.rx);
+      s.ry = std::max(0.002f, s.ry);
+      s.feather = std::clamp(s.feather, 0.0f, 1.0f);
       me.shapes.push_back(s);
     } else if ((me.type & 1) && pts.size() >= 16) {
-      // Circle: center[2], radius, border
       MaskShape s;
       s.kind = MaskShapeKind::Circle;
+      s.form_id = me.id;
       read_at(pts, 0, s.cx);
       read_at(pts, 4, s.cy);
       read_at(pts, 8, s.rx);
       s.ry = s.rx;
       read_at(pts, 12, s.feather);
-      s.rx = std::max(0.01f, s.rx);
+      s.rx = std::max(0.002f, s.rx);
       s.ry = s.rx;
-      s.feather = std::clamp(s.feather, 0.005f, 0.5f);
+      s.feather = std::clamp(s.feather, 0.0f, 1.0f);
       me.shapes.push_back(s);
     } else if ((me.type & 16) && pts.size() >= 16) {
-      // Gradient: anchor[2], rotation, compression
       MaskShape s;
       s.kind = MaskShapeKind::Gradient;
+      s.form_id = me.id;
       read_at(pts, 0, s.cx);
       read_at(pts, 4, s.cy);
       float deg = 0.0f;
       read_at(pts, 8, deg);
       s.rotation = deg * 3.14159265f / 180.0f;
       read_at(pts, 12, s.feather);
-      s.feather = std::clamp(s.feather, 0.01f, 0.8f);
+      s.feather = std::clamp(s.feather, 0.005f, 1.0f);
       me.shapes.push_back(s);
     } else if (((me.type & 2) || (me.type & 64)) && nb > 0 && pts.size() >= 8) {
-      // Path or Brush: extract control point (x, y) pairs
       MaskShape s;
       s.kind = (me.type & 64) ? MaskShapeKind::Brush : MaskShapeKind::Path;
+      s.form_id = me.id;
       const size_t stride = pts.size() / size_t(nb);
       s.feather = 0.04f;
       for (int i = 0; i < nb && size_t(i) * stride + 8 <= pts.size(); ++i) {
@@ -238,136 +506,555 @@ bool parse_darktable_xmp(const std::string& xmp_path,
     mask_map[me.id] = std::move(me);
   }
 
-  // 2. Replay history in order
+  // Collect latest state per (operation, multi_priority) up to history_end!
+  struct HistRow {
+    int32_t num = 0;
+    std::string op;
+    bool enabled = false;
+    int32_t modversion = 0;
+    std::string params_str;
+    std::string multi_name;
+    int32_t multi_priority = 0;
+    std::string blend_str;
+    int32_t blend_ver = 14;
+  };
+  std::vector<HistRow> rows;
+  int32_t seq_idx = 0;
   for (pugi::xml_node li : desc.child("darktable:history").child("rdf:Seq").children("rdf:li")) {
-    const std::string op = li.attribute("darktable:operation").as_string("");
-    const bool enabled = li.attribute("darktable:enabled").as_int(0) != 0;
-    const std::string params_str = li.attribute("darktable:params").as_string("");
-    const std::string blend_str = li.attribute("darktable:blendop_params").as_string("");
-    auto b = decode_dt_blob(params_str);
+    HistRow r;
+    r.num = li.attribute("darktable:num").as_int(seq_idx);
+    ++seq_idx;
+    if (state.history_end >= 0 && r.num >= state.history_end) continue;
+    r.op = li.attribute("darktable:operation").as_string("");
+    r.enabled = li.attribute("darktable:enabled").as_int(0) != 0;
+    r.modversion = li.attribute("darktable:modversion").as_int(0);
+    r.params_str = li.attribute("darktable:params").as_string("");
+    r.multi_name = li.attribute("darktable:multi_name").as_string("");
+    r.multi_priority = li.attribute("darktable:multi_priority").as_int(0);
+    r.blend_str = li.attribute("darktable:blendop_params").as_string("");
+    r.blend_ver = li.attribute("darktable:blendop_version").as_int(14);
+    rows.push_back(std::move(r));
+  }
+  std::stable_sort(rows.begin(), rows.end(), [](const HistRow& a, const HistRow& b) {
+    return a.num < b.num;
+  });
+
+  // Deduplicate history: latest entry for each (op, multi_priority) wins (darktable replay semantics!)
+  std::map<std::pair<std::string, int32_t>, HistRow> effective;
+  for (const auto& r : rows) {
+    effective[{r.op, r.multi_priority}] = r;
+  }
+
+  // Track enabled (op, instance) pairs to verify custom iop_order_list (Trap #4)
+  std::set<std::pair<std::string, int32_t>> enabled_instances;
+  std::map<int32_t, ExposureParams> exp_map;
+  std::map<int32_t, ColorBalanceRGBParams> cb_map;
+  std::map<int32_t, RasterFileInstance> rf_map;
+
+  for (const auto& [key, r] : effective) {
+    const std::string& op = r.op;
+    const bool enabled = r.enabled;
+
+    // Disabled ops are always preserved as opaque (if unknown) and NEVER cause errors!
+    if (!is_supported_operation(op, r.modversion)) {
+      OpaqueHistoryEntry oe;
+      oe.num = r.num;
+      oe.operation = op;
+      oe.enabled = enabled;
+      oe.modversion = r.modversion;
+      oe.params_blob = r.params_str;
+      oe.multi_name = r.multi_name;
+      oe.multi_priority = r.multi_priority;
+      oe.blendop_params_blob = r.blend_str;
+      oe.blendop_version = r.blend_ver;
+      state.opaque_entries.push_back(std::move(oe));
+
+      if (enabled) {
+        std::string sev = (opts.unsupported_policy == UnsupportedPolicy::Error) ? "error" :
+                          (opts.unsupported_policy == UnsupportedPolicy::Warn)  ? "warning" : "info";
+        if (opts.unsupported_policy != UnsupportedPolicy::Ignore) {
+          add_diag(state, sev, "UNSUPPORTED_OP", op, r.multi_priority, r.multi_name, r.modversion,
+                   "Enabled operation '" + op + "' (modversion=" + std::to_string(r.modversion) +
+                   ", instance=" + std::to_string(r.multi_priority) +
+                   ") is not implemented in Blazingtable v0.2.0");
+        }
+      }
+      continue;
+    }
+
+    if (enabled) {
+      enabled_instances.insert({op, r.multi_priority});
+    }
+
+    auto b = decode_dt_blob(r.params_str);
 
     if (op == "rawprepare") {
       state.rawprepare.enabled = enabled;
-      if (enabled && b.size() >= 26) {
+      if (b.size() >= 26) {
         read_at(b, 0, state.rawprepare.crop_left);
         read_at(b, 4, state.rawprepare.crop_top);
         read_at(b, 8, state.rawprepare.crop_right);
         read_at(b, 12, state.rawprepare.crop_bottom);
-        uint16_t bl[4], wp = 16383;
-        if (read_at(b, 16, bl) && read_at(b, 24, wp) && wp > 0) {
+        uint16_t bl[4] = {};
+        uint16_t wh = 0;
+        read_at(b, 16, bl[0]);
+        read_at(b, 18, bl[1]);
+        read_at(b, 20, bl[2]);
+        read_at(b, 22, bl[3]);
+        read_at(b, 24, wh);
+        if (wh > 0) {
           for (int i = 0; i < 4; ++i) state.rawprepare.black[i] = float(bl[i]);
-          state.rawprepare.white = float(wp);
+          state.rawprepare.white = float(wh);
           state.rawprepare.override_levels = true;
         }
       }
     } else if (op == "temperature") {
       state.temperature.enabled = enabled;
-      if (enabled && b.size() >= 16) {
-        float m[4];
-        read_at(b, 0, m);
-        if (m[0] > 0.01f && m[1] > 0.01f && m[2] > 0.01f) {
-          for (int i = 0; i < 4; ++i) state.temperature.mul[i] = m[i];
+      if (b.size() >= 16) {
+        float red = 1, green = 1, blue = 1, g2 = 1;
+        read_at(b, 0, red);
+        read_at(b, 4, green);
+        read_at(b, 8, blue);
+        read_at(b, 12, g2);
+        if (b.size() >= 20) read_at(b, 16, state.temperature.preset);
+        if (red > 0.01f && green > 0.01f && blue > 0.01f) {
+          state.temperature.mul[0] = red / green;
+          state.temperature.mul[1] = 1.0f;
+          state.temperature.mul[2] = blue / green;
+          state.temperature.mul[3] = (g2 > 0.01f) ? (g2 / green) : 1.0f;
           state.temperature.override_wb = true;
+        }
+      }
+    } else if (op == "rasterfile") {
+      RasterFileInstance rf;
+      rf.enabled = enabled;
+      rf.multi_priority = r.multi_priority;
+      rf.multi_name = r.multi_name;
+      if (b.size() >= 4) read_at(b, 0, rf.mode);
+      if (b.size() >= 4100) {
+        rf.path = read_cstr(b, 4, 2048);
+        rf.file = read_cstr(b, 2052, 2048);
+      }
+      if (b.size() >= 4180) {
+        rf.entry = read_cstr(b, 4100, 64);
+      }
+      rf_map[r.multi_priority] = rf;
+      if (enabled) {
+        std::string full_path = resolve_raster_path(rf, opts);
+        if (full_path.empty() || !std::filesystem::exists(full_path)) {
+          add_diag(state, "error", "MISSING_RASTER_FILE", op, r.multi_priority, r.multi_name,
+                   r.modversion, "External raster mask file not found: '" + full_path + "'");
+        } else if (opts.expected_sensor_w > 0 && opts.expected_sensor_h > 0) {
+          uint32_t rw = 0, rh = 0;
+          std::string perr;
+          if (!probe_raster_mask_dims(full_path, rw, rh, perr)) {
+            add_diag(state, "error", "INVALID_RASTER_FILE", op, r.multi_priority, r.multi_name,
+                     r.modversion, perr);
+          } else if (rw != opts.expected_sensor_w || rh != opts.expected_sensor_h) {
+            add_diag(state, "error", "RASTER_DIM_MISMATCH", op, r.multi_priority, r.multi_name,
+                     r.modversion,
+                     "Raster mask dimensions (" + std::to_string(rw) + "x" + std::to_string(rh) +
+                     ") do not match sensor/rawprepare dimensions (" +
+                     std::to_string(opts.expected_sensor_w) + "x" +
+                     std::to_string(opts.expected_sensor_h) + "): " + full_path);
+          }
         }
       }
     } else if (op == "highlights") {
       state.highlights.enabled = enabled;
+      if (b.size() >= 20) {
+        read_at(b, 0, state.highlights.mode);
+        read_at(b, 4, state.highlights.blendL);
+        read_at(b, 8, state.highlights.blendC);
+        read_at(b, 12, state.highlights.strength);
+        read_at(b, 16, state.highlights.clip);
+      }
     } else if (op == "demosaic") {
       state.demosaic.enabled = enabled;
-    } else if (op == "exposure") {
-      state.exposure.enabled = enabled;
-      if (enabled && b.size() >= 12) {
-        read_at(b, 4, state.exposure.black);
-        read_at(b, 8, state.exposure.ev);
-        decode_blendop(blend_str, mask_map, state.exposure.mask);
+      if (b.size() >= 12) {
+        uint32_t method = 0;
+        read_at(b, 8, method);
+        state.demosaic.method = (method == 5 || method == 0) ? 0u : 1u;
+      }
+    } else if (op == "flip") {
+      state.flip.enabled = enabled;
+      if (b.size() >= 4) {
+        read_at(b, 0, state.flip.orientation);
+      }
+    } else if (op == "crop") {
+      state.crop.enabled = enabled;
+      if (b.size() >= 16) {
+        read_at(b, 0, state.crop.cx);
+        read_at(b, 4, state.crop.cy);
+        read_at(b, 8, state.crop.cw);
+        read_at(b, 12, state.crop.ch);
+      }
+      if (b.size() >= 24) {
+        read_at(b, 16, state.crop.ratio_n);
+        read_at(b, 20, state.crop.ratio_d);
+      }
+    } else if (op == "denoiseprofile") {
+      state.denoiseprofile.enabled = enabled;
+      if (b.size() >= 20) {
+        float radius = 1.0f, nb_str = 1.0f;
+        read_at(b, 0, radius);
+        read_at(b, 4, nb_str);
+        state.denoiseprofile.strength = std::clamp(nb_str, 0.1f, 4.0f);
+        state.denoiseprofile.scales = 4;
       }
     } else if (op == "toneequal") {
       state.toneequal.enabled = enabled;
-      if (enabled && b.size() >= 60) {
+      if (b.size() >= 36) {
         for (int i = 0; i < 9; ++i) read_at(b, size_t(i) * 4, state.toneequal.ev[i]);
-        read_at(b, 40, state.toneequal.smoothing);
-        read_at(b, 44, state.toneequal.feathering);
-        read_at(b, 52, state.toneequal.contrast_boost);
-        read_at(b, 56, state.toneequal.exposure_boost);
       }
-    } else if (op == "denoiseprofile") {
-      state.denoiseprofile.enabled = state.denoiseprofile.enabled || enabled;
-      if (enabled && b.size() >= 56) {
-        read_at(b, 8, state.denoiseprofile.strength);
-        read_at(b, 12, state.denoiseprofile.shadows);
-        read_at(b, 32, state.denoiseprofile.a);
-        read_at(b, 44, state.denoiseprofile.b);
-        state.denoiseprofile.strength = std::clamp(state.denoiseprofile.strength, 0.01f, 10.0f);
+      if (b.size() >= 48) {
+        read_at(b, 36, state.toneequal.smoothing);
+        read_at(b, 40, state.toneequal.feathering);
+        read_at(b, 44, state.toneequal.exposure_boost);
+      }
+      if (enabled) {
+        decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
+                            r.modversion, state.toneequal.mask, state);
+      }
+    } else if (op == "exposure") {
+      ExposureParams ep;
+      ep.enabled = enabled;
+      ep.multi_priority = r.multi_priority;
+      ep.multi_name = r.multi_name;
+      if (b.size() >= 12) {
+        read_at(b, 0, ep.mode);
+        read_at(b, 4, ep.black);
+        read_at(b, 8, ep.ev);
+      }
+      if (b.size() >= 28) {
+        read_at(b, 12, ep.deflicker_percentile);
+        read_at(b, 16, ep.deflicker_target_level);
+        int32_t cb = 0, ch = 1;
+        read_at(b, 20, cb);
+        read_at(b, 24, ch);
+        ep.compensate_exposure_bias = (cb != 0);
+        ep.compensate_hilite_pres = (ch != 0);
+      }
+      if (enabled) {
+        decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
+                            r.modversion, ep.mask, state);
+      }
+      exp_map[r.multi_priority] = ep;
+    } else if (op == "channelmixerrgb") {
+      state.channelmixerrgb.enabled = enabled;
+      state.channelmixerrgb.multi_priority = r.multi_priority;
+      state.channelmixerrgb.multi_name = r.multi_name;
+      if (b.size() >= 48) {
+        for (int i = 0; i < 4; ++i) read_at(b, size_t(i) * 4, state.channelmixerrgb.red[i]);
+        for (int i = 0; i < 4; ++i) read_at(b, 16 + size_t(i) * 4, state.channelmixerrgb.green[i]);
+        for (int i = 0; i < 4; ++i) read_at(b, 32 + size_t(i) * 4, state.channelmixerrgb.blue[i]);
+        state.channelmixerrgb.matrix[0] = state.channelmixerrgb.red[0];
+        state.channelmixerrgb.matrix[1] = state.channelmixerrgb.red[1];
+        state.channelmixerrgb.matrix[2] = state.channelmixerrgb.red[2];
+        state.channelmixerrgb.matrix[3] = state.channelmixerrgb.green[0];
+        state.channelmixerrgb.matrix[4] = state.channelmixerrgb.green[1];
+        state.channelmixerrgb.matrix[5] = state.channelmixerrgb.green[2];
+        state.channelmixerrgb.matrix[6] = state.channelmixerrgb.blue[0];
+        state.channelmixerrgb.matrix[7] = state.channelmixerrgb.blue[1];
+        state.channelmixerrgb.matrix[8] = state.channelmixerrgb.blue[2];
+      }
+      if (b.size() >= 96) {
+        for (int i = 0; i < 4; ++i) read_at(b, 48 + size_t(i) * 4, state.channelmixerrgb.saturation_ch[i]);
+        for (int i = 0; i < 4; ++i) read_at(b, 64 + size_t(i) * 4, state.channelmixerrgb.lightness_ch[i]);
+        for (int i = 0; i < 4; ++i) read_at(b, 80 + size_t(i) * 4, state.channelmixerrgb.grey_ch[i]);
+      }
+      if (b.size() >= 156) {
+        read_at(b, 120, state.channelmixerrgb.illuminant);
+        read_at(b, 132, state.channelmixerrgb.adaptation);
+        read_at(b, 136, state.channelmixerrgb.x);
+        read_at(b, 140, state.channelmixerrgb.y);
+        read_at(b, 144, state.channelmixerrgb.temperature);
+        read_at(b, 148, state.channelmixerrgb.gamut);
+        int32_t cl = 1;
+        read_at(b, 152, cl);
+        state.channelmixerrgb.clip = (cl != 0);
+      }
+      if (b.size() >= 160) read_at(b, 156, state.channelmixerrgb.version);
+      if (enabled) {
+        decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
+                            r.modversion, state.channelmixerrgb.mask, state);
       }
     } else if (op == "diffuse") {
       state.diffuse.enabled = enabled;
-      if (enabled && b.size() >= 56) {
+      state.diffuse.multi_priority = r.multi_priority;
+      state.diffuse.multi_name = r.multi_name;
+      if (b.size() >= 48) {
         read_at(b, 0, state.diffuse.iterations);
-        read_at(b, 4, state.diffuse.sharpness);
-        read_at(b, 8, state.diffuse.radius);
-        read_at(b, 12, state.diffuse.regularization);
-        read_at(b, 20, state.diffuse.anisotropy);
-        read_at(b, 40, state.diffuse.speed);
+        read_at(b, 4, state.diffuse.radius);
+        read_at(b, 12, state.diffuse.sharpness);
         state.diffuse.iterations = std::clamp(state.diffuse.iterations, 1, 32);
-        decode_blendop(blend_str, mask_map, state.diffuse.mask);
+        state.diffuse.radius = std::clamp(state.diffuse.radius, 1, 16);
+      }
+      if (enabled) {
+        decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
+                            r.modversion, state.diffuse.mask, state);
       }
     } else if (op == "atrous") {
       state.atrous.enabled = enabled;
       if (enabled) {
-        state.atrous.luma_gain[0] = 1.15f;
-        state.atrous.luma_gain[1] = 1.10f;
-        state.atrous.luma_gain[2] = 1.05f;
-        decode_blendop(blend_str, mask_map, state.atrous.mask);
+        decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
+                            r.modversion, state.atrous.mask, state);
       }
-    } else if (op == "channelmixerrgb") {
-      state.channelmixerrgb.enabled = enabled;
-      if (enabled && b.size() >= 48) {
-        float r[4], g[4], bl[4];
-        read_at(b, 0, r);
-        read_at(b, 16, g);
-        read_at(b, 32, bl);
-        state.channelmixerrgb.matrix[0] = r[0]; state.channelmixerrgb.matrix[1] = r[1]; state.channelmixerrgb.matrix[2] = r[2];
-        state.channelmixerrgb.matrix[3] = g[0]; state.channelmixerrgb.matrix[4] = g[1]; state.channelmixerrgb.matrix[5] = g[2];
-        state.channelmixerrgb.matrix[6] = bl[0]; state.channelmixerrgb.matrix[7] = bl[1]; state.channelmixerrgb.matrix[8] = bl[2];
+    } else if (op == "colorequal") {
+      state.colorequal.enabled = enabled;
+      state.colorequal.multi_priority = r.multi_priority;
+      state.colorequal.multi_name = r.multi_name;
+      if (b.size() >= 128) {
+        read_at(b, 0, state.colorequal.threshold);
+        read_at(b, 4, state.colorequal.smoothing_hue);
+        read_at(b, 8, state.colorequal.contrast);
+        read_at(b, 12, state.colorequal.white_level);
+        read_at(b, 16, state.colorequal.chroma_size);
+        read_at(b, 20, state.colorequal.param_size);
+        int32_t uf = 1;
+        read_at(b, 24, uf);
+        state.colorequal.use_filter = (uf != 0);
+        for (int i = 0; i < 8; ++i) read_at(b, 28 + size_t(i) * 4, state.colorequal.sat[i]);
+        for (int i = 0; i < 8; ++i) read_at(b, 60 + size_t(i) * 4, state.colorequal.hue[i]);
+        for (int i = 0; i < 8; ++i) read_at(b, 92 + size_t(i) * 4, state.colorequal.bright[i]);
+        read_at(b, 124, state.colorequal.hue_shift);
+      }
+      if (enabled) {
+        decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
+                            r.modversion, state.colorequal.mask, state);
       }
     } else if (op == "colorbalancergb") {
-      state.colorbalancergb.enabled = enabled;
-      if (enabled && b.size() >= 48) {
-        read_at(b, 0, state.colorbalancergb.shadows_Y);
-        read_at(b, 12, state.colorbalancergb.midtones_Y);
-        read_at(b, 24, state.colorbalancergb.highlights_Y);
-        read_at(b, 36, state.colorbalancergb.global_Y);
-        if (b.size() >= 84) {
-          read_at(b, 56, state.colorbalancergb.chroma_global);
-          read_at(b, 60, state.colorbalancergb.vibrance);
-          read_at(b, 64, state.colorbalancergb.contrast);
-          read_at(b, 68, state.colorbalancergb.saturation_global);
-        }
-        decode_blendop(blend_str, mask_map, state.colorbalancergb.mask);
+      ColorBalanceRGBParams cb;
+      cb.enabled = enabled;
+      cb.multi_priority = r.multi_priority;
+      cb.multi_name = r.multi_name;
+      if (b.size() >= 128) {
+        read_at(b, 0, cb.shadows_Y);
+        read_at(b, 4, cb.shadows_C);
+        read_at(b, 8, cb.shadows_H);
+        read_at(b, 12, cb.midtones_Y);
+        read_at(b, 16, cb.midtones_C);
+        read_at(b, 20, cb.midtones_H);
+        read_at(b, 24, cb.highlights_Y);
+        read_at(b, 28, cb.highlights_C);
+        read_at(b, 32, cb.highlights_H);
+        read_at(b, 36, cb.global_Y);
+        read_at(b, 40, cb.global_C);
+        read_at(b, 44, cb.global_H);
+        read_at(b, 48, cb.shadows_weight);
+        read_at(b, 52, cb.white_fulcrum);
+        read_at(b, 56, cb.highlights_weight);
+        read_at(b, 60, cb.chroma_shadows);
+        read_at(b, 64, cb.chroma_highlights);
+        read_at(b, 68, cb.chroma_global);
+        read_at(b, 72, cb.chroma_midtones);
+        read_at(b, 76, cb.saturation_global);
+        read_at(b, 80, cb.saturation_highlights);
+        read_at(b, 84, cb.saturation_midtones);
+        read_at(b, 88, cb.saturation_shadows);
+        read_at(b, 92, cb.hue_angle);
+        read_at(b, 96, cb.brilliance_global);
+        read_at(b, 100, cb.brilliance_highlights);
+        read_at(b, 104, cb.brilliance_midtones);
+        read_at(b, 108, cb.brilliance_shadows);
+        read_at(b, 112, cb.mask_grey_fulcrum);
+        read_at(b, 116, cb.vibrance);
+        read_at(b, 120, cb.grey_fulcrum);
+        read_at(b, 124, cb.contrast);
+        if (b.size() >= 132) read_at(b, 128, cb.saturation_formula);
       }
+      if (enabled) {
+        decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
+                            r.modversion, cb.mask, state);
+      }
+      cb_map[r.multi_priority] = cb;
     } else if (op == "filmicrgb") {
       state.filmicrgb.enabled = enabled;
-      if (enabled && b.size() >= 56) {
-        float gs = 18.45f;
-        read_at(b, 0, gs);
-        state.filmicrgb.grey_source = std::clamp(gs / 100.0f, 0.01f, 0.9f);
+      if (b.size() >= 36) {
+        read_at(b, 0, state.filmicrgb.grey_source);
         read_at(b, 4, state.filmicrgb.black_ev);
         read_at(b, 8, state.filmicrgb.white_ev);
-        float bt = 0.01517634f, wt = 100.0f;
-        read_at(b, 40, bt);
-        read_at(b, 44, wt);
-        state.filmicrgb.black_target = bt / 100.0f;
-        state.filmicrgb.white_target = wt / 100.0f;
-        read_at(b, 48, state.filmicrgb.output_power);
-        if (b.size() >= 64) {
-          read_at(b, 52, state.filmicrgb.latitude);
-          read_at(b, 56, state.filmicrgb.contrast);
-          read_at(b, 60, state.filmicrgb.saturation);
+        read_at(b, 20, state.filmicrgb.contrast);
+        read_at(b, 24, state.filmicrgb.latitude);
+        read_at(b, 32, state.filmicrgb.saturation);
+      }
+    } else if (op == "sigmoid") {
+      state.sigmoid.enabled = enabled;
+      if (b.size() >= 56) {
+        read_at(b, 0, state.sigmoid.middle_grey_contrast);
+        read_at(b, 4, state.sigmoid.contrast_skewness);
+        read_at(b, 8, state.sigmoid.display_white_target);
+        read_at(b, 12, state.sigmoid.display_black_target);
+        read_at(b, 16, state.sigmoid.color_processing);
+        read_at(b, 20, state.sigmoid.hue_preservation);
+        read_at(b, 24, state.sigmoid.red_inset);
+        read_at(b, 28, state.sigmoid.red_rotation);
+        read_at(b, 32, state.sigmoid.green_inset);
+        read_at(b, 36, state.sigmoid.green_rotation);
+        read_at(b, 40, state.sigmoid.blue_inset);
+        read_at(b, 44, state.sigmoid.blue_rotation);
+        read_at(b, 48, state.sigmoid.purity);
+        read_at(b, 52, state.sigmoid.base_primaries);
+      }
+      if (b.size() >= 60) {
+        int32_t wtf = 0;
+        read_at(b, 56, wtf);
+        state.sigmoid.white_target_from_output = (wtf != 0);
+      }
+    } else if (op == "agx") {
+      state.agx.enabled = enabled;
+      if (b.size() >= 144) {
+        read_at(b, 0, state.agx.look_lift);
+        read_at(b, 4, state.agx.look_slope);
+        read_at(b, 8, state.agx.look_brightness);
+        read_at(b, 12, state.agx.look_saturation);
+        read_at(b, 16, state.agx.look_original_hue_mix_ratio);
+        read_at(b, 20, state.agx.range_black_relative_ev);
+        read_at(b, 24, state.agx.range_white_relative_ev);
+        read_at(b, 28, state.agx.dynamic_range_scaling);
+        read_at(b, 32, state.agx.curve_pivot_x);
+        read_at(b, 36, state.agx.curve_pivot_y_linear_output);
+        read_at(b, 40, state.agx.curve_contrast_around_pivot);
+        read_at(b, 44, state.agx.curve_linear_ratio_below_pivot);
+        read_at(b, 48, state.agx.curve_linear_ratio_above_pivot);
+        read_at(b, 52, state.agx.curve_toe_power);
+        read_at(b, 56, state.agx.curve_shoulder_power);
+        read_at(b, 60, state.agx.curve_gamma);
+        int32_t ag = 0;
+        read_at(b, 64, ag);
+        state.agx.auto_gamma = (ag != 0);
+        read_at(b, 68, state.agx.curve_target_display_black_ratio);
+        read_at(b, 72, state.agx.curve_target_display_white_ratio);
+        read_at(b, 76, state.agx.base_primaries);
+        int32_t dp = 0;
+        read_at(b, 80, dp);
+        state.agx.disable_primaries_adjustments = (dp != 0);
+        read_at(b, 84, state.agx.red_inset);
+        read_at(b, 88, state.agx.red_rotation);
+        read_at(b, 92, state.agx.green_inset);
+        read_at(b, 96, state.agx.green_rotation);
+        read_at(b, 100, state.agx.blue_inset);
+        read_at(b, 104, state.agx.blue_rotation);
+        read_at(b, 108, state.agx.master_outset_ratio);
+        read_at(b, 112, state.agx.master_unrotation_ratio);
+        read_at(b, 116, state.agx.red_outset);
+        read_at(b, 120, state.agx.red_unrotation);
+        read_at(b, 124, state.agx.green_outset);
+        read_at(b, 128, state.agx.green_unrotation);
+        read_at(b, 132, state.agx.blue_outset);
+        read_at(b, 136, state.agx.blue_unrotation);
+        int32_t crp = 0;
+        read_at(b, 140, crp);
+        state.agx.completely_reverse_primaries = (crp != 0);
+        if (b.size() >= 152) {
+          int32_t two = 0;
+          read_at(b, 144, two);
+          state.agx.target_white_from_output = (two != 0);
+          read_at(b, 148, state.agx.hdr_purity);
+        }
+      }
+    } else if (op == "colorout") {
+      if (b.size() >= 4) {
+        int32_t cs_type = 2;  // DT_COLORSPACE_SRGB
+        read_at(b, 0, cs_type);
+        // darktable dt_colorspaces_color_profile_type_t:
+        // 2=SRGB, 3=ADOBERGB, 4=LIN_REC709, 5=LIN_REC2020, 12=DISPLAY_P3
+        if (cs_type == 12) {
+          state.colorout.color_space = OutputColorSpace::DisplayP3;
+          state.colorout.display_p3 = true;
+        } else if (cs_type == 3) {
+          state.colorout.color_space = OutputColorSpace::AdobeRGB;
+          state.colorout.display_p3 = false;
+        } else if (cs_type == 5) {
+          state.colorout.color_space = OutputColorSpace::Rec2020;
+          state.colorout.display_p3 = false;
+        } else {
+          state.colorout.color_space = OutputColorSpace::SRGB;
+          state.colorout.display_p3 = false;
         }
       }
     }
   }
+
+  // Populate multi-instance vectors in deterministic multi_priority order (0, 1, 2, ...)
+  for (auto& [prio, ep] : exp_map) {
+    if (ep.enabled) state.exposure_instances.push_back(ep);
+  }
+  if (!state.exposure_instances.empty()) {
+    state.exposure = state.exposure_instances.front();
+  } else if (exp_map.count(0)) {
+    state.exposure = exp_map[0];
+  }
+
+  for (auto& [prio, cb] : cb_map) {
+    if (cb.enabled) state.colorbalancergb_instances.push_back(cb);
+  }
+  if (!state.colorbalancergb_instances.empty()) {
+    state.colorbalancergb = state.colorbalancergb_instances.front();
+  } else if (cb_map.count(0)) {
+    state.colorbalancergb = cb_map[0];
+  }
+
+  for (auto& [prio, rf] : rf_map) {
+    if (rf.enabled) state.rasterfiles.push_back(rf);
+  }
+
+  // Trap #4: Custom iop_order_version="0" -> EVERY enabled multi-instance (or custom op)
+  // MUST be present in darktable:iop_order_list, otherwise darktable silently drops it!
+  if (state.iop_order_version == 0 && !state.iop_order_list.empty()) {
+    std::set<std::pair<std::string, int32_t>> listed;
+    for (const auto& oe : state.iop_order_list) {
+      listed.insert({oe.operation, oe.instance});
+    }
+    for (const auto& ei : enabled_instances) {
+      if (listed.find(ei) == listed.end()) {
+        add_diag(state, "error", "MISSING_IOP_ORDER_ENTRY", ei.first, ei.second, "", 0,
+                 "Custom iop_order_version=0 omits enabled instance '" + ei.first + ":" +
+                 std::to_string(ei.second) + "' from darktable:iop_order_list");
+      }
+    }
+  }
+
+  // Check if any error diagnostics were recorded
+  for (const auto& d : state.diagnostics) {
+    if (d.severity == "error") {
+      err = "[" + d.code + "] " + d.message;
+      return false;
+    }
+  }
   return true;
+}
+
+bool parse_darktable_xmp(const std::string& xmp_path,
+                         PipeState& state,
+                         std::string& err,
+                         const XmpParseOptions& opts) {
+  pugi::xml_document doc;
+  pugi::xml_parse_result res = doc.load_file(xmp_path.c_str());
+  if (!res) {
+    err = std::string("XMP parse failed: ") + res.description();
+    add_diag(state, "error", "XMP_XML_PARSE", "", 0, "", 0, err);
+    return false;
+  }
+  XmpParseOptions local_opts = opts;
+  if (local_opts.base_dir.empty()) {
+    local_opts.base_dir = std::filesystem::path(xmp_path).parent_path().string();
+  }
+  return parse_xmp_doc(doc, state, err, local_opts);
+}
+
+bool parse_darktable_xmp_string(const std::string& xml_content,
+                                PipeState& state,
+                                std::string& err,
+                                const XmpParseOptions& opts) {
+  pugi::xml_document doc;
+  pugi::xml_parse_result res = doc.load_string(xml_content.c_str());
+  if (!res) {
+    err = std::string("XMP parse failed: ") + res.description();
+    add_diag(state, "error", "XMP_XML_PARSE", "", 0, "", 0, err);
+    return false;
+  }
+  return parse_xmp_doc(doc, state, err, opts);
 }
 
 }  // namespace bt

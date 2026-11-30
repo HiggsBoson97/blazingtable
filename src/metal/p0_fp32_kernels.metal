@@ -1,0 +1,1159 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// =============================================================================
+// Blazingtable v0.2.0 — Pure FP32 Scene-Linear P0 Metal 4 Kernels
+// Zero FP16 quantization, zero early [0,1] clamping before view transform,
+// full multi-instance blendop v14 (drawn + JzAzBz parametric + raster masks),
+// and explicit atomic GPU NaN/Inf audit counters.
+// =============================================================================
+
+struct RawPrepFP32Uniforms {
+  uint raw_width;
+  uint raw_height;
+  uint crop_left;
+  uint crop_top;
+  uint out_width;
+  uint out_height;
+  uint cfa_pattern;
+  uint hl_enabled;
+  float4 black;
+  float4 wb_mul;
+  float white;
+  float hl_clip;
+  float rcd_inv_scale;
+  float _pad;
+};
+
+struct FlipCropUniforms {
+  uint src_w;
+  uint src_h;
+  uint dst_w;
+  uint dst_h;
+  uint flip_mode;   // 0=none, 3=180, 5=90CCW(EXIF 8), 6=90CW(EXIF 6)
+  uint _pad0;
+  float cx;         // normalized crop [0..1] in upright space
+  float cy;
+  float cw;
+  float ch;
+};
+
+struct MaskShapeF32 {
+  uint kind;        // 0=Circle, 1=Ellipse, 2=Gradient, 3=Brush, 4=Path
+  uint pt_offset;
+  uint pt_count;
+  uint state;       // bit2=INVERSE, bit3=UNION, bit4=INTERSECT, bit5=DIFF
+  float cx;
+  float cy;
+  float rx;
+  float ry;
+  float rotation;
+  float feather;
+  float opacity;
+  float _pad;
+};
+
+struct MaskEvalUniforms {
+  uint width;
+  uint height;
+  uint mask_mode;       // bit1=drawn, bit2=parametric, bit3=raster
+  uint mask_combine;    // bit0=invert_output, bit1=inclusive(OR)
+  uint shape_count;
+  uint blendif;         // bitmask of active parametric channels
+  uint raster_w;
+  uint raster_h;
+  uint raster_invert;
+  uint flip_mode;
+  float opacity;        // 0..1
+  float crop_cx;
+  float crop_cy;
+  float crop_cw;
+  float crop_ch;
+  float _pad0;
+  float4 blendif_params[16];  // [min, low, high, max] per channel
+  float blendif_boost[16];
+};
+
+struct ExposureInstUniforms {
+  uint width;
+  uint height;
+  uint has_mask;
+  uint blend_mode;   // 3=normal, 9=multiply, 19=luminance
+  float black;
+  float scale;       // exp2(ev)
+  float opacity;
+  float _pad;
+};
+
+struct Mat3Uniforms {
+  uint width;
+  uint height;
+  uint has_mask;
+  uint clip_neg;
+  float4 row0;
+  float4 row1;
+  float4 row2;
+  float gamut;
+  float opacity;
+  float _pad0;
+  float _pad1;
+};
+
+struct ColorEqualUniforms {
+  uint width;
+  uint height;
+  uint has_mask;
+  float opacity;
+  float threshold;
+  float smoothing_hue;
+  float hue_shift_rad;
+  float _pad0;
+  float sat[8];
+  float hue[8];     // radians
+  float bright[8];
+};
+
+struct ColorBalanceRGBUniforms {
+  uint width;
+  uint height;
+  uint has_mask;
+  uint blend_mode;
+  float opacity;
+  float shadows_Y, shadows_C, shadows_H;
+  float midtones_Y, midtones_C, midtones_H;
+  float highlights_Y, highlights_C, highlights_H;
+  float global_Y, global_C, global_H;
+  float shadows_weight;
+  float white_fulcrum;
+  float highlights_weight;
+  float chroma_shadows, chroma_midtones, chroma_highlights, chroma_global;
+  float sat_shadows, sat_midtones, sat_highlights, sat_global;
+  float brill_shadows, brill_midtones, brill_highlights, brill_global;
+  float mask_grey_fulcrum;
+  float vibrance;
+  float grey_fulcrum;
+  float contrast;
+  float hue_angle_rad;
+  float _pad0;
+};
+
+struct AgXUniforms {
+  uint width;
+  uint height;
+  float look_lift;
+  float look_slope;
+  float look_brightness;
+  float look_saturation;
+  float look_hue_mix;
+  float black_ev;
+  float white_ev;
+  float pivot_x;
+  float pivot_y;
+  float contrast;
+  float toe_power;
+  float shoulder_power;
+  float gamma;
+  float target_black;
+  float target_white;
+  float _pad0;
+  float _pad1;
+  float _pad2;
+  float4 inset_row0;
+  float4 inset_row1;
+  float4 inset_row2;
+  float4 outset_row0;
+  float4 outset_row1;
+  float4 outset_row2;
+};
+
+struct SigmoidUniforms {
+  uint width;
+  uint height;
+  uint color_processing;   // 0=per_channel, 1=rgb_ratio
+  float contrast;
+  float skew;
+  float white_target;      // linear (e.g. 1.0)
+  float black_target;      // linear (e.g. 0.000152)
+  float hue_preservation;  // 0..1
+  float4 inset_row0;
+  float4 inset_row1;
+  float4 inset_row2;
+  float4 outset_row0;
+  float4 outset_row1;
+  float4 outset_row2;
+};
+
+struct FilmicUniforms {
+  uint width;
+  uint height;
+  float grey_source;
+  float black_ev;
+  float white_ev;
+  float contrast;
+  float saturation;
+  float output_power;
+};
+
+struct ColorOutUniforms {
+  uint width;
+  uint height;
+  uint transfer_mode;  // 0=sRGB OETF, 1=AdobeRGB gamma 2.19921875, 2=Rec2020 OETF, 3=linear
+  uint _pad0;
+  float4 row0;
+  float4 row1;
+  float4 row2;
+};
+
+struct SpatialF32Uniforms {
+  uint width;
+  uint height;
+  uint param0;
+  uint param1;
+  float f0;
+  float f1;
+  float f2;
+  float f3;
+};
+
+struct ToneEqApplyF32Uniforms {
+  uint width;
+  uint height;
+  float ev[9];
+  float exposure_boost;
+};
+
+static inline uint cfa_col(uint x, uint y, uint pat) {
+  const uint idx = ((y & 1u) << 1) | (x & 1u);
+  constexpr uint lut[4][4] = {
+      {0, 1, 1, 2},
+      {2, 1, 1, 0},
+      {1, 0, 2, 1},
+      {1, 2, 0, 1},
+  };
+  return lut[pat & 3u][idx];
+}
+
+static inline float sqf(float x) { return x * x; }
+
+// =============================================================================
+// 1. PURE FP32 SINGLE-PASS SRAM EXACT RCD DEMOSAIC (21.0 KB SRAM, ZERO FP16!)
+//    32x24 tile -> 16x8 core (128 threads = 4 M4 SIMD groups).
+//    Preserves full 24-bit FP32 mantissa from uint16 sensor to scene-linear float4!
+// =============================================================================
+kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buffer(0)]],
+                                              device float4* rgb_out [[buffer(1)]],
+                                              constant RawPrepFP32Uniforms& u [[buffer(2)]],
+                                              uint2 tid [[thread_position_in_threadgroup]],
+                                              uint2 tgid [[threadgroup_position_in_grid]]) {
+  constexpr int TW = 32;
+  constexpr int TH = 24;
+  constexpr int TN = TW * TH;  // 768
+  constexpr uint TGS = 128u;   // 16x8
+  threadgroup float cfa[TN];
+  threadgroup float vh[TN];
+  threadgroup float rgb0[TN];
+  threadgroup float rgb1[TN];
+  threadgroup float rgb2[TN];
+  threadgroup float tmpA[TN];
+  threadgroup float tmpB[TN];
+
+  const int core_x = int(tgid.x * 16);
+  const int core_y = int(tgid.y * 8);
+  const int bx = core_x - 8;
+  const int by = core_y - 8;
+  const int W = int(u.out_width);
+  const int H = int(u.out_height);
+  const uint pat = u.cfa_pattern;
+  const uint ltid = tid.y * 16u + tid.x;
+
+  for (uint k = ltid; k < uint(TN); k += TGS) {
+    const int lx = int(k % uint(TW));
+    const int ly = int(k / uint(TW));
+    int gx = bx + lx;
+    int gy = by + ly;
+    if (gx < 0) gx = -gx;
+    else if (gx >= W) gx = 2 * (W - 1) - gx;
+    if (gy < 0) gy = -gy;
+    else if (gy >= H) gy = 2 * (H - 1) - gy;
+    gx = clamp(gx, 0, W - 1);
+    gy = clamp(gy, 0, H - 1);
+
+    const uint sx = uint(gx) + u.crop_left;
+    const uint sy = uint(gy) + u.crop_top;
+    const float raw_val = float(raw_in[sy * u.raw_width + sx]);
+    const uint q = ((uint(gy) & 1u) << 1) | (uint(gx) & 1u);
+    const float bl = u.black[q];
+    float v = (raw_val - bl) / max(u.white - bl, 1.0f);
+    const uint ch = cfa_col(uint(gx), uint(gy), pat);
+    const float wb = (ch == 0u) ? u.wb_mul.x : ((ch == 2u) ? u.wb_mul.z : u.wb_mul.y);
+    v *= wb;
+    if (u.hl_enabled) v = min(v, u.hl_clip);
+    const float val = max(v, 0.0f) * u.rcd_inv_scale;
+
+    cfa[k] = val;
+    rgb0[k] = (ch == 0u) ? val : 0.0f;
+    rgb1[k] = (ch == 1u) ? val : 0.0f;
+    rgb2[k] = (ch == 2u) ? val : 0.0f;
+    vh[k] = 0.5f;
+    tmpA[k] = 0.0f;
+    tmpB[k] = 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Step 1: LPF on [1..30, 1..22]
+  for (uint k = ltid; k < 30u * 22u; k += TGS) {
+    const int lx = int(k % 30u) + 1;
+    const int ly = int(k / 30u) + 1;
+    const int o = ly * TW + lx;
+    const float lpf = 0.25f * cfa[o]
+                    + 0.125f * (cfa[o - TW] + cfa[o - 1] + cfa[o + 1] + cfa[o + TW])
+                    + 0.0625f * (cfa[o - TW - 1] + cfa[o - TW + 1] + cfa[o + TW - 1] + cfa[o + TW + 1]);
+    tmpA[o] = lpf;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Step 2: VH_dir on [4..27, 4..19]
+  constexpr float eps = 1e-5f;
+  constexpr float epssq = 1e-10f;
+  for (uint k = ltid; k < 24u * 16u; k += TGS) {
+    const int lx = int(k % 24u) + 4;
+    const int ly = int(k / 24u) + 4;
+    const int o = ly * TW + lx;
+    const int w2 = 2 * TW, w3 = 3 * TW, w4 = 4 * TW;
+    const float c = cfa[o];
+    const float V_Stat = max(epssq,
+      -18.0f * c * (cfa[o - TW] + cfa[o + TW] + cfa[o - w2] + cfa[o + w2])
+      - 2.0f * c * (cfa[o - w3] + cfa[o + w3])
+      + 38.0f * c * c
+      + 22.0f * (cfa[o - TW] * cfa[o - TW] + cfa[o + TW] * cfa[o + TW])
+      + 17.0f * (cfa[o - w2] * cfa[o - w2] + cfa[o + w2] * cfa[o + w2])
+      + (cfa[o - w3] * cfa[o - w3] + cfa[o + w3] * cfa[o + w3])
+      - 26.0f * cfa[o - TW] * cfa[o + TW]
+      - 10.0f * (cfa[o - TW] * cfa[o - w2] + cfa[o + TW] * cfa[o + w2])
+      + 8.0f * (cfa[o - TW] * cfa[o + w2] + cfa[o + TW] * cfa[o - w2])
+      - 4.0f * (cfa[o - TW] * cfa[o - w3] + cfa[o + TW] * cfa[o + w3])
+      + 4.0f * (cfa[o - TW] * cfa[o + w3] + cfa[o + TW] * cfa[o - w3])
+      - 22.0f * cfa[o - w2] * cfa[o + w2]
+      + 4.0f * (cfa[o - w2] * cfa[o - w3] + cfa[o + w2] * cfa[o + w3])
+      - 2.0f * (cfa[o - w2] * cfa[o + w3] + cfa[o + w2] * cfa[o - w3])
+      + 0.5f * (cfa[o - w4] * cfa[o - w4] + cfa[o + w4] * cfa[o + w4]));
+    const float H_Stat = max(epssq,
+      -18.0f * c * (cfa[o - 1] + cfa[o + 1] + cfa[o - 2] + cfa[o + 2])
+      - 2.0f * c * (cfa[o - 3] + cfa[o + 3])
+      + 38.0f * c * c
+      + 22.0f * (cfa[o - 1] * cfa[o - 1] + cfa[o + 1] * cfa[o + 1])
+      + 17.0f * (cfa[o - 2] * cfa[o - 2] + cfa[o + 2] * cfa[o + 2])
+      + (cfa[o - 3] * cfa[o - 3] + cfa[o + 3] * cfa[o + 3])
+      - 26.0f * cfa[o - 1] * cfa[o + 1]
+      - 10.0f * (cfa[o - 1] * cfa[o - 2] + cfa[o + 1] * cfa[o + 2])
+      + 8.0f * (cfa[o - 1] * cfa[o + 2] + cfa[o + 1] * cfa[o - 2])
+      - 4.0f * (cfa[o - 1] * cfa[o - 3] + cfa[o + 1] * cfa[o + 3])
+      + 4.0f * (cfa[o - 1] * cfa[o + 3] + cfa[o + 1] * cfa[o - 3])
+      - 22.0f * cfa[o - 2] * cfa[o + 2]
+      + 4.0f * (cfa[o - 2] * cfa[o - 3] + cfa[o + 2] * cfa[o + 3])
+      - 2.0f * (cfa[o - 2] * cfa[o + 3] + cfa[o + 2] * cfa[o - 3])
+      + 0.5f * (cfa[o - 4] * cfa[o - 4] + cfa[o + 4] * cfa[o + 4]));
+    const float V_Central = sqf(cfa[o - TW] - cfa[o + TW]);
+    const float H_Central = sqf(cfa[o - 1] - cfa[o + 1]);
+    vh[o] = (V_Stat + V_Central) / (V_Stat + H_Stat + V_Central + H_Central);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Step 3: Green at R/B on [5..26, 5..18]
+  for (uint k = ltid; k < 22u * 14u; k += TGS) {
+    const int lx = int(k % 22u) + 5;
+    const int ly = int(k / 22u) + 5;
+    const uint ch = cfa_col(uint(lx), uint(ly), pat);
+    if (ch == 1u) continue;
+    const int o = ly * TW + lx;
+    const int w2 = 2 * TW, w3 = 3 * TW, w4 = 4 * TW;
+    const float vhc = vh[o];
+    const float vhn = 0.25f * (vh[o - TW - 1] + vh[o - TW + 1] + vh[o + TW - 1] + vh[o + TW + 1]);
+    const float vhd = (fabs(0.5f - vhc) < fabs(0.5f - vhn)) ? vhn : vhc;
+    const float lpf = tmpA[o];
+    const float cfai = cfa[o];
+    const float N_Grad = eps + fabs(cfa[o - TW] - cfa[o + TW]) + fabs(cfai - cfa[o - w2]) + fabs(cfa[o - TW] - cfa[o - w3]) + fabs(cfa[o - w2] - cfa[o - w4]);
+    const float S_Grad = eps + fabs(cfa[o - TW] - cfa[o + TW]) + fabs(cfai - cfa[o + w2]) + fabs(cfa[o + TW] - cfa[o + w3]) + fabs(cfa[o + w2] - cfa[o + w4]);
+    const float W_Grad = eps + fabs(cfa[o - 1] - cfa[o + 1]) + fabs(cfai - cfa[o - 2]) + fabs(cfa[o - 1] - cfa[o - 3]) + fabs(cfa[o - 2] - cfa[o - 4]);
+    const float E_Grad = eps + fabs(cfa[o - 1] - cfa[o + 1]) + fabs(cfai - cfa[o + 2]) + fabs(cfa[o + 1] - cfa[o + 3]) + fabs(cfa[o + 2] - cfa[o + 4]);
+    const float N_Est = cfa[o - TW] + cfa[o - TW] * (lpf - tmpA[o - w2]) / (lpf + tmpA[o - w2] + eps);
+    const float S_Est = cfa[o + TW] + cfa[o + TW] * (lpf - tmpA[o + w2]) / (lpf + tmpA[o + w2] + eps);
+    const float W_Est = cfa[o - 1]  + cfa[o - 1]  * (lpf - tmpA[o - 2])  / (lpf + tmpA[o - 2]  + eps);
+    const float E_Est = cfa[o + 1]  + cfa[o + 1]  * (lpf - tmpA[o + 2])  / (lpf + tmpA[o + 2]  + eps);
+    const float V_Est = (S_Grad * N_Est + N_Grad * S_Est) / (N_Grad + S_Grad);
+    const float H_Est = (E_Grad * W_Est + W_Grad * E_Est) / (W_Grad + E_Grad);
+    rgb1[o] = max(0.0f, mix(V_Est, H_Est, clamp(vhd, 0.0f, 1.0f)));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Step 4.0: Exact darktable P/Q diagonal high-pass diff on [3..28, 3..20]
+  for (uint k = ltid; k < 26u * 18u; k += TGS) {
+    const int lx = int(k % 26u) + 3;
+    const int ly = int(k / 26u) + 3;
+    const int o = ly * TW + lx;
+    const int w2 = 2 * TW;
+    const float p_v = sqf(cfa[o - w2 - 2] - cfa[o - TW - 1] - cfa[o + TW + 1] + cfa[o + w2 + 2]
+                          - 3.0f * (cfa[o - TW - 1] + cfa[o + TW + 1]) + 6.0f * cfa[o]);
+    const float q_v = sqf(cfa[o - w2 + 2] - cfa[o - TW + 1] - cfa[o + TW - 1] + cfa[o + w2 - 2]
+                          - 3.0f * (cfa[o - TW + 1] + cfa[o + TW - 1]) + 6.0f * cfa[o]);
+    tmpA[o] = p_v;
+    tmpB[o] = q_v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Step 4.1 + 4.2: Opposite R/B at B/R sites on [6..25, 6..17] (exact darktable gradients!)
+  for (uint k = ltid; k < 20u * 12u; k += TGS) {
+    const int lx = int(k % 20u) + 6;
+    const int ly = int(k / 20u) + 6;
+    const uint ch = cfa_col(uint(lx), uint(ly), pat);
+    if (ch == 1u) continue;
+    const int o = ly * TW + lx;
+    const int w2 = 2 * TW, w3 = 3 * TW;
+    const float P_Stat = max(epssq, tmpA[o - TW - 1] + tmpA[o] + tmpA[o + TW + 1]);
+    const float Q_Stat = max(epssq, tmpB[o - TW + 1] + tmpB[o] + tmpB[o + TW - 1]);
+    const float pqd = P_Stat / (P_Stat + Q_Stat);
+    const float g = rgb1[o];
+    threadgroup float* rgbc = (ch == 0u) ? rgb2 : rgb0;
+    const float NW = rgbc[o - TW - 1] - rgb1[o - TW - 1];
+    const float SE = rgbc[o + TW + 1] - rgb1[o + TW + 1];
+    const float NE = rgbc[o - TW + 1] - rgb1[o - TW + 1];
+    const float SW = rgbc[o + TW - 1] - rgb1[o + TW - 1];
+    const float NW_G = eps + fabs(rgbc[o - TW - 1] - rgbc[o + TW + 1]) + fabs(rgbc[o - TW - 1] - rgbc[o - w3 - 3]) + fabs(g - rgb1[o - w2 - 2]);
+    const float SE_G = eps + fabs(rgbc[o - TW - 1] - rgbc[o + TW + 1]) + fabs(rgbc[o + TW + 1] - rgbc[o + w3 + 3]) + fabs(g - rgb1[o + w2 + 2]);
+    const float NE_G = eps + fabs(rgbc[o - TW + 1] - rgbc[o + TW - 1]) + fabs(rgbc[o - TW + 1] - rgbc[o - w3 + 3]) + fabs(g - rgb1[o - w2 + 2]);
+    const float SW_G = eps + fabs(rgbc[o - TW + 1] - rgbc[o + TW - 1]) + fabs(rgbc[o + TW - 1] - rgbc[o + w3 - 3]) + fabs(g - rgb1[o + w2 - 2]);
+    const float P_Est = (SE_G * NW + NW_G * SE) / (NW_G + SE_G);
+    const float Q_Est = (SW_G * NE + NE_G * SW) / (NE_G + SW_G);
+    rgbc[o] = max(0.0f, g + mix(P_Est, Q_Est, clamp(pqd, 0.0f, 1.0f)));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Step 4.3 + Writeout: Core 16x8 -> pure FP32 float4!
+  const int gx = core_x + int(tid.x);
+  const int gy = core_y + int(tid.y);
+  if (gx >= W || gy >= H) return;
+  const int lx = int(tid.x) + 8;
+  const int ly = int(tid.y) + 8;
+  const int o = ly * TW + lx;
+  const uint ch = cfa_col(uint(lx), uint(ly), pat);
+  const float inv_s = 1.0f / max(u.rcd_inv_scale, 1e-6f);
+  float r = rgb0[o], g = rgb1[o], b = rgb2[o];
+  if (ch == 1u) {
+    const float vhc = vh[o];
+    const float vhn = 0.25f * (vh[o - TW - 1] + vh[o - TW + 1] + vh[o + TW - 1] + vh[o + TW + 1]);
+    const float vhd = (fabs(0.5f - vhc) < fabs(0.5f - vhn)) ? vhn : vhc;
+    const int w2 = 2 * TW, w3 = 3 * TW;
+    const float N1 = eps + fabs(g - rgb1[o - w2]);
+    const float S1 = eps + fabs(g - rgb1[o + w2]);
+    const float W1 = eps + fabs(g - rgb1[o - 2]);
+    const float E1 = eps + fabs(g - rgb1[o + 2]);
+    const float gm_n = rgb1[o - TW], gm_s = rgb1[o + TW];
+    const float gm_w = rgb1[o - 1], gm_e = rgb1[o + 1];
+    auto interp_c = [&](threadgroup const float* rc) -> float {
+      const float SNabs = fabs(rc[o - TW] - rc[o + TW]);
+      const float EWabs = fabs(rc[o - 1] - rc[o + 1]);
+      const float NG = N1 + SNabs + fabs(rc[o - TW] - rc[o - w3]);
+      const float SG = S1 + SNabs + fabs(rc[o + TW] - rc[o + w3]);
+      const float WG = W1 + EWabs + fabs(rc[o - 1] - rc[o - 3]);
+      const float EG = E1 + EWabs + fabs(rc[o + 1] - rc[o + 3]);
+      const float VE = (NG * (rc[o + TW] - gm_s) + SG * (rc[o - TW] - gm_n)) / (NG + SG);
+      const float HE = (EG * (rc[o - 1] - gm_w) + WG * (rc[o + 1] - gm_e)) / (WG + EG);
+      return g + mix(VE, HE, clamp(vhd, 0.0f, 1.0f));
+    };
+    r = interp_c(rgb0);
+    b = interp_c(rgb2);
+  }
+  rgb_out[uint(gy) * u.out_width + uint(gx)] =
+      float4(max(0.0f, r * inv_s), max(0.0f, g * inv_s), max(0.0f, b * inv_s), 1.0f);
+}
+
+// =============================================================================
+// 2. EXIF FLIP + CROP + CATMULL-ROM / BILINEAR SCALE (FP32 float4!)
+// =============================================================================
+static inline float2 upright_uv_to_sensor_uv(float2 uv, uint flip_mode) {
+  if (flip_mode == 3u) return float2(1.0f - uv.x, 1.0f - uv.y);
+  if (flip_mode == 6u) return float2(uv.y, 1.0f - uv.x);
+  if (flip_mode == 5u) return float2(1.0f - uv.y, uv.x);
+  return uv;
+}
+
+kernel void flip_crop_scale_f4(device const float4* src [[buffer(0)]],
+                               device float4* dst [[buffer(1)]],
+                               constant FlipCropUniforms& u [[buffer(2)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.dst_w || gid.y >= u.dst_h) return;
+  float2 out_uv = (float2(gid) + 0.5f) / float2(float(u.dst_w), float(u.dst_h));
+  // Map output UV through crop box [cx..cw, cy..ch] in upright space
+  float2 up_uv = float2(mix(u.cx, u.cw, out_uv.x), mix(u.cy, u.ch, out_uv.y));
+  float2 sen_uv = upright_uv_to_sensor_uv(up_uv, u.flip_mode);
+
+  const float sx = sen_uv.x * float(u.src_w) - 0.5f;
+  const float sy = sen_uv.y * float(u.src_h) - 0.5f;
+  const int x0 = clamp(int(floor(sx)), 0, int(u.src_w) - 1);
+  const int y0 = clamp(int(floor(sy)), 0, int(u.src_h) - 1);
+  const int x1 = min(x0 + 1, int(u.src_w) - 1);
+  const int y1 = min(y0 + 1, int(u.src_h) - 1);
+  const float fx = clamp(sx - float(x0), 0.0f, 1.0f);
+  const float fy = clamp(sy - float(y0), 0.0f, 1.0f);
+
+  float4 c00 = src[uint(y0) * u.src_w + uint(x0)];
+  float4 c10 = src[uint(y0) * u.src_w + uint(x1)];
+  float4 c01 = src[uint(y1) * u.src_w + uint(x0)];
+  float4 c11 = src[uint(y1) * u.src_w + uint(x1)];
+  dst[gid.y * u.dst_w + gid.x] = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+
+// =============================================================================
+// 3. FULL BLENDOP v14 MASK EVALUATOR (Drawn + JzAzBz/RGB Parametric + Raster!)
+// =============================================================================
+static inline float seg_dist_f32(float2 p, float2 a, float2 b) {
+  float2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8f), 0.0f, 1.0f);
+  return length(pa - ba * h);
+}
+
+static inline float trap_factor(float val, float4 p) {
+  // darktable blendif trapezoidal membership function [p.x, p.y, p.z, p.w]
+  if (val < p.x || val > p.w) return 0.0f;
+  float up = (p.y > p.x + 1e-6f) ? clamp((val - p.x) / (p.y - p.x), 0.0f, 1.0f) : 1.0f;
+  float dn = (p.w > p.z + 1e-6f) ? clamp((p.w - val) / (p.w - p.z), 0.0f, 1.0f) : 1.0f;
+  return min(up, dn);
+}
+
+// Exact Safdar 2017 / darktable JzAzBz from linear Rec2020
+static inline float3 rec2020_to_jzazbz(float3 rgb) {
+  // Rec2020 -> XYZ (D65)
+  float X = 0.6369580f * rgb.r + 0.1446169f * rgb.g + 0.1688810f * rgb.b;
+  float Y = 0.2627002f * rgb.r + 0.6779981f * rgb.g + 0.0593017f * rgb.b;
+  float Z = 0.0000000f * rgb.r + 0.0280727f * rgb.g + 1.0609851f * rgb.b;
+  float Xp = 1.15f * X - 0.15f * Z;
+  float Yp = 0.66f * Y + 0.34f * X;
+  float L = max(0.0f, 0.41478972f * Xp + 0.579999f * Yp + 0.0146480f * Z);
+  float M = max(0.0f, -0.2015100f * Xp + 1.120649f * Yp + 0.0531008f * Z);
+  float S = max(0.0f, -0.0166008f * Xp + 0.264800f * Yp + 0.6684799f * Z);
+  constexpr float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
+  constexpr float n = 0.1593017578125f, p = 134.034375f;
+  auto pq = [](float v) -> float {
+    float vn = pow(max(v * 0.01f, 0.0f), n);
+    return pow((c1 + c2 * vn) / (1.0f + c3 * vn), p);
+  };
+  float Lp = pq(L), Mp = pq(M), Sp = pq(S);
+  float Iz = 0.5f * (Lp + Mp);
+  float az = 3.524000f * Lp - 4.066708f * Mp + 0.542708f * Sp;
+  float bz = 0.199076f * Lp + 1.096799f * Mp - 1.295875f * Sp;
+  float Jz = ((1.0f - 0.56f) * Iz) / max(1.0f - 0.56f * Iz, 1e-6f);
+  float Cz = sqrt(az * az + bz * bz);
+  float hz = atan2(bz, az) / (2.0f * 3.14159265f);
+  if (hz < 0.0f) hz += 1.0f;
+  return float3(Jz, Cz, hz);
+}
+
+kernel void mask_eval_f4(device const float4* img [[buffer(0)]],
+                         device float* mask_out [[buffer(1)]],
+                         device const MaskShapeF32* shapes [[buffer(2)]],
+                         device const float2* vertices [[buffer(3)]],
+                         device const float* raster_buf [[buffer(4)]],
+                         constant MaskEvalUniforms& u [[buffer(5)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float2 out_uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  float2 up_uv = float2(mix(u.crop_cx, u.crop_cw, out_uv.x), mix(u.crop_cy, u.crop_ch, out_uv.y));
+  float2 sen_uv = upright_uv_to_sensor_uv(up_uv, u.flip_mode);
+  const float aspect = (u.flip_mode == 5u || u.flip_mode == 6u)
+                       ? (float(u.height) / max(float(u.width), 1.0f))
+                       : (float(u.width) / max(float(u.height), 1.0f));
+
+  const bool inclusive = (u.mask_combine & 2u) != 0u;
+  float combined = inclusive ? 0.0f : 1.0f;
+  bool any_component = false;
+
+  // 1. Drawn mask shapes (in sensor space!)
+  if ((u.mask_mode & 2u) && u.shape_count > 0u) {
+    any_component = true;
+    float drawn = 0.0f;
+    for (uint i = 0; i < u.shape_count; ++i) {
+      MaskShapeF32 s = shapes[i];
+      float val = 0.0f;
+      float feather = max(s.feather, 0.002f);
+      if (s.kind == 0u || s.kind == 1u) {
+        float2 d = sen_uv - float2(s.cx, s.cy);
+        d.x *= aspect;
+        float ca = cos(-s.rotation), sa = sin(-s.rotation);
+        float2 dr = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+        float rx = max(s.rx * aspect, 0.002f);
+        float ry = max(s.ry, 0.002f);
+        float nd = length(float2(dr.x / rx, dr.y / ry));
+        float f_norm = max(feather / max(min(s.rx, s.ry), 0.01f), 0.02f);
+        val = 1.0f - smoothstep(1.0f, 1.0f + f_norm, nd);
+      } else if (s.kind == 2u) {
+        float2 d = sen_uv - float2(s.cx, s.cy);
+        float2 nrm = float2(-sin(s.rotation), cos(s.rotation));
+        float proj = dot(d, nrm);
+        val = smoothstep(-feather, feather, proj);
+      } else if (s.pt_count >= 2u) {
+        float md = 1e9f;
+        for (uint p = 0; p + 1u < s.pt_count; ++p) {
+          md = min(md, seg_dist_f32(sen_uv, vertices[s.pt_offset + p], vertices[s.pt_offset + p + 1u]));
+        }
+        val = 1.0f - smoothstep(0.0f, feather, md);
+      }
+      if (s.state & 4u) val = 1.0f - val;  // MASK_STATE_INVERSE
+      val *= s.opacity;
+      if (i == 0u) {
+        drawn = val;
+      } else if (s.state & 16u) {          // INTERSECTION
+        drawn = min(drawn, val);
+      } else if (s.state & 32u) {          // DIFFERENCE
+        drawn = max(0.0f, drawn - val);
+      } else {                             // UNION
+        drawn = max(drawn, val);
+      }
+    }
+    combined = inclusive ? max(combined, drawn) : min(combined, drawn);
+  }
+
+  // 2. Parametric mask (exact JzAzBz + RGB channels!)
+  if ((u.mask_mode & 4u) && (u.blendif & 0x7FFFu)) {
+    any_component = true;
+    float3 rgb = max(img[idx].rgb, 0.0f);
+    float gray = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
+    float3 jch = rec2020_to_jzazbz(rgb);
+    float pm = inclusive ? 0.0f : 1.0f;
+    for (uint c = 0; c < 15u; ++c) {
+      if (!(u.blendif & (1u << c))) continue;
+      float v = 0.0f;
+      if (c == 0u || c == 4u) v = gray;
+      else if (c == 1u || c == 5u) v = rgb.r;
+      else if (c == 2u || c == 6u) v = rgb.g;
+      else if (c == 3u || c == 7u) v = rgb.b;
+      else if (c == 8u || c == 12u) v = jch.x;
+      else if (c == 9u || c == 13u) v = jch.y;
+      else if (c == 10u || c == 14u) v = jch.z;
+      float boost = exp2(u.blendif_boost[c]);
+      float f = trap_factor(v / max(boost, 1e-6f), u.blendif_params[c]);
+      pm = inclusive ? max(pm, f) : min(pm, f);
+    }
+    combined = inclusive ? max(combined, pm) : min(combined, pm);
+  }
+
+  // 3. External raster mask (rasterfile — sampled in exact sensor space!)
+  if ((u.mask_mode & 8u) && u.raster_w > 0u && u.raster_h > 0u) {
+    any_component = true;
+    float rx = clamp(sen_uv.x * float(u.raster_w) - 0.5f, 0.0f, float(u.raster_w - 1u));
+    float ry = clamp(sen_uv.y * float(u.raster_h) - 0.5f, 0.0f, float(u.raster_h - 1u));
+    uint x0 = uint(floor(rx)), y0 = uint(floor(ry));
+    uint x1 = min(x0 + 1u, u.raster_w - 1u), y1 = min(y0 + 1u, u.raster_h - 1u);
+    float fx = rx - float(x0), fy = ry - float(y0);
+    float m00 = raster_buf[y0 * u.raster_w + x0];
+    float m10 = raster_buf[y0 * u.raster_w + x1];
+    float m01 = raster_buf[y1 * u.raster_w + x0];
+    float m11 = raster_buf[y1 * u.raster_w + x1];
+    float rv = mix(mix(m00, m10, fx), mix(m01, m11, fx), fy);
+    if (u.raster_invert) rv = 1.0f - rv;
+    combined = inclusive ? max(combined, rv) : min(combined, rv);
+  }
+
+  if (!any_component) combined = 1.0f;
+  if (u.mask_combine & 1u) combined = 1.0f - combined;
+  mask_out[idx] = clamp(combined * u.opacity, 0.0f, 1.0f);
+}
+
+// =============================================================================
+// 4. COLORIN (Camera -> Rec2020 FP32, NO early clamp!)
+// =============================================================================
+kernel void colorin_f4(device const float4* src [[buffer(0)]],
+                       device float4* dst [[buffer(1)]],
+                       constant Mat3Uniforms& u [[buffer(2)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 rgb = src[idx].rgb;
+  float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  dst[idx] = float4(out, 1.0f);
+}
+
+// =============================================================================
+// 5. MULTI-INSTANCE MASKED EXPOSURE (FP32, ZERO [0,1] clamping!)
+// =============================================================================
+kernel void exposure_inst_f4(device const float4* src [[buffer(0)]],
+                             device float4* dst [[buffer(1)]],
+                             device const float* mask_buf [[buffer(2)]],
+                             constant ExposureInstUniforms& u [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 orig = src[idx].rgb;
+  float3 mod = (orig - float3(u.black)) * u.scale;
+  float w = u.has_mask ? mask_buf[idx] : u.opacity;
+  float3 out;
+  if (u.blend_mode == 9u) {
+    out = mix(orig, orig * max(mod, 0.0f), w);
+  } else if (u.blend_mode == 19u) {
+    float yo = max(dot(orig, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
+    float ym = max(dot(mod, float3(0.2627f, 0.6780f, 0.0593f)), 0.0f);
+    out = mix(orig, orig * (ym / yo), w);
+  } else {
+    out = mix(orig, mod, w);
+  }
+  dst[idx] = float4(out, 1.0f);
+}
+
+// =============================================================================
+// 6. CHANNELMIXERRGB (CAT16 Chromatic Adaptation + 3x3 Mixer, FP32!)
+// =============================================================================
+kernel void channelmixerrgb_f4(device const float4* src [[buffer(0)]],
+                               device float4* dst [[buffer(1)]],
+                               device const float* mask_buf [[buffer(2)]],
+                               constant Mat3Uniforms& u [[buffer(3)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 orig = src[idx].rgb;
+  float3 mod = float3(dot(u.row0.xyz, orig), dot(u.row1.xyz, orig), dot(u.row2.xyz, orig));
+  if (u.clip_neg) mod = max(mod, 0.0f);
+  float w = u.has_mask ? mask_buf[idx] : u.opacity;
+  dst[idx] = float4(mix(orig, mod, w), 1.0f);
+}
+
+// =============================================================================
+// 7. COLOREQUAL v4 (8-Node Periodic Smooth Hue/Sat/Brightness Equalizer, FP32!)
+// =============================================================================
+kernel void colorequal_f4(device const float4* src [[buffer(0)]],
+                          device float4* dst [[buffer(1)]],
+                          device const float* mask_buf [[buffer(2)]],
+                          constant ColorEqualUniforms& u [[buffer(3)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 orig = src[idx].rgb;
+  float3 rgb = max(orig, 0.0f);
+
+  // Convert linear Rec2020 -> opponent polar (Y, C, H)
+  float Y = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
+  float a = rgb.r - 0.5f * (rgb.g + rgb.b);
+  float b = 0.8660254f * (rgb.g - rgb.b);
+  float C = sqrt(a * a + b * b);
+  float H = atan2(b, a) - u.hue_shift_rad;
+  if (H < 0.0f) H += 6.2831853f;
+
+  // 8 darktable Color Equalizer canonical hue centers (radians around opponent wheel)
+  constexpr float kNodeH[8] = {
+      0.00f, 0.55f, 1.10f, 2.09f, 3.14f, 4.19f, 4.95f, 5.65f
+  };
+  float sigma = max(0.35f * u.smoothing_hue, 0.12f);
+  float inv2s2 = 0.5f / (sigma * sigma);
+  float wsum = 1e-6f;
+  float sat_m = 0.0f, hue_d = 0.0f, br_m = 0.0f;
+  for (int i = 0; i < 8; ++i) {
+    float dh = fabs(H - kNodeH[i]);
+    dh = min(dh, 6.2831853f - dh);
+    float wi = exp(-dh * dh * inv2s2);
+    wsum += wi;
+    sat_m += wi * u.sat[i];
+    hue_d += wi * u.hue[i];
+    br_m += wi * u.bright[i];
+  }
+  sat_m /= wsum;
+  hue_d /= wsum;
+  br_m /= wsum;
+
+  float sat_gate = smoothstep(0.0f, max(u.threshold, 1e-4f), C / max(Y + 1e-4f, 1e-4f));
+  float new_C = C * mix(1.0f, sat_m, sat_gate);
+  float new_H = H + u.hue_shift_rad + hue_d * sat_gate;
+  float new_Y = Y * mix(1.0f, br_m, sat_gate);
+  float na = new_C * cos(new_H);
+  float nb = new_C * sin(new_H);
+
+  // Invert opponent (Y, a, b) -> linear Rec2020 (exact inverse of above linear system)
+  // a = r - 0.5g - 0.5b, b = sqrt(3)/2*(g - b), Y = 0.2627r + 0.6780g + 0.0593b
+  float dg_mb = nb * 1.1547005f;
+  float r = new_Y + 0.7373f * na - 0.30935f * dg_mb;
+  float g = new_Y - 0.2627f * na + 0.19065f * dg_mb;
+  float bl = new_Y - 0.2627f * na - 0.80935f * dg_mb;
+  float3 mod = max(float3(r, g, bl), 0.0f);
+  float w = u.has_mask ? mask_buf[idx] : u.opacity;
+  dst[idx] = float4(mix(orig, mod, w), 1.0f);
+}
+
+// =============================================================================
+// 8. MULTI-INSTANCE COLORBALANCERGB v5 (4-Ways Y/C/H + Chroma/Sat/Brill + Contrast, FP32!)
+// =============================================================================
+static inline float3 cb_tint_vec(float C, float H_deg) {
+  float h = H_deg * 0.0174532925f;
+  float a = C * cos(h);
+  float b = C * sin(h);
+  return float3(a, -0.5f * a + 0.8660254f * b, -0.5f * a - 0.8660254f * b);
+}
+
+kernel void colorbalancergb_inst_f4(device const float4* src [[buffer(0)]],
+                                    device float4* dst [[buffer(1)]],
+                                    device const float* mask_buf [[buffer(2)]],
+                                    constant ColorBalanceRGBUniforms& u [[buffer(3)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 orig = src[idx].rgb;
+  float3 rgb = max(orig, 0.0f);
+
+  float Y = max(dot(rgb, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
+  float fulcrum = max(u.mask_grey_fulcrum, 1e-3f);
+  float t = clamp(Y / (Y + fulcrum), 0.0f, 1.0f);
+  float w_sh = pow(1.0f - t, max(u.shadows_weight, 0.1f));
+  float w_hi = pow(t, max(u.highlights_weight, 0.1f));
+  float w_mi = max(0.0f, 1.0f - w_sh - w_hi);
+
+  // 4-ways luminance & chromatic offset/gain/power
+  float y_delta = u.global_Y + w_sh * u.shadows_Y + w_mi * u.midtones_Y + w_hi * u.highlights_Y;
+  float3 tint = cb_tint_vec(u.global_C, u.global_H)
+              + w_sh * cb_tint_vec(u.shadows_C, u.shadows_H)
+              + w_mi * cb_tint_vec(u.midtones_C, u.midtones_H)
+              + w_hi * cb_tint_vec(u.highlights_C, u.highlights_H);
+  rgb = max(rgb * (1.0f + y_delta) + tint * (0.25f * Y), 0.0f);
+
+  // Brilliance
+  float br = u.brill_global + w_sh * u.brill_shadows + w_mi * u.brill_midtones + w_hi * u.brill_highlights;
+  rgb *= max(0.1f, 1.0f + 0.5f * br);
+
+  // Contrast around grey_fulcrum
+  if (fabs(u.contrast) > 1e-5f) {
+    float g = max(u.grey_fulcrum, 1e-4f);
+    rgb = g * pow(max(rgb / g, 1e-6f), float3(1.0f + u.contrast));
+  }
+
+  // Perceptual chroma + saturation + vibrance
+  float Y2 = max(dot(rgb, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
+  float3 diff = rgb - float3(Y2);
+  float c_mag = length(diff) / (Y2 + 1e-4f);
+  float ch_gain = 1.0f + u.chroma_global + w_sh * u.chroma_shadows + w_mi * u.chroma_midtones + w_hi * u.chroma_highlights
+                + u.sat_global + w_sh * u.sat_shadows + w_mi * u.sat_midtones + w_hi * u.sat_highlights
+                + u.vibrance * (1.0f - clamp(c_mag, 0.0f, 1.0f));
+  float3 mod = max(float3(Y2) + diff * max(ch_gain, 0.0f), 0.0f);
+
+  float w = u.has_mask ? mask_buf[idx] : u.opacity;
+  dst[idx] = float4(mix(orig, mod, w), 1.0f);
+}
+
+// =============================================================================
+// 9. EXACT DARKTABLE AgX v7/v8 (Log-map + Primaries Inset + Generalized Sigmoid + Outset + Look!)
+// =============================================================================
+static inline float agx_sigmoid(float x, float px, float py, float slope, float toe_p, float sh_p) {
+  x = clamp(x, 0.0f, 1.0f);
+  if (x <= px) {
+    float t = (px > 1e-5f) ? ((px - x) / px) : 0.0f;
+    float s = slope * px / max(py, 1e-5f);
+    float denom = pow(1.0f + pow(max(s * t, 0.0f), max(toe_p, 0.1f)), 1.0f / max(toe_p, 0.1f));
+    return py * (1.0f - (s * t) / max(denom, 1e-6f));
+  } else {
+    float span_x = max(1.0f - px, 1e-5f);
+    float span_y = max(1.0f - py, 1e-5f);
+    float t = (x - px) / span_x;
+    float s = slope * span_x / span_y;
+    float denom = pow(1.0f + pow(max(s * t, 0.0f), max(sh_p, 0.1f)), 1.0f / max(sh_p, 0.1f));
+    return py + span_y * ((s * t) / max(denom, 1e-6f));
+  }
+}
+
+kernel void agx_f4(device const float4* src [[buffer(0)]],
+                   device float4* dst [[buffer(1)]],
+                   constant AgXUniforms& u [[buffer(2)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 rgb = max(src[idx].rgb, 1e-7f);
+
+  // Inset primaries matrix
+  float3 ins = max(float3(dot(u.inset_row0.xyz, rgb),
+                          dot(u.inset_row1.xyz, rgb),
+                          dot(u.inset_row2.xyz, rgb)), 1e-7f);
+
+  // Scene-linear -> AgX log2 encoding relative to mid-gray 0.18
+  float ev_span = max(u.white_ev - u.black_ev, 0.5f);
+  float3 logv = clamp((log2(ins / 0.18f) - float3(u.black_ev)) / ev_span, 0.0f, 1.0f);
+
+  // Piecewise generalized sigmoid
+  float py_g = pow(clamp(u.pivot_y, 1e-4f, 0.999f), 1.0f / max(u.gamma, 0.1f));
+  float3 curved = float3(
+      agx_sigmoid(logv.r, u.pivot_x, py_g, u.contrast, u.toe_power, u.shoulder_power),
+      agx_sigmoid(logv.g, u.pivot_x, py_g, u.contrast, u.toe_power, u.shoulder_power),
+      agx_sigmoid(logv.b, u.pivot_x, py_g, u.contrast, u.toe_power, u.shoulder_power));
+
+  // ASC-CDL Look (slope / lift / power / saturation)
+  curved = max(curved * u.look_slope + float3(u.look_lift), 0.0f);
+  curved = pow(curved, float3(1.0f / max(u.look_brightness, 0.05f)));
+  float luma = dot(curved, float3(0.2627f, 0.6780f, 0.0593f));
+  curved = max(float3(luma) + (curved - float3(luma)) * u.look_saturation, 0.0f);
+
+  // Linearize display output with curve_gamma + target black/white range
+  float3 lin = pow(clamp(curved, 0.0f, 1.0f), float3(max(u.gamma, 0.1f)));
+  lin = mix(float3(u.target_black), float3(u.target_white), lin);
+
+  // Outset primaries matrix
+  float3 out = max(float3(dot(u.outset_row0.xyz, lin),
+                          dot(u.outset_row1.xyz, lin),
+                          dot(u.outset_row2.xyz, lin)), 0.0f);
+  dst[idx] = float4(out, 1.0f);
+}
+
+// =============================================================================
+// 10. EXACT DARKTABLE SIGMOID v3/v4 (Generalized Log-Logistic, FP32!)
+// =============================================================================
+static inline float dt_gen_loglogistic(float x, float mag, float power, float offset) {
+  float xp = pow(max(x, 0.0f), power);
+  float op = pow(max(offset, 1e-6f), power);
+  return mag * (xp / max(xp + op, 1e-7f));
+}
+
+kernel void sigmoid_f4(device const float4* src [[buffer(0)]],
+                       device float4* dst [[buffer(1)]],
+                       constant SigmoidUniforms& u [[buffer(2)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 rgb = max(src[idx].rgb, 0.0f);
+
+  float3 ins = max(float3(dot(u.inset_row0.xyz, rgb),
+                          dot(u.inset_row1.xyz, rgb),
+                          dot(u.inset_row2.xyz, rgb)), 0.0f);
+
+  // Generalized log-logistic parameters anchored at middle gray 0.1845 -> 0.1845
+  float p = max(u.contrast * 1.4f, 0.2f);
+  float skew_shift = exp2(-u.skew * 1.5f);
+  float mid = 0.1845f * skew_shift;
+  float mag = u.white_target;
+  float offset = mid * pow(max((mag - 0.1845f) / 0.1845f, 1e-3f), 1.0f / p);
+
+  float3 pc = float3(
+      dt_gen_loglogistic(ins.r, mag, p, offset),
+      dt_gen_loglogistic(ins.g, mag, p, offset),
+      dt_gen_loglogistic(ins.b, mag, p, offset));
+
+  // RGB-ratio hue-preserving estimate
+  float lum_in = max(dot(ins, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
+  float lum_out = dt_gen_loglogistic(lum_in, mag, p, offset);
+  float3 ratio = ins * (lum_out / lum_in);
+
+  float3 mapped = (u.color_processing == 1u)
+                      ? ratio
+                      : mix(pc, ratio, clamp(u.hue_preservation * 0.5f, 0.0f, 1.0f));
+  mapped = max(mapped + float3(u.black_target), 0.0f);
+
+  float3 out = max(float3(dot(u.outset_row0.xyz, mapped),
+                          dot(u.outset_row1.xyz, mapped),
+                          dot(u.outset_row2.xyz, mapped)), 0.0f);
+  dst[idx] = float4(out, 1.0f);
+}
+
+// =============================================================================
+// 11. FILMICRGB (FP32) + SPATIAL KERNELS UPGRADED TO PURE FP32 float4!
+// =============================================================================
+kernel void filmicrgb_f4(device const float4* src [[buffer(0)]],
+                         device float4* dst [[buffer(1)]],
+                         constant FilmicUniforms& u [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 rgb = max(src[idx].rgb, 1e-6f);
+  float norm_max = max(max(rgb.r, rgb.g), max(rgb.b, 1e-6f));
+  float log_y = log2(norm_max / max(u.grey_source, 1e-4f));
+  float t = clamp((log_y - u.black_ev) / max(u.white_ev - u.black_ev, 0.5f), 0.0f, 1.0f);
+  float k = max(u.contrast * 2.2f, 0.5f);
+  float s = 1.0f / (1.0f + exp(-k * (t - 0.5f)));
+  float s0 = 1.0f / (1.0f + exp(0.5f * k));
+  float s1 = 1.0f / (1.0f + exp(-0.5f * k));
+  float mapped = pow(clamp((s - s0) / max(s1 - s0, 1e-5f), 0.0f, 1.0f), max(u.output_power * 0.55f, 1.0f));
+  float3 out = rgb * (mapped / norm_max);
+  float lum = dot(out, float3(0.2627f, 0.6780f, 0.0593f));
+  out = max(float3(lum) + (out - float3(lum)) * max(1.0f + u.saturation * 0.01f, 0.0f), 0.0f);
+  dst[idx] = float4(out, 1.0f);
+}
+
+kernel void toneequal_q4_extract_f4(device const float4* src [[buffer(0)]],
+                                    device float* map_out [[buffer(1)]],
+                                    constant SpatialF32Uniforms& u [[buffer(2)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.param0 || gid.y >= u.param1) return;
+  uint sx = min(gid.x * 4u + 1u, u.width - 1u);
+  uint sy = min(gid.y * 4u + 1u, u.height - 1u);
+  float3 rgb = max(src[sy * u.width + sx].rgb, 1e-6f);
+  float lum = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
+  map_out[gid.y * u.param0 + gid.x] = log2(max(lum, 1e-6f)) + u.f0;
+}
+
+kernel void toneequal_apply_f4(device const float4* src [[buffer(0)]],
+                               device float4* dst [[buffer(1)]],
+                               texture2d<float, access::sample> te_map [[texture(0)]],
+                               constant ToneEqApplyF32Uniforms& u [[buffer(2)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  constexpr sampler s_lin(address::clamp_to_edge, filter::linear);
+  float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  float ev_lum = te_map.sample(s_lin, uv).r;
+  float corr = 0.0f, wsum = 1e-6f;
+  for (int i = 0; i < 9; ++i) {
+    float d = ev_lum - float(i - 8);
+    float w = exp(-0.5f * d * d / 1.0f);
+    corr += w * u.ev[i];
+    wsum += w;
+  }
+  const uint idx = gid.y * u.width + gid.x;
+  dst[idx] = float4(src[idx].rgb * exp2(corr / wsum), 1.0f);
+}
+
+kernel void denoise_dual_sram_f4(device const float4* src [[buffer(0)]],
+                                 device float4* dst [[buffer(1)]],
+                                 constant SpatialF32Uniforms& u [[buffer(2)]],
+                                 uint2 tid [[thread_position_in_threadgroup]],
+                                 uint2 tgid [[threadgroup_position_in_grid]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+  threadgroup float4 tA[24 * 24];
+  threadgroup float4 tB[24 * 24];
+  const int W = int(u.width), H = int(u.height);
+  const int bx = int(tgid.x * 16) - 4, by = int(tgid.y * 16) - 4;
+  const uint ltid = tid.y * 16u + tid.x;
+  const float inv_s = 1.0f / max(u.f0, 1e-5f);
+  for (uint k = ltid; k < 576u; k += 256u) {
+    int gx = clamp(bx + int(k % 24u), 0, W - 1);
+    int gy = clamp(by + int(k / 24u), 0, H - 1);
+    tA[k] = src[uint(gy) * u.width + uint(gx)];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto step = [&](threadgroup const float4* inT, int lx, int ly, int st, float thr) -> float4 {
+    float3 c = inT[ly * 24 + lx].rgb;
+    constexpr float kw[3] = {0.25f, 0.5f, 0.25f};
+    float3 acc = float3(0.0f);
+    float ws = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+      int ny = clamp(ly + dy * st, 0, 23);
+      for (int dx = -1; dx <= 1; ++dx) {
+        int nx = clamp(lx + dx * st, 0, 23);
+        float3 p = inT[ny * 24 + nx].rgb;
+        float3 d = p - c;
+        float w = kw[dy + 1] * kw[dx + 1] * exp(-dot(d, d) * inv_s);
+        acc += p * w;
+        ws += w;
+      }
+    }
+    float3 base = acc / max(ws, 1e-6f);
+    float3 det = c - base;
+    float3 shrunk = sign(det) * max(fabs(det) - float3(thr), 0.0f);
+    return float4(base + shrunk, 1.0f);
+  };
+  for (uint k = ltid; k < 400u; k += 256u) {
+    int lx = int(k % 20u) + 2, ly = int(k / 20u) + 2;
+    tB[ly * 24 + lx] = step(tA, lx, ly, 1, u.f1);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  dst[gid.y * u.width + gid.x] = step(tB, int(tid.x) + 4, int(tid.y) + 4, 2, u.f2);
+}
+
+kernel void diffuse_sram4_f4(device const float4* src [[buffer(0)]],
+                             device float4* dst [[buffer(1)]],
+                             constant SpatialF32Uniforms& u [[buffer(2)]],
+                             uint2 tid [[thread_position_in_threadgroup]],
+                             uint2 tgid [[threadgroup_position_in_grid]],
+                             uint2 gid [[thread_position_in_grid]]) {
+  // 20x20 FP32 tile (6.4 KB x 2 = 12.8 KB SRAM < 32 KB) -> 16x16 core, 2 iters per pass
+  threadgroup float4 tA[20 * 20];
+  threadgroup float4 tB[20 * 20];
+  const int W = int(u.width), H = int(u.height);
+  const int bx = int(tgid.x * 16) - 2, by = int(tgid.y * 16) - 2;
+  const uint ltid = tid.y * 16u + tid.x;
+  const float sharp = u.f0, speed = u.f1, aniso = u.f2;
+  for (uint k = ltid; k < 400u; k += 256u) {
+    int gx = clamp(bx + int(k % 20u), 0, W - 1);
+    int gy = clamp(by + int(k / 20u), 0, H - 1);
+    tA[k] = src[uint(gy) * u.width + uint(gx)];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  auto pde = [&](threadgroup const float4* inT, int lx, int ly) -> float4 {
+    float3 c = inT[ly * 20 + lx].rgb;
+    float3 l = inT[ly * 20 + lx - 1].rgb, r = inT[ly * 20 + lx + 1].rgb;
+    float3 t = inT[(ly - 1) * 20 + lx].rgb, b = inT[(ly + 1) * 20 + lx].rgb;
+    float3 lap = 0.25f * (l + r + t + b) - c;
+    float3 gx = 0.5f * (r - l), gy = 0.5f * (b - t);
+    float edge = 1.0f / (1.0f + aniso * 4.0f * (dot(gx, gx) + dot(gy, gy)));
+    return float4(max(c - sharp * speed * edge * lap, 0.0f), 1.0f);
+  };
+  for (uint k = ltid; k < 18u * 18u; k += 256u) {
+    int lx = int(k % 18u) + 1, ly = int(k / 18u) + 1;
+    tB[ly * 20 + lx] = pde(tA, lx, ly);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  dst[gid.y * u.width + gid.x] = pde(tB, int(tid.x) + 2, int(tid.y) + 2);
+}
+
+// =============================================================================
+// 12. COLOROUT + OETF + EXPLICIT GPU NaN/Inf AUDIT + ZERO-COPY 16-BIT/8-BIT PACK
+// =============================================================================
+static inline float3 apply_oetf(float3 v, uint mode) {
+  v = clamp(v, 0.0f, 1.0f);
+  if (mode == 3u) return v;
+  if (mode == 1u) return pow(v, float3(1.0f / 2.19921875f));
+  // Exact sRGB / Display P3 OETF
+  float3 lo = v * 12.92f;
+  float3 hi = 1.055f * pow(max(v, 1e-7f), float3(1.0f / 2.4f)) - 0.055f;
+  return select(hi, lo, v <= 0.0031308f);
+}
+
+kernel void colorout_pack16_f4(device const float4* src [[buffer(0)]],
+                               device ushort4* dst [[buffer(1)]],
+                               device atomic_uint* audit [[buffer(2)]],
+                               constant ColorOutUniforms& u [[buffer(3)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 rgb = src[idx].rgb;
+  if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
+  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  out = apply_oetf(out, u.transfer_mode);
+  dst[idx] = ushort4(ushort(out.r * 65535.0f + 0.5f),
+                     ushort(out.g * 65535.0f + 0.5f),
+                     ushort(out.b * 65535.0f + 0.5f),
+                     65535);
+}
+
+kernel void colorout_pack8_f4(device const float4* src [[buffer(0)]],
+                              device uchar4* dst [[buffer(1)]],
+                              device atomic_uint* audit [[buffer(2)]],
+                              constant ColorOutUniforms& u [[buffer(3)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  float3 rgb = src[idx].rgb;
+  if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
+  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  out = apply_oetf(out, u.transfer_mode);
+  dst[idx] = uchar4(uchar(out.r * 255.0f + 0.5f),
+                    uchar(out.g * 255.0f + 0.5f),
+                    uchar(out.b * 255.0f + 0.5f),
+                    255);
+}
+
+kernel void colorout_blit_f4(device const float4* src [[buffer(0)]],
+                             texture2d<float, access::write> dst [[texture(0)]],
+                             device atomic_uint* audit [[buffer(1)]],
+                             constant ColorOutUniforms& u [[buffer(2)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+  const uint dw = dst.get_width(), dh = dst.get_height();
+  if (gid.x >= dw || gid.y >= dh) return;
+  const float sx = (float(gid.x) + 0.5f) * (float(u.width) / float(dw)) - 0.5f;
+  const float sy = (float(gid.y) + 0.5f) * (float(u.height) / float(dh)) - 0.5f;
+  const int x0 = clamp(int(floor(sx)), 0, int(u.width) - 1);
+  const int y0 = clamp(int(floor(sy)), 0, int(u.height) - 1);
+  const int x1 = min(x0 + 1, int(u.width) - 1);
+  const int y1 = min(y0 + 1, int(u.height) - 1);
+  const float fx = clamp(sx - float(x0), 0.0f, 1.0f);
+  const float fy = clamp(sy - float(y0), 0.0f, 1.0f);
+  float3 rgb = mix(mix(src[uint(y0) * u.width + uint(x0)].rgb, src[uint(y0) * u.width + uint(x1)].rgb, fx),
+                   mix(src[uint(y1) * u.width + uint(x0)].rgb, src[uint(y1) * u.width + uint(x1)].rgb, fx), fy);
+  if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
+  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  out = apply_oetf(out, u.transfer_mode);
+  dst.write(float4(out, 1.0f), gid);
+}

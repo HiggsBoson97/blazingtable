@@ -6,6 +6,7 @@
 #include "silicon/ane_engine.h"
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -31,13 +32,11 @@ class MetalEngine {
   id<MTLCommandQueue> queue() const { return queue_; }
 
   bool load_raw(const std::string& path, std::string& err);
-  // Zero-copy handoff of a RAW decoded concurrently on a CPU GCD thread
   void set_preloaded_raw(LoadedRaw&& raw);
   const RawImageInfo& raw_info() const { return raw_.info; }
   bool has_raw() const { return raw_.raw_buffer != nil; }
 
   // Async non-blocking GPU submission directly into a caller-owned Shared output ring buffer.
-  // Calls on_done(PipeStats) from Metal completion thread when GPU finishes!
   bool submit_async(const PipeState& state,
                     uint32_t viewport_w,
                     uint32_t viewport_h,
@@ -64,10 +63,18 @@ class MetalEngine {
 
   void invalidate_demosaic_cache() {
     demosaic_cache_valid_ = false;
-    spatial_cache_valid_ = false;
   }
 
+  void set_raster_root_override(const std::string& root) { raster_root_override_ = root; }
+
  private:
+  struct LoadedRaster {
+    id<MTLBuffer> buf = nil;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    std::string path;
+  };
+
   bool execute(const PipeState& state,
                uint32_t viewport_w,
                uint32_t viewport_h,
@@ -78,21 +85,16 @@ class MetalEngine {
                PipeStats& stats,
                std::string& err);
   bool ensure_buffers(uint32_t full_w, uint32_t full_h, uint32_t work_w, uint32_t work_h);
-  void encode_mask(id<MTLComputeCommandEncoder> enc,
-                   const ModuleMask& mask,
-                   id<MTLBuffer> dst_mask,
-                   uint32_t w,
-                   uint32_t h,
-                   uint32_t& dispatch_count,
-                   uint32_t& mask_passes);
-  void fill_fused_uniforms(const PipeState& state,
-                           uint32_t w,
-                           uint32_t h,
-                           bool has_drawable,
-                           bool pack_16bit,
-                           uint32_t& out_stage_bits,
-                           uint32_t& out_mask_bits,
-                           FusedPointwiseUniforms& u) const;
+  bool ensure_rasters(const PipeState& state, std::string& err);
+  void encode_mask_f4(id<MTLComputeCommandEncoder> enc,
+                      id<MTLBuffer> img_buf,
+                      const ModuleMask& mask,
+                      uint32_t w,
+                      uint32_t h,
+                      uint32_t flip_mode,
+                      const CropParams& crop,
+                      uint32_t& dispatch_count,
+                      uint32_t& mask_passes);
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
@@ -100,77 +102,55 @@ class MetalEngine {
   std::unique_ptr<ShaderGraphFuser> fuser_;
   std::unique_ptr<AneEngine> ane_;
 
-  // Precompiled SOTA Metal 4 spatial PSOs (v4 single-pass SRAM RCD + half4 + SRAM temporal blocking)
-  id<MTLComputePipelineState> pso_rcd_singlepass_ = nil;
-  id<MTLComputePipelineState> pso_rawprep_rcd_ = nil;
-  id<MTLComputePipelineState> pso_rcd_s12_ = nil;
-  id<MTLComputePipelineState> pso_rcd_s3_ = nil;
-  id<MTLComputePipelineState> pso_rcd_s4pq_ = nil;
-  id<MTLComputePipelineState> pso_rcd_s4pqd_ = nil;
-  id<MTLComputePipelineState> pso_rcd_s4rb_ = nil;
-  id<MTLComputePipelineState> pso_rcd_pack_h4_ = nil;
-  id<MTLComputePipelineState> pso_downsample_h4_ = nil;
-  id<MTLComputePipelineState> pso_mask_drawn_h_ = nil;
-  id<MTLComputePipelineState> pso_te_q4_ext_ = nil;
+  // Pure FP32 P0 Metal 4 Compute Pipelines
+  id<MTLComputePipelineState> pso_rcd_f4_ = nil;
+  id<MTLComputePipelineState> pso_flip_crop_f4_ = nil;
+  id<MTLComputePipelineState> pso_mask_eval_f4_ = nil;
+  id<MTLComputePipelineState> pso_colorin_f4_ = nil;
+  id<MTLComputePipelineState> pso_exposure_f4_ = nil;
+  id<MTLComputePipelineState> pso_te_ext_f4_ = nil;
   id<MTLComputePipelineState> pso_te_q4_h_ = nil;
   id<MTLComputePipelineState> pso_te_q4_v_ = nil;
-  id<MTLComputePipelineState> pso_denoise_dual_ = nil;
-  id<MTLComputePipelineState> pso_denoise_coarse_ = nil;
-  id<MTLComputePipelineState> pso_diffuse_sram4_ = nil;
-  id<MTLComputePipelineState> pso_atrous_dual_ = nil;
-  id<MTLComputePipelineState> pso_pack16_h4_ = nil;
-  id<MTLComputePipelineState> pso_pack8_h4_ = nil;
-  id<MTLComputePipelineState> pso_blit_h4_ = nil;
+  id<MTLComputePipelineState> pso_te_apply_f4_ = nil;
+  id<MTLComputePipelineState> pso_denoise_f4_ = nil;
+  id<MTLComputePipelineState> pso_diffuse_f4_ = nil;
+  id<MTLComputePipelineState> pso_chmix_f4_ = nil;
+  id<MTLComputePipelineState> pso_colorequal_f4_ = nil;
+  id<MTLComputePipelineState> pso_cbrgb_f4_ = nil;
+  id<MTLComputePipelineState> pso_agx_f4_ = nil;
+  id<MTLComputePipelineState> pso_sigmoid_f4_ = nil;
+  id<MTLComputePipelineState> pso_filmic_f4_ = nil;
+  id<MTLComputePipelineState> pso_pack16_f4_ = nil;
+  id<MTLComputePipelineState> pso_pack8_f4_ = nil;
+  id<MTLComputePipelineState> pso_blit_f4_ = nil;
 
   LoadedRaw raw_;
+  std::string raster_root_override_;
+  std::unordered_map<int32_t, LoadedRaster> raster_cache_;
 
-  // Persistent zero-alloc GPU buffers (full-res RCD scratch + half4 working pool)
+  // Persistent zero-alloc FP32 GPU buffers
   uint32_t alloc_full_w_ = 0, alloc_full_h_ = 0;
   uint32_t alloc_work_w_ = 0, alloc_work_h_ = 0;
   uint32_t cur_w_ = 0, cur_h_ = 0;
 
-  // Persistent RCD scratch buffers (0 per-frame allocations!)
-  id<MTLBuffer> rcd_cfa_ = nil;
-  id<MTLBuffer> rcd_r_ = nil;
-  id<MTLBuffer> rcd_g_ = nil;
-  id<MTLBuffer> rcd_b_ = nil;
-  id<MTLBuffer> rcd_vh_ = nil;      // half (2 B/px)
-  id<MTLBuffer> rcd_t1_ = nil;      // float (lpf / p_diff)
-  id<MTLBuffer> rcd_t2_ = nil;      // float (q_diff)
-  id<MTLBuffer> rcd_pq_ = nil;      // half (half-width)
+  id<MTLBuffer> buf_demosaic_f4_ = nil;  // full sensor float4
+  id<MTLBuffer> buf_ping_f4_ = nil;      // work-res float4
+  id<MTLBuffer> buf_pong_f4_ = nil;      // work-res float4
+  id<MTLBuffer> buf_mask_f32_ = nil;     // work-res float
+  id<MTLBuffer> buf_dummy_f32_ = nil;    // 64-byte dummy buffer for unused bindings
+  id<MTLBuffer> buf_audit_ = nil;        // Shared uint32[2] {nan_count, inf_count}
+  id<MTLBuffer> buf_out_pack_ = nil;     // Shared output buffer (16-bit or 8-bit RGBA)
 
-  // Full-res & work-res RGBA16F (half4 = 8 B/px — 2x bandwidth vs float4!)
-  id<MTLBuffer> buf_demosaic_ = nil;
-  id<MTLBuffer> buf_vp_base_ = nil;
-  id<MTLBuffer> buf_spatial_cache_ = nil;
-  id<MTLBuffer> buf_ping_ = nil;
-  id<MTLBuffer> buf_pong_ = nil;
-
-  // 1/4-res Tone Equalizer guided map (16x smaller!)
+  // 1/4-res Tone Equalizer guided map
   uint32_t te_map_w_ = 0, te_map_h_ = 0;
   id<MTLBuffer> buf_te_q4_a_ = nil;
   id<MTLBuffer> buf_te_q4_b_ = nil;
   id<MTLTexture> tex_te_q4_ = nil;
 
-  // R16F (half) GPU drawn masks
-  id<MTLBuffer> buf_mask_exp_ = nil;
-  id<MTLBuffer> buf_mask_cb_ = nil;
-  id<MTLBuffer> buf_out_pack_ = nil;  // MTLStorageModeShared (zero-copy export!)
-
-  // DAG node-level dirty tracking caches
+  // Demosaic cache dirty tracking
   bool demosaic_cache_valid_ = false;
-  bool spatial_cache_valid_ = false;
-  uint64_t cached_spatial_hash_ = 0;
-  uint64_t cached_te_hash_ = 0;
-  uint64_t cached_mask_exp_hash_ = 0;
-  uint64_t cached_mask_cb_hash_ = 0;
-  uint32_t cached_vp_w_ = 0, cached_vp_h_ = 0;
   float cached_wb_[3] = {0, 0, 0};
-  int32_t cached_crop_[4] = {0, 0, 0, 0};
   bool cached_hl_ = true;
-
-  id<MTLTexture> ane_mask_tex_ = nil;
-  bool ane_cache_valid_ = false;
 };
 #endif
 

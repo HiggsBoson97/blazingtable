@@ -29,10 +29,10 @@ audit: build
 
 test: audit
 	./$(BUILD)/blazingtable-cli --version
+	python3 bench/test_v020.py
 	./$(BUILD)/gen_torture_dng /tmp/bt_make_test.dng 6000 4000
-	./$(BUILD)/blazingtable-cli /tmp/bt_make_test.dng bench/stacks/torture_multi_tier.xmp /tmp/bt_make_out.jpg
 	./$(BUILD)/blazingtable-bench /tmp/bt_make_test.dng bench/stacks/torture_multi_tier.xmp /tmp 15
-	rm -f /tmp/bt_make_test.dng /tmp/bt_make_out.jpg
+	rm -f /tmp/bt_make_test.dng
 
 package:
 	cmake -S . -B $(BUILD)-release -G Ninja -DBLAZINGTABLE_NATIVE_CPU=OFF

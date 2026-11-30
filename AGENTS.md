@@ -17,7 +17,7 @@ Blazingtable's goal is to **fully deprecate stock darktable** on Apple Silicon b
 3. **Local Gitignored Reference Oracle (`.oracle/`)**:
    A local upstream darktable 5.7.0 checkout/build may be kept in `.oracle/` (strictly gitignored in `.gitignore`) for reading exact IOP math, struct layouts, and running `parity_check` — never committed to git.
 4. **Declarative JSON Edit-Spec ↔ `.xmp` Compiler**:
-   First-class bidirectional JSON ↔ `.xmp` compiler (for autonomous photo-editing agents) must be thoroughly tested against binary struct packing, `modversion`, multi-instance priority, and round-trip fidelity.
+   First-class bidirectional JSON ↔ `.xmp` compiler (`--edit-json`, `--dump-xmp-json`, `--validate`, `--print-schema`) shipped in `v0.2.0` — compiles exact binary darktable 5.6/5.7 structs, multi-instance `iop_order_list`, upright→sensor EXIF transforms, and opaque pass-through.
 
 ### Hard Invariants (Checked on Every Release)
 

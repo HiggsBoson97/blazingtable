@@ -16,17 +16,31 @@ static double now_ms() {
   using clk = std::chrono::steady_clock;
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
+
+static CGColorSpaceRef create_cg_colorspace(OutputColorSpace cs) {
+  switch (cs) {
+    case OutputColorSpace::DisplayP3:
+      return CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+    case OutputColorSpace::AdobeRGB:
+      return CGColorSpaceCreateWithName(kCGColorSpaceAdobeRGB1998);
+    case OutputColorSpace::Rec2020:
+      return CGColorSpaceCreateWithName(kCGColorSpaceITUR_2020);
+    case OutputColorSpace::SRGB:
+    default:
+      return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  }
+}
 }  // namespace
 
-ExportFormat detect_export_format(const std::string& path) {
+ExportFormat detect_export_format(const std::string& path, int bpp_hint) {
   auto dot = path.rfind('.');
-  if (dot == std::string::npos) return ExportFormat::PNG16;
+  if (dot == std::string::npos) return (bpp_hint == 8) ? ExportFormat::PNG8 : ExportFormat::PNG16;
   std::string ext = path.substr(dot + 1);
   std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
   if (ext == "heic" || ext == "heif") return ExportFormat::HEIF_HW;
   if (ext == "jpg" || ext == "jpeg") return ExportFormat::JPEG_HW;
-  if (ext == "tif" || ext == "tiff") return ExportFormat::TIFF16;
-  return ExportFormat::PNG16;
+  if (ext == "tif" || ext == "tiff") return (bpp_hint == 8) ? ExportFormat::TIFF8 : ExportFormat::TIFF16;
+  return (bpp_hint == 8) ? ExportFormat::PNG8 : ExportFormat::PNG16;
 }
 
 bool export_image_media_engine(const std::string& out_path,
@@ -34,14 +48,14 @@ bool export_image_media_engine(const std::string& out_path,
                                const void* pixels,
                                uint32_t width,
                                uint32_t height,
-                               bool display_p3,
+                               OutputColorSpace color_space,
                                float quality,
                                double& out_ms,
                                std::string& err) {
   const double t0 = now_ms();
 
-  // ARM64 NEON SIMD libjpeg-turbo zero-copy fast path for JPEG (TJPF_RGBX straight from Shared buffer!)
-  if (fmt == ExportFormat::JPEG_HW) {
+  // ARM64 NEON SIMD libjpeg-turbo fast path for sRGB JPEG; use ImageIO when non-sRGB ICC must be embedded
+  if (fmt == ExportFormat::JPEG_HW && color_space == OutputColorSpace::SRGB) {
     thread_local tjhandle tj = tjInitCompress();
     if (tj) {
       unsigned char* jpegBuf = nullptr;
@@ -71,8 +85,7 @@ bool export_image_media_engine(const std::string& out_path,
     const size_t bpr = size_t(width) * (is16 ? 8 : 4);
     const size_t total = bpr * height;
 
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(
-        display_p3 ? kCGColorSpaceDisplayP3 : kCGColorSpaceSRGB);
+    CGColorSpaceRef cs = create_cg_colorspace(color_space);
     CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, pixels, total, nullptr);
     CGBitmapInfo bi = is16
         ? CGBitmapInfo(uint32_t(kCGImageAlphaNoneSkipLast) | uint32_t(kCGBitmapByteOrder16Little))
@@ -92,7 +105,7 @@ bool export_image_media_engine(const std::string& out_path,
     NSString* uti = UTTypePNG.identifier;
     if (fmt == ExportFormat::HEIF_HW) uti = UTTypeHEIC.identifier;
     else if (fmt == ExportFormat::JPEG_HW) uti = UTTypeJPEG.identifier;
-    else if (fmt == ExportFormat::TIFF16) uti = UTTypeTIFF.identifier;
+    else if (fmt == ExportFormat::TIFF16 || fmt == ExportFormat::TIFF8) uti = UTTypeTIFF.identifier;
 
     NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:out_path.c_str()]];
     CGImageDestinationRef dest =

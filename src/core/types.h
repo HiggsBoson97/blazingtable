@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -13,6 +14,12 @@ enum class CfaPattern : uint32_t {
   GBRG = 3,
 };
 
+enum class UnsupportedPolicy : uint32_t {
+  Error = 0,   // Default: fail loudly on enabled unknown ops / versions / silent traps
+  Warn = 1,    // Log structured warning and continue
+  Ignore = 2,  // Silent best-effort skip
+};
+
 enum class MaskShapeKind : uint32_t {
   Circle = 0,
   Ellipse = 1,
@@ -21,17 +28,69 @@ enum class MaskShapeKind : uint32_t {
   Path = 4,
 };
 
+// Matches darktable dt_masks_state_t bitflags
+enum MaskStateFlags : uint32_t {
+  MASK_STATE_NONE = 0,
+  MASK_STATE_USE = 1u << 0,
+  MASK_STATE_SHOW = 1u << 1,
+  MASK_STATE_INVERSE = 1u << 2,
+  MASK_STATE_UNION = 1u << 3,
+  MASK_STATE_INTERSECTION = 1u << 4,
+  MASK_STATE_DIFFERENCE = 1u << 5,
+  MASK_STATE_EXCLUSION = 1u << 6,
+};
+
 struct MaskShape {
   MaskShapeKind kind = MaskShapeKind::Circle;
+  int32_t form_id = 0;
   float cx = 0.5f;
   float cy = 0.5f;
-  float rx = 0.25f;       // radius X (or gradient end X)
-  float ry = 0.25f;       // radius Y (or gradient end Y)
+  float rx = 0.25f;
+  float ry = 0.25f;
   float rotation = 0.0f;  // radians
-  float feather = 0.08f;  // normalized feather width
+  float feather = 0.08f;
   float opacity = 1.0f;
+  uint32_t state = MASK_STATE_USE | MASK_STATE_UNION;
   bool invert = false;
   std::vector<float> points;  // packed (x, y) normalized vertices for Path/Brush
+};
+
+// Matches darktable dt_develop_blend_params_t (v14, 420 bytes)
+struct BlendOpParams {
+  uint32_t mask_mode = 0;          // 0=off, 1=uniform, 2=drawn, 4=parametric, 8=raster
+  int32_t blend_cst = 4;           // 4 = DEVELOP_BLEND_CS_RGB_SCENE
+  uint32_t blend_mode = 3;         // 3 = DEVELOP_BLEND_NORMAL2
+  float blend_parameter = 0.0f;
+  float opacity = 100.0f;          // 0..100 (darktable percent scale)
+  uint32_t mask_combine = 0;       // bit0=invert_output, bit1=inclusive(OR), bit2=invert_drawn
+  int32_t mask_id = 0;
+  uint32_t blendif = 0;            // bitmask of active channels (bit31 = active)
+  float feathering_radius = 0.0f;
+  uint32_t feathering_guide = 1;
+  float blur_radius = 0.0f;
+  float contrast = 0.0f;
+  float brightness = 0.0f;
+  float details = 0.0f;
+  uint32_t feather_version = 1;
+  uint32_t mask_lock = 0;
+  int32_t blend_mask_id = 0;
+  std::array<float, 64> blendif_parameters{};      // 4 * 16 channels
+  std::array<float, 16> blendif_boost_factors{};   // 16 channels (true default = 0.0f for Jz/Cz/hz log2 boost; non-zero check on active channel params!)
+  std::string raster_mask_source;                  // e.g. "rasterfile"
+  int32_t raster_mask_instance = 0;
+  int32_t raster_mask_id = 0;
+  bool raster_mask_invert = false;
+
+  BlendOpParams() {
+    // True darktable neutral blendif defaults: [0, 0, 1, 1] per channel
+    for (size_t c = 0; c < 16; ++c) {
+      blendif_parameters[c * 4 + 0] = 0.0f;
+      blendif_parameters[c * 4 + 1] = 0.0f;
+      blendif_parameters[c * 4 + 2] = 1.0f;
+      blendif_parameters[c * 4 + 3] = 1.0f;
+      blendif_boost_factors[c] = 0.0f;
+    }
+  }
 };
 
 struct ParametricMask {
@@ -50,6 +109,8 @@ struct ModuleMask {
   bool invert = false;
   std::vector<MaskShape> shapes;
   ParametricMask parametric;
+  BlendOpParams blend;
+  bool has_blend = false;
 };
 
 struct RawPrepareParams {
@@ -66,19 +127,51 @@ struct RawPrepareParams {
 struct TemperatureParams {
   bool enabled = true;
   float mul[4] = {1.f, 1.f, 1.f, 1.f};
+  int32_t preset = 0;
   bool override_wb = false;
+};
+
+struct RasterFileInstance {
+  bool enabled = false;
+  int32_t multi_priority = 0;
+  std::string multi_name;
+  int32_t mode = 0;  // 0 = ALL
+  std::string path;  // root folder (v1)
+  std::string file;  // filename (v1)
+  std::string entry; // .dtdata entry (v2)
+  int32_t entry_width = 0;
+  int32_t entry_height = 0;
 };
 
 struct HighlightsParams {
   bool enabled = true;
+  int32_t mode = 0;
+  float blendL = 1.0f;
+  float blendC = 0.0f;
+  float strength = 0.0f;
   float clip = 1.0f;
-  float strength = 1.0f;
 };
 
 struct DemosaicParams {
   bool enabled = true;
   // 0 = RCD (default), 1 = PPG/VNG fast
   uint32_t method = 0;
+};
+
+struct FlipParams {
+  bool enabled = true;
+  // -1 = ORIENTATION_AUTO (use EXIF), 0 = NONE, 1..7 = darktable dt_image_orientation_t
+  int32_t orientation = -1;
+};
+
+struct CropParams {
+  bool enabled = false;
+  float cx = 0.0f;  // left [0..1]
+  float cy = 0.0f;  // top [0..1]
+  float cw = 1.0f;  // right [0..1]
+  float ch = 1.0f;  // bottom [0..1]
+  int32_t ratio_n = -1;
+  int32_t ratio_d = -1;
 };
 
 struct DenoiseProfileParams {
@@ -98,25 +191,50 @@ struct ToneEqualParams {
   float feathering = 1.0f;
   float exposure_boost = 0.0f;
   float contrast_boost = 0.0f;
+  ModuleMask mask;
 };
 
 struct ExposureParams {
   bool enabled = true;
+  int32_t multi_priority = 0;
+  std::string multi_name;
+  int32_t mode = 0;  // 0 = MANUAL
   float black = 0.0f;
   float ev = 0.0f;
+  float deflicker_percentile = 50.0f;
+  float deflicker_target_level = -4.0f;
+  bool compensate_exposure_bias = false;
+  bool compensate_hilite_pres = true;
   ModuleMask mask;
 };
 
 struct ChannelMixerRGBParams {
   bool enabled = false;
+  int32_t multi_priority = 0;
+  std::string multi_name;
   float matrix[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  float red[4] = {1, 0, 0, 0};
+  float green[4] = {0, 1, 0, 0};
+  float blue[4] = {0, 0, 1, 0};
+  float saturation_ch[4] = {0, 0, 0, 0};
+  float lightness_ch[4] = {0, 0, 0, 0};
+  float grey_ch[4] = {0, 0, 0, 0};
+  int32_t illuminant = 5;   // 5=D, 7=CUSTOM (x,y), 6=AS_SHOT
+  int32_t adaptation = 3;   // 0=LINEAR_BRADFORD, 1=CAT16, 2=NONLINEAR_BRADFORD, 3=XYZ, 4=NONE
+  float x = 0.3127f;        // CIE xy chromaticity
+  float y = 0.3290f;
+  float temperature = 5003.0f;
   float saturation = 0.0f;
   float gamut = 1.0f;
   bool clip = true;
+  int32_t version = 2;      // CHANNELMIXERRGB_V_3
+  ModuleMask mask;
 };
 
 struct DiffuseParams {
   bool enabled = false;
+  int32_t multi_priority = 0;
+  std::string multi_name;
   int32_t iterations = 8;
   float sharpness = 0.25f;
   int32_t radius = 4;
@@ -134,18 +252,56 @@ struct AtrousParams {
   ModuleMask mask;
 };
 
+// Matches darktable dt_iop_colorequal_params_t (v4)
+struct ColorEqualParams {
+  bool enabled = false;
+  int32_t multi_priority = 0;
+  std::string multi_name;
+  float threshold = 0.1f;
+  float smoothing_hue = 1.0f;
+  float contrast = 0.0f;
+  float white_level = 1.0f;
+  float chroma_size = 1.5f;
+  float param_size = 1.0f;
+  bool use_filter = true;
+  // 8 nodes: red, orange, yellow, green, cyan, blue, lavender, magenta
+  float sat[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+  float hue[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float bright[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+  float hue_shift = 0.0f;
+  ModuleMask mask;
+};
+
+// Matches darktable dt_iop_colorbalancergb_params_t (v5)
 struct ColorBalanceRGBParams {
   bool enabled = false;
-  float shadows_Y = 0.0f;
-  float midtones_Y = 0.0f;
-  float highlights_Y = 0.0f;
-  float global_Y = 0.0f;
-  float contrast = 0.0f;
-  float vibrance = 0.0f;
+  int32_t multi_priority = 0;
+  std::string multi_name;
+  float shadows_Y = 0.0f, shadows_C = 0.0f, shadows_H = 0.0f;
+  float midtones_Y = 0.0f, midtones_C = 0.0f, midtones_H = 0.0f;
+  float highlights_Y = 0.0f, highlights_C = 0.0f, highlights_H = 0.0f;
+  float global_Y = 0.0f, global_C = 0.0f, global_H = 0.0f;
+  float shadows_weight = 1.0f;
+  float white_fulcrum = 0.0f;
+  float highlights_weight = 1.0f;
+  float chroma_shadows = 0.0f;
+  float chroma_highlights = 0.0f;
   float chroma_global = 0.0f;
+  float chroma_midtones = 0.0f;
   float saturation_global = 0.0f;
+  float saturation_highlights = 0.0f;
+  float saturation_midtones = 0.0f;
+  float saturation_shadows = 0.0f;
   float hue_angle = 0.0f;
+  float brilliance_global = 0.0f;
+  float brilliance_highlights = 0.0f;
+  float brilliance_midtones = 0.0f;
+  float brilliance_shadows = 0.0f;
+  float mask_grey_fulcrum = 0.1845f;
+  float vibrance = 0.0f;
   float grey_fulcrum = 0.1845f;
+  float contrast = 0.0f;
+  int32_t saturation_formula = 1;  // 1 = JzAzBz
   ModuleMask mask;
 };
 
@@ -162,8 +318,63 @@ struct FilmicRGBParams {
   float output_power = 4.0f;
 };
 
+// Matches darktable dt_iop_sigmoid_params_t (v3 & v4)
+struct SigmoidParams {
+  bool enabled = false;
+  float middle_grey_contrast = 1.5f;
+  float contrast_skewness = 0.0f;
+  float display_white_target = 100.0f;   // percent (100 = 1.0)
+  float display_black_target = 0.0152f;  // percent
+  int32_t color_processing = 0;          // 0=PER_CHANNEL, 1=RGB_RATIO
+  float hue_preservation = 100.0f;       // 0..100 percent
+  float red_inset = 0.0f, red_rotation = 0.0f;
+  float green_inset = 0.0f, green_rotation = 0.0f;
+  float blue_inset = 0.0f, blue_rotation = 0.0f;
+  float purity = 0.0f;
+  int32_t base_primaries = 0;            // 0=WORK_PROFILE, 1=REC2020, 2=SRGB
+  bool white_target_from_output = false;
+};
+
+// Matches darktable dt_iop_agx_params_t (v7 & v8)
 struct AgXParams {
   bool enabled = false;
+  float look_lift = 0.0f;
+  float look_slope = 1.0f;
+  float look_brightness = 1.0f;
+  float look_saturation = 1.0f;
+  float look_original_hue_mix_ratio = 0.6f;
+
+  float range_black_relative_ev = -10.0f;
+  float range_white_relative_ev = 6.5f;
+  float dynamic_range_scaling = 0.1f;
+
+  float curve_pivot_x = 0.606060606061f;
+  float curve_pivot_y_linear_output = 0.18f;
+  float curve_contrast_around_pivot = 3.0f;
+  float curve_linear_ratio_below_pivot = 0.0f;
+  float curve_linear_ratio_above_pivot = 0.0f;
+  float curve_toe_power = 1.5f;
+  float curve_shoulder_power = 3.3f;
+  float curve_gamma = 2.2f;
+  bool auto_gamma = false;
+  float curve_target_display_black_ratio = 0.0f;
+  float curve_target_display_white_ratio = 1.0f;
+
+  int32_t base_primaries = 1;  // DT_AGX_REC2020
+  bool disable_primaries_adjustments = false;
+  float red_inset = 0.0f, red_rotation = 0.0f;
+  float green_inset = 0.0f, green_rotation = 0.0f;
+  float blue_inset = 0.0f, blue_rotation = 0.0f;
+  float master_outset_ratio = 1.0f;
+  float master_unrotation_ratio = 1.0f;
+  float red_outset = 0.0f, red_unrotation = 0.0f;
+  float green_outset = 0.0f, green_unrotation = 0.0f;
+  float blue_outset = 0.0f, blue_unrotation = 0.0f;
+  bool completely_reverse_primaries = false;
+  bool target_white_from_output = false;
+  float hdr_purity = 0.5f;
+
+  // Legacy convenience aliases (for GUI/C-API compatibility)
   float exposure = 0.0f;
   float contrast = 1.0f;
   float saturation = 1.0f;
@@ -178,9 +389,46 @@ struct AneAiParams {
   float ai_denoise_strength = 0.5f;
 };
 
+enum class OutputColorSpace : uint32_t {
+  SRGB = 0,
+  DisplayP3 = 1,
+  AdobeRGB = 2,
+  Rec2020 = 3,
+};
+
 struct ColorOutParams {
+  OutputColorSpace color_space = OutputColorSpace::SRGB;
+  int32_t intent = 0;  // 0=perceptual, 1=relative_colorimetric
   bool display_p3 = false;
   bool edr_linear = false;
+};
+
+struct IopOrderEntry {
+  std::string operation;
+  int32_t instance = 0;
+};
+
+struct OpaqueHistoryEntry {
+  int32_t num = 0;
+  std::string operation;
+  bool enabled = false;
+  int32_t modversion = 0;
+  std::string params_blob;
+  std::string multi_name;
+  int32_t multi_priority = 0;
+  std::string blendop_params_blob;
+  int32_t blendop_version = 14;
+};
+
+struct DiagnosticIssue {
+  std::string severity;      // "error" | "warning" | "info"
+  std::string code;          // e.g. "UNSUPPORTED_OP", "MISSING_MASK_ID", "RASTER_DIM_MISMATCH"
+  std::string operation;
+  int32_t instance = 0;
+  std::string multi_name;
+  int32_t modversion = 0;
+  std::string json_pointer;
+  std::string message;
 };
 
 struct PipeState {
@@ -188,19 +436,36 @@ struct PipeState {
   TemperatureParams temperature;
   HighlightsParams highlights;
   DemosaicParams demosaic;
+  FlipParams flip;
+  CropParams crop;
   DenoiseProfileParams denoiseprofile;
   ToneEqualParams toneequal;
   ExposureParams exposure;
   ChannelMixerRGBParams channelmixerrgb;
   DiffuseParams diffuse;
   AtrousParams atrous;
+  ColorEqualParams colorequal;
   ColorBalanceRGBParams colorbalancergb;
   FilmicRGBParams filmicrgb;
+  SigmoidParams sigmoid;
   AgXParams agx;
   AneAiParams ane;
   ColorOutParams colorout;
 
+  // Multi-instance stacks (executed in order; if non-empty, supersedes singletons!)
+  std::vector<RasterFileInstance> rasterfiles;
+  std::vector<ExposureParams> exposure_instances;
+  std::vector<ColorBalanceRGBParams> colorbalancergb_instances;
+
+  // XMP history & iop_order metadata (for strict validation + bidirectional JSON<->XMP)
+  int32_t history_end = -1;
+  int32_t iop_order_version = 4;  // 4=v50 RAW, 5=v50 JPEG, 0=custom
+  std::vector<IopOrderEntry> iop_order_list;
+  std::vector<OpaqueHistoryEntry> opaque_entries;
+  std::vector<DiagnosticIssue> diagnostics;
+
   bool enable_fusion = true;
+  bool upscale = false;
 };
 
 struct RawImageInfo {
@@ -208,9 +473,15 @@ struct RawImageInfo {
   uint32_t raw_height = 0;
   uint32_t crop_left = 0;
   uint32_t crop_top = 0;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  int32_t flip = 0;  // LibRaw orientation: 0=none, 3=180, 5=90CCW, 6=90CW
+  uint32_t width = 0;             // active sensor width (post-rawprepare)
+  uint32_t height = 0;            // active sensor height (post-rawprepare)
+  uint32_t rawprepare_width = 0;  // explicit sensor width for raster mask validation
+  uint32_t rawprepare_height = 0;
+  uint32_t exif_width = 0;
+  uint32_t exif_height = 0;
+  int32_t flip = 0;               // LibRaw orientation: 0=none, 3=180, 5=90CCW(EXIF 8), 6=90CW(EXIF 6)
+  int32_t exif_orientation = 1;   // Standard EXIF 1..8
+  bool is_rgb_input = false;      // true for HEIC/JPG/PNG/TIFF (non-Bayer, uses v50_jpg_order)
   CfaPattern cfa = CfaPattern::RGGB;
   float black[4] = {0.f, 0.f, 0.f, 0.f};
   float white = 16383.f;
@@ -238,9 +509,12 @@ struct PipeStats {
   uint32_t mask_passes = 0;
   uint32_t cpu_islands = 0;
   uint32_t host_device_copies = 0;
+  uint32_t nan_count = 0;
+  uint32_t inf_count = 0;
   bool used_fusion = true;
   bool used_ane = false;
   bool used_media_engine = false;
+  bool fp32_pipeline = true;
   uint32_t out_width = 0;
   uint32_t out_height = 0;
   double peak_rss_mb = 0.0;

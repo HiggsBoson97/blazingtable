@@ -35,7 +35,9 @@ bench/corpus/
 *.tif
 *.tiff
 
-# macOS / IDE
+# macOS / Python / IDE
+__pycache__/
+*.pyc
 .DS_Store
 *.swp
 .vscode/
