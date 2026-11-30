@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.2.0 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.3.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,11 +51,13 @@ include_directories(
 )
 link_directories(${HOMEBREW_PREFIX}/lib)
 
-# Compile ALL Metal 4 compute kernels (spatial_kernels.metal + p0_fp32_kernels.metal) into spatial_kernels.metallib
+# Compile ALL Metal 4 compute kernels (spatial + P0 FP32 + AI FP32) into spatial_kernels.metallib
 set(METAL_SPATIAL_SRC ${CMAKE_SOURCE_DIR}/src/metal/spatial_kernels.metal)
 set(METAL_P0_SRC      ${CMAKE_SOURCE_DIR}/src/metal/p0_fp32_kernels.metal)
+set(METAL_AI_SRC      ${CMAKE_SOURCE_DIR}/src/metal/ai_fp32_kernels.metal)
 set(METAL_SPATIAL_AIR ${CMAKE_BINARY_DIR}/spatial_kernels.air)
 set(METAL_P0_AIR      ${CMAKE_BINARY_DIR}/p0_fp32_kernels.air)
+set(METAL_AI_AIR      ${CMAKE_BINARY_DIR}/ai_fp32_kernels.air)
 set(METAL_LIB         ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
 
 add_custom_command(
@@ -73,9 +75,16 @@ add_custom_command(
 )
 
 add_custom_command(
+  OUTPUT ${METAL_AI_AIR}
+  COMMAND xcrun -sdk macosx metal -O3 -std=metal3.2 -c ${METAL_AI_SRC} -o ${METAL_AI_AIR}
+  DEPENDS ${METAL_AI_SRC}
+  COMMENT "Compiling Metal FP32 AI kernels (ai_fp32_kernels.metal)"
+)
+
+add_custom_command(
   OUTPUT ${METAL_LIB}
-  COMMAND xcrun -sdk macosx metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} -o ${METAL_LIB}
-  DEPENDS ${METAL_SPATIAL_AIR} ${METAL_P0_AIR}
+  COMMAND xcrun -sdk macosx metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} -o ${METAL_LIB}
+  DEPENDS ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR}
   COMMENT "Linking spatial_kernels.metallib"
 )
 
@@ -99,6 +108,7 @@ add_dependencies(blazingtable_core metal_shaders)
 set(APPLE_FRAMEWORKS
   "-framework Foundation"
   "-framework Metal"
+  "-framework MetalFX"
   "-framework MetalPerformanceShaders"
   "-framework MetalKit"
   "-framework CoreGraphics"
@@ -160,7 +170,7 @@ add_custom_command(
     ${CMAKE_SOURCE_DIR}/src/app/BlazingtableApp.swift
     ${CMAKE_BINARY_DIR}/libblazingtable_core.a
     -L${HOMEBREW_PREFIX}/lib -lraw -lpugixml -lturbojpeg -lz -lc++
-    -framework Foundation -framework Metal -framework MetalPerformanceShaders
+    -framework Foundation -framework Metal -framework MetalFX -framework MetalPerformanceShaders
     -framework MetalKit -framework CoreGraphics -framework ImageIO
     -framework CoreImage -framework CoreVideo -framework CoreML
     -framework Vision -framework Accelerate -framework UniformTypeIdentifiers

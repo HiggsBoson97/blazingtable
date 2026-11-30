@@ -95,6 +95,14 @@ class MetalEngine {
                       const CropParams& crop,
                       uint32_t& dispatch_count,
                       uint32_t& mask_passes);
+  bool compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
+                                const AiMaskSpec& spec,
+                                float opacity,
+                                bool invert_override,
+                                uint32_t w,
+                                uint32_t h,
+                                PipeStats& stats,
+                                std::string& err);
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
@@ -124,6 +132,15 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_pack8_f4_ = nil;
   id<MTLComputePipelineState> pso_blit_f4_ = nil;
 
+  // v0.3.0 Native Apple Silicon AI Compute Pipelines
+  id<MTLComputePipelineState> pso_ai_raw_denoise_ = nil;
+  id<MTLComputePipelineState> pso_ai_preview_bgra_ = nil;
+  id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
+  id<MTLComputePipelineState> pso_ai_rgb_denoise_ = nil;
+  id<MTLComputePipelineState> pso_ai_dwt_recover_ = nil;
+  id<MTLComputePipelineState> pso_mfx_buf_to_tex_ = nil;
+  id<MTLComputePipelineState> pso_mfx_tex_to_buf_ = nil;
+
   LoadedRaw raw_;
   std::string raster_root_override_;
   std::unordered_map<int32_t, LoadedRaster> raster_cache_;
@@ -133,13 +150,16 @@ class MetalEngine {
   uint32_t alloc_work_w_ = 0, alloc_work_h_ = 0;
   uint32_t cur_w_ = 0, cur_h_ = 0;
 
-  id<MTLBuffer> buf_demosaic_f4_ = nil;  // full sensor float4
-  id<MTLBuffer> buf_ping_f4_ = nil;      // work-res float4
-  id<MTLBuffer> buf_pong_f4_ = nil;      // work-res float4
-  id<MTLBuffer> buf_mask_f32_ = nil;     // work-res float
-  id<MTLBuffer> buf_dummy_f32_ = nil;    // 64-byte dummy buffer for unused bindings
-  id<MTLBuffer> buf_audit_ = nil;        // Shared uint32[2] {nan_count, inf_count}
-  id<MTLBuffer> buf_out_pack_ = nil;     // Shared output buffer (16-bit or 8-bit RGBA)
+  id<MTLBuffer> buf_raw_denoised_ = nil;  // pre-demosaic denoised uint16 Bayer
+  id<MTLBuffer> buf_demosaic_f4_ = nil;   // full sensor float4
+  id<MTLBuffer> buf_ping_f4_ = nil;       // work-res float4
+  id<MTLBuffer> buf_pong_f4_ = nil;       // work-res float4
+  id<MTLBuffer> buf_orig_f4_ = nil;       // work-res float4 snapshot for DWT detail recovery
+  id<MTLBuffer> buf_mask_f32_ = nil;      // Shared work-res float (enables zero-copy mask PNG export!)
+  id<MTLBuffer> buf_dummy_f32_ = nil;     // 64-byte dummy buffer for unused bindings
+  id<MTLBuffer> buf_audit_ = nil;         // Shared uint32[2] {nan_count, inf_count}
+  id<MTLBuffer> buf_out_pack_ = nil;      // Shared output buffer (16-bit or 8-bit RGBA)
+  size_t alloc_out_pack_bytes_ = 0;
 
   // 1/4-res Tone Equalizer guided map
   uint32_t te_map_w_ = 0, te_map_h_ = 0;
@@ -151,6 +171,8 @@ class MetalEngine {
   bool demosaic_cache_valid_ = false;
   float cached_wb_[3] = {0, 0, 0};
   bool cached_hl_ = true;
+  bool cached_raw_denoise_ = false;
+  float cached_raw_denoise_str_ = 0.0f;
 };
 #endif
 

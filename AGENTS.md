@@ -11,7 +11,7 @@ Blazingtable's goal is to **fully deprecate stock darktable** on Apple Silicon b
 ### Architectural Decisions Locked In
 
 1. **Stock Darktable Is Deprecated as a Runtime Dependency**:
-   Blazingtable is the primary engine. All 4 AI capabilities (promptable SAM 2.1 object masking, RawNIND RAW denoise, NIND RGB denoise + DWT detail recovery, RealPLKSR / MetalFX upscaling) MUST be ported to run **100% natively inside Blazingtable** (Apple Neural Engine CoreML `MLProgram` + macOS Vision + Metal 4 over zero-copy `IOSurface`), with their outputs seamlessly integrated into the live pixelpipe and saved non-destructively in `.xmp`.
+   Blazingtable is the primary engine. All 4 AI capabilities (promptable Vision/SAM 2.1 ANE object masking, pre-demosaic Bayer RAW denoise, RGB denoise + exact wavelet DWT detail recovery, and MetalFX / CoreML 2×–4× super-resolution) run **100% natively inside Blazingtable** (`v0.3.0+`) over zero-copy Unified Memory + CoreML ANE + Vision + MetalFX + Metal 4, with non-destructive `.xmp` persistence and zero ONNX Runtime dependency.
 2. **Drop Deprecated Legacy Darktable Modules**:
    Any module explicitly discouraged/deprecated by modern darktable documentation (legacy display-referred modules such as `basecurve`, `filmic` v1–v3, `velvia`, `zone`, `shadhi`, `relight`, `bloom`, etc.) is **dropped** — do not waste effort porting them. Focus 100% on porting every modern scene-referred, geometry, lens, mask, and creative IOP to native Metal 4.
 3. **Local Gitignored Reference Oracle (`.oracle/`)**:

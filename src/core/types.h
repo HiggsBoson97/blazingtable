@@ -103,6 +103,24 @@ struct ParametricMask {
   bool invert = false;
 };
 
+struct AiMaskPoint {
+  float x = 0.5f;   // normalized [0..1]
+  float y = 0.5f;
+  int32_t label = 1;  // 1=foreground, 0=background
+};
+
+struct AiMaskSpec {
+  bool enabled = false;
+  std::string mode = "subject";  // "subject" | "point" | "box"
+  std::vector<AiMaskPoint> points;
+  bool has_box = false;
+  float box[4] = {0.0f, 0.0f, 1.0f, 1.0f};  // x0, y0, x1, y1
+  float refine_radius = 4.0f;
+  float feather = 0.02f;
+  bool invert = false;
+  std::string export_png_path;  // optional exact sensor-dim 16-bit PNG export
+};
+
 struct ModuleMask {
   bool enabled = false;
   float opacity = 1.0f;
@@ -111,6 +129,7 @@ struct ModuleMask {
   ParametricMask parametric;
   BlendOpParams blend;
   bool has_blend = false;
+  AiMaskSpec ai;
 };
 
 struct RawPrepareParams {
@@ -380,6 +399,25 @@ struct AgXParams {
   float saturation = 1.0f;
 };
 
+struct AiRawDenoiseParams {
+  bool enabled = false;
+  float strength = 0.65f;  // 0..1
+  float blend = 1.0f;      // 0..1 (1 = full denoised)
+};
+
+struct AiRgbDenoiseParams {
+  bool enabled = false;
+  float strength = 0.65f;         // 0..1
+  float detail_recovery = 0.35f;  // 0..1 DWT luminance detail recovery
+  float chroma_strength = 0.85f;  // 0..1
+};
+
+struct AiUpscaleParams {
+  bool enabled = false;
+  uint32_t scale = 2;      // 2 or 4
+  float sharpness = 0.25f; // 0..1 post-upscale edge polish
+};
+
 struct AneAiParams {
   bool enabled = false;
   bool ai_subject_mask = false;
@@ -387,6 +425,12 @@ struct AneAiParams {
   float ai_mask_strength = 0.85f;
   bool ai_denoise = false;
   float ai_denoise_strength = 0.5f;
+
+  // v0.3.0 Full Native Apple Silicon AI Suite (all 4 features)
+  AiMaskSpec mask;
+  AiRawDenoiseParams raw_denoise;
+  AiRgbDenoiseParams rgb_denoise;
+  AiUpscaleParams upscale;
 };
 
 enum class OutputColorSpace : uint32_t {
@@ -515,6 +559,14 @@ struct PipeStats {
   bool used_ane = false;
   bool used_media_engine = false;
   bool fp32_pipeline = true;
+  double ai_raw_denoise_ms = 0.0;
+  double ai_mask_ms = 0.0;
+  double ai_rgb_denoise_ms = 0.0;
+  double ai_upscale_ms = 0.0;
+  std::string ai_mask_backend;
+  std::string ai_raw_denoise_backend;
+  std::string ai_rgb_denoise_backend;
+  std::string ai_upscale_backend;
   uint32_t out_width = 0;
   uint32_t out_height = 0;
   double peak_rss_mb = 0.0;

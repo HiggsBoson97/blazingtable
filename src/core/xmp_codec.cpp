@@ -561,6 +561,29 @@ static void parse_json_mask(const JsonVal& jmask,
     bp.raster_mask_invert = rast->get_b("invert", false);
   }
 
+  // v0.3.0 Native Apple Silicon AI mask (subject / point / box)
+  if (const auto* ai = jmask.get("ai"); ai && ai->is_obj()) {
+    out.ai.enabled = true;
+    out.ai.mode = ai->get_s("mode", "subject");
+    out.ai.feather = std::clamp(ai->get_f("feather", 0.02f), 0.002f, 0.5f);
+    out.ai.invert = ai->get_b("invert", false);
+    out.ai.export_png_path = ai->get_s("export_png", "");
+    if (const auto* pts = ai->get("points"); pts && pts->is_arr()) {
+      for (const auto& pt : pts->arr) {
+        if (!pt.is_obj()) continue;
+        AiMaskPoint p;
+        p.x = pt.get_f("x", 0.5f);
+        p.y = pt.get_f("y", 0.5f);
+        p.label = pt.get_i("label", 1);
+        out.ai.points.push_back(p);
+      }
+    }
+    if (const auto* bx = ai->get("box"); bx && bx->is_arr() && bx->arr.size() >= 4) {
+      out.ai.has_box = true;
+      for (int i = 0; i < 4; ++i) out.ai.box[i] = float(bx->arr[i].num);
+    }
+  }
+
   if (bp.mask_mode == 0 && bp.opacity < 99.99f) {
     bp.mask_mode = 1u;  // uniform opacity blend
   }
@@ -945,13 +968,26 @@ std::string emit_darktable_xmp(const PipeState& state,
 
   std::ostringstream doc;
   doc << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Blazingtable 0.2.0\">\n"
+      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Blazingtable 0.3.0\">\n"
       << " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
       << "  <rdf:Description rdf:about=\"\"\n"
       << "    xmlns:darktable=\"http://darktable.sf.net/\"\n"
+      << "    xmlns:blazingtable=\"https://github.com/HiggsBoson97/blazingtable/ns/1.0/\"\n"
       << "    darktable:xmp_version=\"5\"\n"
       << "    darktable:history_end=\"" << next_hist_num << "\"\n"
       << "    darktable:iop_order_version=\"" << out_order_ver << "\"";
+  if (state.ane.raw_denoise.enabled) {
+    doc << "\n    blazingtable:ai_raw_denoise_strength=\"" << state.ane.raw_denoise.strength << "\""
+        << "\n    blazingtable:ai_raw_denoise_blend=\"" << state.ane.raw_denoise.blend << "\"";
+  }
+  if (state.ane.rgb_denoise.enabled) {
+    doc << "\n    blazingtable:ai_denoise_strength=\"" << state.ane.rgb_denoise.strength << "\""
+        << "\n    blazingtable:ai_denoise_detail=\"" << state.ane.rgb_denoise.detail_recovery << "\"";
+  }
+  if (state.ane.upscale.enabled) {
+    doc << "\n    blazingtable:ai_upscale_scale=\"" << state.ane.upscale.scale << "\""
+        << "\n    blazingtable:ai_upscale_sharpness=\"" << state.ane.upscale.sharpness << "\"";
+  }
   if (out_order_ver == 0 && !full_order_list.empty()) {
     doc << "\n    darktable:iop_order_list=\"" << full_order_list << "\"";
   }
@@ -1100,6 +1136,21 @@ bool dump_xmp_to_json(const std::string& xmp_path,
        << ",\"curve_toe_power\":" << st.agx.curve_toe_power
        << ",\"curve_shoulder_power\":" << st.agx.curve_shoulder_power
        << ",\"curve_gamma\":" << st.agx.curve_gamma << "}}";
+  }
+  if (st.ane.raw_denoise.enabled) {
+    sep();
+    os << "    {\"op\":\"ai_raw_denoise\",\"enabled\":true,\"params\":{\"strength\":"
+       << st.ane.raw_denoise.strength << ",\"blend\":" << st.ane.raw_denoise.blend << "}}";
+  }
+  if (st.ane.rgb_denoise.enabled) {
+    sep();
+    os << "    {\"op\":\"ai_denoise\",\"enabled\":true,\"params\":{\"strength\":"
+       << st.ane.rgb_denoise.strength << ",\"detail_recovery\":" << st.ane.rgb_denoise.detail_recovery << "}}";
+  }
+  if (st.ane.upscale.enabled) {
+    sep();
+    os << "    {\"op\":\"ai_upscale\",\"enabled\":true,\"params\":{\"scale\":"
+       << st.ane.upscale.scale << ",\"sharpness\":" << st.ane.upscale.sharpness << "}}";
   }
   for (const auto& oe : st.opaque_entries) {
     sep();
@@ -1346,6 +1397,48 @@ bool compile_edit_json(const std::string& json_text,
         rf.file = params->get_s("file", "");
       }
       out_state.rasterfiles.push_back(std::move(rf));
+    } else if (op == "ai_raw_denoise") {
+      out_state.ane.enabled = true;
+      out_state.ane.raw_denoise.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.ane.raw_denoise.strength = params->get_f("strength", 0.65f);
+        out_state.ane.raw_denoise.blend = params->get_f("blend", 1.0f);
+      }
+    } else if (op == "ai_denoise") {
+      out_state.ane.enabled = true;
+      out_state.ane.rgb_denoise.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.ane.rgb_denoise.strength = params->get_f("strength", 0.65f);
+        out_state.ane.rgb_denoise.detail_recovery = params->get_f("detail_recovery", 0.35f);
+        out_state.ane.rgb_denoise.chroma_strength = params->get_f("chroma_strength", 0.85f);
+      }
+    } else if (op == "ai_upscale") {
+      out_state.ane.enabled = true;
+      out_state.ane.upscale.enabled = enabled;
+      if (params && params->is_obj()) {
+        int32_t sc = params->get_i("scale", 2);
+        out_state.ane.upscale.scale = (sc == 4) ? 4u : 2u;
+        out_state.ane.upscale.sharpness = params->get_f("sharpness", 0.25f);
+      }
+    } else if (op == "ai_mask") {
+      out_state.ane.enabled = true;
+      out_state.ane.mask.enabled = enabled;
+      if (params && params->is_obj()) {
+        out_state.ane.mask.mode = params->get_s("mode", "subject");
+        out_state.ane.mask.feather = params->get_f("feather", 0.02f);
+        out_state.ane.mask.invert = params->get_b("invert", false);
+        out_state.ane.mask.export_png_path = params->get_s("export_png", "");
+        if (const auto* pts = params->get("points"); pts && pts->is_arr()) {
+          for (const auto& pt : pts->arr) {
+            if (!pt.is_obj()) continue;
+            out_state.ane.mask.points.push_back({pt.get_f("x", 0.5f), pt.get_f("y", 0.5f), pt.get_i("label", 1)});
+          }
+        }
+        if (const auto* bx = params->get("box"); bx && bx->is_arr() && bx->arr.size() >= 4) {
+          out_state.ane.mask.has_box = true;
+          for (int i = 0; i < 4; ++i) out_state.ane.mask.box[i] = float(bx->arr[i].num);
+        }
+      }
     } else if (enabled) {
       DiagnosticIssue d;
       d.severity = (opts.unsupported_policy == UnsupportedPolicy::Error) ? "error" : "warning";
@@ -1430,7 +1523,7 @@ std::string format_diagnostics_json(const std::vector<DiagnosticIssue>& diags,
 std::string get_edit_json_schema() {
   return R"JSON({
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Blazingtable Declarative Edit Spec v0.2.0",
+  "title": "Blazingtable Declarative Edit Spec v0.3.0",
   "type": "object",
   "properties": {
     "base_xmp": { "type": "string", "description": "Optional darktable .xmp sidecar to inherit before applying ops/patches" },
@@ -1443,7 +1536,7 @@ std::string get_edit_json_schema() {
         "type": "object",
         "required": ["op"],
         "properties": {
-          "op": { "type": "string", "enum": ["rawprepare","temperature","rasterfile","highlights","demosaic","flip","crop","exposure","toneequal","colorin","channelmixerrgb","denoiseprofile","diffuse","atrous","colorequal","colorbalancergb","filmicrgb","sigmoid","agx","colorout","gamma"] },
+          "op": { "type": "string", "enum": ["rawprepare","temperature","rasterfile","highlights","demosaic","flip","crop","exposure","toneequal","colorin","channelmixerrgb","denoiseprofile","diffuse","atrous","colorequal","colorbalancergb","filmicrgb","sigmoid","agx","colorout","gamma","ai_mask","ai_raw_denoise","ai_denoise","ai_upscale"] },
           "enabled": { "type": "boolean", "default": true },
           "instance": { "type": "integer", "default": 0 },
           "multi_name": { "type": "string" },

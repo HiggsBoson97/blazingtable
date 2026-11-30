@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/types.h"
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -9,28 +11,58 @@
 
 namespace bt {
 
+// Returns JSON describing all 4 native Apple Silicon AI tasks, active backends,
+// and discovered CoreML (.mlmodelc/.mlpackage) model directories.
+std::string list_ai_models_json();
+
+// Saves a float [0..1] mask buffer as a 16-bit grayscale PNG (exact sensor/work dimensions).
+bool export_mask_png16(const std::string& out_path,
+                       const float* mask_f32,
+                       uint32_t width,
+                       uint32_t height,
+                       std::string& err);
+
 #ifdef __OBJC__
-// Native Apple Neural Engine (ANE) accelerator via CoreML/Vision over zero-copy IOSurface.
+// Native Apple Silicon AI Engine (CoreML ANE + Apple Vision + MetalFX Hardware Scaler).
 // Zero ONNX Runtime dependency.
 class AneEngine {
  public:
   explicit AneEngine(id<MTLDevice> device);
   ~AneEngine();
 
-  // Generates a foreground/saliency AI mask on the M4 Neural Engine from an RGBA8
-  // preview buffer and wraps the resulting IOSurface directly as a zero-copy MTLTexture.
+  // Feature 1: Promptable AI Subject / Instance Mask (Apple Vision ANE / CoreML SAM 2.1).
+  // Takes GPU-rendered BGRA8 preview -> returns coarse float [0..1] mask in Shared MTLBuffer.
+  bool compute_ai_mask_f32(const uint8_t* bgra8,
+                           uint32_t width,
+                           uint32_t height,
+                           const AiMaskSpec& spec,
+                           id<MTLBuffer> __strong& out_mask_buf,
+                           uint32_t& out_w,
+                           uint32_t& out_h,
+                           std::string& out_backend,
+                           double& out_ms);
+
+  // Legacy v0.1 helper kept for backward compatibility with bench_slider
   id<MTLTexture> compute_subject_mask_zero_copy(const uint8_t* rgba8,
                                                 uint32_t width,
                                                 uint32_t height,
                                                 double& out_ane_ms);
 
-  // Returns a tiny 1x1 dummy texture when ANE mask is disabled.
+  // Feature 4: Native Apple MetalFX Hardware Spatial Upscaler (2x per stage, chainable to 4x).
+  // Encodes directly into the caller's MTLCommandBuffer (zero CPU sync, zero copy!).
+  bool encode_metalfx_upscale(id<MTLCommandBuffer> cb,
+                              id<MTLTexture> src_tex,
+                              id<MTLTexture> dst_tex,
+                              std::string& out_backend,
+                              std::string& err);
+
   id<MTLTexture> dummy_mask_texture() const { return dummy_tex_; }
 
  private:
   id<MTLDevice> device_;
   id<MTLTexture> dummy_tex_ = nil;
   id<MTLTexture> cached_mask_tex_ = nil;
+  id<MTLBuffer> cached_ai_mask_buf_ = nil;
 };
 #endif
 

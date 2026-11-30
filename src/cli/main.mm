@@ -2,6 +2,7 @@
 #import "core/xmp_codec.h"
 #import "core/xmp_parser.h"
 #import "metal/metal_engine.h"
+#import "silicon/ane_engine.h"
 #import "silicon/media_export.h"
 #import <Foundation/Foundation.h>
 #include <algorithm>
@@ -17,7 +18,7 @@
 #include <vector>
 
 #ifndef BLAZINGTABLE_VERSION
-#define BLAZINGTABLE_VERSION "0.2.0"
+#define BLAZINGTABLE_VERSION "0.3.0"
 #endif
 
 namespace {
@@ -78,7 +79,15 @@ static void print_usage() {
                "  --overwrite                    Overwrite existing output file cleanly\n"
                "  --no-sidecar-autoload          Do not auto-load <input>.xmp when no sidecar arg given\n"
                "  --compat-exit-codes            Map non-zero exit codes to 1\n"
-               "  --p3, --vp <WxH>, --quality <0..1>, --no-fusion\n",
+               "  --p3, --vp <WxH>, --quality <0..1>, --no-fusion\n\n"
+               "Native Apple Silicon AI Flags (v0.3.0 — CoreML ANE + Vision + MetalFX + Metal 4):\n"
+               "  --list-ai-models               List all 4 native AI tasks & active Apple Silicon backends\n"
+               "  --ai-mask <subject|point:x,y|box:x0,y0,x1,y1>\n"
+               "  --ai-mask-out <mask.png>       Save generated AI mask as 16-bit grayscale PNG\n"
+               "  --ai-raw-denoise [0..1]        Pre-demosaic Bayer RAW denoise (default 0.65)\n"
+               "  --ai-denoise [0..1]            Scene-linear RGB denoise (default 0.65)\n"
+               "  --ai-detail <0..1>             Wavelet DWT luminance detail recovery (default 0.35)\n"
+               "  --ai-upscale <2|4>             Native Apple MetalFX / CoreML 2x or 4x super-resolution\n",
                BLAZINGTABLE_VERSION);
 }
 
@@ -118,6 +127,15 @@ int main(int argc, char** argv) {
     bool no_sidecar_autoload = false;
     bool compat_exit_codes = false;
     bool print_schema = false;
+    bool list_ai_models = false;
+    bool cli_ai_raw_denoise = false;
+    float cli_ai_raw_denoise_str = 0.65f;
+    bool cli_ai_rgb_denoise = false;
+    float cli_ai_rgb_denoise_str = 0.65f;
+    float cli_ai_detail = 0.35f;
+    uint32_t cli_ai_upscale = 0;
+    std::string cli_ai_mask_arg;
+    std::string cli_ai_mask_out;
     float jpeg_quality = 0.95f;
     int png_bpp = 16;
     int tiff_bpp = 16;
@@ -247,6 +265,31 @@ int main(int argc, char** argv) {
         display_p3 = true;
       } else if (a == "--ane") {
         use_ane = true;
+      } else if (a == "--list-ai-models") {
+        list_ai_models = true;
+      } else if (a == "--ai-mask") {
+        if (!next_val(cli_ai_mask_arg)) return fail_fast(2, "MISSING_ARG", "--ai-mask requires subject|point:x,y|box:x0,y0,x1,y1");
+      } else if (a == "--ai-mask-out") {
+        if (!next_val(cli_ai_mask_out)) return fail_fast(2, "MISSING_ARG", "--ai-mask-out requires output PNG path");
+      } else if (a == "--ai-raw-denoise") {
+        cli_ai_raw_denoise = true;
+        if (i + 1 < argc && (std::isdigit(uint8_t(argv[i + 1][0])) || argv[i + 1][0] == '.')) {
+          cli_ai_raw_denoise_str = std::clamp(float(std::atof(argv[++i])), 0.05f, 1.0f);
+        }
+      } else if (a == "--ai-denoise") {
+        cli_ai_rgb_denoise = true;
+        if (i + 1 < argc && (std::isdigit(uint8_t(argv[i + 1][0])) || argv[i + 1][0] == '.')) {
+          cli_ai_rgb_denoise_str = std::clamp(float(std::atof(argv[++i])), 0.05f, 1.0f);
+        }
+      } else if (a == "--ai-detail") {
+        std::string v;
+        if (next_val(v)) cli_ai_detail = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.0f);
+      } else if (a == "--ai-upscale") {
+        std::string v;
+        if (!next_val(v)) return fail_fast(2, "MISSING_ARG", "--ai-upscale requires 2 or 4");
+        int sc = std::atoi(v.c_str());
+        if (sc != 2 && sc != 4) return fail_fast(2, "INVALID_ARG", "--ai-upscale scale must be 2 or 4");
+        cli_ai_upscale = uint32_t(sc);
       } else if (a == "--no-fusion") {
         enable_fusion = false;
       } else if (a == "--quality") {
@@ -262,6 +305,10 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // Pre-Init Instant Subcommands (< 5 ms, zero Metal init!)
     // -------------------------------------------------------------------------
+    if (list_ai_models) {
+      std::cout << bt::list_ai_models_json();
+      return 0;
+    }
     if (print_schema) {
       std::cout << bt::get_edit_json_schema();
       return 0;
@@ -434,6 +481,44 @@ int main(int argc, char** argv) {
     }
     state.upscale = upscale;
 
+    // Apply CLI v0.3.0 native AI overrides
+    if (cli_ai_raw_denoise) {
+      state.ane.enabled = true;
+      state.ane.raw_denoise.enabled = true;
+      state.ane.raw_denoise.strength = cli_ai_raw_denoise_str;
+    }
+    if (cli_ai_rgb_denoise) {
+      state.ane.enabled = true;
+      state.ane.rgb_denoise.enabled = true;
+      state.ane.rgb_denoise.strength = cli_ai_rgb_denoise_str;
+      state.ane.rgb_denoise.detail_recovery = cli_ai_detail;
+    }
+    if (cli_ai_upscale == 2u || cli_ai_upscale == 4u) {
+      state.ane.enabled = true;
+      state.ane.upscale.enabled = true;
+      state.ane.upscale.scale = cli_ai_upscale;
+    }
+    if (!cli_ai_mask_arg.empty() || !cli_ai_mask_out.empty()) {
+      state.ane.enabled = true;
+      state.ane.mask.enabled = true;
+      state.ane.mask.export_png_path = cli_ai_mask_out;
+      if (cli_ai_mask_arg.rfind("point:", 0) == 0) {
+        state.ane.mask.mode = "point";
+        float px = 0.5f, py = 0.5f;
+        std::sscanf(cli_ai_mask_arg.c_str() + 6, "%f,%f", &px, &py);
+        state.ane.mask.points.push_back({px, py, 1});
+      } else if (cli_ai_mask_arg.rfind("box:", 0) == 0) {
+        state.ane.mask.mode = "box";
+        float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
+        std::sscanf(cli_ai_mask_arg.c_str() + 4, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
+        state.ane.mask.has_box = true;
+        state.ane.mask.box[0] = x0; state.ane.mask.box[1] = y0;
+        state.ane.mask.box[2] = x1; state.ane.mask.box[3] = y1;
+      } else {
+        state.ane.mask.mode = "subject";
+      }
+    }
+
     // Detect output format & bit depth
     std::string fmt_probe = out_ext.empty() ? output_path : ("file." + out_ext);
     int bpp_hint = png_bpp;
@@ -489,6 +574,13 @@ int main(int argc, char** argv) {
          << ",\"total\":" << total_ms << "}"
          << ",\"dispatches\":" << stats.dispatch_count
          << ",\"mask_passes\":" << stats.mask_passes
+         << ",\"ai\":{"
+         << "\"used\":" << (stats.used_ane ? "true" : "false")
+         << ",\"mask_backend\":\"" << bt::json_escape(stats.ai_mask_backend) << "\""
+         << ",\"mask_ms\":" << stats.ai_mask_ms
+         << ",\"raw_denoise_backend\":\"" << bt::json_escape(stats.ai_raw_denoise_backend) << "\""
+         << ",\"rgb_denoise_backend\":\"" << bt::json_escape(stats.ai_rgb_denoise_backend) << "\""
+         << ",\"upscale_backend\":\"" << bt::json_escape(stats.ai_upscale_backend) << "\"}"
          << ",\"exposure_instances\":" << std::max<size_t>(state.exposure_instances.size(), state.exposure.enabled ? 1 : 0)
          << ",\"colorbalancergb_instances\":" << std::max<size_t>(state.colorbalancergb_instances.size(), state.colorbalancergb.enabled ? 1 : 0)
          << ",\"rasterfiles\":" << state.rasterfiles.size()

@@ -425,6 +425,26 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     state.iop_order_list = parse_iop_order_list(order_list_str);
   }
 
+  // v0.3.0 Native Blazingtable AI sidecar persistence attributes (ignored cleanly by stock darktable)
+  if (auto a = desc.attribute("blazingtable:ai_raw_denoise_strength")) {
+    state.ane.enabled = true;
+    state.ane.raw_denoise.enabled = true;
+    state.ane.raw_denoise.strength = a.as_float(0.65f);
+    state.ane.raw_denoise.blend = desc.attribute("blazingtable:ai_raw_denoise_blend").as_float(1.0f);
+  }
+  if (auto a = desc.attribute("blazingtable:ai_denoise_strength")) {
+    state.ane.enabled = true;
+    state.ane.rgb_denoise.enabled = true;
+    state.ane.rgb_denoise.strength = a.as_float(0.65f);
+    state.ane.rgb_denoise.detail_recovery = desc.attribute("blazingtable:ai_denoise_detail").as_float(0.35f);
+  }
+  if (auto a = desc.attribute("blazingtable:ai_upscale_scale")) {
+    state.ane.enabled = true;
+    state.ane.upscale.enabled = true;
+    state.ane.upscale.scale = (a.as_int(2) == 4) ? 4u : 2u;
+    state.ane.upscale.sharpness = desc.attribute("blazingtable:ai_upscale_sharpness").as_float(0.25f);
+  }
+
   // 1. Parse masks_history
   std::unordered_map<int32_t, ParsedMaskEntry> mask_map;
   for (pugi::xml_node li : desc.child("darktable:masks_history").child("rdf:Seq").children("rdf:li")) {
