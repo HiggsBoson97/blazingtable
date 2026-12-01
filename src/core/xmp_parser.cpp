@@ -485,6 +485,14 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     state.ane.upscale.scale = (a.as_int(2) == 4) ? 4u : 2u;
     state.ane.upscale.sharpness = desc.attribute("blazingtable:ai_upscale_sharpness").as_float(0.25f);
   }
+  if (auto a = desc.attribute("blazingtable:ai_mask_mode")) {
+    std::string m = a.as_string("");
+    if (!m.empty()) {
+      state.ane.enabled = true;
+      state.ane.mask.enabled = true;
+      state.ane.mask.mode = m;
+    }
+  }
 
   // 1. Parse masks_history
   std::unordered_map<int32_t, ParsedMaskEntry> mask_map;

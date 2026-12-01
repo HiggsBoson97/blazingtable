@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.5.0 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.6.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -106,6 +106,7 @@ add_library(blazingtable_core STATIC
   src/core/xmp_codec.cpp
   src/core/lut_style_loader.cpp
   src/core/daemon.mm
+  src/core/scene_intel.mm
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
   src/silicon/ane_engine.mm

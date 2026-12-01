@@ -463,6 +463,15 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
         for b in [openBtn, saveBtn, expBtn] { b.bezelStyle = .rounded; actRow.addArrangedSubview(b) }
         sidebar.addArrangedSubview(actRow)
 
+        addHeader("ZERO-CLICK SHOOT BRAIN (v0.6.0 ANE)")
+        let brainRow = NSStackView()
+        brainRow.orientation = .horizontal
+        brainRow.spacing = 6
+        let autoBtn = NSButton(title: "Auto-Grade", target: self, action: #selector(runAutoGrade))
+        let matchBtn = NSButton(title: "Match Look…", target: self, action: #selector(runMatchLookDialog))
+        for b in [autoBtn, matchBtn] { b.bezelStyle = .rounded; brainRow.addArrangedSubview(b) }
+        sidebar.addArrangedSubview(brainRow)
+
         addHeader("EXPOSURE & TONE (UNIFIED JSON)")
         addSlider("Exposure EV", min: -3.0, max: 3.0, val: 0.0) { self.mutateModel { $0.exposureEv = $0.exposureEv == $1 ? $0.exposureEv : $1 }(self.model, $0) }
         addSlider("AgX Contrast", min: 1.2, max: 4.5, val: 2.75) { v in self.mutateModel { $0.agxContrast = v } }
@@ -484,7 +493,16 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
         addSlider("Raw Denoise", min: 0.1, max: 1.0, val: 0.65) { v in self.mutateModel { $0.aiRawDenoiseStr = v } }
         addToggle("AI RGB Denoise + DWT", on: false) { v in self.mutateModel { $0.aiRgbDenoiseEnabled = v } }
         addSlider("DWT Detail", min: 0.0, max: 1.0, val: 0.35) { v in self.mutateModel { $0.aiDetailRecovery = v } }
-        addToggle("AI Vision Subject Mask", on: false) { v in self.mutateModel { $0.aiMaskEnabled = v } }
+        addToggle("AI Semantic Mask", on: false) { v in self.mutateModel { $0.aiMaskEnabled = v } }
+        let maskPop = NSPopUpButton(frame: .zero, pullsDown: false)
+        maskPop.addItems(withTitles: ["subject", "background", "sky", "skin", "hair", "eyes", "teeth", "clothes"])
+        let popBox = PopupAction { [weak self] cls in
+            self?.mutateModel { m in m.aiMaskMode = cls; m.aiMaskEnabled = true }
+        }
+        maskPop.target = popBox
+        maskPop.action = #selector(PopupAction.picked(_:))
+        objc_setAssociatedObject(maskPop, &PopupAction.key, popBox, .OBJC_ASSOCIATION_RETAIN)
+        sidebar.addArrangedSubview(maskPop)
         addToggle("Canvas Click-to-Mask Mode", on: false) { v in self.canvas.aiMaskPickMode = v }
         addSlider("Mask Boost EV", min: -2.0, max: 2.0, val: 0.55) { v in self.mutateModel { $0.aiMaskBoostEv = v } }
 
@@ -591,6 +609,25 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
                         DispatchQueue.main.async { btn.image = img }
                     }
                 }
+                if let cptr = bt_cull_image_json(u.path) {
+                    defer { bt_free_string(cptr) }
+                    let s = String(cString: cptr)
+                    if let d = s.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                       let items = obj["items"] as? [[String: Any]],
+                       let it = items.first {
+                        let flag = (it["pick_flag"] as? String) ?? "review"
+                        let score = (it["cull_score"] as? Double) ?? 0.0
+                        let sharp = (it["focus_sharpness"] as? Double) ?? 0.0
+                        let eyes = (it["eyes_open"] as? Bool) ?? true
+                        DispatchQueue.main.async {
+                            btn.wantsLayer = true
+                            btn.layer?.borderWidth = 2.0
+                            btn.layer?.borderColor = (flag == "pick" ? NSColor.systemGreen : (flag == "reject" ? NSColor.systemRed : NSColor.systemOrange)).cgColor
+                            btn.toolTip = String(format: "%@ | %@ (%.0f) | Focus %.0f | Eyes %@", u.lastPathComponent, flag.uppercased(), score, sharp, eyes ? "Open" : "Closed")
+                        }
+                    }
+                }
             }
         }
     }
@@ -660,6 +697,36 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func runAutoGrade() {
+        guard let eng = engine else { return }
+        var errBuf = [CChar](repeating: 0, count: 256)
+        if bt_auto_grade(eng, 1.0, &errBuf, Int32(errBuf.count)) {
+            syncJsonEditorFromEngine()
+            canvas.needsRender = true
+            hudLabel.stringValue = " Auto-Grade solved directly into editable IOPs (0 opaque LUTs) "
+        }
+    }
+
+    @objc func runMatchLookDialog() {
+        guard let eng = engine else { return }
+        let p = NSOpenPanel()
+        p.title = "Choose Reference Image for Editable Match Look"
+        p.canChooseFiles = true
+        p.canChooseDirectories = false
+        if p.runModal() == .OK, let ref = p.url {
+            var preDe: Float = 0, postDe: Float = 0
+            var errBuf = [CChar](repeating: 0, count: 256)
+            if bt_match_look(eng, ref.path, 1.0, &preDe, &postDe, &errBuf, Int32(errBuf.count)) {
+                syncJsonEditorFromEngine()
+                canvas.needsRender = true
+                hudLabel.stringValue = String(
+                    format: " Match Look (%@): dE %.1f -> %.1f (100%% editable IOPs) ",
+                    ref.lastPathComponent, preDe, postDe
+                )
+            }
+        }
+    }
+
     @objc func performUndo() { undoMgr.undo() }
     @objc func performRedo() { undoMgr.redo() }
     @objc func resetEdits() {
@@ -693,6 +760,15 @@ final class ToggleAction: NSObject {
     let cb: (Bool) -> Void
     init(_ cb: @escaping (Bool) -> Void) { self.cb = cb }
     @objc func toggled(_ sender: NSButton) { cb(sender.state == .on) }
+}
+
+final class PopupAction: NSObject {
+    static var key: UInt8 = 0
+    let cb: (String) -> Void
+    init(_ cb: @escaping (String) -> Void) { self.cb = cb }
+    @objc func picked(_ sender: NSPopUpButton) {
+        if let t = sender.titleOfSelectedItem { cb(t) }
+    }
 }
 
 let app = NSApplication.shared

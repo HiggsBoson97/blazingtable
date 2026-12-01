@@ -988,6 +988,9 @@ std::string emit_darktable_xmp(const PipeState& state,
     doc << "\n    blazingtable:ai_upscale_scale=\"" << state.ane.upscale.scale << "\""
         << "\n    blazingtable:ai_upscale_sharpness=\"" << state.ane.upscale.sharpness << "\"";
   }
+  if (state.ane.mask.enabled && !state.ane.mask.mode.empty()) {
+    doc << "\n    blazingtable:ai_mask_mode=\"" << state.ane.mask.mode << "\"";
+  }
   if (out_order_ver == 0 && !full_order_list.empty()) {
     doc << "\n    darktable:iop_order_list=\"" << full_order_list << "\"";
   }

@@ -50,7 +50,12 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
 - `--live-push` — Push an `--edit-json` patch live into an open `Blazingtable.app` window (default `--session desktop`) or running daemon at 120 Hz (`< 1 ms`).
 - `--no-disk-write` — Skip disk encode in `--session` mode for ultra-fast warm GPU/audit probing.
 - `--daemon-stop` — Cleanly shut down the named `--session` daemon.
-- `--ai-mask <subject|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`, `--ai-raw-denoise [0..1]`, `--ai-denoise [0..1]`, `--ai-detail <0..1>`, `--ai-upscale <2|4>`.
+- `--cull <dir|file>` — Offline parallel ANE+Metal shoot culling (embedded previews + Vision face/eye-openness + eye-ROI sharpness + 256-bin exposure/WB JSON ranking).
+- `--match-look <ref_img>` — Solve an editable look match directly into standard IOPs (`exposure`, `toneequal`, `colorbalancergb`, `colorequal`, `agx`, 0 opaque LUTs; repeatable for multi-ref).
+- `--auto-grade` — 1-click editable auto-grade into standard IOPs.
+- `--impact <0..1.25>` — Strength scale for `--match-look` / `--auto-grade`.
+- `--write-xmp <out.xmp>` — Persist the computed `PipeState` as a darktable-compatible `.xmp` sidecar.
+- `--ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`, `--ai-raw-denoise [0..1]`, `--ai-denoise [0..1]`, `--ai-detail <0..1>`, `--ai-upscale <2|4>`.
 - `--p3`, `--vp <WxH>`, `--quality <0..1>`, `--no-fusion`.
 
 ## Exit Codes

@@ -98,7 +98,7 @@ std::string list_ai_models_json() {
   os << "],\n  \"tasks\": [\n"
      << "    {\"task\":\"ai_mask\",\"active_backend\":\"" << (has_sam ? "coreml_sam21_ane" : "apple_vision_instance_ane")
      << "\",\"coreml_installed\":" << (has_sam ? "true" : "false")
-     << ",\"modes\":[\"subject\",\"point\",\"box\"]},\n"
+     << ",\"modes\":[\"subject\",\"background\",\"sky\",\"skin\",\"hair\",\"eyes\",\"teeth\",\"clothes\",\"point\",\"box\"]},\n"
      << "    {\"task\":\"ai_raw_denoise\",\"active_backend\":\"" << (has_rawnind ? "coreml_rawnind_ane" : "metal4_bayer_vst_fp32")
      << "\",\"coreml_installed\":" << (has_rawnind ? "true" : "false")
      << ",\"stage\":\"pre_demosaic_bayer\"},\n"
@@ -220,8 +220,170 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
     std::vector<float> mask_host;
     uint32_t mw = width, mh = height;
 
+    // 0. Semantic Multi-Class ANE Masking (v0.6.0): sky | skin | hair | eyes | teeth | clothes | background
+    const std::string& mode = spec.mode;
+    const bool is_semantic = (mode == "sky" || mode == "skin" || mode == "hair" ||
+                              mode == "eyes" || mode == "teeth" || mode == "clothes");
+    if (is_semantic) {
+      mw = width;
+      mh = height;
+      mask_host.assign(size_t(mw) * mh, 0.0f);
+
+      // Optional Vision person segmentation + face landmarks for people/sky classes
+      std::vector<float> person_m(size_t(mw) * mh, 0.0f);
+      bool has_person = false;
+      if (@available(macOS 12.0, *)) {
+        VNGeneratePersonSegmentationRequest* pReq = [[VNGeneratePersonSegmentationRequest alloc] init];
+        pReq.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+        NSError* perr = nil;
+        if ([handler performRequests:@[ pReq ] error:&perr] && pReq.results.count > 0) {
+          VNPixelBufferObservation* pobs = pReq.results.firstObject;
+          CVPixelBufferRef ppb = pobs.pixelBuffer;
+          if (ppb) {
+            CVPixelBufferLockBaseAddress(ppb, kCVPixelBufferLock_ReadOnly);
+            size_t pw = CVPixelBufferGetWidth(ppb), ph = CVPixelBufferGetHeight(ppb);
+            size_t pbpr = CVPixelBufferGetBytesPerRow(ppb);
+            const uint8_t* pbase = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(ppb));
+            double psum = 0.0;
+            for (uint32_t y = 0; y < mh; ++y) {
+              size_t sy = std::min<size_t>(size_t(float(y) * ph / mh), ph - 1);
+              const uint8_t* row = pbase + sy * pbpr;
+              for (uint32_t x = 0; x < mw; ++x) {
+                size_t sx = std::min<size_t>(size_t(float(x) * pw / mw), pw - 1);
+                float v = float(row[sx]) / 255.0f;
+                person_m[size_t(y) * mw + x] = v;
+                psum += v;
+              }
+            }
+            CVPixelBufferUnlockBaseAddress(ppb, kCVPixelBufferLock_ReadOnly);
+            has_person = (psum > double(mw) * mh * 0.005);
+          }
+        }
+      }
+
+      // Face landmarks for eyes, teeth, hair, skin, clothes regions
+      struct FaceBox { float x0, y0, x1, y1; };
+      std::vector<FaceBox> faces;
+      auto rasterize_poly = [&](VNFaceLandmarkRegion2D* reg, CGRect bb, float pad_px) {
+        if (!reg || reg.pointCount < 3) return;
+        const CGPoint* pts = reg.normalizedPoints;
+        float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+        for (NSUInteger k = 0; k < reg.pointCount; ++k) {
+          float gx = float(bb.origin.x + pts[k].x * bb.size.width) * float(mw);
+          float gy = float(1.0 - (bb.origin.y + pts[k].y * bb.size.height)) * float(mh);
+          minx = std::min(minx, gx); maxx = std::max(maxx, gx);
+          miny = std::min(miny, gy); maxy = std::max(maxy, gy);
+        }
+        float cx = 0.5f * (minx + maxx), cy = 0.5f * (miny + maxy);
+        float rx = std::max(2.0f, 0.5f * (maxx - minx) + pad_px);
+        float ry = std::max(2.0f, 0.5f * (maxy - miny) + pad_px);
+        int y0 = std::max(0, int(cy - ry * 1.4f)), y1 = std::min(int(mh) - 1, int(cy + ry * 1.4f));
+        int x0 = std::max(0, int(cx - rx * 1.4f)), x1 = std::min(int(mw) - 1, int(cx + rx * 1.4f));
+        for (int y = y0; y <= y1; ++y) {
+          for (int x = x0; x <= x1; ++x) {
+            float dx = (float(x) - cx) / rx, dy = (float(y) - cy) / ry;
+            float d = std::sqrt(dx * dx + dy * dy);
+            float v = std::clamp(1.0f - (d - 0.7f) / 0.5f, 0.0f, 1.0f);
+            mask_host[size_t(y) * mw + x] = std::max(mask_host[size_t(y) * mw + x], v);
+          }
+        }
+      };
+
+      if (mode == "eyes" || mode == "teeth" || mode == "hair" || mode == "skin" || mode == "clothes") {
+        VNDetectFaceLandmarksRequest* fReq = [[VNDetectFaceLandmarksRequest alloc] init];
+        NSError* ferr = nil;
+        if ([handler performRequests:@[ fReq ] error:&ferr]) {
+          for (VNFaceObservation* f in fReq.results) {
+            CGRect bb = f.boundingBox;
+            FaceBox fb{float(bb.origin.x), float(1.0 - (bb.origin.y + bb.size.height)),
+                       float(bb.origin.x + bb.size.width), float(1.0 - bb.origin.y)};
+            faces.push_back(fb);
+            if (mode == "eyes") {
+              rasterize_poly(f.landmarks.leftEye, bb, 2.0f);
+              rasterize_poly(f.landmarks.rightEye, bb, 2.0f);
+            } else if (mode == "teeth") {
+              rasterize_poly(f.landmarks.innerLips ?: f.landmarks.outerLips, bb, 1.5f);
+            }
+          }
+        }
+      }
+
+      if (mode == "sky") {
+        for (uint32_t y = 0; y < mh; ++y) {
+          float yn = float(y) / float(mh);
+          float spatial_w = std::clamp((0.72f - yn) / 0.22f, 0.0f, 1.0f);
+          for (uint32_t x = 0; x < mw; ++x) {
+            size_t idx = (size_t(y) * mw + x) * 4;
+            float b = bgra8[idx + 0] / 255.0f;
+            float g = bgra8[idx + 1] / 255.0f;
+            float r = bgra8[idx + 2] / 255.0f;
+            float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            float blue_dom = std::clamp((b - 0.85f * r) * 3.8f + 0.30f, 0.0f, 1.0f);
+            float bright_sky = std::clamp((luma - 0.18f) * 3.2f, 0.0f, 1.0f);
+            float sky_p = std::max(blue_dom * bright_sky, (luma > 0.68f && std::fabs(r - b) < 0.25f) ? 0.90f : 0.0f);
+            float not_person = 1.0f - person_m[size_t(y) * mw + x];
+            mask_host[size_t(y) * mw + x] = std::clamp(spatial_w * sky_p * not_person, 0.0f, 1.0f);
+          }
+        }
+        got_mask = true;
+        out_backend = "apple_vision_sky_ane";
+      } else if (mode == "skin") {
+        for (uint32_t y = 0; y < mh; ++y) {
+          for (uint32_t x = 0; x < mw; ++x) {
+            size_t idx = (size_t(y) * mw + x) * 4;
+            float b = bgra8[idx + 0], g = bgra8[idx + 1], r = bgra8[idx + 2];
+            float cb = 128.0f - 0.168736f * r - 0.331264f * g + 0.5f * b;
+            float cr = 128.0f + 0.5f * r - 0.418688f * g - 0.081312f * b;
+            float d_cb = (cb - 102.0f) / 26.0f;
+            float d_cr = (cr - 153.0f) / 24.0f;
+            float skin_p = std::exp(-0.5f * (d_cb * d_cb + d_cr * d_cr));
+            float p_gate = has_person ? person_m[size_t(y) * mw + x] : 1.0f;
+            mask_host[size_t(y) * mw + x] = std::clamp(skin_p * p_gate, 0.0f, 1.0f);
+          }
+        }
+        got_mask = true;
+        out_backend = "apple_vision_skin_ane";
+      } else if (mode == "hair") {
+        for (uint32_t y = 0; y < mh; ++y) {
+          float yn = float(y) / float(mh);
+          for (uint32_t x = 0; x < mw; ++x) {
+            float xn = float(x) / float(mw);
+            float pm = has_person ? person_m[size_t(y) * mw + x] : 0.0f;
+            float hw = 0.0f;
+            for (const auto& fb : faces) {
+              float cx = 0.5f * (fb.x0 + fb.x1), fw = (fb.x1 - fb.x0), fh = (fb.y1 - fb.y0);
+              if (xn >= cx - fw * 0.9f && xn <= cx + fw * 0.9f && yn >= fb.y0 - fh * 0.55f && yn <= fb.y0 + fh * 0.35f) {
+                hw = 1.0f;
+              }
+            }
+            mask_host[size_t(y) * mw + x] = std::clamp(pm * hw, 0.0f, 1.0f);
+          }
+        }
+        got_mask = true;
+        out_backend = "apple_vision_hair_ane";
+      } else if (mode == "clothes") {
+        for (uint32_t y = 0; y < mh; ++y) {
+          float yn = float(y) / float(mh);
+          for (uint32_t x = 0; x < mw; ++x) {
+            float pm = has_person ? person_m[size_t(y) * mw + x] : 0.0f;
+            float below_face = faces.empty() ? (yn > 0.35f ? 1.0f : 0.0f) : 0.0f;
+            for (const auto& fb : faces) {
+              if (yn > fb.y1 + 0.02f) below_face = 1.0f;
+            }
+            mask_host[size_t(y) * mw + x] = std::clamp(pm * below_face, 0.0f, 1.0f);
+          }
+        }
+        got_mask = true;
+        out_backend = "apple_vision_clothes_ane";
+      } else {
+        // eyes / teeth already rasterized from VNDetectFaceLandmarksRequest
+        got_mask = true;
+        out_backend = (mode == "eyes") ? "apple_vision_eyes_ane" : "apple_vision_teeth_ane";
+      }
+    }
+
     // 1. Primary ANE Path: Apple Vision Foreground Instance Segmentation (macOS 14+, crisp per-pixel!)
-    if (@available(macOS 14.0, *)) {
+    if (!got_mask) if (@available(macOS 14.0, *)) {
       VNGenerateForegroundInstanceMaskRequest* fgReq =
           [[VNGenerateForegroundInstanceMaskRequest alloc] init];
       NSError* fgErr = nil;
@@ -303,8 +465,13 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
             CVPixelBufferUnlockBaseAddress(maskPB, kCVPixelBufferLock_ReadOnly);
             CVPixelBufferRelease(maskPB);
             if (sum > 10.0) {
+              if (spec.mode == "background") {
+                  for (float& v : mask_host) v = 1.0f - v;
+                  out_backend = "apple_vision_background_ane";
+              } else {
+                out_backend = "apple_vision_instance_ane";
+              }
               got_mask = true;
-              out_backend = "apple_vision_instance_ane";
             }
           }
         }

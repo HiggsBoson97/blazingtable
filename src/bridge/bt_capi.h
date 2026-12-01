@@ -88,6 +88,20 @@ bool bt_start_live_server(bt_engine_t* eng,
                           int err_len);
 void bt_stop_live_server(bt_engine_t* eng);
 
+// v0.6.0 Offline Apple Silicon Scene Intelligence (Culling + Editable Match Look / Auto-Grade)
+char* bt_cull_image_json(const char* image_path);  // free with bt_free_string
+bool bt_match_look(bt_engine_t* eng,
+                   const char* ref_image_path,
+                   float impact,
+                   float* out_pre_de,
+                   float* out_post_de,
+                   char* err_buf,
+                   int err_len);
+bool bt_auto_grade(bt_engine_t* eng,
+                   float impact,
+                   char* err_buf,
+                   int err_len);
+
 void bt_free_string(char* s);
 void bt_free_bytes(uint8_t* p);
 

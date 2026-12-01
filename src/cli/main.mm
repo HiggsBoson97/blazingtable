@@ -1,5 +1,6 @@
 #import "core/daemon.h"
 #import "core/lut_style_loader.h"
+#import "core/scene_intel.h"
 #import "core/raw_loader.h"
 #import "core/xmp_codec.h"
 #import "core/xmp_parser.h"
@@ -129,9 +130,14 @@ static void print_usage() {
                "  --live-push                    Push edit live into Desktop/daemon session at 120Hz\n"
                "  --no-disk-write                Skip disk export in --session mode (warm GPU probe)\n"
                "  --daemon-stop                  Shut down the named --session daemon cleanly\n"
+               "  --cull <dir|file>              Offline ANE+Metal culling (eye/focus/EV/WB JSON)\n"
+               "  --match-look <ref_img>         Solve editable IOPs matching reference look (repeatable)\n"
+               "  --auto-grade                   1-click editable auto-grade into standard IOPs\n"
+               "  --impact <0..1.25>             Strength scale for --match-look / --auto-grade\n"
+               "  --write-xmp <out.xmp>          Persist computed PipeState as darktable .xmp sidecar\n"
                "  --log-json, --compat-report, --on-unsupported=<error|warn|ignore>, --overwrite\n"
-               "  --list-ai-models, --ai-mask <subject|point:x,y|box:...>, --ai-mask-out <mask.png>\n"
-               "  --ai-raw-denoise [0..1], --ai-denoise [0..1], --ai-detail <0..1>, --ai-upscale <2|4>\n",
+               "  --list-ai-models, --ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:...>\n"
+               "  --ai-mask-out <mask.png>, --ai-raw-denoise [0..1], --ai-denoise [0..1], --ai-detail <0..1>, --ai-upscale <2|4>\n",
                BLAZINGTABLE_VERSION);
 }
 
@@ -195,6 +201,11 @@ int main(int argc, char** argv) {
     bool live_push = false;
     bool daemon_stop = false;
     bool no_disk_write = false;
+    std::vector<std::string> cull_paths;
+    std::vector<std::string> match_look_refs;
+    bool auto_grade = false;
+    float look_impact = 1.0f;
+    std::string cli_write_xmp;
     float jpeg_quality = 0.95f;
     int png_bpp = 16;
     int tiff_bpp = 16;
@@ -353,6 +364,18 @@ int main(int argc, char** argv) {
         daemon_stop = true;
       } else if (a == "--no-disk-write") {
         no_disk_write = true;
+      } else if (a == "--cull") {
+        std::string v; if (!next_val(v)) return fail_fast(2, "MISSING_ARG", "--cull requires a file or directory");
+        cull_paths.push_back(v);
+      } else if (a == "--match-look") {
+        std::string v; if (!next_val(v)) return fail_fast(2, "MISSING_ARG", "--match-look requires a reference image");
+        match_look_refs.push_back(v);
+      } else if (a == "--auto-grade") {
+        auto_grade = true;
+      } else if (a == "--impact") {
+        std::string v; if (next_val(v)) look_impact = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.25f);
+      } else if (a == "--write-xmp") {
+        if (!next_val(cli_write_xmp)) return fail_fast(2, "MISSING_ARG", "--write-xmp requires an output .xmp path");
       } else if (a == "--no-fusion") { enable_fusion = false;
       } else if (a == "--quality") {
         std::string v; if (next_val(v)) jpeg_quality = std::clamp(float(std::atof(v.c_str())), 0.01f, 1.0f);
@@ -366,6 +389,23 @@ int main(int argc, char** argv) {
     // Pre-init instant subcommands (< 5 ms)
     if (list_ai_models) { std::cout << bt::list_ai_models_json(); return 0; }
     if (print_schema) { std::cout << bt::get_edit_json_schema(); return 0; }
+
+    // Offline parallel ANE+Metal Shoot Culling (`--cull <dir|files...>`)
+    if (!cull_paths.empty()) {
+      std::vector<std::string> targets;
+      for (const auto& cp : cull_paths) {
+        if (!std::filesystem::exists(cp)) return fail_fast(2, "INPUT_NOT_FOUND", "--cull path not found: " + cp);
+        collect_images_from_path(cp, targets);
+      }
+      for (const auto& p : pos) {
+        if (std::filesystem::exists(p)) collect_images_from_path(p, targets);
+      }
+      if (targets.empty()) return fail_fast(2, "NO_IMAGES", "No supported images found for --cull");
+      double cull_ms = 0.0;
+      auto res = bt::cull_images(targets, cull_ms);
+      std::cout << bt::format_cull_json(res, cull_ms);
+      return 0;
+    }
 
     // Daemon shutdown command
     if (daemon_stop) {
@@ -587,6 +627,18 @@ int main(int argc, char** argv) {
         }
       }
 
+      // Apply --match-look or --auto-grade (solves purely into editable IOPs, 0 opaque LUTs!)
+      bt::MatchLookReport ml_rep;
+      if (!match_look_refs.empty()) {
+        if (!bt::solve_match_look(match_look_refs, input_path, look_impact, state, ml_rep)) {
+          return fail_fast(3, "MATCH_LOOK_FAILED", ml_rep.error);
+        }
+      } else if (auto_grade) {
+        if (!bt::solve_auto_grade(input_path, look_impact, state, ml_rep)) {
+          return fail_fast(3, "AUTO_GRADE_FAILED", ml_rep.error);
+        }
+      }
+
       // Apply --style (.dtstyle XML)
       if (!style_arg.empty()) {
         if (!bt::apply_dtstyle_file(style_arg, style_overwrite, state, err, item_opts)) {
@@ -622,7 +674,21 @@ int main(int argc, char** argv) {
           state.ane.mask.mode = "box"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
           std::sscanf(cli_ai_mask_arg.c_str() + 4, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
           state.ane.mask.has_box = true; state.ane.mask.box[0] = x0; state.ane.mask.box[1] = y0; state.ane.mask.box[2] = x1; state.ane.mask.box[3] = y1;
-        } else { state.ane.mask.mode = "subject"; }
+        } else if (cli_ai_mask_arg == "background" || cli_ai_mask_arg == "sky" ||
+                   cli_ai_mask_arg == "skin" || cli_ai_mask_arg == "hair" ||
+                   cli_ai_mask_arg == "eyes" || cli_ai_mask_arg == "teeth" ||
+                   cli_ai_mask_arg == "clothes") {
+          state.ane.mask.mode = cli_ai_mask_arg;
+        } else {
+          state.ane.mask.mode = "subject";
+        }
+      }
+
+      if (!cli_write_xmp.empty()) {
+        std::string xml = bt::emit_darktable_xmp(state, dt_target, info.is_rgb_input);
+        std::ofstream ofs(cli_write_xmp);
+        if (!ofs) return fail_fast(4, "WRITE_XMP_FAILED", "Cannot write XMP: " + cli_write_xmp);
+        ofs << xml;
       }
 
       int bpp_hint = png_bpp;
@@ -673,6 +739,12 @@ int main(int argc, char** argv) {
            << ",\"raw_denoise_backend\":\"" << bt::json_escape(stats.ai_raw_denoise_backend) << "\""
            << ",\"rgb_denoise_backend\":\"" << bt::json_escape(stats.ai_rgb_denoise_backend) << "\""
            << ",\"upscale_backend\":\"" << bt::json_escape(stats.ai_upscale_backend) << "\"}"
+           << ",\"match_look\":{\"used\":" << (ml_rep.ok ? "true" : "false")
+           << ",\"impact\":" << ml_rep.impact
+           << ",\"pre_de2000\":" << ml_rep.pre_de2000
+           << ",\"post_de2000\":" << ml_rep.post_de2000
+           << ",\"reduction_pct\":" << ml_rep.reduction_pct
+           << ",\"solve_ms\":" << ml_rep.solve_ms << "}"
            << ",\"exposure_instances\":" << std::max<size_t>(state.exposure_instances.size(), state.exposure.enabled ? 1 : 0)
            << ",\"colorbalancergb_instances\":" << std::max<size_t>(state.colorbalancergb_instances.size(), state.colorbalancergb.enabled ? 1 : 0)
            << ",\"rasterfiles\":" << state.rasterfiles.size()

@@ -1,6 +1,7 @@
 #import "bridge/bt_capi.h"
 #import "core/daemon.h"
 #import "core/raw_loader.h"
+#import "core/scene_intel.h"
 #import "core/xmp_codec.h"
 #import "core/xmp_parser.h"
 #import "metal/metal_engine.h"
@@ -283,6 +284,54 @@ void bt_stop_live_server(bt_engine_t* eng) {
     eng->live_server->stop();
     eng->live_server.reset();
   }
+}
+
+char* bt_cull_image_json(const char* image_path) {
+  if (!image_path || !image_path[0]) return nullptr;
+  double total_ms = 0.0;
+  auto res = bt::cull_images({std::string(image_path)}, total_ms);
+  return dup_str(bt::format_cull_json(res, total_ms));
+}
+
+bool bt_match_look(bt_engine_t* eng,
+                   const char* ref_image_path,
+                   float impact,
+                   float* out_pre_de,
+                   float* out_post_de,
+                   char* err_buf,
+                   int err_len) {
+  if (!eng || !ref_image_path || eng->raw_path.empty()) return false;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  bt::PipeState next = eng->state;
+  bt::MatchLookReport rep;
+  if (!bt::solve_match_look({std::string(ref_image_path)}, eng->raw_path, impact, next, rep)) {
+    set_err(err_buf, err_len, rep.error);
+    return false;
+  }
+  next.colorout.display_p3 = true;
+  next.colorout.color_space = bt::OutputColorSpace::DisplayP3;
+  eng->state = std::move(next);
+  if (out_pre_de) *out_pre_de = rep.pre_de2000;
+  if (out_post_de) *out_post_de = rep.post_de2000;
+  return true;
+}
+
+bool bt_auto_grade(bt_engine_t* eng,
+                   float impact,
+                   char* err_buf,
+                   int err_len) {
+  if (!eng || eng->raw_path.empty()) return false;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  bt::PipeState next = eng->state;
+  bt::MatchLookReport rep;
+  if (!bt::solve_auto_grade(eng->raw_path, impact, next, rep)) {
+    set_err(err_buf, err_len, rep.error);
+    return false;
+  }
+  next.colorout.display_p3 = true;
+  next.colorout.color_space = bt::OutputColorSpace::DisplayP3;
+  eng->state = std::move(next);
+  return true;
 }
 
 void bt_free_string(char* s) { std::free(s); }
