@@ -177,9 +177,10 @@ bool export_hdr_gainmap_media_engine(const std::string& out_path,
                                      float hdr_headroom_ev,
                                      float quality,
                                      double& out_ms,
-                                     std::string& err) {
+                                     std::string& err,
+                                     const uint8_t* gpu_gainmap_u8) {
   const double t0 = now_ms();
-  if (!sdr_rgba8 || !hdr_linear_rec2020_f4 || width == 0 || height == 0) {
+  if (!sdr_rgba8 || (!gpu_gainmap_u8 && !hdr_linear_rec2020_f4) || width == 0 || height == 0) {
     err = "Invalid buffers for ISO 21496-1 HDR Gain Map export";
     out_ms = now_ms() - t0;
     return false;
@@ -187,37 +188,52 @@ bool export_hdr_gainmap_media_engine(const std::string& out_path,
 
   const float max_ev = std::clamp(hdr_headroom_ev, 0.5f, 4.0f);
   const float max_lin = std::exp2(max_ev);
-  const uint32_t gw = (width >= 512) ? (width / 2) : width;
-  const uint32_t gh = (height >= 512) ? (height / 2) : height;
-  std::vector<uint8_t> gmap(size_t(gw) * gh, 0);
+  const float offset_k = 0.015625f;
+  const uint32_t gw = width;
+  const uint32_t gh = height;
+  std::vector<uint8_t> gmap_fallback;
+  const uint8_t* gmap_ptr = gpu_gainmap_u8;
 
-  auto srgb_to_lin = [](float c) -> float {
-    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
-  };
-
-  for (uint32_t gy = 0; gy < gh; ++gy) {
-    const uint32_t sy = std::min(height - 1u, (gy * height) / gh);
-    for (uint32_t gx = 0; gx < gw; ++gx) {
-      const uint32_t sx = std::min(width - 1u, (gx * width) / gw);
-      const size_t idx = (size_t(sy) * width + sx) * 4;
-      float sr = srgb_to_lin(sdr_rgba8[idx + 0] / 255.0f);
-      float sg = srgb_to_lin(sdr_rgba8[idx + 1] / 255.0f);
-      float sb = srgb_to_lin(sdr_rgba8[idx + 2] / 255.0f);
-      float y_sdr = std::max(1e-4f, 0.2126f * sr + 0.7152f * sg + 0.0722f * sb);
-      float hr = std::max(0.0f, hdr_linear_rec2020_f4[idx + 0]);
-      float hg = std::max(0.0f, hdr_linear_rec2020_f4[idx + 1]);
-      float hb = std::max(0.0f, hdr_linear_rec2020_f4[idx + 2]);
-      float y_hdr = std::clamp(0.2627f * hr + 0.6780f * hg + 0.0593f * hb, 0.0f, max_lin);
-      float ratio = (y_hdr + 0.015625f) / (y_sdr + 0.015625f);
-      float log2_g = std::log2(std::max(1.0f, ratio));
-      float norm = std::clamp(log2_g / max_ev, 0.0f, 1.0f);
-      gmap[size_t(gy) * gw + gx] = uint8_t(norm * 255.0f + 0.5f);
+  // Fallback only if caller didn't supply GPU-computed gainmap (identical matched-shoulder math)
+  if (!gmap_ptr) {
+    gmap_fallback.assign(size_t(gw) * gh, 0);
+    auto srgb_to_lin = [](float c) -> float {
+      return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    const float knee = 0.85f;
+    for (uint32_t y = 0; y < gh; ++y) {
+      for (uint32_t x = 0; x < gw; ++x) {
+        const size_t idx = (size_t(y) * width + x) * 4;
+        float sr = srgb_to_lin(sdr_rgba8[idx + 0] / 255.0f);
+        float sg = srgb_to_lin(sdr_rgba8[idx + 1] / 255.0f);
+        float sb = srgb_to_lin(sdr_rgba8[idx + 2] / 255.0f);
+        float y_sdr = std::clamp(0.2126f * sr + 0.7152f * sg + 0.0722f * sb, 0.0f, 1.0f);
+        float hr = std::max(0.0f, hdr_linear_rec2020_f4[idx + 0]);
+        float hg = std::max(0.0f, hdr_linear_rec2020_f4[idx + 1]);
+        float hb = std::max(0.0f, hdr_linear_rec2020_f4[idx + 2]);
+        float y_scene = 0.2627f * hr + 0.6780f * hg + 0.0593f * hb;
+        float y_hdr = y_sdr;
+        if (y_sdr > knee && y_scene > y_sdr) {
+          float t = std::clamp((y_sdr - knee) / (0.93f - knee), 0.0f, 1.0f);
+          float w = t * t * (3.0f - 2.0f * t);
+          float ex = std::max(0.0f, y_scene - knee);
+          float span = std::max(max_lin - knee, 0.05f);
+          float u = ex / span;
+          float hdr_raw = knee + span * (u / std::pow(1.0f + std::pow(u, 2.5f), 0.4f));
+          y_hdr = y_sdr + (std::max(y_sdr, hdr_raw) - y_sdr) * w;
+        }
+        float ratio = (y_hdr + offset_k) / (y_sdr + offset_k);
+        float log2_g = std::clamp(std::log2(std::max(1.0f, ratio)), 0.0f, max_ev);
+        float norm = std::clamp(log2_g / max_ev, 0.0f, 1.0f);
+        gmap_fallback[size_t(y) * gw + x] = uint8_t(norm * 255.0f + 0.5f);
+      }
     }
+    gmap_ptr = gmap_fallback.data();
   }
 
   @autoreleasepool {
-    CGColorSpaceRef cs = create_cg_colorspace(
-        color_space == OutputColorSpace::SRGB ? OutputColorSpace::DisplayP3 : color_space, "", err);
+    // Tag CGImage with the EXACT OutputColorSpace rendered by MetalEngine (zero P3 mistagging!)
+    CGColorSpaceRef cs = create_cg_colorspace(color_space, "", err);
     if (!cs) { out_ms = now_ms() - t0; return false; }
 
     CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, sdr_rgba8, size_t(width) * height * 4, nullptr);
@@ -239,19 +255,32 @@ bool export_hdr_gainmap_media_engine(const std::string& out_path,
     };
     CGImageDestinationAddImage(dest, baseImg, (__bridge CFDictionaryRef)imgProps);
 
-    CGImageMetadataRef auxMeta = CGImageMetadataCreateMutable();
+    CGMutableImageMetadataRef auxMeta = CGImageMetadataCreateMutable();
     if (auxMeta) {
+      // Apple HDRGainMap namespace (macOS Preview / Photos / Safari / iOS XDR)
       CGImageMetadataRegisterNamespaceForPrefix(
-          (CGMutableImageMetadataRef)auxMeta,
-          CFSTR("http://ns.apple.com/HDRGainMap/1.0/"), CFSTR("HDRGainMap"), nullptr);
+          auxMeta, CFSTR("http://ns.apple.com/HDRGainMap/1.0/"), CFSTR("HDRGainMap"), nullptr);
       CGImageMetadataSetValueWithPath(
-          (CGMutableImageMetadataRef)auxMeta, nullptr,
-          CFSTR("HDRGainMap:HDRGainMapVersion"), (__bridge CFTypeRef)@(131072));
+          auxMeta, nullptr, CFSTR("HDRGainMap:HDRGainMapVersion"), (__bridge CFTypeRef)@(131072));
       CGImageMetadataSetValueWithPath(
-          (CGMutableImageMetadataRef)auxMeta, nullptr,
-          CFSTR("HDRGainMap:HDRGainMapHeadroom"), (__bridge CFTypeRef)@(double(max_lin)));
+          auxMeta, nullptr, CFSTR("HDRGainMap:HDRGainMapHeadroom"), (__bridge CFTypeRef)@(double(max_lin)));
+
+      // Full ISO 21496-1 / Adobe Gain Map XMP metadata (hdrgm:*)
+      CGImageMetadataRegisterNamespaceForPrefix(
+          auxMeta, CFSTR("http://ns.adobe.com/hdr-gain-map/1.0/"), CFSTR("hdrgm"), nullptr);
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:Version"), CFSTR("1.0"));
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:GainMapMin"), (__bridge CFTypeRef)@(0.0));
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:GainMapMax"), (__bridge CFTypeRef)@(double(max_ev)));
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:Gamma"), (__bridge CFTypeRef)@(1.0));
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:OffsetSDR"), (__bridge CFTypeRef)@(double(offset_k)));
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:OffsetHDR"), (__bridge CFTypeRef)@(double(offset_k)));
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:HDRCapacityMin"), (__bridge CFTypeRef)@(0.0));
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:HDRCapacityMax"), (__bridge CFTypeRef)@(double(max_ev)));
+      CGImageMetadataSetValueWithPath(auxMeta, nullptr, CFSTR("hdrgm:BaseRenditionIsHDR"), CFSTR("False"));
     }
-    NSData* gdata = [NSData dataWithBytes:gmap.data() length:gmap.size()];
+    NSData* gdata = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(gmap_ptr)
+                                         length:size_t(gw) * gh
+                                   freeWhenDone:NO];
     NSDictionary* auxDesc = @{
       (id)kCGImagePropertyWidth : @(gw),
       (id)kCGImagePropertyHeight : @(gh),

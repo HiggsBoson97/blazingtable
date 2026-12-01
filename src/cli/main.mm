@@ -22,7 +22,7 @@
 #include <vector>
 
 #ifndef BLAZINGTABLE_VERSION
-#define BLAZINGTABLE_VERSION "0.4.0"
+#define BLAZINGTABLE_VERSION "0.7.1"
 #endif
 
 namespace {
@@ -132,6 +132,8 @@ static void print_usage() {
                "  --daemon-stop                  Shut down the named --session daemon cleanly\n"
                "  --cull <dir|file>              Offline ANE+Metal culling (eye/focus/EV/WB JSON)\n"
                "  --match-look <ref_img>         Solve editable IOPs matching reference look (repeatable)\n"
+               "  --match-groups <list>          Comma-separated subset of normalize,tone,color (default: all)\n"
+               "  --force-match                  Bypass low-scene-similarity guardrail attenuation\n"
                "  --auto-grade                   1-click editable auto-grade into standard IOPs\n"
                "  --impact <0..1.25>             Strength scale for --match-look / --auto-grade\n"
                "  --write-xmp <out.xmp>          Persist computed PipeState as darktable .xmp sidecar\n"
@@ -141,7 +143,8 @@ static void print_usage() {
                "  --auto-lens                    Zero-config embedded RAW optical correction + corner sharpness\n"
                "  --log-json, --compat-report, --on-unsupported=<error|warn|ignore>, --overwrite\n"
                "  --list-ai-models, --ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:...>\n"
-               "  --ai-mask-out <mask.png>, --ai-raw-denoise [0..1], --ai-denoise [0..1], --ai-detail <0..1>, --ai-upscale <2|4>\n",
+               "  --ai-mask-out <mask.png>, --ai-mask-overlay <overlay.jpg>\n"
+               "  --ai-raw-denoise [0..1], --ai-denoise [0..1], --ai-detail <0..1>, --ai-upscale <2|4>\n",
                BLAZINGTABLE_VERSION);
 }
 
@@ -201,12 +204,15 @@ int main(int argc, char** argv) {
     uint32_t cli_ai_upscale = 0;
     std::string cli_ai_mask_arg;
     std::string cli_ai_mask_out;
+    std::string cli_ai_mask_overlay;
     std::string session_name;
     bool live_push = false;
     bool daemon_stop = false;
     bool no_disk_write = false;
     std::vector<std::string> cull_paths;
     std::vector<std::string> match_look_refs;
+    std::string match_groups_str = "normalize,tone,color";
+    bool force_match = false;
     bool auto_grade = false;
     float look_impact = 1.0f;
     std::string cli_write_xmp;
@@ -347,6 +353,8 @@ int main(int argc, char** argv) {
         if (!next_val(cli_ai_mask_arg)) return fail_fast(2, "MISSING_ARG", "--ai-mask requires subject|point:x,y|box:x0,y0,x1,y1");
       } else if (a == "--ai-mask-out") {
         if (!next_val(cli_ai_mask_out)) return fail_fast(2, "MISSING_ARG", "--ai-mask-out requires output PNG path");
+      } else if (a == "--ai-mask-overlay") {
+        if (!next_val(cli_ai_mask_overlay)) return fail_fast(2, "MISSING_ARG", "--ai-mask-overlay requires output JPG/PNG path");
       } else if (a == "--ai-raw-denoise") {
         cli_ai_raw_denoise = true;
         if (i + 1 < argc && (std::isdigit(uint8_t(argv[i + 1][0])) || argv[i + 1][0] == '.'))
@@ -378,6 +386,10 @@ int main(int argc, char** argv) {
       } else if (a == "--match-look") {
         std::string v; if (!next_val(v)) return fail_fast(2, "MISSING_ARG", "--match-look requires a reference image");
         match_look_refs.push_back(v);
+      } else if (a == "--match-groups") {
+        if (!next_val(match_groups_str)) return fail_fast(2, "MISSING_ARG", "--match-groups requires comma-separated subset of normalize,tone,color");
+      } else if (a == "--force-match") {
+        force_match = true;
       } else if (a == "--auto-grade") {
         auto_grade = true;
       } else if (a == "--impact") {
@@ -643,10 +655,21 @@ int main(int argc, char** argv) {
         }
       }
 
-      // Apply --match-look or --auto-grade (solves purely into editable IOPs, 0 opaque LUTs!)
+      // Apply --match-look or --auto-grade (zero-drift Metal 4 FP32 solver into strict single-home IOPs!)
       bt::MatchLookReport ml_rep;
       if (!match_look_refs.empty()) {
-        if (!bt::solve_match_look(match_look_refs, input_path, look_impact, state, ml_rep)) {
+        bt::MatchLookOptions ml_opts;
+        ml_opts.impact = look_impact;
+        ml_opts.force_match = force_match;
+        std::string mg = match_groups_str;
+        std::transform(mg.begin(), mg.end(), mg.begin(), ::tolower);
+        ml_opts.group_normalize = (mg.find("normalize") != std::string::npos || mg == "all");
+        ml_opts.group_tone = (mg.find("tone") != std::string::npos || mg == "all");
+        ml_opts.group_color = (mg.find("color") != std::string::npos || mg == "all");
+        if (!ml_opts.group_normalize && !ml_opts.group_tone && !ml_opts.group_color) {
+          return fail_fast(2, "INVALID_ARG", "--match-groups must include at least one of normalize,tone,color");
+        }
+        if (!bt::solve_match_look(match_look_refs, input_path, ml_opts, state, ml_rep, &engine)) {
           return fail_fast(3, "MATCH_LOOK_FAILED", ml_rep.error);
         }
       } else if (auto_grade) {
@@ -691,8 +714,10 @@ int main(int argc, char** argv) {
       if (cli_ai_raw_denoise) { state.ane.enabled = true; state.ane.raw_denoise.enabled = true; state.ane.raw_denoise.strength = cli_ai_raw_denoise_str; }
       if (cli_ai_rgb_denoise) { state.ane.enabled = true; state.ane.rgb_denoise.enabled = true; state.ane.rgb_denoise.strength = cli_ai_rgb_denoise_str; state.ane.rgb_denoise.detail_recovery = cli_ai_detail; }
       if (cli_ai_upscale == 2u || cli_ai_upscale == 4u) { state.ane.enabled = true; state.ane.upscale.enabled = true; state.ane.upscale.scale = cli_ai_upscale; }
-      if (!cli_ai_mask_arg.empty() || !cli_ai_mask_out.empty()) {
-        state.ane.enabled = true; state.ane.mask.enabled = true; state.ane.mask.export_png_path = cli_ai_mask_out;
+      if (!cli_ai_mask_arg.empty() || !cli_ai_mask_out.empty() || !cli_ai_mask_overlay.empty()) {
+        state.ane.enabled = true; state.ane.mask.enabled = true;
+        state.ane.mask.export_png_path = cli_ai_mask_out;
+        state.ane.mask.export_overlay_path = cli_ai_mask_overlay;
         if (cli_ai_mask_arg.rfind("point:", 0) == 0) {
           state.ane.mask.mode = "point"; float px = 0.5f, py = 0.5f;
           std::sscanf(cli_ai_mask_arg.c_str() + 6, "%f,%f", &px, &py);
@@ -730,14 +755,19 @@ int main(int argc, char** argv) {
       bt::PipeStats stats{};
       if (!engine.process(state, vp_w, vp_h, pack16, stats, err)) return fail_fast(4, "GPU_PROCESS_FAILED", err);
 
+      const bt::OutputColorSpace effective_ocs =
+          (state.colorout.display_p3 && state.colorout.color_space == bt::OutputColorSpace::SRGB)
+              ? bt::OutputColorSpace::DisplayP3
+              : state.colorout.color_space;
       double exp_ms = 0.0;
       if (state.colorout.hdr_gainmap) {
         if (!bt::export_hdr_gainmap_media_engine(output_path, fmt,
                                                  static_cast<const uint8_t*>(engine.output_pixels()),
                                                  engine.linear_hdr_pixels(),
                                                  engine.output_width(), engine.output_height(),
-                                                 state.colorout.color_space, state.colorout.hdr_headroom_ev,
-                                                 jpeg_quality, exp_ms, err)) {
+                                                 effective_ocs, state.colorout.hdr_headroom_ev,
+                                                 jpeg_quality, exp_ms, err,
+                                                 engine.hdr_gainmap_pixels())) {
           return fail_fast(4, "HDR_EXPORT_FAILED", err);
         }
       } else if (state.colorout.hdr_pq) {
@@ -750,7 +780,7 @@ int main(int argc, char** argv) {
       } else {
         if (!bt::export_image_media_engine(output_path, fmt, engine.output_pixels(),
                                            engine.output_width(), engine.output_height(),
-                                           state.colorout.color_space, jpeg_quality, exp_ms, err,
+                                           effective_ocs, jpeg_quality, exp_ms, err,
                                            state.colorout.icc_file, state.colorout.intent)) {
           return fail_fast(4, "EXPORT_FAILED", err);
         }
@@ -786,10 +816,25 @@ int main(int argc, char** argv) {
            << ",\"upscale_backend\":\"" << bt::json_escape(stats.ai_upscale_backend) << "\"}"
            << ",\"match_look\":{\"used\":" << (ml_rep.ok ? "true" : "false")
            << ",\"impact\":" << ml_rep.impact
+           << ",\"groups\":\"" << bt::json_escape(ml_rep.groups) << "\""
+           << ",\"scene_similarity\":" << ml_rep.scene_similarity
+           << ",\"low_similarity_attenuated\":" << (ml_rep.low_similarity_attenuated ? "true" : "false")
+           << ",\"effective_color_scale\":" << ml_rep.effective_color_scale
+           << ",\"solver_renderer_drift_de\":" << ml_rep.solver_renderer_drift_de
            << ",\"pre_de2000\":" << ml_rep.pre_de2000
            << ",\"post_de2000\":" << ml_rep.post_de2000
            << ",\"reduction_pct\":" << ml_rep.reduction_pct
            << ",\"solve_ms\":" << ml_rep.solve_ms << "}"
+           << ",\"optics\":{\"auto_lens\":" << (state.lens.auto_lens ? "true" : "false")
+           << ",\"verified_profile\":" << (info.has_verified_optical_profile ? "true" : "false")
+           << ",\"source\":\"" << bt::json_escape(info.auto_lens_source) << "\""
+           << ",\"k1\":" << info.auto_lens_k1
+           << ",\"k2\":" << info.auto_lens_k2
+           << ",\"vig_corr\":" << info.auto_lens_vig
+           << ",\"lens_sharpness\":" << info.auto_lens_sharpness
+           << ",\"focal_mm\":" << info.focal_mm
+           << ",\"aperture\":" << info.aperture
+           << ",\"lens_name\":\"" << bt::json_escape(info.lens_name) << "\"}"
            << ",\"exposure_instances\":" << std::max<size_t>(state.exposure_instances.size(), state.exposure.enabled ? 1 : 0)
            << ",\"colorbalancergb_instances\":" << std::max<size_t>(state.colorbalancergb_instances.size(), state.colorbalancergb.enabled ? 1 : 0)
            << ",\"rasterfiles\":" << state.rasterfiles.size()

@@ -59,6 +59,7 @@ class MetalEngine {
 
   const void* output_pixels() const;
   const float* linear_hdr_pixels() const;
+  const uint8_t* hdr_gainmap_pixels() const;
   bool copy_scopes_histogram(uint32_t out_hist1024[1024]) const;
   uint32_t output_width() const { return cur_w_; }
   uint32_t output_height() const { return cur_h_; }
@@ -155,6 +156,7 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_pack8_f4_ = nil;
   id<MTLComputePipelineState> pso_blit_f4_ = nil;
   id<MTLComputePipelineState> pso_scopes_f4_ = nil;
+  id<MTLComputePipelineState> pso_hdr_gainmap_f4_ = nil;
 
   // v0.3.0 Native Apple Silicon AI Compute Pipelines
   id<MTLComputePipelineState> pso_ai_raw_denoise_ = nil;
@@ -169,6 +171,8 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_hotpixels_u16_ = nil;
   id<MTLComputePipelineState> pso_cacorrect_rgb_f4_ = nil;
   id<MTLComputePipelineState> pso_ashift_lens_f4_ = nil;
+  id<MTLComputePipelineState> pso_lens_blur_h_f4_ = nil;
+  id<MTLComputePipelineState> pso_lens_sharp_v_f4_ = nil;
   id<MTLComputePipelineState> pso_hazeremoval_f4_ = nil;
   id<MTLComputePipelineState> pso_lut3d_f4_ = nil;
   id<MTLComputePipelineState> pso_local_contrast_f4_ = nil;
@@ -200,6 +204,8 @@ class MetalEngine {
   id<MTLBuffer> buf_scopes_hist_ = nil;
   id<MTLBuffer> buf_hdr_linear_f4_ = nil;
   size_t alloc_hdr_linear_bytes_ = 0;
+  id<MTLBuffer> buf_hdr_gainmap_u8_ = nil;
+  size_t alloc_hdr_gainmap_bytes_ = 0;
   id<MTLBuffer> buf_out_pack_ = nil;
   size_t alloc_out_pack_bytes_ = 0;
 

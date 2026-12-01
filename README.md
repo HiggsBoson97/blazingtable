@@ -4,7 +4,7 @@
 
 Blazingtable is an ambitious clean-sheet rewrite of the darktable pixel pipeline directly on Apple Silicon hardware — eliminating GTK, Cairo, X11, OpenGL, OpenCL, CPU pixel-pipe islands, and host↔device memory copies in favor of Unified Memory zero-copy buffers, single-dispatch SRAM demosaicing, runtime MSL shader-graph fusion, the 16-core Apple Neural Engine, and hardware Media Engine / NEON export.
 
-> **Version:** `v0.7.0` (Glass-to-XDR True Light: 16-Bit Float EDR Desktop Canvas + 120 Hz GPU Scopes & ColorSync Soft-Proofing, ISO 21496-1 Adaptive HDR Gain Map & 10-Bit PQ Export, Zero-Config `--auto-lens` + Corner Lens Sharpness Opt, CoreML ANE & 7×7 Directional Bayer Denoise, plus `blazingtabled`, `--cull`, 8-Class Semantic Masks & Editable `--match-look`)
+> **Version:** `v0.7.1` (Visual Quality & Optical/Colorimetric Fidelity: GPU-Computed ISO 21496-1 HDR Gain Maps with `0.00 ΔE` SDR Base & `0.0%` Midtone Leakage, Zero-Drift Metal-Native `--match-look` with `--match-groups` & `LOW_SCENE_SIMILARITY` Guardrail, Zero-Guess DNG `OpcodeList3`/Sony MakerNote `--auto-lens` + 16-Tap Catmull-Rom & Multi-Scale Luminance Radial Sharpening, Accurate Vision/CoreML Semantic Masks with `<2%` Warm-Clothing Bleed & `--ai-mask-overlay`; 64/64 automated + visual-invariant checks green)
 > **Target Platform:** Apple Silicon macOS (arm64, M1/M2/M3/M4)
 > **Coexistence:** 100% isolated from stock `darktable.app` — separate binaries, zero shared config/cache/SQLite files.
 

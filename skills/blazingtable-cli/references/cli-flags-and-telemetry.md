@@ -101,6 +101,31 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
     "rgb_denoise_backend": "metal4_opponent_dwt_fp32",
     "upscale_backend": ""
   },
+  "match_look": {
+    "used": true,
+    "impact": 1.0,
+    "groups": "normalize,tone,color",
+    "scene_similarity": 0.90,
+    "low_similarity_attenuated": false,
+    "effective_color_scale": 1.0,
+    "solver_renderer_drift_de": 0.0,
+    "pre_de2000": 21.94,
+    "post_de2000": 2.43,
+    "reduction_pct": 88.9,
+    "solve_ms": 90.7
+  },
+  "optics": {
+    "auto_lens": true,
+    "verified_profile": true,
+    "source": "dng_opcode_list3",
+    "k1": -0.065,
+    "k2": 0.012,
+    "vig_corr": 0.28,
+    "lens_sharpness": 0.45,
+    "focal_mm": 35.0,
+    "aperture": 1.8,
+    "lens_name": ""
+  },
   "exposure_instances": 2,
   "colorbalancergb_instances": 1,
   "rasterfiles": 0,
@@ -108,6 +133,14 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
   "warnings": []
 }
 ```
+
+### v0.7.1 Visual-Quality Flags
+
+- `--match-groups <normalize,tone,color>` — Restrict `--match-look` to any subset of `normalize` (exposure + WB), `tone` (`toneequal` + `colorbalancergb.contrast`), or `color` (`colorbalancergb.saturation_global` + 3-way tint + residual `colorequal`).
+- `--force-match` — Override the automatic `LOW_SCENE_SIMILARITY` attenuation guardrail when transferring looks across dissimilar scenes.
+- `--ai-mask-overlay <out.jpg|png>` — Export a semi-transparent ruby mask overlay with boundary rim for quick visual QA.
+- `--hdr-gainmap` — GPU-computed ISO 21496-1 (`hdrgm:*` + Apple `HDRGainMap:*`) matched-shoulder gain map with bit-exact SDR base (`0.00 ΔE2000`, exact sRGB/P3 primaries) and `0.0%` midtone gain leakage.
+- `--auto-lens` — Parses embedded DNG `OpcodeList3` (`WarpRectilinear`, `FixVignetteRadial`) and Sony MakerNote optical tags (`0x7032`/`0x7035`/`0x7037`), applies 16-tap Catmull-Rom warp + 2-pass multi-scale luminance radial sharpening with noise-floor coring, and never invents `k1`/`vig` when no verified optical profile exists.
 
 ## High-Throughput Pipelined Batch Binary (`blazingtable-batch`)
 

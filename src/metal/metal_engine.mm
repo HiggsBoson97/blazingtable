@@ -173,6 +173,13 @@ struct ColorOutUniformsGPU {
   float row0[4], row1[4], row2[4];
 };
 
+struct HdrGainMapUniformsGPU {
+  uint32_t out_w, out_h, hdr_w, hdr_h;
+  uint32_t transfer_mode;
+  float max_ev, offset_k, knee;
+  float row0[4], row1[4], row2[4], lum_w[4];
+};
+
 struct SpatialF32UniformsGPU {
   uint32_t width, height, param0, param1;
   float f0, f1, f2, f3;
@@ -222,6 +229,7 @@ struct AShiftLensUniformsGPU {
   float h_row0[4], h_row1[4], h_row2[4];
   float k1, k2, tca_r, tca_b, vig_corr, par, lens_sharpness, _pad1;
 };
+struct LensSharpUniformsGPU { uint32_t width, height; float strength, _pad0; };
 struct HazeUniformsGPU { uint32_t width, height; float strength, distance; float airlight[4]; };
 struct Lut3DUniformsGPU {
   uint32_t width, height, colorspace, has_mask;
@@ -423,6 +431,7 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
   if (!(pso_pack8_f4_ = make_pso(@"colorout_pack8_f4"))) return false;
   if (!(pso_blit_f4_ = make_pso(@"colorout_blit_f4"))) return false;
   if (!(pso_scopes_f4_ = make_pso(@"compute_scopes_f4"))) return false;
+  if (!(pso_hdr_gainmap_f4_ = make_pso(@"hdr_gainmap_from_sdr_f4"))) return false;
 
   // v0.3.0 AI PSOs
   if (!(pso_ai_raw_denoise_ = make_pso(@"raw_bayer_denoise_u16"))) return false;
@@ -437,6 +446,8 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
   if (!(pso_hotpixels_u16_ = make_pso(@"hotpixels_bayer_u16"))) return false;
   if (!(pso_cacorrect_rgb_f4_ = make_pso(@"cacorrect_rgb_f4"))) return false;
   if (!(pso_ashift_lens_f4_ = make_pso(@"ashift_lens_warp_f4"))) return false;
+  if (!(pso_lens_blur_h_f4_ = make_pso(@"lens_radial_blur_h_f4"))) return false;
+  if (!(pso_lens_sharp_v_f4_ = make_pso(@"lens_radial_sharpen_v_f4"))) return false;
   if (!(pso_hazeremoval_f4_ = make_pso(@"hazeremoval_f4"))) return false;
   if (!(pso_lut3d_f4_ = make_pso(@"lut3d_apply_f4"))) return false;
   if (!(pso_local_contrast_f4_ = make_pso(@"local_contrast_f4"))) return false;
@@ -719,6 +730,12 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
 
   if (!spec.export_png_path.empty()) {
     if (!export_mask_png16(spec.export_png_path, static_cast<const float*>(buf_mask_f32_.contents), w, h, err)) {
+      return false;
+    }
+  }
+  if (!spec.export_overlay_path.empty()) {
+    if (!export_mask_overlay_image(spec.export_overlay_path, pbytes, pw, ph,
+                                   static_cast<const float*>(buf_mask_f32_.contents), w, h, err)) {
       return false;
     }
   }
@@ -1154,12 +1171,33 @@ bool MetalEngine::execute(const PipeState& state,
           alu.lens_sharpness = run_lens ? (state.lens.lens_sharpness > 0.0f ? state.lens.lens_sharpness : (state.lens.auto_lens ? raw_.info.auto_lens_sharpness : 0.0f)) : 0.0f;
         }
         alu.par = state.scalepixels.enabled ? std::max(0.25f, state.scalepixels.pixel_aspect_ratio) : 1.0f;
-        [enc setBuffer:cur offset:0 atIndex:0];
-        [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setBytes:&alu length:sizeof(alu) atIndex:2];
-        dispatch_2d(enc, pso_ashift_lens_f4_, work_w, work_h);
-        swap_io();
-        stats.dispatch_count += 1; stats.spatial_passes += 1;
+        const bool need_geo_or_vig =
+            state.ashift.enabled || state.scalepixels.enabled ||
+            std::fabs(alu.k1) > 1e-6f || std::fabs(alu.k2) > 1e-6f ||
+            std::fabs(alu.tca_r - 1.0f) > 1e-6f || std::fabs(alu.tca_b - 1.0f) > 1e-6f ||
+            std::fabs(alu.vig_corr) > 1e-6f;
+        if (need_geo_or_vig) {
+          [enc setBuffer:cur offset:0 atIndex:0];
+          [enc setBuffer:nxt offset:0 atIndex:1];
+          [enc setBytes:&alu length:sizeof(alu) atIndex:2];
+          dispatch_2d(enc, pso_ashift_lens_f4_, work_w, work_h);
+          swap_io();
+          stats.dispatch_count += 1; stats.spatial_passes += 1;
+        }
+        if (alu.lens_sharpness > 1e-4f) {
+          LensSharpUniformsGPU lsu{work_w, work_h, std::clamp(alu.lens_sharpness, 0.0f, 1.5f), 0.0f};
+          [enc setBuffer:cur offset:0 atIndex:0];
+          [enc setBuffer:buf_orig_f4_ offset:0 atIndex:1];
+          [enc setBytes:&lsu length:sizeof(lsu) atIndex:2];
+          dispatch_2d(enc, pso_lens_blur_h_f4_, work_w, work_h);
+          [enc setBuffer:cur offset:0 atIndex:0];
+          [enc setBuffer:buf_orig_f4_ offset:0 atIndex:1];
+          [enc setBuffer:nxt offset:0 atIndex:2];
+          [enc setBytes:&lsu length:sizeof(lsu) atIndex:3];
+          dispatch_2d(enc, pso_lens_sharp_v_f4_, work_w, work_h);
+          swap_io();
+          stats.dispatch_count += 2; stats.spatial_passes += 2;
+        }
       }
 
       // Stage 3: Pre-ColorIn Denoise / CA / Haze / Spatial Filters
@@ -1263,17 +1301,19 @@ bool MetalEngine::execute(const PipeState& state,
     if (can_fuse_single_pass) {
       id<MTLBuffer> base_in = buf_spatial_cache_f4_;
 
-      // 1/4-res Tone Equalizer guided map (dirty-tracked!)
+      // 1/4-res Tone Equalizer guided map (dirty-tracked, includes pre-stage exposure.ev & black for exact fused==unfused parity!)
       if (state.toneequal.enabled) {
-        uint64_t teh = fnv_val(fnv_val(sh, state.toneequal.smoothing), state.toneequal.exposure_boost);
+        const float eff_te_boost = state.toneequal.exposure_boost + (exp0.enabled ? exp0.ev : 0.0f);
+        const float eff_te_black = exp0.enabled ? exp0.black : 0.0f;
+        uint64_t teh = fnv_val(fnv_val(fnv_val(sh, state.toneequal.smoothing), eff_te_boost), eff_te_black);
         if (teh != cached_te_hash_) {
-          SpatialF32UniformsGPU tu{work_w, work_h, te_map_w_, te_map_h_, state.toneequal.exposure_boost, 0, 0, 0};
+          SpatialF32UniformsGPU tu{work_w, work_h, te_map_w_, te_map_h_, eff_te_boost, eff_te_black, 0, 0};
           [enc setBuffer:base_in offset:0 atIndex:0];
           [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:1];
           [enc setBytes:&tu length:sizeof(tu) atIndex:2];
           dispatch_2d(enc, pso_te_ext_f4_, te_map_w_, te_map_h_);
 
-          ToneEqBlurUniformsGPU tbu{work_w, work_h, te_map_w_, te_map_h_, state.toneequal.exposure_boost, std::max(0.25f, state.toneequal.smoothing), 0, 0};
+          ToneEqBlurUniformsGPU tbu{work_w, work_h, te_map_w_, te_map_h_, eff_te_boost, std::max(0.25f, state.toneequal.smoothing), 0, 0};
           [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:0];
           [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:1];
           [enc setBytes:&tbu length:sizeof(tbu) atIndex:2];
@@ -1706,6 +1746,37 @@ bool MetalEngine::execute(const PipeState& state,
         [enc setBuffer:buf_audit_ offset:0 atIndex:2]; [enc setBytes:&cou length:sizeof(cou) atIndex:3];
         dispatch_2d(enc, pack_16bit ? pso_pack16_f4_ : pso_pack8_f4_, out_w, out_h);
         stats.dispatch_count += 1;
+
+        if (state.colorout.hdr_gainmap && !pack_16bit && buf_hdr_linear_f4_) {
+          const size_t gm_bytes = size_t(out_w) * out_h;
+          if (!buf_hdr_gainmap_u8_ || alloc_hdr_gainmap_bytes_ < gm_bytes) {
+            buf_hdr_gainmap_u8_ = [device_ newBufferWithLength:gm_bytes options:MTLResourceStorageModeShared];
+            alloc_hdr_gainmap_bytes_ = gm_bytes;
+          }
+          HdrGainMapUniformsGPU gmu{};
+          gmu.out_w = out_w; gmu.out_h = out_h;
+          gmu.hdr_w = work_w; gmu.hdr_h = work_h;
+          gmu.transfer_mode = cou.transfer_mode;
+          gmu.max_ev = std::clamp(state.colorout.hdr_headroom_ev, 0.5f, 4.0f);
+          gmu.offset_k = 0.015625f;
+          gmu.knee = 0.85f;
+          set_mat3_rows(gmu.row0, gmu.row1, gmu.row2, omat);
+          if (ocs == OutputColorSpace::DisplayP3) {
+            gmu.lum_w[0] = 0.2289746f; gmu.lum_w[1] = 0.6917385f; gmu.lum_w[2] = 0.0792869f; gmu.lum_w[3] = 0.0f;
+          } else if (ocs == OutputColorSpace::AdobeRGB) {
+            gmu.lum_w[0] = 0.2973449f; gmu.lum_w[1] = 0.6273636f; gmu.lum_w[2] = 0.0752915f; gmu.lum_w[3] = 0.0f;
+          } else if (ocs == OutputColorSpace::Rec2020) {
+            gmu.lum_w[0] = 0.2627002f; gmu.lum_w[1] = 0.6779981f; gmu.lum_w[2] = 0.0593017f; gmu.lum_w[3] = 0.0f;
+          } else {
+            gmu.lum_w[0] = 0.2126729f; gmu.lum_w[1] = 0.7151522f; gmu.lum_w[2] = 0.0721750f; gmu.lum_w[3] = 0.0f;
+          }
+          [enc setBuffer:target_out offset:0 atIndex:0];
+          [enc setBuffer:buf_hdr_linear_f4_ offset:0 atIndex:1];
+          [enc setBuffer:buf_hdr_gainmap_u8_ offset:0 atIndex:2];
+          [enc setBytes:&gmu length:sizeof(gmu) atIndex:3];
+          dispatch_2d(enc, pso_hdr_gainmap_f4_, out_w, out_h);
+          stats.dispatch_count += 1;
+        }
       }
       [enc endEncoding];
     }
@@ -1763,6 +1834,10 @@ const void* MetalEngine::output_pixels() const {
 
 const float* MetalEngine::linear_hdr_pixels() const {
   return buf_hdr_linear_f4_ ? static_cast<const float*>(buf_hdr_linear_f4_.contents) : nullptr;
+}
+
+const uint8_t* MetalEngine::hdr_gainmap_pixels() const {
+  return buf_hdr_gainmap_u8_ ? static_cast<const uint8_t*>(buf_hdr_gainmap_u8_.contents) : nullptr;
 }
 
 bool MetalEngine::copy_scopes_histogram(uint32_t out_hist1024[1024]) const {

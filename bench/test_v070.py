@@ -190,16 +190,21 @@ def main():
                     cnt += 1
             return acc / max(1, cnt)
 
-        base_corner = region_hf(bpx, 10, 10, 110, 90)
-        sharp_corner = region_hf(spx, 10, 10, 110, 90)
+        # Measure real high-contrast optical corner edges (Macbeth corner grid) vs center,
+        # AND confirm smooth noisy sky corner [10..110, 10..90] is protected by noise-floor coring!
+        base_corner = region_hf(bpx, int(w * 0.72), int(h * 0.70), int(w * 0.92), int(h * 0.88))
+        sharp_corner = region_hf(spx, int(w * 0.72), int(h * 0.70), int(w * 0.92), int(h * 0.88))
         base_center = region_hf(bpx, w // 2 - 50, h // 2 - 40, w // 2 + 50, h // 2 + 40)
         sharp_center = region_hf(spx, w // 2 - 50, h // 2 - 40, w // 2 + 50, h // 2 + 40)
+        base_sky = region_hf(bpx, 10, 10, 110, 90)
+        sharp_sky = region_hf(spx, 10, 10, 110, 90)
         corner_ratio = sharp_corner / max(1e-6, base_corner)
         center_ratio = sharp_center / max(1e-6, base_center)
+        sky_noise_ratio = sharp_sky / max(1e-6, base_sky)
         check("V070_4_auto_lens_and_radial_sharpness",
               rc_al == 0 and json.loads(out_al)["audit"]["nan_count"] == 0
-              and corner_ratio > 1.05 and corner_ratio > center_ratio,
-              f"auto_lens=ok | corner_boost={corner_ratio:.3f}x > center_boost={center_ratio:.3f}x")
+              and corner_ratio > 1.05 and corner_ratio > center_ratio and sky_noise_ratio <= 1.05,
+              f"auto_lens=ok | corner_boost={corner_ratio:.3f}x > center_boost={center_ratio:.3f}x | smooth_sky_noise={sky_noise_ratio:.3f}x")
 
         # 5. Upgraded 7x7 directional Bayer denoiser PSNR gain (>= +3.0 dB vs noisy RAW!)
         off_png = tmp / "bayer_off.png"

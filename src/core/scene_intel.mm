@@ -1,6 +1,7 @@
 #import "core/scene_intel.h"
 #import "core/raw_loader.h"
 #import "core/xmp_codec.h"
+#import "metal/metal_engine.h"
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
@@ -73,10 +74,6 @@ static inline float srgb_to_lin(float c) {
   c = std::clamp(c, 0.0f, 1.0f);
   return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
 }
-static inline float lin_to_srgb(float c) {
-  c = std::clamp(c, 0.0f, 1.0f);
-  return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
-}
 
 // Exact sRGB -> CIE Lab (D65)
 static inline void srgb_to_lab(float r8, float g8, float b8, float& L, float& a, float& b) {
@@ -93,9 +90,57 @@ static inline void srgb_to_lab(float r8, float g8, float b8, float& L, float& a,
   b = 200.0f * (fy - fz);
 }
 
-static inline float lab_de76_approx(float L1, float a1, float b1, float L2, float a2, float b2) {
-  float dL = L1 - L2, da = a1 - a2, db = b1 - b2;
-  return std::sqrt(dL * dL + da * da + db * db);
+// Exact CIE DE2000 perceptual color difference (Sharma, Wu, Dalal 2005)
+static inline float cie_de2000(float L1, float a1, float b1, float L2, float a2, float b2) {
+  constexpr float kPi = 3.14159265358979323846f;
+  constexpr float kRad = kPi / 180.0f;
+  constexpr float kDeg = 180.0f / kPi;
+  float C1 = std::sqrt(a1 * a1 + b1 * b1);
+  float C2 = std::sqrt(a2 * a2 + b2 * b2);
+  float Cbar = 0.5f * (C1 + C2);
+  float Cbar7 = std::pow(Cbar, 7.0f);
+  float G = 0.5f * (1.0f - std::sqrt(Cbar7 / (Cbar7 + 6103515625.0f)));  // 25^7
+  float a1p = (1.0f + G) * a1, a2p = (1.0f + G) * a2;
+  float C1p = std::sqrt(a1p * a1p + b1 * b1);
+  float C2p = std::sqrt(a2p * a2p + b2 * b2);
+  auto hp = [&](float ap, float b) {
+    if (std::fabs(ap) < 1e-6f && std::fabs(b) < 1e-6f) return 0.0f;
+    float h = std::atan2(b, ap) * kDeg;
+    return (h < 0.0f) ? (h + 360.0f) : h;
+  };
+  float h1p = hp(a1p, b1), h2p = hp(a2p, b2);
+  float dLp = L2 - L1;
+  float dCp = C2p - C1p;
+  float dhp = 0.0f;
+  if (C1p * C2p > 1e-6f) {
+    float dh = h2p - h1p;
+    if (dh > 180.0f) dh -= 360.0f;
+    else if (dh < -180.0f) dh += 360.0f;
+    dhp = dh;
+  }
+  float dHp = 2.0f * std::sqrt(C1p * C2p) * std::sin(0.5f * dhp * kRad);
+  float Lbarp = 0.5f * (L1 + L2);
+  float Cbarp = 0.5f * (C1p + C2p);
+  float hbarp = h1p + h2p;
+  if (C1p * C2p > 1e-6f) {
+    if (std::fabs(h1p - h2p) <= 180.0f) hbarp = 0.5f * (h1p + h2p);
+    else if (h1p + h2p < 360.0f) hbarp = 0.5f * (h1p + h2p + 360.0f);
+    else hbarp = 0.5f * (h1p + h2p - 360.0f);
+  }
+  float T = 1.0f - 0.17f * std::cos((hbarp - 30.0f) * kRad)
+                 + 0.24f * std::cos((2.0f * hbarp) * kRad)
+                 + 0.32f * std::cos((3.0f * hbarp + 6.0f) * kRad)
+                 - 0.20f * std::cos((4.0f * hbarp - 63.0f) * kRad);
+  float dTheta = 30.0f * std::exp(-std::pow((hbarp - 275.0f) / 25.0f, 2.0f));
+  float Cbarp7 = std::pow(Cbarp, 7.0f);
+  float RC = 2.0f * std::sqrt(Cbarp7 / (Cbarp7 + 6103515625.0f));
+  float Lm50 = (Lbarp - 50.0f) * (Lbarp - 50.0f);
+  float SL = 1.0f + (0.015f * Lm50) / std::sqrt(20.0f + Lm50);
+  float SC = 1.0f + 0.045f * Cbarp;
+  float SH = 1.0f + 0.015f * Cbarp * T;
+  float RT = -std::sin(2.0f * dTheta * kRad) * RC;
+  float tL = dLp / SL, tC = dCp / SC, tH = dHp / SH;
+  return std::sqrt(std::max(0.0f, tL * tL + tC * tC + tH * tH + RT * tC * tH));
 }
 
 // Compute Laplacian focus sharpness inside a normalized ROI [x0..x1, y0..y1]
@@ -293,219 +338,256 @@ static CullResult analyze_one_cull(const std::string& path) {
   return r;
 }
 
-// Perceptual Lab signature for editable Match Look solver
+// Perceptual Lab signature + normalized distribution histograms for Zero-Drift Match Look
 struct LabSig {
-  float L_q[5] = {10, 30, 50, 70, 90};  // p05, p25, p50, p75, p95
-  float sh_a = 0, sh_b = 0;             // shadows chromaticity (L < 35)
-  float mid_a = 0, mid_b = 0;           // midtones chromaticity (35 <= L <= 70)
-  float hi_a = 0, hi_b = 0;             // highlights chromaticity (L > 70)
-  float mean_C = 15.0f;                 // mean chroma sqrt(a^2+b^2)
+  float L_q[5] = {0, 0, 0, 0, 0};       // p05, p25, p50, p75, p95
+  float sh_a = 0, sh_b = 0;             // bottom 25% tonal tertile chromaticity
+  float mid_a = 0, mid_b = 0;           // middle 50% tonal tertile chromaticity
+  float hi_a = 0, hi_b = 0;             // top 25% tonal tertile chromaticity
+  float mean_C = 0.0f;                  // mean chroma sqrt(a^2+b^2)
   float sector_C[8] = {};               // 8 hue sectors (45 deg each)
+  float L_norm_hist[16] = {};           // z-scored L* shape histogram (exposure-invariant!)
+  float hue_norm_hist[8] = {};          // WB-centered hue-chroma distribution
+  float chroma_spread = 0.0f;           // std of chroma across scene
 };
 
-static LabSig extract_lab_sig(const std::vector<float>& rgb_lin, uint32_t n) {
+static LabSig extract_lab_sig_rgba8(const uint8_t* rgba, uint32_t w, uint32_t h) {
   LabSig s;
-  std::vector<float> Ls;
-  Ls.reserve(n);
+  if (!rgba || w == 0 || h == 0) return s;
+  const uint32_t stride = std::max(1u, uint32_t(std::sqrt(double(w) * h / 4096.0)));
+  std::vector<float> Ls, As, Bs, Cs;
+  Ls.reserve(4500); As.reserve(4500); Bs.reserve(4500); Cs.reserve(4500);
+
   double sa = 0, sb = 0, sc = 0;
   double ma = 0, mb = 0, mc = 0;
   double ha = 0, hb = 0, hc = 0;
-  double sumC = 0;
+  double sumL = 0, sumA = 0, sumB = 0, sumC = 0, sumC2 = 0;
   double secC[8] = {}, secN[8] = {};
 
-  for (uint32_t i = 0; i < n; ++i) {
-    float r8 = lin_to_srgb(rgb_lin[i * 3 + 0]);
-    float g8 = lin_to_srgb(rgb_lin[i * 3 + 1]);
-    float b8 = lin_to_srgb(rgb_lin[i * 3 + 2]);
-    float L, a, b;
-    srgb_to_lab(r8, g8, b8, L, a, b);
-    Ls.push_back(L);
-    float C = std::sqrt(a * a + b * b);
-    sumC += C;
-    if (L < 35.0f) { sa += a; sb += b; sc += 1.0; }
-    else if (L <= 70.0f) { ma += a; mb += b; mc += 1.0; }
-    else { ha += a; hb += b; hc += 1.0; }
-    if (C > 4.0f) {
-      float ang = std::atan2(b, a) * (180.0f / 3.14159265f);
-      if (ang < 0.0f) ang += 360.0f;
-      int sec = std::clamp(int(ang / 45.0f), 0, 7);
-      secC[sec] += C;
-      secN[sec] += 1.0;
+  for (uint32_t y = 0; y < h; y += stride) {
+    for (uint32_t x = 0; x < w; x += stride) {
+      size_t idx = (size_t(y) * w + x) * 4;
+      float L, a, b;
+      srgb_to_lab(rgba[idx + 0] / 255.0f, rgba[idx + 1] / 255.0f, rgba[idx + 2] / 255.0f, L, a, b);
+      float C = std::sqrt(a * a + b * b);
+      Ls.push_back(L); As.push_back(a); Bs.push_back(b); Cs.push_back(C);
+      sumL += L; sumA += a; sumB += b; sumC += C; sumC2 += double(C) * C;
+      if (C > 4.0f) {
+        float ang = std::atan2(b, a) * (180.0f / 3.14159265f);
+        if (ang < 0.0f) ang += 360.0f;
+        int sec = std::clamp(int(ang / 45.0f), 0, 7);
+        secC[sec] += C;
+        secN[sec] += 1.0;
+      }
     }
   }
-  std::sort(Ls.begin(), Ls.end());
+  const size_t n = Ls.size();
+  if (n == 0) return s;
+
+  const float meanL = float(sumL / double(n));
+  const float meanA = float(sumA / double(n));
+  const float meanB = float(sumB / double(n));
+  s.mean_C = float(sumC / double(n));
+  s.chroma_spread = float(std::sqrt(std::max(0.0, sumC2 / double(n) - double(s.mean_C) * s.mean_C)));
+
+  double varL = 0.0;
+  for (float L : Ls) varL += double(L - meanL) * (L - meanL);
+  const float stdL = std::max(4.0f, float(std::sqrt(varL / double(n))));
+
+  double hsum = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    float z = (Ls[i] - meanL) / stdL;
+    int lb = std::clamp(int((z + 2.5f) / 5.0f * 16.0f), 0, 15);
+    s.L_norm_hist[lb] += 1.0f;
+
+    float da = As[i] - meanA;
+    float db = Bs[i] - meanB;
+    float dc = std::sqrt(da * da + db * db);
+    if (dc > 2.5f) {
+      float ang = std::atan2(db, da) * (180.0f / 3.14159265f);
+      if (ang < 0.0f) ang += 360.0f;
+      int hb_i = std::clamp(int(ang / 45.0f), 0, 7);
+      s.hue_norm_hist[hb_i] += dc;
+      hsum += dc;
+    }
+  }
+  for (int i = 0; i < 16; ++i) s.L_norm_hist[i] /= float(n);
+  if (hsum > 1e-4) {
+    for (int k = 0; k < 8; ++k) s.hue_norm_hist[k] /= float(hsum);
+  } else {
+    for (int k = 0; k < 8; ++k) s.hue_norm_hist[k] = 0.125f;
+  }
+
+  std::vector<float> L_sorted = Ls;
+  std::sort(L_sorted.begin(), L_sorted.end());
   const float qs[5] = {0.05f, 0.25f, 0.50f, 0.75f, 0.95f};
   for (int i = 0; i < 5; ++i) {
-    size_t idx = std::min<size_t>(Ls.size() - 1, size_t(qs[i] * float(Ls.size())));
-    s.L_q[i] = Ls[idx];
+    size_t idx = std::min<size_t>(n - 1, size_t(qs[i] * float(n)));
+    s.L_q[i] = L_sorted[idx];
   }
-  if (sc > 1) { s.sh_a = float(sa / sc); s.sh_b = float(sb / sc); }
-  if (mc > 1) { s.mid_a = float(ma / mc); s.mid_b = float(mb / mc); }
-  if (hc > 1) { s.hi_a = float(ha / hc); s.hi_b = float(hb / hc); }
-  s.mean_C = float(sumC / std::max(1u, n));
+  // Smooth quantile-based tonal tertiles (never empty or discontinuous!)
+  const float l_lo = s.L_q[1];
+  const float l_hi = s.L_q[3];
+  for (size_t i = 0; i < n; ++i) {
+    if (Ls[i] <= l_lo) { sa += As[i]; sb += Bs[i]; sc += 1.0; }
+    else if (Ls[i] >= l_hi) { ha += As[i]; hb += Bs[i]; hc += 1.0; }
+    else { ma += As[i]; mb += Bs[i]; mc += 1.0; }
+  }
+  if (sc > 0) { s.sh_a = float(sa / sc); s.sh_b = float(sb / sc); }
+  if (mc > 0) { s.mid_a = float(ma / mc); s.mid_b = float(mb / mc); }
+  else { s.mid_a = meanA; s.mid_b = meanB; }
+  if (hc > 0) { s.hi_a = float(ha / hc); s.hi_b = float(hb / hc); }
   for (int k = 0; k < 8; ++k) {
     s.sector_C[k] = (secN[k] > 5) ? float(secC[k] / secN[k]) : s.mean_C;
   }
   return s;
 }
 
+static float compute_scene_similarity(const LabSig& ref, const LabSig& cur) {
+  float sim_L = 0.0f;
+  for (int i = 0; i < 16; ++i) sim_L += std::min(ref.L_norm_hist[i], cur.L_norm_hist[i]);
+  float sim_hue = 0.0f;
+  for (int k = 0; k < 8; ++k) sim_hue += std::min(ref.hue_norm_hist[k], cur.hue_norm_hist[k]);
+  // Hue-rotation-invariant palette concentration similarity (WB shifts rotate hues without changing scene palette structure!)
+  std::array<float, 8> rh, ch;
+  for (int k = 0; k < 8; ++k) { rh[k] = ref.hue_norm_hist[k]; ch[k] = cur.hue_norm_hist[k]; }
+  std::sort(rh.begin(), rh.end());
+  std::sort(ch.begin(), ch.end());
+  float sim_pal = 0.0f;
+  for (int k = 0; k < 8; ++k) sim_pal += std::min(rh[k], ch[k]);
+  float c_lo = std::min(ref.mean_C + 3.0f, cur.mean_C + 3.0f);
+  float c_hi = std::max(ref.mean_C + 3.0f, cur.mean_C + 3.0f);
+  float sim_C = c_lo / std::max(c_hi, 1e-4f);
+  float sp_lo = std::min(ref.chroma_spread + 2.0f, cur.chroma_spread + 2.0f);
+  float sp_hi = std::max(ref.chroma_spread + 2.0f, cur.chroma_spread + 2.0f);
+  float sim_sp = sp_lo / std::max(sp_hi, 1e-4f);
+  return std::clamp(0.42f * sim_L + 0.16f * sim_hue + 0.14f * sim_pal + 0.16f * sim_C + 0.12f * sim_sp, 0.0f, 1.0f);
+}
+
 static float sig_de2000(const LabSig& a, const LabSig& b) {
-  float d_sh = lab_de76_approx(a.L_q[0], a.sh_a, a.sh_b, b.L_q[0], b.sh_a, b.sh_b);
+  float d_sh = cie_de2000(a.L_q[0], a.sh_a, a.sh_b, b.L_q[0], b.sh_a, b.sh_b);
   float d_q1 = std::fabs(a.L_q[1] - b.L_q[1]);
-  float d_mid = lab_de76_approx(a.L_q[2], a.mid_a, a.mid_b, b.L_q[2], b.mid_a, b.mid_b);
+  float d_mid = cie_de2000(a.L_q[2], a.mid_a, a.mid_b, b.L_q[2], b.mid_a, b.mid_b);
   float d_q3 = std::fabs(a.L_q[3] - b.L_q[3]);
-  float d_hi = lab_de76_approx(a.L_q[4], a.hi_a, a.hi_b, b.L_q[4], b.hi_a, b.hi_b);
-  float d_c = std::fabs(a.mean_C - b.mean_C) * 0.7f;
+  float d_hi = cie_de2000(a.L_q[4], a.hi_a, a.hi_b, b.L_q[4], b.hi_a, b.hi_b);
+  float d_c = std::fabs(a.mean_C - b.mean_C) * 0.65f;
   return (d_sh + d_q1 + 1.5f * d_mid + d_q3 + d_hi + d_c) / 5.5f;
 }
 
-// Fast differentiable-style forward simulation of our editable IOP stack on subsampled linear pixels
+// Strict Single-Home Look Parameter Vector (optimized directly on real Metal 4 FP32 shaders!)
 struct LookParams {
-  float ev = 0.0f;          // exposure.ev
-  float black = 0.0f;       // exposure.black
-  float wb_r = 1.0f;        // channelmixerrgb / temperature red scale
-  float wb_b = 1.0f;        // channelmixerrgb / temperature blue scale
-  float contrast = 0.0f;    // colorbalancergb.contrast
-  float sat = 0.0f;         // colorbalancergb.saturation_global
-  float sh_y = 0.0f;        // colorbalancergb.shadows_Y
-  float hi_y = 0.0f;        // colorbalancergb.highlights_Y
-  float sh_r = 0.0f, sh_b = 0.0f;   // shadow tint
-  float mid_r = 0.0f, mid_b = 0.0f; // midtone tint
-  float hi_r = 0.0f, hi_b = 0.0f;   // highlight tint
+  float ev = 0.0f;          // Home: exposure.ev (normalize)
+  float black = 0.0f;       // Home: exposure.black (normalize)
+  float wb_temp = 0.0f;     // Home: channelmixerrgb CAT16 daylight-locus temperature axis (normalize/color)
+  float wb_tint = 0.0f;     // Home: channelmixerrgb CAT16 orthogonal green/magenta tint axis (normalize/color)
+  float sh_ev = 0.0f;       // Home: toneequal shadow bands (tone)
+  float hi_ev = 0.0f;       // Home: toneequal highlight bands (tone)
+  float contrast = 0.0f;    // Home: colorbalancergb.contrast ONLY (tone)
+  float sat = 0.0f;         // Home: colorbalancergb.saturation_global ONLY (color)
+  float sh_a = 0.0f, sh_b = 0.0f;   // Home: colorbalancergb shadows_C/H (color)
+  float mid_a = 0.0f, mid_b = 0.0f; // Home: colorbalancergb midtones_C/H (color)
+  float hi_a = 0.0f, hi_b = 0.0f;   // Home: colorbalancergb highlights_C/H (color)
 };
-
-static std::vector<float> simulate_iops(const std::vector<float>& src_lin, uint32_t n, const LookParams& p) {
-  std::vector<float> out(size_t(n) * 3);
-  const float gain = std::exp2(p.ev);
-  const float fulc = 0.1845f;
-  const float c_pow = std::clamp(1.0f + p.contrast, 0.25f, 3.2f);
-  const float sat_s = std::clamp(1.0f + p.sat, 0.10f, 3.0f);
-
-  for (uint32_t i = 0; i < n; ++i) {
-    float r = std::max(0.0f, (src_lin[i * 3 + 0] - p.black) * gain * p.wb_r);
-    float g = std::max(0.0f, (src_lin[i * 3 + 1] - p.black) * gain);
-    float b = std::max(0.0f, (src_lin[i * 3 + 2] - p.black) * gain * p.wb_b);
-
-    // Shadows / Highlights Y shaping
-    float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-    float w_sh = std::clamp(1.0f - y / 0.28f, 0.0f, 1.0f);
-    float w_hi = std::clamp((y - 0.35f) / 0.65f, 0.0f, 1.0f);
-    float w_mid = std::max(0.0f, 1.0f - w_sh - w_hi);
-    float y_gain = std::max(0.08f, 1.0f + w_sh * p.sh_y + w_hi * p.hi_y);
-    r *= y_gain; g *= y_gain; b *= y_gain;
-
-    // 3-way tint
-    r *= std::max(0.15f, 1.0f + w_sh * p.sh_r + w_mid * p.mid_r + w_hi * p.hi_r);
-    b *= std::max(0.15f, 1.0f + w_sh * p.sh_b + w_mid * p.mid_b + w_hi * p.hi_b);
-
-    // Fulcrum contrast
-    auto apply_c = [&](float v) {
-      return (v > 1e-6f) ? fulc * std::pow(v / fulc, c_pow) : 0.0f;
-    };
-    r = apply_c(r); g = apply_c(g); b = apply_c(b);
-
-    // Saturation around luma
-    float y2 = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-    r = std::clamp(y2 + (r - y2) * sat_s, 0.0f, 1.0f);
-    g = std::clamp(y2 + (g - y2) * sat_s, 0.0f, 1.0f);
-    b = std::clamp(y2 + (b - y2) * sat_s, 0.0f, 1.0f);
-
-    out[i * 3 + 0] = r;
-    out[i * 3 + 1] = g;
-    out[i * 3 + 2] = b;
-  }
-  return out;
-}
-
-static std::vector<float> subsample_linear(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, uint32_t& out_n) {
-  const uint32_t stride = std::max(1u, uint32_t(std::sqrt(double(w) * h / 4096.0)));
-  std::vector<float> lin;
-  lin.reserve(4500 * 3);
-  for (uint32_t y = 0; y < h; y += stride) {
-    for (uint32_t x = 0; x < w; x += stride) {
-      size_t idx = (size_t(y) * w + x) * 4;
-      lin.push_back(srgb_to_lin(rgba[idx + 0] / 255.0f));
-      lin.push_back(srgb_to_lin(rgba[idx + 1] / 255.0f));
-      lin.push_back(srgb_to_lin(rgba[idx + 2] / 255.0f));
-    }
-  }
-  out_n = uint32_t(lin.size() / 3);
-  return lin;
-}
 
 static void populate_pipestate_from_look(const LookParams& p,
                                          const LabSig& ref_sig,
                                          const LabSig& cur_sig,
-                                         float impact,
+                                         const MatchLookOptions& opts,
+                                         float color_scale,
+                                         float tone_scale,
                                          PipeState& st) {
-  const float imp = std::clamp(impact, 0.0f, 1.25f);
-  st.exposure.enabled = true;
-  st.exposure.ev = std::clamp(p.ev, -3.5f, 4.0f);
-  st.exposure.black = std::clamp(p.black, -0.1f, 0.1f);
-  st.exposure_instances.clear();
-  st.exposure_instances.push_back(st.exposure);
+  const float imp = std::clamp(opts.impact, 0.0f, 1.25f);
+  const float t_imp = imp * tone_scale;
+  const float c_imp = imp * color_scale;
 
-  // Chromatic adaptation (channelmixerrgb CAT16) from solved WB shift
-  if (std::fabs(p.wb_r - 1.0f) > 0.02f || std::fabs(p.wb_b - 1.0f) > 0.02f) {
-    st.channelmixerrgb.enabled = true;
-    st.channelmixerrgb.illuminant = 7;  // custom xy
-    st.channelmixerrgb.adaptation = 1;  // CAT16
-    float wr = 1.0f + (p.wb_r - 1.0f) * imp;
-    float wb = 1.0f + (p.wb_b - 1.0f) * imp;
-    // Map WB shift gently onto CIE xy around D65 (0.3127, 0.3290)
-    st.channelmixerrgb.x = std::clamp(0.3127f - (wr - wb) * 0.045f, 0.22f, 0.45f);
-    st.channelmixerrgb.y = std::clamp(0.3290f - (wr - wb) * 0.025f, 0.22f, 0.45f);
+  // 1. Exposure (SINGLE HOME for global EV & black point — group: normalize)
+  if (opts.group_normalize) {
+    st.exposure.enabled = true;
+    st.exposure.ev = std::clamp(p.ev * t_imp, -3.5f, 4.5f);
+    st.exposure.black = std::clamp(p.black * t_imp, -0.04f, 0.05f);
+    st.exposure_instances.clear();
+    st.exposure_instances.push_back(st.exposure);
+  } else {
+    st.exposure.enabled = false;
+    st.exposure.ev = 0.0f;
+    st.exposure.black = 0.0f;
+    st.exposure_instances.clear();
   }
 
-  // Tone Equalizer for smooth shadow/highlight roll-off
-  if (std::fabs(p.sh_y) > 0.03f || std::fabs(p.hi_y) > 0.03f) {
-    st.toneequal.enabled = true;
-    float sh_ev = std::clamp(p.sh_y * 1.4f * imp, -1.8f, 1.8f);
-    float hi_ev = std::clamp(p.hi_y * 1.4f * imp, -1.8f, 1.8f);
-    st.toneequal.ev[0] = sh_ev * 0.7f;
-    st.toneequal.ev[1] = sh_ev;
-    st.toneequal.ev[2] = sh_ev * 0.65f;
-    st.toneequal.ev[3] = sh_ev * 0.2f;
-    st.toneequal.ev[4] = 0.0f;
-    st.toneequal.ev[5] = hi_ev * 0.2f;
-    st.toneequal.ev[6] = hi_ev * 0.65f;
-    st.toneequal.ev[7] = hi_ev;
-    st.toneequal.ev[8] = hi_ev * 0.7f;
+  // 2. Chromatic adaptation (SINGLE HOME for global WB shift — orthogonal daylight temperature + tint!)
+  if (opts.group_normalize || opts.group_color) {
+    float dx = (p.wb_temp - 0.72f * p.wb_tint) * c_imp;
+    float dy = (0.72f * p.wb_temp + p.wb_tint) * c_imp;
+    if (std::fabs(dx) > 0.0015f || std::fabs(dy) > 0.0015f) {
+      st.channelmixerrgb.enabled = true;
+      st.channelmixerrgb.illuminant = 7;  // custom xy
+      st.channelmixerrgb.adaptation = 1;  // CAT16
+      st.channelmixerrgb.x = std::clamp(0.3127f + dx, 0.15f, 0.52f);
+      st.channelmixerrgb.y = std::clamp(0.3290f + dy, 0.15f, 0.52f);
+    } else {
+      st.channelmixerrgb.enabled = false;
+    }
   }
 
-  // Color Balance RGB (4-way Shadows / Midtones / Highlights + Contrast + Saturation)
-  auto tint_to_ch = [&](float dr, float db, float& out_C, float& out_H) {
-    float a_approx = dr * 0.8f;
-    float b_approx = -db * 0.8f;
-    out_C = std::clamp(std::sqrt(a_approx * a_approx + b_approx * b_approx) * 0.35f * imp, 0.0f, 0.35f);
-    float deg = std::atan2(b_approx, a_approx) * (180.0f / 3.14159265f);
+  // 3. Tone Equalizer (SINGLE HOME for shadow/highlight tone roll-off — group: tone)
+  if (opts.group_tone) {
+    float se = std::clamp(p.sh_ev * t_imp, -1.8f, 1.8f);
+    float he = std::clamp(p.hi_ev * t_imp, -1.8f, 1.8f);
+    if (std::fabs(se) > 0.02f || std::fabs(he) > 0.02f) {
+      st.toneequal.enabled = true;
+      st.toneequal.ev[0] = se * 0.70f;
+      st.toneequal.ev[1] = se;
+      st.toneequal.ev[2] = se * 0.65f;
+      st.toneequal.ev[3] = se * 0.20f;
+      st.toneequal.ev[4] = 0.0f;
+      st.toneequal.ev[5] = he * 0.20f;
+      st.toneequal.ev[6] = he * 0.65f;
+      st.toneequal.ev[7] = he;
+      st.toneequal.ev[8] = he * 0.70f;
+    } else {
+      st.toneequal.enabled = false;
+    }
+  }
+
+  // 4. Color Balance RGB (SINGLE HOME for global contrast, global saturation, and 3-way split tint!)
+  // Strictly ZERO double-stacking: vibrance=0, shadows_Y=0, highlights_Y=0, agx neutral!
+  auto ab_to_ch = [&](float da, float db, float& out_C, float& out_H) {
+    out_C = std::clamp(std::sqrt(da * da + db * db) * c_imp, 0.0f, 0.40f);
+    float deg = std::atan2(db, da) * (180.0f / 3.14159265f);
     if (deg < 0.0f) deg += 360.0f;
     out_H = deg;
   };
-  st.colorbalancergb.enabled = true;
-  st.colorbalancergb.contrast = std::clamp(p.contrast * imp, -0.5f, 0.8f);
-  st.colorbalancergb.saturation_global = std::clamp(p.sat * imp, -0.7f, 0.7f);
-  st.colorbalancergb.vibrance = std::clamp(p.sat * 0.35f * imp, -0.4f, 0.5f);
-  st.colorbalancergb.shadows_Y = std::clamp(p.sh_y * 0.25f * imp, -0.35f, 0.35f);
-  st.colorbalancergb.highlights_Y = std::clamp(p.hi_y * 0.25f * imp, -0.35f, 0.35f);
-  tint_to_ch(p.sh_r, p.sh_b, st.colorbalancergb.shadows_C, st.colorbalancergb.shadows_H);
-  tint_to_ch(p.mid_r, p.mid_b, st.colorbalancergb.midtones_C, st.colorbalancergb.midtones_H);
-  tint_to_ch(p.hi_r, p.hi_b, st.colorbalancergb.highlights_C, st.colorbalancergb.highlights_H);
-  st.colorbalancergb_instances.clear();
-  st.colorbalancergb_instances.push_back(st.colorbalancergb);
-
-  // Color Equalizer 8-sector saturation alignment
-  st.colorequal.enabled = true;
-  for (int k = 0; k < 8; ++k) {
-    float ratio = ref_sig.sector_C[k] / std::max(3.0f, cur_sig.sector_C[k]);
-    float s = 1.0f + (std::clamp(ratio, 0.55f, 1.65f) - 1.0f) * 0.55f * imp;
-    st.colorequal.sat[k] = std::clamp(s, 0.4f, 1.7f);
+  if (opts.group_tone || opts.group_color) {
+    st.colorbalancergb.enabled = true;
+    st.colorbalancergb.contrast = opts.group_tone ? std::clamp(p.contrast * t_imp, -0.50f, 0.80f) : 0.0f;
+    st.colorbalancergb.saturation_global = opts.group_color ? std::clamp(p.sat * c_imp, -0.50f, 0.80f) : 0.0f;
+    st.colorbalancergb.vibrance = 0.0f;
+    st.colorbalancergb.shadows_Y = 0.0f;
+    st.colorbalancergb.highlights_Y = 0.0f;
+    if (opts.group_color) {
+      ab_to_ch(p.sh_a, p.sh_b, st.colorbalancergb.shadows_C, st.colorbalancergb.shadows_H);
+      ab_to_ch(p.mid_a, p.mid_b, st.colorbalancergb.midtones_C, st.colorbalancergb.midtones_H);
+      ab_to_ch(p.hi_a, p.hi_b, st.colorbalancergb.highlights_C, st.colorbalancergb.highlights_H);
+    } else {
+      st.colorbalancergb.shadows_C = 0.0f;
+      st.colorbalancergb.midtones_C = 0.0f;
+      st.colorbalancergb.highlights_C = 0.0f;
+    }
+    st.colorbalancergb_instances.clear();
+    st.colorbalancergb_instances.push_back(st.colorbalancergb);
   }
 
-  // AgX tone mapper
+  // 5. Color Equalizer: kept neutral during global solve; optional zero-mean residual applied post-solve only if it reduces dE!
+  st.colorequal.enabled = false;
+  for (int k = 0; k < 8; ++k) st.colorequal.sat[k] = 1.0f;
+
+  // 6. AgX Tone Mapper: strictly neutral baseline (zero contrast/saturation double-stacking!)
   st.agx.enabled = true;
-  st.agx.curve_contrast_around_pivot = std::clamp(2.65f + p.contrast * 0.75f * imp, 1.5f, 4.2f);
-  st.agx.look_saturation = std::clamp(1.0f + p.sat * 0.25f * imp, 0.6f, 1.5f);
+  st.agx.curve_contrast_around_pivot = 2.65f;
+  st.agx.look_saturation = 1.0f;
+  st.agx.look_slope = 1.0f;
+  st.agx.look_lift = 0.0f;
+  st.agx.look_brightness = 1.0f;
 }
 
 }  // namespace
@@ -577,34 +659,51 @@ std::string format_cull_json(const std::vector<CullResult>& results, double tota
 
 bool solve_match_look(const std::vector<std::string>& ref_paths,
                       const std::string& target_path,
-                      float impact,
+                      const MatchLookOptions& opts,
                       PipeState& out_state,
-                      MatchLookReport& out_report) {
+                      MatchLookReport& out_report,
+                      MetalEngine* engine_opt) {
   const double t0 = now_ms_s();
   out_report = MatchLookReport{};
-  out_report.impact = impact;
+  out_report.impact = opts.impact;
+
+  {
+    std::vector<std::string> gnames;
+    if (opts.group_normalize) gnames.push_back("normalize");
+    if (opts.group_tone) gnames.push_back("tone");
+    if (opts.group_color) gnames.push_back("color");
+    std::ostringstream gs;
+    for (size_t i = 0; i < gnames.size(); ++i) {
+      if (i) gs << ",";
+      gs << gnames[i];
+    }
+    out_report.groups = gs.str();
+  }
 
   if (ref_paths.empty()) {
     out_report.error = "No reference images provided for --match-look";
     return false;
   }
 
-  // Average Lab signatures across 1..N reference photos
+  // 1. Average Lab signatures across 1..N reference photos
   LabSig ref_sig {};
   int ref_ok = 0;
   for (const auto& rp : ref_paths) {
     std::vector<uint8_t> rgba;
     uint32_t rw = 0, rh = 0;
     if (!load_fast_rgba8(rp, 256, rgba, rw, rh)) continue;
-    uint32_t rn = 0;
-    auto rlin = subsample_linear(rgba, rw, rh, rn);
-    LabSig s = extract_lab_sig(rlin, rn);
+    LabSig s = extract_lab_sig_rgba8(rgba.data(), rw, rh);
     for (int i = 0; i < 5; ++i) ref_sig.L_q[i] += s.L_q[i];
     ref_sig.sh_a += s.sh_a; ref_sig.sh_b += s.sh_b;
     ref_sig.mid_a += s.mid_a; ref_sig.mid_b += s.mid_b;
     ref_sig.hi_a += s.hi_a; ref_sig.hi_b += s.hi_b;
     ref_sig.mean_C += s.mean_C;
-    for (int k = 0; k < 8; ++k) ref_sig.sector_C[k] += s.sector_C[k];
+    ref_sig.chroma_spread += s.chroma_spread;
+    for (int k = 0; k < 8; ++k) {
+      ref_sig.sector_C[k] += s.sector_C[k];
+      ref_sig.hue_norm_hist[k] += s.hue_norm_hist[k];
+    }
+    for (int i = 0; i < 16; ++i) ref_sig.L_norm_hist[i] += s.L_norm_hist[i];
     ref_ok++;
   }
   if (ref_ok == 0) {
@@ -617,21 +716,79 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
   ref_sig.mid_a *= inv_r; ref_sig.mid_b *= inv_r;
   ref_sig.hi_a *= inv_r; ref_sig.hi_b *= inv_r;
   ref_sig.mean_C *= inv_r;
-  for (int k = 0; k < 8; ++k) ref_sig.sector_C[k] *= inv_r;
+  ref_sig.chroma_spread *= inv_r;
+  for (int k = 0; k < 8; ++k) {
+    ref_sig.sector_C[k] *= inv_r;
+    ref_sig.hue_norm_hist[k] *= inv_r;
+  }
+  for (int i = 0; i < 16; ++i) ref_sig.L_norm_hist[i] *= inv_r;
 
-  std::vector<uint8_t> trgba;
-  uint32_t tw = 0, th = 0;
-  if (!load_fast_rgba8(target_path, 256, trgba, tw, th)) {
-    out_report.error = "Failed to decode target image: " + target_path;
+  // 2. Use the REAL Metal 4 FP32 Engine directly (ZERO solver-vs-renderer drift!)
+  std::unique_ptr<MetalEngine> owned_eng;
+  MetalEngine* eng = engine_opt;
+  std::string merr;
+  if (!eng || !eng->has_raw()) {
+    owned_eng = std::make_unique<MetalEngine>();
+    std::string mlib = resolve_metallib_path();
+    if (!owned_eng->init(mlib, merr) || !owned_eng->load_raw(target_path, merr)) {
+      out_report.error = "Match Look Metal init failed: " + merr;
+      return false;
+    }
+    eng = owned_eng.get();
+  }
+
+  constexpr uint32_t kThumbW = 160u;
+  constexpr uint32_t kThumbH = 120u;
+
+  auto eval_metal_state = [&](const PipeState& cand_st, LabSig& out_sig) -> bool {
+    PipeStats st{};
+    std::string e;
+    if (!eng->process(cand_st, kThumbW, kThumbH, false, st, e)) return false;
+    const auto* px = static_cast<const uint8_t*>(eng->output_pixels());
+    if (!px) return false;
+    out_sig = extract_lab_sig_rgba8(px, eng->output_width(), eng->output_height());
+    return true;
+  };
+
+  // Measure baseline Metal 4 output (current state before Match Look)
+  PipeState base_eval = out_state;
+  base_eval.enable_fusion = false;
+  base_eval.colorout.hdr_gainmap = false;
+  base_eval.colorout.hdr_pq = false;
+  base_eval.colorout.color_space = OutputColorSpace::SRGB;
+  base_eval.colorout.display_p3 = false;
+  LabSig init_sig{};
+  if (!eval_metal_state(base_eval, init_sig)) {
+    out_report.error = "Failed to evaluate baseline Metal 4 frame for --match-look";
     return false;
   }
-  uint32_t tn = 0;
-  auto tlin = subsample_linear(trgba, tw, th, tn);
-  LabSig init_sig = extract_lab_sig(tlin, tn);
   out_report.pre_de2000 = sig_de2000(init_sig, ref_sig);
 
-  // Analytical warm start for EV, black point, contrast, and WB ratios BEFORE coordinate descent!
-  LookParams best;
+  // 3. Scene Similarity Score & Cross-Scene Guardrail
+  const float sim = compute_scene_similarity(ref_sig, init_sig);
+  out_report.scene_similarity = sim;
+  float color_scale = 1.0f;
+  float tone_scale = 1.0f;
+  if (sim < 0.55f && !opts.force_match) {
+    out_report.low_similarity_attenuated = true;
+    color_scale = std::clamp(0.28f + 0.72f * (sim / 0.55f), 0.28f, 1.0f);
+    tone_scale = std::clamp(0.45f + 0.55f * (sim / 0.55f), 0.45f, 1.0f);
+    std::ostringstream wm;
+    wm << std::fixed << std::setprecision(2)
+       << "Low scene similarity (" << sim << " < 0.55) between reference and target; "
+       << "attenuated color pull to " << int(color_scale * 100.0f) << "% and tone pull to "
+       << int(tone_scale * 100.0f) << "% to prevent unnatural chroma collapse (pass --force-match to override).";
+    DiagnosticIssue diag;
+    diag.severity = "warning";
+    diag.code = "LOW_SCENE_SIMILARITY";
+    diag.operation = "match_look";
+    diag.message = wm.str();
+    out_state.diagnostics.push_back(std::move(diag));
+  }
+  out_report.effective_color_scale = color_scale;
+
+  // 4. Analytical warm start + Real Metal 4 FP32 Coordinate Descent
+  LookParams best{};
   {
     auto lab_L_to_lin = [](float L) {
       float fy = (L + 16.0f) / 116.0f;
@@ -639,59 +796,171 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
     };
     float ref_mid_y = lab_L_to_lin(ref_sig.L_q[2]);
     float tgt_mid_y = lab_L_to_lin(init_sig.L_q[2]);
-    best.ev = std::clamp(std::log2(ref_mid_y / tgt_mid_y), -3.5f, 4.0f);
-    float ref_span = std::max(5.0f, ref_sig.L_q[4] - ref_sig.L_q[0]);
-    float tgt_span = std::max(5.0f, init_sig.L_q[4] - init_sig.L_q[0]);
-    best.contrast = std::clamp((ref_span / tgt_span) - 1.0f, -0.6f, 1.8f);
-    best.wb_r = std::clamp(1.0f + (ref_sig.mid_a - init_sig.mid_a) * 0.025f, 0.35f, 2.8f);
-    best.wb_b = std::clamp(1.0f - (ref_sig.mid_b - init_sig.mid_b) * 0.025f, 0.35f, 2.8f);
-  }
-  auto eval = [&](const LookParams& cand) -> float {
-    auto sim = simulate_iops(tlin, tn, cand);
-    return sig_de2000(extract_lab_sig(sim, tn), ref_sig);
-  };
-  float best_err = eval(best);
-  if (best_err > out_report.pre_de2000) {
-    best = LookParams{};
-    best_err = out_report.pre_de2000;
-  }
-
-  float* fields[14] = {
-      &best.ev, &best.black, &best.wb_r, &best.wb_b,
-      &best.contrast, &best.sat, &best.sh_y, &best.hi_y,
-      &best.sh_r, &best.sh_b, &best.mid_r, &best.mid_b, &best.hi_r, &best.hi_b};
-  const float lo[14] = {-3.5f, -0.05f, 0.25f, 0.25f, -0.70f, -0.85f, -0.85f, -0.85f, -0.75f, -0.75f, -0.75f, -0.75f, -0.75f, -0.75f};
-  const float hi[14] = { 4.5f,  0.10f, 3.50f, 3.50f,  2.20f,  1.80f,  1.60f,  1.60f,  0.95f,  0.95f,  0.95f,  0.95f,  0.95f,  0.95f};
-  float step[14]     = { 0.8f,  0.02f, 0.45f, 0.45f,  0.45f,  0.40f,  0.35f,  0.35f,  0.28f,  0.28f,  0.28f,  0.28f,  0.28f,  0.28f};
-
-  for (int iter = 0; iter < 8; ++iter) {
-    for (int k = 0; k < 14; ++k) {
-      float orig = *fields[k];
-      float best_v = orig;
-      for (int dir : {-1, 1}) {
-        float cand_v = std::clamp(orig + float(dir) * step[k], lo[k], hi[k]);
-        *fields[k] = cand_v;
-        float e = eval(best);
-        if (e < best_err) {
-          best_err = e;
-          best_v = cand_v;
-        }
-      }
-      *fields[k] = best_v;
-      step[k] *= 0.56f;
+    if (opts.group_normalize) {
+      best.ev = std::clamp(std::log2(ref_mid_y / tgt_mid_y), -3.0f, 3.8f);
+    }
+    if (opts.group_tone) {
+      float ref_span = std::max(5.0f, ref_sig.L_q[4] - ref_sig.L_q[0]);
+      float tgt_span = std::max(5.0f, init_sig.L_q[4] - init_sig.L_q[0]);
+      best.contrast = std::clamp(((ref_span / tgt_span) - 1.0f) * 0.45f, -0.35f, 0.45f);
+    }
+    if (opts.group_normalize || opts.group_color) {
+      float da = ref_sig.mid_a - init_sig.mid_a;
+      float db = ref_sig.mid_b - init_sig.mid_b;
+      best.wb_temp = std::clamp(-db * 0.0024f, -0.14f, 0.16f);
+      best.wb_tint = std::clamp(da * 0.0016f, -0.08f, 0.08f);
     }
   }
 
-  auto final_sim = simulate_iops(tlin, tn, best);
-  LabSig final_sig = extract_lab_sig(final_sim, tn);
-  out_report.post_de2000 = sig_de2000(final_sig, ref_sig);
+  // Optimization uses exact populate_pipestate_from_look -> Metal 4 FP32 shaders!
+  auto eval_cand = [&](const LookParams& cand, LabSig* sig_out = nullptr) -> float {
+    PipeState st = base_eval;
+    populate_pipestate_from_look(cand, ref_sig, init_sig, opts, color_scale, tone_scale, st);
+    st.enable_fusion = false;
+    LabSig s{};
+    if (!eval_metal_state(st, s)) return 1e6f;
+    if (sig_out) *sig_out = s;
+    float de = sig_de2000(s, ref_sig);
+    // Gentle regularization preventing extreme unphotographic black crush or chroma destruction
+    if (out_report.low_similarity_attenuated) {
+      float black_pen = std::max(0.0f, 6.0f - s.L_q[0]) * 0.8f;
+      float chroma_pen = std::max(0.0f, init_sig.mean_C * 0.45f - s.mean_C) * 0.6f;
+      de += black_pen + chroma_pen;
+    }
+    return de;
+  };
+
+  LabSig best_sig{};
+  float best_err = eval_cand(best, &best_sig);
+  LookParams zero_p{};
+  LabSig zero_sig{};
+  float zero_err = eval_cand(zero_p, &zero_sig);
+  if (zero_err < best_err) {
+    best = zero_p;
+    best_err = zero_err;
+    best_sig = zero_sig;
+  }
+
+  struct ParamAxis { float* ptr; float lo; float hi; float step; bool active; };
+  const bool act_n = opts.group_normalize;
+  const bool act_t = opts.group_tone;
+  const bool act_c = opts.group_color;
+  const bool act_wb = act_n || act_c;
+  ParamAxis axes[14] = {
+      {&best.ev,       -3.5f,  4.5f,  0.65f, act_n},
+      {&best.black,    -0.035f,0.045f,0.010f,act_n},
+      {&best.wb_temp,  -0.16f, 0.18f, 0.035f,act_wb},
+      {&best.wb_tint,  -0.10f, 0.10f, 0.025f,act_wb},
+      {&best.contrast, -0.50f, 0.80f, 0.22f, act_t},
+      {&best.sh_ev,    -1.80f, 1.80f, 0.45f, act_t},
+      {&best.hi_ev,    -1.80f, 1.80f, 0.45f, act_t},
+      {&best.sat,      -0.50f, 0.80f, 0.22f, act_c},
+      {&best.sh_a,     -0.32f, 0.32f, 0.06f, act_c},
+      {&best.sh_b,     -0.32f, 0.32f, 0.06f, act_c},
+      {&best.mid_a,    -0.32f, 0.32f, 0.06f, act_c},
+      {&best.mid_b,    -0.32f, 0.32f, 0.06f, act_c},
+      {&best.hi_a,     -0.32f, 0.32f, 0.06f, act_c},
+      {&best.hi_b,     -0.32f, 0.32f, 0.06f, act_c},
+  };
+
+  // Stage 1: Lock in global exposure, WB, tone, contrast, saturation (axes 0..7) before 3-way tint
+  for (int iter = 0; iter < 4; ++iter) {
+    for (int k = 0; k < 8; ++k) {
+      if (!axes[k].active) continue;
+      float orig = *axes[k].ptr;
+      float best_v = orig;
+      for (int dir : {-1, 1}) {
+        float cand_v = std::clamp(orig + float(dir) * axes[k].step, axes[k].lo, axes[k].hi);
+        if (std::fabs(cand_v - orig) < 1e-6f) continue;
+        *axes[k].ptr = cand_v;
+        LabSig cs{};
+        float e = eval_cand(best, &cs);
+        if (e < best_err) {
+          best_err = e;
+          best_v = cand_v;
+          best_sig = cs;
+        }
+      }
+      *axes[k].ptr = best_v;
+      axes[k].step *= 0.62f;
+    }
+  }
+  // Stage 2: Jointly polish all 14 axes (including 3-way split tint)
+  for (int iter = 0; iter < 5; ++iter) {
+    for (int k = 0; k < 14; ++k) {
+      if (!axes[k].active) continue;
+      float orig = *axes[k].ptr;
+      float best_v = orig;
+      for (int dir : {-1, 1}) {
+        float cand_v = std::clamp(orig + float(dir) * axes[k].step, axes[k].lo, axes[k].hi);
+        if (std::fabs(cand_v - orig) < 1e-6f) continue;
+        *axes[k].ptr = cand_v;
+        LabSig cs{};
+        float e = eval_cand(best, &cs);
+        if (e < best_err) {
+          best_err = e;
+          best_v = cand_v;
+          best_sig = cs;
+        }
+      }
+      *axes[k].ptr = best_v;
+      axes[k].step *= 0.56f;
+    }
+  }
+
+  // Write final single-home PipeState
+  populate_pipestate_from_look(best, ref_sig, init_sig, opts, color_scale, tone_scale, out_state);
+
+  // Optional zero-mean residual per-hue Color Equalizer polish (ONLY kept if it strictly reduces Metal 4 dE!)
+  if (opts.group_color && color_scale >= 0.65f) {
+    PipeState ce_try = out_state;
+    ce_try.enable_fusion = false;
+    ce_try.colorout.hdr_gainmap = false;
+    ce_try.colorout.hdr_pq = false;
+    ce_try.colorout.color_space = OutputColorSpace::SRGB;
+    ce_try.colorout.display_p3 = false;
+    float raw_s[8];
+    float mean_s = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+      float ratio = (ref_sig.sector_C[k] + 4.0f) / (best_sig.sector_C[k] + 4.0f);
+      raw_s[k] = std::clamp(ratio, 0.82f, 1.24f);
+      mean_s += raw_s[k];
+    }
+    mean_s *= 0.125f;
+    const float c_imp = std::clamp(opts.impact, 0.0f, 1.25f) * color_scale;
+    bool any_d = false;
+    for (int k = 0; k < 8; ++k) {
+      float rel = raw_s[k] / std::max(mean_s, 0.1f);
+      ce_try.colorequal.sat[k] = std::clamp(1.0f + (rel - 1.0f) * 0.50f * c_imp, 0.82f, 1.22f);
+      if (std::fabs(ce_try.colorequal.sat[k] - 1.0f) > 0.02f) any_d = true;
+    }
+    if (any_d) {
+      ce_try.colorequal.enabled = true;
+      LabSig ce_sig{};
+      if (eval_metal_state(ce_try, ce_sig) && sig_de2000(ce_sig, ref_sig) < sig_de2000(best_sig, ref_sig) - 0.05f) {
+        out_state.colorequal = ce_try.colorequal;
+        best_sig = ce_sig;
+      }
+    }
+  }
+
+  PipeState verify_st = out_state;
+  verify_st.colorout.hdr_gainmap = false;
+  verify_st.colorout.hdr_pq = false;
+  verify_st.colorout.color_space = OutputColorSpace::SRGB;
+  verify_st.colorout.display_p3 = false;
+  LabSig verified_sig{};
+  if (eval_metal_state(verify_st, verified_sig)) {
+    out_report.solver_renderer_drift_de = sig_de2000(best_sig, verified_sig);
+    best_sig = verified_sig;
+  }
+
+  out_report.post_de2000 = sig_de2000(best_sig, ref_sig);
   out_report.reduction_pct = (out_report.pre_de2000 > 1e-4f)
       ? std::max(0.0f, (1.0f - out_report.post_de2000 / out_report.pre_de2000) * 100.0f)
       : 0.0f;
   out_report.solve_ms = now_ms_s() - t0;
   out_report.ok = true;
-
-  populate_pipestate_from_look(best, ref_sig, init_sig, impact, out_state);
   return true;
 }
 

@@ -3,7 +3,7 @@ name: blazingtable-cli
 description: "Use when processing, color-grading, batch-exporting, AI-masking, denoising, or upscaling RAW/HEIC/JPG/PNG photos via blazingtable-cli or replacing darktable-cli workflows on Apple Silicon."
 ---
 
-# Blazingtable CLI (`blazingtable-cli` v0.7.0)
+# Blazingtable CLI (`blazingtable-cli` v0.7.1)
 
 Native Apple Silicon (Metal 4 FP32 + Apple Vision/CoreML ANE + MetalFX + Media Engine) drop-in replacement for `darktable-cli`, plus a declarative JSON↔`.xmp` compiler and 4 built-in native AI engines. Zero GTK, OpenCL, ONNX Runtime, `lcms2`, or `lensfun`; 100% isolated from `~/.config/darktable` and darktable's SQLite DBs.
 
@@ -29,8 +29,9 @@ Not for: editing Blazingtable's C++/Metal source code (see the repo's `AGENTS.md
 | Inspect or validate a darktable `.xmp` | `blazingtable-cli --dump-xmp-json <xmp>` / `--validate <xmp\|json>` | `references/edit-json-and-iops.md` |
 | Run AI masking, RAW/RGB denoise, or 2×/4× upscale | `--ai-mask`, `--ai-raw-denoise`, `--ai-denoise`, `--ai-upscale` | `references/edit-json-and-iops.md` |
 | Offline shoot culling (100 RAWs in <= 2s, eye/focus/EV) | `blazingtable-cli --cull <dir\|files...>` | `references/cli-flags-and-telemetry.md` |
-| Editable Match Look or 1-click Auto-Grade (0 LUTs) | `blazingtable-cli <in> <out> --match-look <ref> --impact 1.0 --write-xmp <xmp>` | `references/cli-flags-and-telemetry.md` |
+| Editable Match Look or 1-click Auto-Grade (0 LUTs, zero GPU drift) | `blazingtable-cli <in> <out> --match-look <ref> [--match-groups normalize,tone,color] [--force-match] --impact 1.0 --write-xmp <xmp>` | `references/cli-flags-and-telemetry.md` |
 | ISO 21496-1 HDR Gain Map / 10-bit PQ / `--auto-lens` | `blazingtable-cli <in> <out.heic> --hdr-gainmap --hdr-headroom 3.0 --auto-lens` | `references/cli-flags-and-telemetry.md` |
+| Semantic AI mask + ruby visual QA overlay | `blazingtable-cli <in> <out.jpg> --ai-mask skin --ai-mask-out mask.png --ai-mask-overlay qa.jpg` | `references/cli-flags-and-telemetry.md` |
 
 Verify installation first if unsure: `blazingtable-cli --version` (expect `0.4.0+`) and `blazingtable-cli --list-ai-models`.
 
@@ -70,8 +71,8 @@ blazingtable-cli high_iso.ARW out.jpg --ai-raw-denoise 0.80
 # 2. RGB denoise + exact wavelet DWT luminance detail recovery (prevents plastic skin/texture)
 blazingtable-cli noisy.jpg out.png --ai-denoise 0.70 --ai-detail 0.45
 
-# 3. Promptable Vision ANE object/subject mask + 16-bit PNG export
-blazingtable-cli portrait.ARW out.jpg --ai-mask subject --ai-mask-out subject_mask.png
+# 3. Promptable & Semantic Vision/CoreML ANE mask + 16-bit PNG & ruby visual QA overlay
+blazingtable-cli portrait.ARW out.jpg --ai-mask skin --ai-mask-out skin_mask.png --ai-mask-overlay skin_qa.jpg
 blazingtable-cli stage.ARW out.jpg --ai-mask point:0.55,0.60 --ai-mask-out actor_mask.png
 blazingtable-cli frame.jpg out.jpg --ai-mask box:0.20,0.20,0.80,0.80 --ai-mask-out box_mask.png
 

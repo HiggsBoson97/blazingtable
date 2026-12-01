@@ -964,7 +964,7 @@ kernel void toneequal_q4_extract_f4(device const float4* src [[buffer(0)]],
   if (gid.x >= u.param0 || gid.y >= u.param1) return;
   uint sx = min(gid.x * 4u + 1u, u.width - 1u);
   uint sy = min(gid.y * 4u + 1u, u.height - 1u);
-  float3 rgb = max(src[sy * u.width + sx].rgb, 1e-6f);
+  float3 rgb = max(src[sy * u.width + sx].rgb - float3(u.f1), 1e-6f);
   float lum = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
   map_out[gid.y * u.param0 + gid.x] = log2(max(lum, 1e-6f)) + u.f0;
 }
@@ -1191,4 +1191,73 @@ kernel void compute_scopes_f4(device const float4* src [[buffer(0)]],
   atomic_fetch_add_explicit(&hist4[256u + bg], 1u, memory_order_relaxed);
   atomic_fetch_add_explicit(&hist4[512u + bb], 1u, memory_order_relaxed);
   atomic_fetch_add_explicit(&hist4[768u + bl], 1u, memory_order_relaxed);
+}
+
+// =============================================================================
+// 13. EXACT GPU ISO 21496-1 ADAPTIVE HDR GAIN MAP (Matched AgX Shoulder Curve!)
+// =============================================================================
+struct HdrGainMapUniforms {
+  uint out_w;
+  uint out_h;
+  uint hdr_w;
+  uint hdr_h;
+  uint transfer_mode;  // 0=sRGB/P3, 1=AdobeRGB, 3=Linear
+  float max_ev;        // [0.5 .. 4.0]
+  float offset_k;      // ISO 21496-1 offset (0.015625)
+  float knee;          // Matched SDR shoulder knee (0.85)
+  float4 row0;         // working Rec2020 -> output primaries
+  float4 row1;
+  float4 row2;
+  float4 lum_w;        // exact luminance weights in output primaries
+};
+
+static inline float3 apply_eotf_inv(float3 c, uint mode) {
+  c = clamp(c, 0.0f, 1.0f);
+  if (mode == 3u) return c;
+  if (mode == 1u) return pow(c, float3(2.19921875f));
+  float3 lo = c / 12.92f;
+  float3 hi = pow(max((c + 0.055f) / 1.055f, 0.0f), float3(2.4f));
+  return select(hi, lo, c <= 0.04045f);
+}
+
+kernel void hdr_gainmap_from_sdr_f4(device const uchar4* sdr_rgba8 [[buffer(0)]],
+                                    device const float4* hdr_scene_f4 [[buffer(1)]],
+                                    device uchar* gainmap_u8 [[buffer(2)]],
+                                    constant HdrGainMapUniforms& u [[buffer(3)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.out_w || gid.y >= u.out_h) return;
+  const uint out_idx = gid.y * u.out_w + gid.x;
+
+  // 1. Exact linear luminance of the quantized SDR base pixel in output primaries
+  uchar4 s8 = sdr_rgba8[out_idx];
+  float3 sdr_lin = apply_eotf_inv(float3(s8.r, s8.g, s8.b) / 255.0f, u.transfer_mode);
+  float y_sdr = clamp(dot(sdr_lin, u.lum_w.xyz), 0.0f, 1.0f);
+
+  // 2. Sample pre-tonemap scene-linear Rec2020 (supports upscaled output cleanly)
+  uint hx = min(u.hdr_w - 1u, uint((float(gid.x) + 0.5f) * (float(u.hdr_w) / float(u.out_w))));
+  uint hy = min(u.hdr_h - 1u, uint((float(gid.y) + 0.5f) * (float(u.hdr_h) / float(u.out_h))));
+  float3 sc_rec = max(hdr_scene_f4[hy * u.hdr_w + hx].rgb, 0.0f);
+  float3 sc_out = max(float3(dot(u.row0.xyz, sc_rec),
+                             dot(u.row1.xyz, sc_rec),
+                             dot(u.row2.xyz, sc_rec)), 0.0f);
+  float y_scene = dot(sc_out, u.lum_w.xyz);
+
+  // 3. Matched HDR curve: identically y_sdr for 100% of pixels <= knee (0.00% midtone leakage!)
+  const float max_lin = exp2(u.max_ev);
+  float y_hdr = y_sdr;
+  if (y_sdr > u.knee && y_scene > y_sdr) {
+    float t = clamp((y_sdr - u.knee) / max(0.93f - u.knee, 0.01f), 0.0f, 1.0f);
+    float w = t * t * (3.0f - 2.0f * t);
+    float ex = max(0.0f, y_scene - u.knee);
+    float span = max(max_lin - u.knee, 0.05f);
+    float u_norm = ex / span;
+    float hdr_raw = u.knee + span * (u_norm / pow(1.0f + pow(u_norm, 2.5f), 0.4f));
+    y_hdr = mix(y_sdr, max(y_sdr, hdr_raw), w);
+  }
+
+  // 4. Exact ISO 21496-1 log2 gain encoding (gamma=1.0, min=0.0, max=max_ev)
+  float ratio = (y_hdr + u.offset_k) / (y_sdr + u.offset_k);
+  float log2_g = clamp(log2(max(1.0f, ratio)), 0.0f, u.max_ev);
+  float norm = clamp(log2_g / max(u.max_ev, 1e-4f), 0.0f, 1.0f);
+  gainmap_u8[out_idx] = uchar(clamp(norm * 255.0f + 0.5f, 0.0f, 255.0f));
 }

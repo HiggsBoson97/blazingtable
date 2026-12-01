@@ -200,18 +200,39 @@ kernel void cacorrect_rgb_f4(device const float4* src [[buffer(0)]],
 }
 
 // =============================================================================
-// 3. ASHIFT (3x3 Perspective Homography) + NATIVE LENS (Brown-Conrady k1/k2 + TCA + Vignette)
+// 3. ASHIFT (3x3 Perspective Homography) + NATIVE LENS (16-tap Catmull-Rom + Radial Multi-Scale Sharpen)
 // =============================================================================
-static inline float4 sample_bilinear_f4(device const float4* src, uint w, uint h, float2 uv) {
+static inline float4 catmull_weights(float t) {
+  float t2 = t * t;
+  float t3 = t2 * t;
+  return float4(
+      -0.5f * t + t2 - 0.5f * t3,
+      1.0f - 2.5f * t2 + 1.5f * t3,
+      0.5f * t + 2.0f * t2 - 1.5f * t3,
+      -0.5f * t2 + 0.5f * t3);
+}
+
+static inline float4 sample_catmull_rom_f4(device const float4* src, uint w, uint h, float2 uv) {
   if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return float4(0.0f, 0.0f, 0.0f, 1.0f);
   float sx = clamp(uv.x * float(w) - 0.5f, 0.0f, float(w - 1u));
   float sy = clamp(uv.y * float(h) - 0.5f, 0.0f, float(h - 1u));
-  uint x0 = uint(floor(sx)), y0 = uint(floor(sy));
-  uint x1 = min(x0 + 1u, w - 1u), y1 = min(y0 + 1u, h - 1u);
-  float fx = sx - float(x0), fy = sy - float(y0);
-  float4 c00 = src[y0 * w + x0], c10 = src[y0 * w + x1];
-  float4 c01 = src[y1 * w + x0], c11 = src[y1 * w + x1];
-  return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+  int ix = int(floor(sx));
+  int iy = int(floor(sy));
+  float4 wx = catmull_weights(sx - float(ix));
+  float4 wy = catmull_weights(sy - float(iy));
+  int max_x = int(w) - 1;
+  int max_y = int(h) - 1;
+  float4 acc = float4(0.0f);
+  for (int dy = -1; dy <= 2; ++dy) {
+    uint yy = uint(clamp(iy + dy, 0, max_y));
+    float4 row_acc = float4(0.0f);
+    for (int dx = -1; dx <= 2; ++dx) {
+      uint xx = uint(clamp(ix + dx, 0, max_x));
+      row_acc += src[yy * w + xx] * wx[dx + 1];
+    }
+    acc += row_acc * wy[dy + 1];
+  }
+  return float4(max(acc.rgb, 0.0f), 1.0f);
 }
 
 kernel void ashift_lens_warp_f4(device const float4* src [[buffer(0)]],
@@ -220,51 +241,151 @@ kernel void ashift_lens_warp_f4(device const float4* src [[buffer(0)]],
                                 uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.dst_w || gid.y >= u.dst_h) return;
   float2 uv = (float2(gid) + 0.5f) / float2(float(u.dst_w), float(u.dst_h));
-  // Centered coords [-1..1]
   float2 p = uv * 2.0f - 1.0f;
-  p.x *= u.par;
-  // 1. Inverse 3x3 perspective homography (ashift)
-  float3 hp = float3(dot(u.h_row0.xyz, float3(p, 1.0f)),
-                     dot(u.h_row1.xyz, float3(p, 1.0f)),
-                     dot(u.h_row2.xyz, float3(p, 1.0f)));
-  float2 q = hp.xy / max(fabs(hp.z), 1e-5f) * sign(hp.z);
+  float r2_out = dot(p, p);
 
-  // 2. Native Brown-Conrady radial lens distortion (no lensfun!)
-  float r2 = dot(q, q);
-  float dist = 1.0f + u.k1 * r2 + u.k2 * r2 * r2;
-  float2 q_g = q * dist;
-  float2 q_r = q_g * u.tca_r;
-  float2 q_b = q_g * u.tca_b;
+  const bool is_identity_geo =
+      (u.src_w == u.dst_w && u.src_h == u.dst_h) &&
+      fabs(u.k1) < 1e-6f && fabs(u.k2) < 1e-6f &&
+      fabs(u.tca_r - 1.0f) < 1e-6f && fabs(u.tca_b - 1.0f) < 1e-6f &&
+      fabs(u.par - 1.0f) < 1e-6f &&
+      fabs(u.h_row0.x - 1.0f) < 1e-6f && fabs(u.h_row0.y) < 1e-6f && fabs(u.h_row0.z) < 1e-6f &&
+      fabs(u.h_row1.x) < 1e-6f && fabs(u.h_row1.y - 1.0f) < 1e-6f && fabs(u.h_row1.z) < 1e-6f &&
+      fabs(u.h_row2.x) < 1e-6f && fabs(u.h_row2.y) < 1e-6f && fabs(u.h_row2.z - 1.0f) < 1e-6f;
 
-  float2 uv_g = q_g * 0.5f + 0.5f;
   float3 rgb;
-  if (fabs(u.tca_r - 1.0f) > 1e-5f || fabs(u.tca_b - 1.0f) > 1e-5f) {
-    rgb.r = sample_bilinear_f4(src, u.src_w, u.src_h, q_r * 0.5f + 0.5f).r;
-    rgb.g = sample_bilinear_f4(src, u.src_w, u.src_h, uv_g).g;
-    rgb.b = sample_bilinear_f4(src, u.src_w, u.src_h, q_b * 0.5f + 0.5f).b;
+  float r2 = r2_out;
+  if (is_identity_geo) {
+    rgb = src[gid.y * u.src_w + gid.x].rgb;
   } else {
-    rgb = sample_bilinear_f4(src, u.src_w, u.src_h, uv_g).rgb;
+    p.x *= u.par;
+    float3 hp = float3(dot(u.h_row0.xyz, float3(p, 1.0f)),
+                       dot(u.h_row1.xyz, float3(p, 1.0f)),
+                       dot(u.h_row2.xyz, float3(p, 1.0f)));
+    float2 q = hp.xy / max(fabs(hp.z), 1e-5f) * sign(hp.z);
+    r2 = dot(q, q);
+    float dist = 1.0f + u.k1 * r2 + u.k2 * r2 * r2;
+    float2 q_g = q * dist;
+    float2 q_r = q_g * u.tca_r;
+    float2 q_b = q_g * u.tca_b;
+    float2 uv_g = q_g * 0.5f + 0.5f;
+    if (fabs(u.tca_r - 1.0f) > 1e-5f || fabs(u.tca_b - 1.0f) > 1e-5f) {
+      rgb.r = sample_catmull_rom_f4(src, u.src_w, u.src_h, q_r * 0.5f + 0.5f).r;
+      rgb.g = sample_catmull_rom_f4(src, u.src_w, u.src_h, uv_g).g;
+      rgb.b = sample_catmull_rom_f4(src, u.src_w, u.src_h, q_b * 0.5f + 0.5f).b;
+    } else {
+      rgb = sample_catmull_rom_f4(src, u.src_w, u.src_h, uv_g).rgb;
+    }
   }
-  // 3. Radial lens vignetting compensation
   if (fabs(u.vig_corr) > 1e-5f) {
     rgb *= max(0.1f, 1.0f + u.vig_corr * r2);
   }
-  // 4. Spatially-varying Lens Sharpness Optimization (stronger toward soft optical corners!)
-  if (u.lens_sharpness > 1e-4f) {
-    float2 texel = float2(1.0f / float(u.src_w), 1.0f / float(u.src_h));
-    float3 nb = 0.25f * (
-        sample_bilinear_f4(src, u.src_w, u.src_h, uv_g + float2(texel.x, 0.0f)).rgb +
-        sample_bilinear_f4(src, u.src_w, u.src_h, uv_g - float2(texel.x, 0.0f)).rgb +
-        sample_bilinear_f4(src, u.src_w, u.src_h, uv_g + float2(0.0f, texel.y)).rgb +
-        sample_bilinear_f4(src, u.src_w, u.src_h, uv_g - float2(0.0f, texel.y)).rgb);
-    // Radial gain: gentle 0.35x at crisp center -> full 1.25x at corners (r^2 -> 1.5)
-    float radial_w = u.lens_sharpness * (0.35f + 0.75f * clamp(r2, 0.0f, 1.4f));
-    float3 detail = rgb - nb;
-    // Edge-haloing clamp prevents ringing on high-contrast speculars
-    detail = clamp(detail, -0.25f * max(rgb, 0.05f), 0.25f * max(rgb, 0.05f));
-    rgb = max(rgb + detail * radial_w, 0.0f);
-  }
   dst[gid.y * u.dst_w + gid.x] = float4(max(rgb, 0.0f), 1.0f);
+}
+
+// 2-Pass Separable Multi-Scale Luminance Radial Optical Deconvolution / USM (sigma=1.35 + 2.85 px)
+// with Adaptive Noise-Floor Coring & 5x5 Local Anti-Halo Clamping (<1% overshoot, zero color fringe)
+struct LensSharpUniforms {
+  uint width;
+  uint height;
+  float strength;
+  float _pad0;
+};
+
+static inline float rec2020_y(float3 rgb) {
+  return dot(max(rgb, 0.0f), float3(0.2627f, 0.6780f, 0.0593f));
+}
+
+kernel void lens_radial_blur_h_f4(device const float4* src [[buffer(0)]],
+                                  device float4* tmp_luma [[buffer(1)]],
+                                  constant LensSharpUniforms& u [[buffer(2)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const int w = int(u.width);
+  const uint row = gid.y * u.width;
+  const int x = int(gid.x);
+
+  // Fine Gaussian sigma = 1.35 px (radius 4)
+  constexpr float wf[5] = {0.2957f, 0.2248f, 0.0989f, 0.0252f, 0.0037f};
+  // Coarse Gaussian sigma = 2.85 px (radius 7)
+  constexpr float wc[8] = {0.1404f, 0.1320f, 0.1098f, 0.0807f, 0.0525f, 0.0302f, 0.0154f, 0.0069f};
+
+  float y0 = rec2020_y(src[row + gid.x].rgb);
+  float yf = y0 * wf[0];
+  float yc = y0 * wc[0];
+  for (int k = 1; k <= 7; ++k) {
+    int xl = max(0, x - k);
+    int xr = min(w - 1, x + k);
+    float ys = rec2020_y(src[row + uint(xl)].rgb) + rec2020_y(src[row + uint(xr)].rgb);
+    if (k <= 4) yf += ys * wf[k];
+    yc += ys * wc[k];
+  }
+  tmp_luma[row + gid.x] = float4(y0, yf, yc, 1.0f);
+}
+
+kernel void lens_radial_sharpen_v_f4(device const float4* src [[buffer(0)]],
+                                     device const float4* tmp_luma [[buffer(1)]],
+                                     device float4* dst [[buffer(2)]],
+                                     constant LensSharpUniforms& u [[buffer(3)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const int h = int(u.height);
+  const int w = int(u.width);
+  const int x = int(gid.x);
+  const int y = int(gid.y);
+  const uint idx = gid.y * u.width + gid.x;
+
+  constexpr float wf[5] = {0.2957f, 0.2248f, 0.0989f, 0.0252f, 0.0037f};
+  constexpr float wc[8] = {0.1404f, 0.1320f, 0.1098f, 0.0807f, 0.0525f, 0.0302f, 0.0154f, 0.0069f};
+
+  float4 c_tmp = tmp_luma[idx];
+  float y_orig = c_tmp.x;
+  float yf = c_tmp.y * wf[0];
+  float yc = c_tmp.z * wc[0];
+  for (int k = 1; k <= 7; ++k) {
+    uint yu = uint(max(0, y - k)) * u.width + gid.x;
+    uint yd = uint(min(h - 1, y + k)) * u.width + gid.x;
+    float4 tu = tmp_luma[yu];
+    float4 td = tmp_luma[yd];
+    if (k <= 4) yf += (tu.y + td.y) * wf[k];
+    yc += (tu.z + td.z) * wc[k];
+  }
+
+  // 5x5 local luminance bounds for strict anti-halo clamping (<1% overshoot on optical edges!)
+  float y_min5 = y_orig;
+  float y_max5 = y_orig;
+  for (int dy = -2; dy <= 2; ++dy) {
+    uint yy = uint(clamp(y + dy, 0, h - 1)) * u.width;
+    for (int dx = -2; dx <= 2; ++dx) {
+      float yv = tmp_luma[yy + uint(clamp(x + dx, 0, w - 1))].x;
+      y_min5 = min(y_min5, yv);
+      y_max5 = max(y_max5, yv);
+    }
+  }
+
+  float d_fine = y_orig - yf;
+  float d_coarse = yf - yc;
+  float detail = 0.55f * d_fine + 0.45f * d_coarse;
+
+  // Adaptive photon-shot + readout noise floor coring (preserves clean bokeh & smooth sky!)
+  float noise_floor = 0.0055f + 0.014f * sqrt(max(y_orig, 0.0f));
+  float edge_energy = fabs(d_fine) + 0.90f * fabs(d_coarse);
+  float core_w = smoothstep(noise_floor, noise_floor * 2.6f, edge_energy);
+
+  // Radial optical weighting: gentle at crisp center, strong optical deconvolution in corners
+  float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  float2 p = uv * 2.0f - 1.0f;
+  float r2 = dot(p, p);
+  float radial_gain = u.strength * (0.20f + 2.15f * smoothstep(0.06f, 1.45f, r2));
+
+  float y_sharp = y_orig + detail * radial_gain * core_w;
+  float span5 = max(y_max5 - y_min5, 1e-4f);
+  float overshoot = 0.0015f * span5;
+  y_sharp = clamp(y_sharp, max(0.0f, y_min5 - overshoot), y_max5 + overshoot);
+
+  float3 rgb = max(src[idx].rgb, 0.0f);
+  float scale = (y_orig > 1e-5f) ? (y_sharp / y_orig) : 1.0f;
+  dst[idx] = float4(max(rgb * scale, 0.0f), 1.0f);
 }
 
 // =============================================================================

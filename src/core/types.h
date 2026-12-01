@@ -118,7 +118,8 @@ struct AiMaskSpec {
   float refine_radius = 4.0f;
   float feather = 0.02f;
   bool invert = false;
-  std::string export_png_path;  // optional exact sensor-dim 16-bit PNG export
+  std::string export_png_path;      // optional exact sensor-dim 16-bit PNG export
+  std::string export_overlay_path;  // optional ruby visual QA overlay export
 };
 
 struct ModuleMask {
@@ -920,8 +921,10 @@ struct RawImageInfo {
   float iso = 100.0f;
   float shutter = 0.0f;
   float aperture = 0.0f;
-  // v0.7.0 Embedded optical metadata parsed directly from RAW / DNG (zero lensfun!)
+  // v0.7.1 Embedded optical metadata parsed directly from RAW / DNG / MakerNotes (zero guessing!)
   bool has_auto_lens = false;
+  bool has_verified_optical_profile = false;
+  std::string auto_lens_source = "none";
   float auto_lens_k1 = 0.0f;
   float auto_lens_k2 = 0.0f;
   float auto_lens_tca_r = 1.0f;

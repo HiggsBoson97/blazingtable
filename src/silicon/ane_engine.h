@@ -22,6 +22,16 @@ bool export_mask_png16(const std::string& out_path,
                        uint32_t height,
                        std::string& err);
 
+// Saves a crisp semi-transparent ruby mask overlay over BGRA8 preview/RGB image for visual QA.
+bool export_mask_overlay_image(const std::string& out_path,
+                               const uint8_t* bgra8_preview,
+                               uint32_t preview_w,
+                               uint32_t preview_h,
+                               const float* mask_f32,
+                               uint32_t mask_w,
+                               uint32_t mask_h,
+                               std::string& err);
+
 #ifdef __OBJC__
 // Native Apple Silicon AI Engine (CoreML ANE + Apple Vision + MetalFX Hardware Scaler).
 // Zero ONNX Runtime dependency.

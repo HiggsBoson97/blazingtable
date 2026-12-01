@@ -38,6 +38,14 @@ struct CullResult {
   std::vector<std::string> reject_reasons;
 };
 
+struct MatchLookOptions {
+  float impact = 1.0f;
+  bool group_normalize = true;  // exposure + white balance
+  bool group_tone = true;       // toneequal + global contrast
+  bool group_color = true;      // global saturation + 3-way tint + residual colorequal
+  bool force_match = false;     // bypass low-scene-similarity attenuation
+};
+
 struct MatchLookReport {
   bool ok = false;
   std::string error;
@@ -45,8 +53,19 @@ struct MatchLookReport {
   float pre_de2000 = 0.0f;
   float post_de2000 = 0.0f;
   float reduction_pct = 0.0f;
+  float scene_similarity = 1.0f;
+  bool low_similarity_attenuated = false;
+  float effective_color_scale = 1.0f;
+  float solver_renderer_drift_de = 0.0f;
+  std::string groups = "normalize,tone,color";
   double solve_ms = 0.0f;
 };
+
+#ifdef __OBJC__
+class MetalEngine;
+#else
+class MetalEngine;
+#endif
 
 // Parallel Apple Silicon shoot culling (embedded previews + Vision ANE eye/face + focus + 256-bin histogram).
 std::vector<CullResult> cull_images(const std::vector<std::string>& paths, double& out_total_ms);
@@ -54,13 +73,25 @@ std::vector<CullResult> cull_images(const std::vector<std::string>& paths, doubl
 // Formats culling results as machine-readable JSON (ranked best-first).
 std::string format_cull_json(const std::vector<CullResult>& results, double total_ms);
 
-// Solves an editable Match Look fit from 1+ reference images onto target_path,
-// emitting ONLY standard inspectable IOPs (exposure, toneequal, colorbalancergb, colorequal, agx).
+// Zero-drift Metal-native Match Look solver: optimizes directly against the real Metal 4 FP32 pipeline
+// into strict single-home inspectable IOPs (exposure, channelmixerrgb, toneequal, colorbalancergb, colorequal, neutral agx).
 bool solve_match_look(const std::vector<std::string>& ref_paths,
                       const std::string& target_path,
-                      float impact,
+                      const MatchLookOptions& opts,
                       PipeState& out_state,
-                      MatchLookReport& out_report);
+                      MatchLookReport& out_report,
+                      MetalEngine* engine_opt = nullptr);
+
+// Backward-compatible overload
+inline bool solve_match_look(const std::vector<std::string>& ref_paths,
+                             const std::string& target_path,
+                             float impact,
+                             PipeState& out_state,
+                             MatchLookReport& out_report) {
+  MatchLookOptions opts;
+  opts.impact = impact;
+  return solve_match_look(ref_paths, target_path, opts, out_state, out_report, nullptr);
+}
 
 // Solves a clean zero-click auto-grade directly into editable IOPs.
 bool solve_auto_grade(const std::string& target_path,

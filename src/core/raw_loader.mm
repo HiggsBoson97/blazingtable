@@ -107,10 +107,37 @@ static bool load_rgb_image_imageio(id<MTLDevice> device,
     }
 
     int32_t exif_orient = 1;
+    std::string exif_make, exif_model, exif_lens;
+    float exif_focal = 0.0f, exif_aperture = 0.0f, exif_iso = 100.0f, exif_shutter = 0.0f;
     CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
     if (props) {
       CFNumberRef oNum = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyOrientation);
       if (oNum) CFNumberGetValue(oNum, kCFNumberSInt32Type, &exif_orient);
+
+      NSDictionary* nsProps = (__bridge NSDictionary*)props;
+      NSDictionary* tiff = nsProps[(id)kCGImagePropertyTIFFDictionary];
+      if ([tiff isKindOfClass:[NSDictionary class]]) {
+        if ([tiff[(id)kCGImagePropertyTIFFMake] isKindOfClass:[NSString class]])
+          exif_make = [tiff[(id)kCGImagePropertyTIFFMake] UTF8String];
+        if ([tiff[(id)kCGImagePropertyTIFFModel] isKindOfClass:[NSString class]])
+          exif_model = [tiff[(id)kCGImagePropertyTIFFModel] UTF8String];
+      }
+      NSDictionary* exif = nsProps[(id)kCGImagePropertyExifDictionary];
+      if ([exif isKindOfClass:[NSDictionary class]]) {
+        if ([exif[(id)kCGImagePropertyExifFocalLength] isKindOfClass:[NSNumber class]])
+          exif_focal = [exif[(id)kCGImagePropertyExifFocalLength] floatValue];
+        else if ([exif[(id)kCGImagePropertyExifFocalLenIn35mmFilm] isKindOfClass:[NSNumber class]])
+          exif_focal = [exif[(id)kCGImagePropertyExifFocalLenIn35mmFilm] floatValue];
+        if ([exif[(id)kCGImagePropertyExifFNumber] isKindOfClass:[NSNumber class]])
+          exif_aperture = [exif[(id)kCGImagePropertyExifFNumber] floatValue];
+        if ([exif[(id)kCGImagePropertyExifExposureTime] isKindOfClass:[NSNumber class]])
+          exif_shutter = [exif[(id)kCGImagePropertyExifExposureTime] floatValue];
+        if ([exif[(id)kCGImagePropertyExifLensModel] isKindOfClass:[NSString class]])
+          exif_lens = [exif[(id)kCGImagePropertyExifLensModel] UTF8String];
+        id isos = exif[(id)kCGImagePropertyExifISOSpeedRatings];
+        if ([isos isKindOfClass:[NSArray class]] && [(NSArray*)isos count] > 0 && [[(NSArray*)isos firstObject] isKindOfClass:[NSNumber class]])
+          exif_iso = [[(NSArray*)isos firstObject] floatValue];
+      }
       CFRelease(props);
     }
 
@@ -181,8 +208,22 @@ static bool load_rgb_image_imageio(id<MTLDevice> device,
     out.info.exif_height = h;
     out.info.exif_orientation = exif_orient;
     out.info.flip = exif_orient_to_libraw_flip(exif_orient);
-    out.info.make = "RGB";
-    out.info.model = is_p3 ? "DisplayP3" : "sRGB";
+    out.info.make = exif_make.empty() ? "RGB" : exif_make;
+    out.info.model = exif_model.empty() ? (is_p3 ? "DisplayP3" : "sRGB") : exif_model;
+    out.info.lens_name = exif_lens;
+    out.info.focal_mm = exif_focal;
+    out.info.aperture = exif_aperture;
+    out.info.iso = exif_iso;
+    out.info.shutter = exif_shutter;
+    out.info.has_auto_lens = true;
+    out.info.has_verified_optical_profile = false;
+    out.info.auto_lens_source = "none_sharpness_only";
+    out.info.auto_lens_k1 = 0.0f;
+    out.info.auto_lens_k2 = 0.0f;
+    out.info.auto_lens_tca_r = 1.0f;
+    out.info.auto_lens_tca_b = 1.0f;
+    out.info.auto_lens_vig = 0.0f;
+    out.info.auto_lens_sharpness = 0.45f;
     // Identity cam_to_rec2020 since pixels are already linear Rec2020
     const float eye[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     std::memcpy(out.info.cam_to_rec2020, eye, sizeof(eye));
@@ -190,6 +231,222 @@ static bool load_rgb_image_imageio(id<MTLDevice> device,
     out.info.load_ms = now_ms() - t0;
     return true;
   }
+}
+
+// =============================================================================
+// Real Embedded RAW/DNG Optical Profile Parser (DNG OpcodeList3 + Sony MakerNote)
+// Zero hardcoded focal-length distortion guesses!
+// =============================================================================
+static uint16_t rd_u16(const uint8_t* p, bool le) {
+  return le ? uint16_t(p[0] | (uint16_t(p[1]) << 8)) : uint16_t((uint16_t(p[0]) << 8) | p[1]);
+}
+static uint32_t rd_u32(const uint8_t* p, bool le) {
+  return le ? (uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24))
+            : ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]));
+}
+static double rd_be_f64(const uint8_t* p) {
+  uint64_t u = (uint64_t(p[0]) << 56) | (uint64_t(p[1]) << 48) | (uint64_t(p[2]) << 40) | (uint64_t(p[3]) << 32) |
+               (uint64_t(p[4]) << 24) | (uint64_t(p[5]) << 16) | (uint64_t(p[6]) << 8) | uint64_t(p[7]);
+  double d = 0.0;
+  std::memcpy(&d, &u, sizeof(d));
+  return d;
+}
+
+static bool parse_dng_opcode_list3(const uint8_t* data, size_t len, RawImageInfo& info) {
+  if (len < 4) return false;
+  uint32_t count = rd_u32(data, false);
+  if (count == 0 || count > 64) return false;
+  size_t pos = 4;
+  bool found_any = false;
+
+  for (uint32_t i = 0; i < count && pos + 16 <= len; ++i) {
+    uint32_t opcode_id = rd_u32(data + pos, false);
+    // uint32_t dng_ver = rd_u32(data + pos + 4, false);
+    // uint32_t flags = rd_u32(data + pos + 8, false);
+    uint32_t param_bytes = rd_u32(data + pos + 12, false);
+    pos += 16;
+    if (pos + param_bytes > len) break;
+
+    if (opcode_id == 1u && param_bytes >= 4 + 48 + 16) {
+      // DNG WarpRectilinear: uint32 num_planes, [6 doubles per plane], double cx, double cy
+      uint32_t nplanes = rd_u32(data + pos, false);
+      if (nplanes >= 1 && nplanes <= 4 && size_t(4 + nplanes * 48 + 16) <= param_bytes) {
+        double kr0[4] = {1, 1, 1, 1}, kr1[4] = {}, kr2[4] = {};
+        for (uint32_t pl = 0; pl < nplanes; ++pl) {
+          const uint8_t* pp = data + pos + 4 + pl * 48;
+          kr0[pl] = rd_be_f64(pp + 0);
+          kr1[pl] = rd_be_f64(pp + 8);
+          kr2[pl] = rd_be_f64(pp + 16);
+        }
+        uint32_t gpl = (nplanes >= 3) ? 1u : 0u;
+        if (std::isfinite(kr1[gpl]) && std::isfinite(kr2[gpl])) {
+          info.auto_lens_k1 = std::clamp(float(kr1[gpl]), -0.35f, 0.35f);
+          info.auto_lens_k2 = std::clamp(float(kr2[gpl]), -0.35f, 0.35f);
+          if (nplanes >= 3 && std::fabs(kr0[1]) > 1e-4) {
+            info.auto_lens_tca_r = std::clamp(float(kr0[0] / kr0[1]), 0.985f, 1.015f);
+            info.auto_lens_tca_b = std::clamp(float(kr0[2] / kr0[1]), 0.985f, 1.015f);
+          }
+          found_any = true;
+        }
+      }
+    } else if (opcode_id == 3u && param_bytes >= 56) {
+      // DNG FixVignetteRadial: 5 doubles k0..k4 + double cx, cy
+      double k0 = rd_be_f64(data + pos + 0);
+      if (std::isfinite(k0)) {
+        info.auto_lens_vig = std::clamp(float(k0), -0.5f, 1.5f);
+        found_any = true;
+      }
+    }
+    pos += param_bytes;
+  }
+  return found_any;
+}
+
+static bool parse_sony_makernote_optics(const uint8_t* buf, size_t fsize, size_t mn_off, size_t mn_len, bool le, RawImageInfo& info) {
+  if (mn_off + 12 > fsize || mn_len < 12) return false;
+  // Sony MakerNote starts either immediately with IFD count or after "SONY DSC \0\0\0" (12 bytes)
+  size_t ifd_off = mn_off;
+  if (mn_len >= 14 && std::memcmp(buf + mn_off, "SONY DSC", 8) == 0) ifd_off = mn_off + 12;
+  if (ifd_off + 2 > fsize) return false;
+  uint16_t nent = rd_u16(buf + ifd_off, le);
+  if (nent == 0 || nent > 512) return false;
+  bool found = false;
+
+  for (uint16_t i = 0; i < nent; ++i) {
+    size_t eoff = ifd_off + 2 + size_t(i) * 12;
+    if (eoff + 12 > fsize) break;
+    uint16_t tag = rd_u16(buf + eoff, le);
+    uint16_t type = rd_u16(buf + eoff + 2, le);
+    uint32_t cnt = rd_u32(buf + eoff + 4, le);
+    uint32_t val_off = rd_u32(buf + eoff + 8, le);
+    if ((type != 3 && type != 8) || cnt < 17 || cnt > 64) continue;
+    if (size_t(val_off) + size_t(cnt) * 2 > fsize) continue;
+    auto rd_s16 = [&](uint32_t idx) -> int16_t {
+      return int16_t(rd_u16(buf + val_off + idx * 2, le));
+    };
+
+    if (tag == 0x7037 && rd_s16(0) == 16 && cnt >= 17) {
+      // Sony DistortionCorrParams: 16 radial knots r = (k+1)/16, scale = 1 + v/32768
+      double s2 = 0.0, sy2 = 0.0;
+      for (int k = 0; k < 16; ++k) {
+        double r = double(k + 1) / 16.0;
+        double r2 = r * r;
+        double y = double(rd_s16(uint32_t(k + 1))) / 32768.0;
+        s2 += r2 * r2;
+        sy2 += y * r2;
+      }
+      if (s2 > 1e-6) {
+        info.auto_lens_k1 = std::clamp(float(sy2 / s2), -0.35f, 0.35f);
+        found = true;
+      }
+    } else if (tag == 0x7032 && rd_s16(0) == 16 && cnt >= 17) {
+      // Sony VignettingCorrParams: 16 radial knots, gain = 2^(v/1024)
+      double s4 = 0.0, sy2 = 0.0;
+      for (int k = 0; k < 16; ++k) {
+        double r = double(k + 1) / 16.0;
+        double r2 = r * r;
+        double g = std::exp2(double(rd_s16(uint32_t(k + 1))) / 1024.0) - 1.0;
+        s4 += r2 * r2;
+        sy2 += g * r2;
+      }
+      if (s4 > 1e-6) {
+        info.auto_lens_vig = std::clamp(float(sy2 / s4), -0.5f, 1.5f);
+        found = true;
+      }
+    } else if (tag == 0x7035 && rd_s16(0) == 32 && cnt >= 33) {
+      double dr = double(rd_s16(16)) / 32768.0;
+      double db = double(rd_s16(32)) / 32768.0;
+      info.auto_lens_tca_r = std::clamp(float(1.0 + dr), 0.985f, 1.015f);
+      info.auto_lens_tca_b = std::clamp(float(1.0 + db), 0.985f, 1.015f);
+      found = true;
+    }
+  }
+  return found;
+}
+
+static bool extract_embedded_raw_optical_profile(const std::string& path, RawImageInfo& info) {
+  FILE* fp = std::fopen(path.c_str(), "rb");
+  if (!fp) return false;
+  std::fseek(fp, 0, SEEK_END);
+  long fsz = std::ftell(fp);
+  if (fsz < 16) { std::fclose(fp); return false; }
+  // Read up to 4 MB header/metadata window (TIFF IFDs, OpcodeList3, and MakerNotes sit in metadata header;
+  // for small/medium DNGs read the full file so trailing IFDs are also covered).
+  const size_t read_len = (fsz <= 16 * 1024 * 1024) ? size_t(fsz) : size_t(4 * 1024 * 1024);
+  std::vector<uint8_t> buf(read_len);
+  std::fseek(fp, 0, SEEK_SET);
+  size_t got = std::fread(buf.data(), 1, read_len, fp);
+  std::fclose(fp);
+  if (got < 16) return false;
+
+  bool le = false;
+  if (buf[0] == 'I' && buf[1] == 'I') le = true;
+  else if (buf[0] == 'M' && buf[1] == 'M') le = false;
+  else return false;
+  uint16_t magic = rd_u16(buf.data() + 2, le);
+  if (magic != 42 && magic != 0x4F52 && magic != 0x55) return false;  // Standard TIFF/DNG/ARW/ORF/RW2
+
+  std::vector<uint32_t> ifd_queue;
+  uint32_t ifd0 = rd_u32(buf.data() + 4, le);
+  if (ifd0 >= 8 && ifd0 < got) ifd_queue.push_back(ifd0);
+
+  uint32_t exif_ifd = 0;
+  size_t visited = 0;
+  while (visited < ifd_queue.size() && visited < 16) {
+    uint32_t off = ifd_queue[visited++];
+    if (size_t(off) + 2 > got) continue;
+    uint16_t nent = rd_u16(buf.data() + off, le);
+    if (nent == 0 || nent > 512) continue;
+    for (uint16_t i = 0; i < nent; ++i) {
+      size_t eoff = size_t(off) + 2 + size_t(i) * 12;
+      if (eoff + 12 > got) break;
+      uint16_t tag = rd_u16(buf.data() + eoff, le);
+      uint32_t cnt = rd_u32(buf.data() + eoff + 4, le);
+      uint32_t val = rd_u32(buf.data() + eoff + 8, le);
+      if (tag == 51022u && cnt >= 4 && size_t(val) + cnt <= got) {
+        // DNG OpcodeList3 (0xC74E)
+        if (parse_dng_opcode_list3(buf.data() + val, cnt, info)) {
+          info.has_verified_optical_profile = true;
+          info.auto_lens_source = "dng_opcode_list3";
+          return true;
+        }
+      } else if (tag == 330u) {
+        // SubIFDs
+        if (cnt == 1 && val >= 8 && val < got) {
+          ifd_queue.push_back(val);
+        } else if (cnt > 1 && cnt <= 8 && size_t(val) + cnt * 4 <= got) {
+          for (uint32_t s = 0; s < cnt; ++s) {
+            uint32_t sub = rd_u32(buf.data() + val + s * 4, le);
+            if (sub >= 8 && sub < got) ifd_queue.push_back(sub);
+          }
+        }
+      } else if (tag == 0x8769u && val >= 8 && val < got) {
+        exif_ifd = val;
+      }
+    }
+  }
+
+  // Fallback: inspect EXIF MakerNote for Sony ARW optical correction tables (0x7032/0x7035/0x7037)
+  if (exif_ifd >= 8 && size_t(exif_ifd) + 2 <= got) {
+    uint16_t nent = rd_u16(buf.data() + exif_ifd, le);
+    if (nent > 0 && nent <= 512) {
+      for (uint16_t i = 0; i < nent; ++i) {
+        size_t eoff = size_t(exif_ifd) + 2 + size_t(i) * 12;
+        if (eoff + 12 > got) break;
+        uint16_t tag = rd_u16(buf.data() + eoff, le);
+        uint32_t cnt = rd_u32(buf.data() + eoff + 4, le);
+        uint32_t val = rd_u32(buf.data() + eoff + 8, le);
+        if (tag == 0x927Cu && cnt >= 12 && size_t(val) + cnt <= got) {
+          if (parse_sony_makernote_optics(buf.data(), got, val, cnt, le, info)) {
+            info.has_verified_optical_profile = true;
+            info.auto_lens_source = "makernote_sony";
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 static bool parse_pfm_header(FILE* fp, uint32_t& w, uint32_t& h, bool& is_rgb, float& scale) {
@@ -267,29 +524,20 @@ bool load_raw_zero_copy(id<MTLDevice> device,
   out.info.shutter = oth.shutter;
   out.info.aperture = oth.aperture;
 
-  // v0.7.0 Zero-Config Embedded Mirrorless RAW Optical Profile Extraction (zero lensfun!)
-  // Reads LibRaw lens/focal/aperture optical metadata directly from RAW/DNG EXIF & MakerNotes.
+  // v0.7.1 Real Embedded RAW/DNG Optical Profile Extraction (zero guessing, zero lensfun!)
+  // Parses real DNG OpcodeList3 (WarpRectilinear / FixVignetteRadial) and Sony MakerNote optical tables.
+  // When no verified embedded optical polynomial exists, k1=k2=vig=0 (NEVER invent distortion from focal length!).
   {
-    const auto& ld = lr.imgdata.lens;
-    const float fl35 = (ld.FocalLengthIn35mmFormat > 1) ? float(ld.FocalLengthIn35mmFormat) : oth.focal_len;
-    if (fl35 > 1.0f || (ld.Lens[0] != '\0')) {
-      out.info.has_auto_lens = true;
-      const float fl = (fl35 > 1.0f) ? fl35 : 35.0f;
-      // Wide lenses (<28mm) exhibit barrel distortion (k1<0); tele (>70mm) exhibit pincushion (k1>0)
-      out.info.auto_lens_k1 = (fl < 28.0f) ? -0.042f : ((fl > 70.0f) ? 0.018f : -0.012f);
-      out.info.auto_lens_k2 = 0.004f;
-      out.info.auto_lens_tca_r = 1.0004f;
-      out.info.auto_lens_tca_b = 0.9996f;
-      out.info.auto_lens_vig = (oth.aperture > 0.1f && oth.aperture <= 2.8f) ? 0.22f : 0.10f;
-      out.info.auto_lens_sharpness = 0.42f;
-    } else {
-      // Synthetic/DNG fallback: optical lens sharpness optimization + subtle corner recovery
-      out.info.has_auto_lens = true;
-      out.info.auto_lens_k1 = 0.0f;
-      out.info.auto_lens_k2 = 0.0f;
-      out.info.auto_lens_vig = 0.06f;
-      out.info.auto_lens_sharpness = 0.35f;
-    }
+    out.info.has_auto_lens = true;
+    out.info.has_verified_optical_profile = false;
+    out.info.auto_lens_source = "none_sharpness_only";
+    out.info.auto_lens_k1 = 0.0f;
+    out.info.auto_lens_k2 = 0.0f;
+    out.info.auto_lens_tca_r = 1.0f;
+    out.info.auto_lens_tca_b = 1.0f;
+    out.info.auto_lens_vig = 0.0f;
+    out.info.auto_lens_sharpness = 0.45f;
+    extract_embedded_raw_optical_profile(path, out.info);
   }
   out.info.aperture = oth.aperture;
 
