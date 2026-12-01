@@ -13,6 +13,10 @@ void upright_to_sensor_point(float ux, float uy, int32_t exif_orient, float& sx,
 void sensor_to_upright_point(float sx, float sy, int32_t exif_orient, float& ux, float& uy);
 float upright_to_sensor_angle_deg(float deg, int32_t exif_orient);
 
+// Serializes a live PipeState directly to canonical declarative edit JSON.
+std::string serialize_pipestate_to_json(const PipeState& state,
+                                        const std::string& source_xmp = "");
+
 // Decompiles a darktable .xmp sidecar into structured declarative JSON
 // (exact darktable introspection names + opaque preservation for unknown ops).
 bool dump_xmp_to_json(const std::string& xmp_path,

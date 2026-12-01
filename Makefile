@@ -28,7 +28,7 @@ install-skill:
 	@echo "Installed skill to $(HOME)/.empryo/skills/blazingtable-cli"
 
 audit: build
-	@for b in blazingtable-cli blazingtable-bench blazingtable-batch Blazingtable.app/Contents/MacOS/Blazingtable; do \
+	@for b in blazingtable-cli blazingtabled blazingtable-bench blazingtable-batch Blazingtable.app/Contents/MacOS/Blazingtable; do \
 	  hits=$$(otool -L "$(BUILD)/$$b" | grep -iE 'gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord' || true); \
 	  if [ -n "$$hits" ]; then echo "FAIL $$b: $$hits"; exit 1; else echo "PASS $$b: 0 forbidden libraries"; fi; \
 	done
@@ -39,6 +39,7 @@ test: audit
 	python3 bench/test_v020.py
 	python3 bench/test_v030.py
 	python3 bench/test_oracle_matrix.py
+	python3 bench/test_v050.py
 	./$(BUILD)/gen_torture_dng /tmp/bt_make_test.dng 6000 4000
 	./$(BUILD)/blazingtable-bench /tmp/bt_make_test.dng bench/stacks/torture_multi_tier.xmp /tmp 15
 	rm -f /tmp/bt_make_test.dng

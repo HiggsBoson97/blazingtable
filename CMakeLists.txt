@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.4.0 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.5.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -105,6 +105,7 @@ add_library(blazingtable_core STATIC
   src/core/xmp_parser.cpp
   src/core/xmp_codec.cpp
   src/core/lut_style_loader.cpp
+  src/core/daemon.mm
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
   src/silicon/ane_engine.mm
@@ -146,6 +147,12 @@ add_executable(blazingtable-cli src/cli/main.mm)
 target_compile_options(blazingtable-cli PRIVATE ${COMMON_FLAGS})
 target_compile_definitions(blazingtable-cli PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(blazingtable-cli PRIVATE blazingtable_core)
+
+# Persistent Metal 4 warm-session daemon (v0.5.0)
+add_executable(blazingtabled src/cli/daemon_main.mm)
+target_compile_options(blazingtabled PRIVATE ${COMMON_FLAGS})
+target_compile_definitions(blazingtabled PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
+target_link_libraries(blazingtabled PRIVATE blazingtable_core)
 
 # Dedicated 100-RAW pipelined batch throughput runner
 add_executable(blazingtable-batch src/cli/batch_runner.mm)
@@ -197,7 +204,7 @@ add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/C
 
 # Standard install layout (Homebrew & tarball ready)
 include(GNUInstallDirs)
-install(TARGETS blazingtable-cli blazingtable-batch blazingtable-bench
+install(TARGETS blazingtable-cli blazingtabled blazingtable-batch blazingtable-bench
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(PROGRAMS ${APP_BIN}

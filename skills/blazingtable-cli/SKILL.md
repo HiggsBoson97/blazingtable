@@ -3,7 +3,7 @@ name: blazingtable-cli
 description: "Use when processing, color-grading, batch-exporting, AI-masking, denoising, or upscaling RAW/HEIC/JPG/PNG photos via blazingtable-cli or replacing darktable-cli workflows on Apple Silicon."
 ---
 
-# Blazingtable CLI (`blazingtable-cli` v0.4.0)
+# Blazingtable CLI (`blazingtable-cli` v0.5.0)
 
 Native Apple Silicon (Metal 4 FP32 + Apple Vision/CoreML ANE + MetalFX + Media Engine) drop-in replacement for `darktable-cli`, plus a declarative JSON↔`.xmp` compiler and 4 built-in native AI engines. Zero GTK, OpenCL, ONNX Runtime, `lcms2`, or `lensfun`; 100% isolated from `~/.config/darktable` and darktable's SQLite DBs.
 
@@ -24,6 +24,8 @@ Not for: editing Blazingtable's C++/Metal source code (see the repo's `AGENTS.md
 | Batch a folder or multiple files | `blazingtable-cli --import <dir\|file> ... <out_dir> --out-ext <ext>` | `references/cli-flags-and-telemetry.md` |
 | Apply a `.dtstyle` XML style | `blazingtable-cli <in> <out> --style <name\|path.dtstyle> [--style-overwrite]` | `references/cli-flags-and-telemetry.md` |
 | Programmatic edits, masks, or multi-instance stacks | `blazingtable-cli <in> <out> --edit-json <spec.json> --log-json` | `references/edit-json-and-iops.md` |
+| Warm iterative edits (`<= 5 ms` via `blazingtabled`) | `blazingtable-cli <in> <out> --session <name> --edit-json <spec.json>` | `references/cli-flags-and-telemetry.md` |
+| Live 120 Hz push into open `Blazingtable.app` | `blazingtable-cli --live-push --session desktop --edit-json <spec.json>` | `references/cli-flags-and-telemetry.md` |
 | Inspect or validate a darktable `.xmp` | `blazingtable-cli --dump-xmp-json <xmp>` / `--validate <xmp\|json>` | `references/edit-json-and-iops.md` |
 | Run AI masking, RAW/RGB denoise, or 2×/4× upscale | `--ai-mask`, `--ai-raw-denoise`, `--ai-denoise`, `--ai-upscale` | `references/edit-json-and-iops.md` |
 

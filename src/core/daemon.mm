@@ -1,0 +1,475 @@
+#import "core/daemon.h"
+#import "core/xmp_codec.h"
+#import "core/xmp_parser.h"
+#import "metal/metal_engine.h"
+#import "silicon/media_export.h"
+
+#import <Foundation/Foundation.h>
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mach-o/dyld.h>
+#include <poll.h>
+#include <sstream>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace bt {
+
+static double now_ms_d() {
+  using clk = std::chrono::steady_clock;
+  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+static std::string sanitize_session(const std::string& s) {
+  std::string out;
+  for (char c : s) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_' || c == '-') {
+      out.push_back(c);
+    }
+  }
+  if (out.empty()) out = "default";
+  if (out.size() > 32) out.resize(32);
+  return out;
+}
+
+std::string daemon_socket_path(const std::string& session_name) {
+  return "/tmp/blazingtable_" + std::to_string(unsigned(getuid())) + "_" +
+         sanitize_session(session_name) + ".sock";
+}
+
+static bool write_all(int fd, const char* data, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = ::send(fd, data + off, len - off, 0);
+    if (n <= 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    off += size_t(n);
+  }
+  return true;
+}
+
+static bool read_line(int fd, std::string& out, int timeout_ms = 30000) {
+  out.clear();
+  char buf[4096];
+  while (true) {
+    struct pollfd pfd { fd, POLLIN, 0 };
+    int pr = ::poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) return false;
+    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      return !out.empty();
+    }
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[i] == '\n') return true;
+      out.push_back(buf[i]);
+    }
+    if (out.size() > 16 * 1024 * 1024) return false;
+  }
+}
+
+static int connect_unix(const std::string& path) {
+  int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  if (path.size() >= sizeof(addr.sun_path)) {
+    ::close(fd);
+    return -1;
+  }
+  std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+  if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static std::string locate_daemon_binary() {
+  uint32_t sz = 0;
+  _NSGetExecutablePath(nullptr, &sz);
+  std::string exe(sz, '\0');
+  if (_NSGetExecutablePath(exe.data(), &sz) == 0) {
+    fs::path p = fs::path(exe.c_str()).parent_path() / "blazingtabled";
+    if (fs::exists(p)) return p.string();
+  }
+  return "blazingtabled";
+}
+
+bool daemon_request(const std::string& session_name,
+                    const std::string& request_json_line,
+                    std::string& response_json_line,
+                    std::string& err,
+                    bool auto_spawn) {
+  const std::string spath = daemon_socket_path(session_name);
+  int fd = connect_unix(spath);
+  if (fd < 0 && auto_spawn) {
+    const std::string dbin = locate_daemon_binary();
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      ::setsid();
+      int devnull = ::open("/dev/null", O_RDWR);
+      if (devnull >= 0) {
+        ::dup2(devnull, STDIN_FILENO);
+        ::dup2(devnull, STDOUT_FILENO);
+        ::dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) ::close(devnull);
+      }
+      ::execlp(dbin.c_str(), dbin.c_str(), "--session", session_name.c_str(), nullptr);
+      _exit(127);
+    }
+    // Wait up to 4 seconds for blazingtabled to initialize Metal & bind socket
+    for (int i = 0; i < 400; ++i) {
+      usleep(10000);
+      fd = connect_unix(spath);
+      if (fd >= 0) break;
+    }
+  }
+  if (fd < 0) {
+    err = "Failed to connect to blazingtabled session '" + session_name + "' (" + spath + ")";
+    return false;
+  }
+
+  std::string payload = request_json_line;
+  while (!payload.empty() && (payload.back() == '\n' || payload.back() == '\r')) payload.pop_back();
+  payload.push_back('\n');
+
+  if (!write_all(fd, payload.data(), payload.size())) {
+    ::close(fd);
+    err = "Failed to write request to blazingtabled";
+    return false;
+  }
+  if (!read_line(fd, response_json_line, 60000)) {
+    ::close(fd);
+    err = "Timeout or EOF reading response from blazingtabled";
+    return false;
+  }
+  ::close(fd);
+  return true;
+}
+
+DaemonServer::DaemonServer(MetalEngine* engine,
+                           PipeState* shared_state,
+                           std::string* shared_raw_path,
+                           std::mutex* shared_mutex,
+                           std::function<void()> on_state_updated)
+    : engine_(engine),
+      state_(shared_state),
+      raw_path_(shared_raw_path),
+      mu_(shared_mutex),
+      on_updated_(std::move(on_state_updated)) {}
+
+DaemonServer::~DaemonServer() { stop(); }
+
+bool DaemonServer::start(const std::string& session_name, std::string& err) {
+  if (running_.load()) return true;
+  sock_path_ = daemon_socket_path(session_name);
+  ::unlink(sock_path_.c_str());
+
+  listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (listen_fd_ < 0) {
+    err = "socket(AF_UNIX) failed";
+    return false;
+  }
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, sock_path_.c_str(), sizeof(addr.sun_path) - 1);
+  if (::bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    err = "bind(" + sock_path_ + ") failed: " + std::strerror(errno);
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    return false;
+  }
+  ::chmod(sock_path_.c_str(), 0600);
+  if (::listen(listen_fd_, 32) != 0) {
+    err = "listen failed";
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    return false;
+  }
+  running_.store(true);
+  thread_ = std::thread([this]() { accept_loop(); });
+  return true;
+}
+
+void DaemonServer::run_blocking() {
+  if (thread_.joinable()) thread_.join();
+}
+
+void DaemonServer::stop() {
+  if (!running_.exchange(false)) return;
+  if (listen_fd_ >= 0) {
+    ::shutdown(listen_fd_, SHUT_RDWR);
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  if (thread_.joinable()) {
+    if (std::this_thread::get_id() != thread_.get_id()) {
+      thread_.join();
+    } else {
+      thread_.detach();
+    }
+  }
+  if (!sock_path_.empty()) ::unlink(sock_path_.c_str());
+}
+
+static std::string ns_str(NSDictionary* d, NSString* k, const std::string& def = "") {
+  id v = d[k];
+  if ([v isKindOfClass:[NSString class]]) return std::string([(NSString*)v UTF8String]);
+  return def;
+}
+static int32_t ns_int(NSDictionary* d, NSString* k, int32_t def = 0) {
+  id v = d[k];
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v intValue];
+  return def;
+}
+static bool ns_bool(NSDictionary* d, NSString* k, bool def = false) {
+  id v = d[k];
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v boolValue];
+  return def;
+}
+
+std::string DaemonServer::handle_request(const std::string& line, bool& out_should_shutdown) {
+  @autoreleasepool {
+    const double t0 = now_ms_d();
+    NSData* data = [NSData dataWithBytes:line.data() length:line.size()];
+    NSError* jerr = nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jerr];
+    if (![parsed isKindOfClass:[NSDictionary class]]) {
+      return "{\"ok\":false,\"code\":\"BAD_JSON\",\"error\":\"Invalid JSON-RPC request\"}";
+    }
+    NSDictionary* req = (NSDictionary*)parsed;
+    const std::string cmd = ns_str(req, @"cmd");
+
+    std::lock_guard<std::mutex> lk(*mu_);
+
+    if (cmd == "ping") {
+      std::ostringstream os;
+      os << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION
+         << "\",\"pid\":" << int(getpid())
+         << ",\"raw_loaded\":" << (engine_->has_raw() ? "true" : "false")
+         << ",\"raw_path\":\"" << json_escape(*raw_path_) << "\"}";
+      return os.str();
+    }
+
+    if (cmd == "shutdown") {
+      out_should_shutdown = true;
+      return "{\"ok\":true,\"shutdown\":true}";
+    }
+
+    if (cmd == "get_state") {
+      std::string st_json = serialize_pipestate_to_json(*state_);
+      // Strip newlines for NDJSON framing
+      for (char& c : st_json) if (c == '\n' || c == '\r') c = ' ';
+      std::ostringstream os;
+      os << "{\"ok\":true,\"raw_path\":\"" << json_escape(*raw_path_)
+         << "\",\"state\":" << st_json << "}";
+      return os.str();
+    }
+
+    if (cmd == "apply_patch") {
+      const std::string input = ns_str(req, @"input");
+      if (!input.empty() && input != *raw_path_) {
+        std::string err;
+        if (!engine_->load_raw(input, err)) {
+          return "{\"ok\":false,\"code\":\"RAW_LOAD_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+        }
+        *raw_path_ = input;
+      }
+      const std::string edit_json_text = ns_str(req, @"edit_json_text");
+      const std::string base_dir = ns_str(req, @"base_dir", ".");
+      if (!edit_json_text.empty()) {
+        PipeState next;
+        std::string xmp_xml, write_path, err;
+        XmpParseOptions xopts;
+        xopts.unsupported_policy = UnsupportedPolicy::Warn;
+        if (!compile_edit_json(edit_json_text, base_dir,
+                               engine_->has_raw() ? &engine_->raw_info() : nullptr,
+                               next, xmp_xml, write_path, err, xopts)) {
+          return "{\"ok\":false,\"code\":\"EDIT_JSON_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+        }
+        *state_ = std::move(next);
+      }
+      if (on_updated_) on_updated_();
+      const double wall_ms = now_ms_d() - t0;
+      std::ostringstream os;
+      os << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION
+         << "\",\"live_pushed\":true,\"timing_ms\":{\"total\":" << wall_ms << "}}";
+      return os.str();
+    }
+
+    if (cmd == "render") {
+      const std::string input = ns_str(req, @"input");
+      const std::string output = ns_str(req, @"output");
+      const std::string edit_json_text = ns_str(req, @"edit_json_text");
+      const std::string xmp_path = ns_str(req, @"xmp_path");
+      const std::string base_dir = ns_str(req, @"base_dir", ".");
+      const uint32_t vp_w = uint32_t(std::max(0, ns_int(req, @"width", 0)));
+      const uint32_t vp_h = uint32_t(std::max(0, ns_int(req, @"height", 0)));
+      const int quality = std::clamp(ns_int(req, @"quality", 95), 1, 100);
+      const bool pack_16bit = ns_bool(req, @"pack_16bit", false);
+      const bool no_disk_write = ns_bool(req, @"no_disk_write", false);
+      const bool live_sync = ns_bool(req, @"live_sync", true);
+
+      double t_load = 0.0;
+      bool raw_cache_hit = false;
+      if (!input.empty()) {
+        if (input == *raw_path_ && engine_->has_raw()) {
+          raw_cache_hit = true;
+        } else {
+          const double tl0 = now_ms_d();
+          std::string err;
+          if (!engine_->load_raw(input, err)) {
+            return "{\"ok\":false,\"code\":\"RAW_LOAD_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+          }
+          *raw_path_ = input;
+          t_load = now_ms_d() - tl0;
+        }
+      }
+      if (!engine_->has_raw()) {
+        return "{\"ok\":false,\"code\":\"NO_RAW\",\"error\":\"No RAW image loaded in session\"}";
+      }
+
+      PipeState st;
+      std::string write_xmp_path;
+      std::string emitted_xmp;
+      if (!edit_json_text.empty()) {
+        std::string err;
+        XmpParseOptions xopts;
+        xopts.unsupported_policy = UnsupportedPolicy::Error;
+        if (!compile_edit_json(edit_json_text, base_dir, &engine_->raw_info(),
+                               st, emitted_xmp, write_xmp_path, err, xopts)) {
+          return "{\"ok\":false,\"code\":\"EDIT_JSON_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+        }
+      } else if (!xmp_path.empty()) {
+        std::string err;
+        XmpParseOptions xopts;
+        if (!parse_darktable_xmp(xmp_path, st, err, xopts)) {
+          return "{\"ok\":false,\"code\":\"XMP_PARSE_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+        }
+      } else {
+        st = *state_;
+      }
+
+      if (live_sync) {
+        *state_ = st;
+      }
+
+      // Compute aspect-preserving bounding box (never upscales unless upscale enabled)
+      const auto& ri = engine_->raw_info();
+      const uint32_t rp_w = (ri.raw_width > 0 && !ri.is_rgb_input && st.rawprepare.enabled)
+          ? uint32_t(std::max<int32_t>(1, int32_t(ri.raw_width) - st.rawprepare.crop_left - st.rawprepare.crop_right))
+          : ri.width;
+      const uint32_t rp_h = (ri.raw_height > 0 && !ri.is_rgb_input && st.rawprepare.enabled)
+          ? uint32_t(std::max<int32_t>(1, int32_t(ri.raw_height) - st.rawprepare.crop_top - st.rawprepare.crop_bottom))
+          : ri.height;
+      int32_t orient = st.flip.enabled ? st.flip.orientation : -1;
+      if (orient < 0) orient = ri.flip;
+      const bool rot90 = (orient == 5 || orient == 6);
+      uint32_t src_w = rot90 ? rp_h : rp_w;
+      uint32_t src_h = rot90 ? rp_w : rp_h;
+      if (st.crop.enabled) {
+        src_w = std::max(1u, uint32_t(std::round(src_w * std::clamp(st.crop.cw - st.crop.cx, 0.01f, 1.0f))));
+        src_h = std::max(1u, uint32_t(std::round(src_h * std::clamp(st.crop.ch - st.crop.cy, 0.01f, 1.0f))));
+      }
+      uint32_t out_w = src_w, out_h = src_h;
+      if (vp_w > 0 || vp_h > 0) {
+        double sx = (vp_w > 0) ? double(vp_w) / double(src_w) : 1.0;
+        double sy = (vp_h > 0) ? double(vp_h) / double(src_h) : 1.0;
+        double s = std::min(1.0, std::min(sx, sy));
+        out_w = std::max(1u, uint32_t(std::round(src_w * s)));
+        out_h = std::max(1u, uint32_t(std::round(src_h * s)));
+      }
+
+      PipeStats stats;
+      std::string err;
+      if (!engine_->process(st, out_w, out_h, pack_16bit, stats, err)) {
+        return "{\"ok\":false,\"code\":\"GPU_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+      }
+
+      if (!write_xmp_path.empty() && !emitted_xmp.empty()) {
+        std::ofstream ofs(write_xmp_path);
+        ofs << emitted_xmp;
+      }
+
+      double export_ms = 0.0;
+      if (!no_disk_write && !output.empty()) {
+        ExportFormat fmt = detect_export_format(output, pack_16bit ? 16 : 8);
+        if (!export_image_media_engine(output, fmt, engine_->output_pixels(),
+                                       engine_->output_width(), engine_->output_height(),
+                                       st.colorout.color_space, float(quality) / 100.0f,
+                                       export_ms, err, st.colorout.icc_file, st.colorout.intent)) {
+          return "{\"ok\":false,\"code\":\"EXPORT_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+        }
+      }
+
+      if (on_updated_ && live_sync) on_updated_();
+
+      const double wall_ms = now_ms_d() - t0;
+      std::ostringstream os;
+      os << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION << "\""
+         << ",\"session_warm\":true,\"raw_cache_hit\":" << (raw_cache_hit ? "true" : "false")
+         << ",\"input\":\"" << json_escape(*raw_path_) << "\""
+         << ",\"output\":\"" << json_escape(output) << "\""
+         << ",\"fp32_pipeline\":true"
+         << ",\"geometry\":{\"out_width\":" << engine_->output_width()
+         << ",\"out_height\":" << engine_->output_height() << "}"
+         << ",\"audit\":{\"nan_count\":" << stats.nan_count
+         << ",\"inf_count\":" << stats.inf_count << "}"
+         << ",\"timing_ms\":{\"load\":" << t_load
+         << ",\"gpu\":" << stats.gpu_ms
+         << ",\"export\":" << export_ms
+         << ",\"total\":" << wall_ms << "}"
+         << ",\"dispatches\":" << stats.dispatch_count
+         << ",\"fused_ops\":" << stats.fused_ops_count
+         << ",\"mask_passes\":" << stats.mask_passes << "}";
+      return os.str();
+    }
+
+    return "{\"ok\":false,\"code\":\"UNKNOWN_CMD\",\"error\":\"Unknown daemon cmd: " + json_escape(cmd) + "\"}";
+  }
+}
+
+void DaemonServer::accept_loop() {
+  while (running_.load()) {
+    struct pollfd pfd { listen_fd_, POLLIN, 0 };
+    int pr = ::poll(&pfd, 1, 250);
+    if (pr <= 0) continue;
+    int cfd = ::accept(listen_fd_, nullptr, nullptr);
+    if (cfd < 0) continue;
+
+    std::string req_line;
+    if (read_line(cfd, req_line, 15000)) {
+      bool should_shutdown = false;
+      std::string resp = handle_request(req_line, should_shutdown);
+      resp.push_back('\n');
+      write_all(cfd, resp.data(), resp.size());
+      ::close(cfd);
+      if (should_shutdown) {
+        running_.store(false);
+        break;
+      }
+    } else {
+      ::close(cfd);
+    }
+  }
+  if (listen_fd_ >= 0) {
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+  }
+  if (!sock_path_.empty()) ::unlink(sock_path_.c_str());
+}
+
+}  // namespace bt

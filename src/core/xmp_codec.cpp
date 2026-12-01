@@ -1006,24 +1006,15 @@ std::string emit_darktable_xmp(const PipeState& state,
   return doc.str();
 }
 
-bool dump_xmp_to_json(const std::string& xmp_path,
-                      std::string& out_json,
-                      std::string& err,
-                      const XmpParseOptions& opts) {
-  PipeState st;
-  XmpParseOptions dump_opts = opts;
-  // During dump, preserve unknown ops as opaque instead of aborting
-  dump_opts.unsupported_policy = UnsupportedPolicy::Warn;
-  parse_darktable_xmp(xmp_path, st, err, dump_opts);
-  if (st.diagnostics.size() == 1 && st.diagnostics[0].code == "XMP_XML_PARSE") {
-    return false;
-  }
-
+std::string serialize_pipestate_to_json(const PipeState& st,
+                                        const std::string& source_xmp) {
   std::ostringstream os;
   os << std::setprecision(7);
   os << "{\n";
-  os << "  \"schema_version\": \"0.2.0\",\n";
-  os << "  \"source_xmp\": \"" << json_escape(xmp_path) << "\",\n";
+  os << "  \"schema_version\": \"0.5.0\",\n";
+  if (!source_xmp.empty()) {
+    os << "  \"source_xmp\": \"" << json_escape(source_xmp) << "\",\n";
+  }
   os << "  \"history_end\": " << st.history_end << ",\n";
   os << "  \"iop_order_version\": " << st.iop_order_version << ",\n";
   os << "  \"ops\": [\n";
@@ -1043,26 +1034,62 @@ bool dump_xmp_to_json(const std::string& xmp_path,
        << ",\"path\":\"" << json_escape(rf.path)
        << "\",\"file\":\"" << json_escape(rf.file) << "\"}}";
   }
-  for (const auto& ep : st.exposure_instances) {
-    sep();
-    os << "    {\"op\":\"exposure\",\"enabled\":" << (ep.enabled ? "true" : "false")
-       << ",\"instance\":" << ep.multi_priority
-       << ",\"multi_name\":\"" << json_escape(ep.multi_name)
-       << "\",\"params\":{\"mode\":" << ep.mode
-       << ",\"black\":" << ep.black
-       << ",\"exposure\":" << ep.ev
-       << ",\"compensate_exposure_bias\":" << (ep.compensate_exposure_bias ? "true" : "false")
-       << ",\"compensate_hilite_pres\":" << (ep.compensate_hilite_pres ? "true" : "false") << "}";
-    if (ep.mask.enabled || ep.mask.has_blend) {
-      os << ",\"mask\":";
-      emit_mask_json(os, ep.mask);
+  if (!st.exposure_instances.empty()) {
+    for (const auto& ep : st.exposure_instances) {
+      sep();
+      os << "    {\"op\":\"exposure\",\"enabled\":" << (ep.enabled ? "true" : "false")
+         << ",\"instance\":" << ep.multi_priority
+         << ",\"multi_name\":\"" << json_escape(ep.multi_name)
+         << "\",\"params\":{\"mode\":" << ep.mode
+         << ",\"black\":" << ep.black
+         << ",\"exposure\":" << ep.ev
+         << ",\"compensate_exposure_bias\":" << (ep.compensate_exposure_bias ? "true" : "false")
+         << ",\"compensate_hilite_pres\":" << (ep.compensate_hilite_pres ? "true" : "false") << "}";
+      if (ep.mask.enabled || ep.mask.has_blend) {
+        os << ",\"mask\":";
+        emit_mask_json(os, ep.mask);
+      }
+      os << "}";
     }
-    os << "}";
+  } else if (st.exposure.enabled) {
+    sep();
+    os << "    {\"op\":\"exposure\",\"enabled\":true,\"instance\":0,\"params\":{\"exposure\":"
+       << st.exposure.ev << ",\"black\":" << st.exposure.black << "}}";
   }
   if (st.crop.enabled) {
     sep();
     os << "    {\"op\":\"crop\",\"enabled\":true,\"params\":{\"cx\":" << st.crop.cx
        << ",\"cy\":" << st.crop.cy << ",\"cw\":" << st.crop.cw << ",\"ch\":" << st.crop.ch << "}}";
+  }
+  if (st.toneequal.enabled) {
+    sep();
+    os << "    {\"op\":\"toneequal\",\"enabled\":true,\"params\":{\"ev\":[";
+    for (int i = 0; i < 9; ++i) os << (i ? "," : "") << st.toneequal.ev[i];
+    os << "],\"smoothing\":" << st.toneequal.smoothing
+       << ",\"feathering\":" << st.toneequal.feathering
+       << ",\"exposure_boost\":" << st.toneequal.exposure_boost << "}}";
+  }
+  if (st.denoiseprofile.enabled) {
+    sep();
+    os << "    {\"op\":\"denoiseprofile\",\"enabled\":true,\"params\":{\"strength\":"
+       << st.denoiseprofile.strength << "}}";
+  }
+  if (st.diffuse.enabled) {
+    sep();
+    os << "    {\"op\":\"diffuse\",\"enabled\":true,\"params\":{\"iterations\":"
+       << st.diffuse.iterations << ",\"radius\":" << st.diffuse.radius
+       << ",\"sharpness\":" << st.diffuse.sharpness << "}}";
+  }
+  if (st.hazeremoval.enabled) {
+    sep();
+    os << "    {\"op\":\"hazeremoval\",\"enabled\":true,\"params\":{\"strength\":"
+       << st.hazeremoval.strength << ",\"distance\":" << st.hazeremoval.distance << "}}";
+  }
+  if (st.lens.enabled) {
+    sep();
+    os << "    {\"op\":\"lens\",\"enabled\":true,\"params\":{\"k1\":" << st.lens.k1
+       << ",\"k2\":" << st.lens.k2 << ",\"tca_r\":" << st.lens.tca_r
+       << ",\"tca_b\":" << st.lens.tca_b << ",\"vignette_corr\":" << st.lens.vignette_corr << "}}";
   }
   if (st.channelmixerrgb.enabled) {
     sep();
@@ -1088,26 +1115,45 @@ bool dump_xmp_to_json(const std::string& xmp_path,
     for (int i = 0; i < 8; ++i) os << (i ? "," : "") << st.colorequal.bright[i];
     os << "]}}";
   }
-  for (const auto& cb : st.colorbalancergb_instances) {
-    sep();
-    os << "    {\"op\":\"colorbalancergb\",\"enabled\":" << (cb.enabled ? "true" : "false")
-       << ",\"instance\":" << cb.multi_priority
-       << ",\"multi_name\":\"" << json_escape(cb.multi_name)
-       << "\",\"params\":{\"shadows_Y\":" << cb.shadows_Y
-       << ",\"shadows_C\":" << cb.shadows_C << ",\"shadows_H\":" << cb.shadows_H
-       << ",\"midtones_Y\":" << cb.midtones_Y << ",\"midtones_C\":" << cb.midtones_C << ",\"midtones_H\":" << cb.midtones_H
-       << ",\"highlights_Y\":" << cb.highlights_Y << ",\"highlights_C\":" << cb.highlights_C << ",\"highlights_H\":" << cb.highlights_H
-       << ",\"global_Y\":" << cb.global_Y << ",\"global_C\":" << cb.global_C << ",\"global_H\":" << cb.global_H
-       << ",\"chroma_global\":" << cb.chroma_global
-       << ",\"saturation_global\":" << cb.saturation_global
-       << ",\"vibrance\":" << cb.vibrance
-       << ",\"contrast\":" << cb.contrast
-       << ",\"grey_fulcrum\":" << cb.grey_fulcrum << "}";
-    if (cb.mask.enabled || cb.mask.has_blend) {
-      os << ",\"mask\":";
-      emit_mask_json(os, cb.mask);
+  if (!st.colorbalancergb_instances.empty()) {
+    for (const auto& cb : st.colorbalancergb_instances) {
+      sep();
+      os << "    {\"op\":\"colorbalancergb\",\"enabled\":" << (cb.enabled ? "true" : "false")
+         << ",\"instance\":" << cb.multi_priority
+         << ",\"multi_name\":\"" << json_escape(cb.multi_name)
+         << "\",\"params\":{\"shadows_Y\":" << cb.shadows_Y
+         << ",\"shadows_C\":" << cb.shadows_C << ",\"shadows_H\":" << cb.shadows_H
+         << ",\"midtones_Y\":" << cb.midtones_Y << ",\"midtones_C\":" << cb.midtones_C << ",\"midtones_H\":" << cb.midtones_H
+         << ",\"highlights_Y\":" << cb.highlights_Y << ",\"highlights_C\":" << cb.highlights_C << ",\"highlights_H\":" << cb.highlights_H
+         << ",\"global_Y\":" << cb.global_Y << ",\"global_C\":" << cb.global_C << ",\"global_H\":" << cb.global_H
+         << ",\"chroma_global\":" << cb.chroma_global
+         << ",\"saturation_global\":" << cb.saturation_global
+         << ",\"vibrance\":" << cb.vibrance
+         << ",\"contrast\":" << cb.contrast
+         << ",\"grey_fulcrum\":" << cb.grey_fulcrum << "}";
+      if (cb.mask.enabled || cb.mask.has_blend) {
+        os << ",\"mask\":";
+        emit_mask_json(os, cb.mask);
+      }
+      os << "}";
     }
-    os << "}";
+  } else if (st.colorbalancergb.enabled) {
+    sep();
+    const auto& cb = st.colorbalancergb;
+    os << "    {\"op\":\"colorbalancergb\",\"enabled\":true,\"instance\":0,\"params\":{"
+       << "\"contrast\":" << cb.contrast << ",\"vibrance\":" << cb.vibrance
+       << ",\"saturation_global\":" << cb.saturation_global << "}}";
+  }
+  if (st.vignette.enabled) {
+    sep();
+    os << "    {\"op\":\"vignette\",\"enabled\":true,\"params\":{\"scale\":" << st.vignette.scale
+       << ",\"falloff_scale\":" << st.vignette.falloff_scale
+       << ",\"brightness\":" << st.vignette.brightness << "}}";
+  }
+  if (st.grain.enabled) {
+    sep();
+    os << "    {\"op\":\"grain\",\"enabled\":true,\"params\":{\"strength\":" << st.grain.strength
+       << ",\"scale\":" << st.grain.scale << "}}";
   }
   if (st.sigmoid.enabled) {
     sep();
@@ -1137,6 +1183,12 @@ bool dump_xmp_to_json(const std::string& xmp_path,
        << ",\"curve_shoulder_power\":" << st.agx.curve_shoulder_power
        << ",\"curve_gamma\":" << st.agx.curve_gamma << "}}";
   }
+  if (st.filmicrgb.enabled) {
+    sep();
+    os << "    {\"op\":\"filmicrgb\",\"enabled\":true,\"params\":{\"contrast\":"
+       << st.filmicrgb.contrast << ",\"saturation\":" << st.filmicrgb.saturation
+       << ",\"black_ev\":" << st.filmicrgb.black_ev << ",\"white_ev\":" << st.filmicrgb.white_ev << "}}";
+  }
   if (st.ane.raw_denoise.enabled) {
     sep();
     os << "    {\"op\":\"ai_raw_denoise\",\"enabled\":true,\"params\":{\"strength\":"
@@ -1146,6 +1198,12 @@ bool dump_xmp_to_json(const std::string& xmp_path,
     sep();
     os << "    {\"op\":\"ai_denoise\",\"enabled\":true,\"params\":{\"strength\":"
        << st.ane.rgb_denoise.strength << ",\"detail_recovery\":" << st.ane.rgb_denoise.detail_recovery << "}}";
+  }
+  if (st.ane.mask.enabled) {
+    sep();
+    os << "    {\"op\":\"ai_mask\",\"enabled\":true,\"params\":{\"mode\":\""
+       << json_escape(st.ane.mask.mode) << "\",\"invert\":"
+       << (st.ane.mask.invert ? "true" : "false") << "}}";
   }
   if (st.ane.upscale.enabled) {
     sep();
@@ -1162,7 +1220,22 @@ bool dump_xmp_to_json(const std::string& xmp_path,
        << ",\"blendop_params_blob\":\"" << json_escape(oe.blendop_params_blob) << "\"}";
   }
   os << "\n  ]\n}\n";
-  out_json = os.str();
+  return os.str();
+}
+
+bool dump_xmp_to_json(const std::string& xmp_path,
+                      std::string& out_json,
+                      std::string& err,
+                      const XmpParseOptions& opts) {
+  PipeState st;
+  XmpParseOptions dump_opts = opts;
+  // During dump, preserve unknown ops as opaque instead of aborting
+  dump_opts.unsupported_policy = UnsupportedPolicy::Warn;
+  parse_darktable_xmp(xmp_path, st, err, dump_opts);
+  if (st.diagnostics.size() == 1 && st.diagnostics[0].code == "XMP_XML_PARSE") {
+    return false;
+  }
+  out_json = serialize_pipestate_to_json(st, xmp_path);
   return true;
 }
 

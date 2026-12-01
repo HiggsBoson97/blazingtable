@@ -1,3 +1,4 @@
+#import "core/daemon.h"
 #import "core/lut_style_loader.h"
 #import "core/raw_loader.h"
 #import "core/xmp_codec.h"
@@ -122,8 +123,12 @@ static void print_usage() {
                "  --library <path>               Accepted (isolated; never touches darktable DB)\n"
                "  --core --conf <key=value>      Configure jpeg/quality, png/bpp, tiff/bpp, rasterfile/root\n"
                "  --verbose, --version, --help [icc-type|icc-intent]\n\n"
-               "Native Blazingtable Agent, Compiler & Apple Silicon AI Flags:\n"
+               "Native Blazingtable Agent, Compiler, Warm Session & Apple Silicon AI Flags:\n"
                "  --edit-json <spec.json>, --dump-xmp-json <xmp>, --validate <file>, --print-schema\n"
+               "  --session <name>               Route render through warm blazingtabled (<=5ms loop)\n"
+               "  --live-push                    Push edit live into Desktop/daemon session at 120Hz\n"
+               "  --no-disk-write                Skip disk export in --session mode (warm GPU probe)\n"
+               "  --daemon-stop                  Shut down the named --session daemon cleanly\n"
                "  --log-json, --compat-report, --on-unsupported=<error|warn|ignore>, --overwrite\n"
                "  --list-ai-models, --ai-mask <subject|point:x,y|box:...>, --ai-mask-out <mask.png>\n"
                "  --ai-raw-denoise [0..1], --ai-denoise [0..1], --ai-detail <0..1>, --ai-upscale <2|4>\n",
@@ -186,6 +191,10 @@ int main(int argc, char** argv) {
     uint32_t cli_ai_upscale = 0;
     std::string cli_ai_mask_arg;
     std::string cli_ai_mask_out;
+    std::string session_name;
+    bool live_push = false;
+    bool daemon_stop = false;
+    bool no_disk_write = false;
     float jpeg_quality = 0.95f;
     int png_bpp = 16;
     int tiff_bpp = 16;
@@ -335,6 +344,15 @@ int main(int argc, char** argv) {
         int sc = std::atoi(v.c_str());
         if (sc != 2 && sc != 4) return fail_fast(2, "INVALID_ARG", "--ai-upscale scale must be 2 or 4");
         cli_ai_upscale = uint32_t(sc);
+      } else if (a == "--session") {
+        if (!next_val(session_name)) return fail_fast(2, "MISSING_ARG", "--session requires a session name");
+      } else if (a == "--live-push") {
+        live_push = true;
+        if (session_name.empty()) session_name = "desktop";
+      } else if (a == "--daemon-stop") {
+        daemon_stop = true;
+      } else if (a == "--no-disk-write") {
+        no_disk_write = true;
       } else if (a == "--no-fusion") { enable_fusion = false;
       } else if (a == "--quality") {
         std::string v; if (next_val(v)) jpeg_quality = std::clamp(float(std::atof(v.c_str())), 0.01f, 1.0f);
@@ -348,6 +366,43 @@ int main(int argc, char** argv) {
     // Pre-init instant subcommands (< 5 ms)
     if (list_ai_models) { std::cout << bt::list_ai_models_json(); return 0; }
     if (print_schema) { std::cout << bt::get_edit_json_schema(); return 0; }
+
+    // Daemon shutdown command
+    if (daemon_stop) {
+      std::string sname = session_name.empty() ? "default" : session_name;
+      std::string resp, derr;
+      if (!bt::daemon_request(sname, "{\"cmd\":\"shutdown\"}", resp, derr, false)) {
+        return fail_fast(2, "DAEMON_NOT_RUNNING", derr);
+      }
+      if (log_json || compat_report) std::cout << resp << "\n";
+      return 0;
+    }
+
+    // Live push to open Desktop app or warm daemon (120 Hz co-editing)
+    if (live_push) {
+      std::string edit_txt, derr;
+      if (!edit_json_path.empty()) {
+        if (!read_file_all(edit_json_path, edit_txt, derr)) return fail_fast(2, "READ_FAILED", derr);
+      }
+      std::string abs_in;
+      if (!pos.empty() && std::filesystem::exists(pos[0])) {
+        abs_in = std::filesystem::weakly_canonical(pos[0]).string();
+      }
+      std::string base_dir = edit_json_path.empty()
+          ? std::filesystem::current_path().string()
+          : std::filesystem::weakly_canonical(edit_json_path).parent_path().string();
+      std::ostringstream req;
+      req << "{\"cmd\":\"apply_patch\""
+          << ",\"input\":\"" << bt::json_escape(abs_in) << "\""
+          << ",\"base_dir\":\"" << bt::json_escape(base_dir) << "\""
+          << ",\"edit_json_text\":\"" << bt::json_escape(edit_txt) << "\"}";
+      std::string resp;
+      if (!bt::daemon_request(session_name, req.str(), resp, derr, false)) {
+        return fail_fast(2, "LIVE_PUSH_FAILED", derr);
+      }
+      std::cout << resp << "\n";
+      return (resp.find("\"ok\":true") != std::string::npos) ? 0 : exit_code_for(3, compat_exit_codes);
+    }
 
     bt::XmpParseOptions parse_opts;
     parse_opts.unsupported_policy = unsup_policy;
@@ -420,6 +475,48 @@ int main(int argc, char** argv) {
     if (dest_is_dir) {
       std::error_code ec;
       fs::create_directories(output_dest, ec);
+    }
+
+    // Warm persistent Metal 4 daemon fast-path (`--session <name>`, <= 5 ms warm loop!)
+    if (!session_name.empty() && inputs.size() == 1) {
+      std::string output_path = output_dest;
+      if (dest_is_dir) {
+        std::string ext_use = out_ext.empty() ? "jpg" : out_ext;
+        output_path = (fs::path(output_dest) / (fs::path(inputs[0]).stem().string() + "." + ext_use)).string();
+      }
+      std::string abs_in = fs::weakly_canonical(inputs[0]).string();
+      std::string abs_out = output_path.empty() ? "" : fs::absolute(output_path).string();
+      std::string abs_xmp = explicit_xmp.empty() ? "" : fs::weakly_canonical(explicit_xmp).string();
+      std::string edit_txt, derr;
+      std::string base_dir = fs::current_path().string();
+      if (!edit_json_path.empty()) {
+        if (!read_file_all(edit_json_path, edit_txt, derr)) return fail_fast(2, "READ_FAILED", derr);
+        base_dir = fs::weakly_canonical(edit_json_path).parent_path().string();
+      }
+      const bt::ExportFormat fmt = bt::detect_export_format(abs_out.empty() ? "out.jpg" : abs_out, png_bpp);
+      const bool pack16 = (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
+      std::ostringstream req;
+      req << "{\"cmd\":\"render\""
+          << ",\"input\":\"" << bt::json_escape(abs_in) << "\""
+          << ",\"output\":\"" << bt::json_escape(abs_out) << "\""
+          << ",\"xmp_path\":\"" << bt::json_escape(abs_xmp) << "\""
+          << ",\"base_dir\":\"" << bt::json_escape(base_dir) << "\""
+          << ",\"edit_json_text\":\"" << bt::json_escape(edit_txt) << "\""
+          << ",\"width\":" << vp_w
+          << ",\"height\":" << vp_h
+          << ",\"quality\":" << int(std::round(jpeg_quality * 100.0f))
+          << ",\"pack_16bit\":" << (pack16 ? "true" : "false")
+          << ",\"no_disk_write\":" << (no_disk_write ? "true" : "false") << "}";
+      std::string resp;
+      if (!bt::daemon_request(session_name, req.str(), resp, derr, true)) {
+        return fail_fast(4, "DAEMON_ERROR", derr);
+      }
+      if (log_json || compat_report) {
+        std::cout << resp << "\n";
+      } else if (resp.find("\"ok\":true") == std::string::npos) {
+        std::fprintf(stderr, "%s\n", resp.c_str());
+      }
+      return (resp.find("\"ok\":true") != std::string::npos) ? 0 : exit_code_for(3, compat_exit_codes);
     }
 
     // Initialize Metal 4 FP32 Engine ONCE across the entire batch!

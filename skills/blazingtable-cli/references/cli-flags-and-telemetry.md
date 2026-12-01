@@ -46,6 +46,10 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
 - `--on-unsupported=<error|warn|ignore>` — Default `error`.
 - `--dt-target <5.6|5.7>` — Target XMP struct version for `write_xmp`.
 - `--compat-exit-codes` — Collapse all non-zero exit codes to `1`.
+- `--session <name>` — Route render through a persistent warm `blazingtabled` Metal 4 daemon (auto-spawned on `/tmp/blazingtable_<uid>_<name>.sock`, `0600`; cuts warm 24 MP iterative edits from ~300–1100 ms to ~0.85 ms GPU+IPC / ~2.7 ms JPEG export, bit-identical to cold CLI).
+- `--live-push` — Push an `--edit-json` patch live into an open `Blazingtable.app` window (default `--session desktop`) or running daemon at 120 Hz (`< 1 ms`).
+- `--no-disk-write` — Skip disk encode in `--session` mode for ultra-fast warm GPU/audit probing.
+- `--daemon-stop` — Cleanly shut down the named `--session` daemon.
 - `--ai-mask <subject|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`, `--ai-raw-denoise [0..1]`, `--ai-denoise [0..1]`, `--ai-detail <0..1>`, `--ai-upscale <2|4>`.
 - `--p3`, `--vp <WxH>`, `--quality <0..1>`, `--no-fusion`.
 
