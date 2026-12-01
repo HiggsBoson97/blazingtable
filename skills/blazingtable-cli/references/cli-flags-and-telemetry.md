@@ -55,6 +55,10 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
 - `--auto-grade` — 1-click editable auto-grade into standard IOPs.
 - `--impact <0..1.25>` — Strength scale for `--match-look` / `--auto-grade`.
 - `--write-xmp <out.xmp>` — Persist the computed `PipeState` as a darktable-compatible `.xmp` sidecar.
+- `--hdr-gainmap` — Export standards-compliant ISO 21496-1 / Apple Adaptive HDR Gain Map JPEG or HEIC (simultaneous SDR base + log2 HDR auxiliary gain map via Apple ImageIO).
+- `--hdr-pq` — Export 10-bit ITU-R BT.2100 PQ (ST 2084) Rec.2020 HEIC via Apple Media Engine.
+- `--hdr-headroom <0.5..4.0>` — HDR highlight headroom stops above SDR white (default `2.5`).
+- `--auto-lens` — Zero-config embedded RAW optical correction + spatially-varying radial corner Lens Sharpness Optimization (zero `lensfun`).
 - `--ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`, `--ai-raw-denoise [0..1]`, `--ai-denoise [0..1]`, `--ai-detail <0..1>`, `--ai-upscale <2|4>`.
 - `--p3`, `--vp <WxH>`, `--quality <0..1>`, `--no-fusion`.
 

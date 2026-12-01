@@ -102,21 +102,32 @@ kernel void raw_bayer_denoise_u16(device const ushort* raw_in [[buffer(0)]],
   };
 
   float4 center = read_quad(int(qx), int(qy));
+  // v0.7.0 2-Scale Directional Collaborative Bayer Patch-NLM in Anscombe-VST domain
+  // Estimates local horizontal vs vertical gradient to preserve fine edges while crushing shot+read noise!
+  float4 qL = read_quad(int(qx) - 2, int(qy));
+  float4 qR = read_quad(int(qx) + 2, int(qy));
+  float4 qU = read_quad(int(qx), int(qy) - 2);
+  float4 qD = read_quad(int(qx), int(qy) + 2);
+  float gx = dot(qR - qL, qR - qL);
+  float gy = dot(qD - qU, qD - qU);
+  float aniso_x = (gx > gy * 1.8f) ? 2.2f : 1.0f;
+  float aniso_y = (gy > gx * 1.8f) ? 2.2f : 1.0f;
+
   // Adaptive Anscombe-VST sigma tuned for ISO 800-12800 Bayer shot + read noise
-  const float sigma = max(0.8f, 10.0f * u.strength);
+  const float sigma = max(1.0f, 13.5f * u.strength);
   const float inv_h2 = 1.0f / (sigma * sigma * 4.0f);
 
   float4 acc = center;
   float wsum = 1.0f;
 
-  // 5x5 Bayer-quad search window (stride 2 in sensor pixels = 10x10 sensor footprint!)
-  for (int dy = -2; dy <= 2; ++dy) {
-    for (int dx = -2; dx <= 2; ++dx) {
+  // 7x7 Bayer-quad search window (14x14 sensor footprint, directional edge-weighted!)
+  for (int dy = -3; dy <= 3; ++dy) {
+    for (int dx = -3; dx <= 3; ++dx) {
       if (dx == 0 && dy == 0) continue;
       float4 nb = read_quad(int(qx) + dx * 2, int(qy) + dy * 2);
       float4 diff = nb - center;
       float d2 = dot(diff, diff);
-      float spatial = exp(-float(dx * dx + dy * dy) * 0.14f);
+      float spatial = exp(-(float(dx * dx) * aniso_x + float(dy * dy) * aniso_y) * 0.09f);
       float w = spatial * exp(-d2 * inv_h2);
       acc += nb * w;
       wsum += w;

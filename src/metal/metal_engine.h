@@ -58,6 +58,8 @@ class MetalEngine {
                           std::string& err);
 
   const void* output_pixels() const;
+  const float* linear_hdr_pixels() const;
+  bool copy_scopes_histogram(uint32_t out_hist1024[1024]) const;
   uint32_t output_width() const { return cur_w_; }
   uint32_t output_height() const { return cur_h_; }
 
@@ -152,6 +154,7 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_pack16_f4_ = nil;
   id<MTLComputePipelineState> pso_pack8_f4_ = nil;
   id<MTLComputePipelineState> pso_blit_f4_ = nil;
+  id<MTLComputePipelineState> pso_scopes_f4_ = nil;
 
   // v0.3.0 Native Apple Silicon AI Compute Pipelines
   id<MTLComputePipelineState> pso_ai_raw_denoise_ = nil;
@@ -194,6 +197,9 @@ class MetalEngine {
   id<MTLBuffer> buf_mask_cb_f32_ = nil;       // Cached colorbalancergb mask for fused path
   id<MTLBuffer> buf_dummy_f32_ = nil;
   id<MTLBuffer> buf_audit_ = nil;
+  id<MTLBuffer> buf_scopes_hist_ = nil;
+  id<MTLBuffer> buf_hdr_linear_f4_ = nil;
+  size_t alloc_hdr_linear_bytes_ = 0;
   id<MTLBuffer> buf_out_pack_ = nil;
   size_t alloc_out_pack_bytes_ = 0;
 

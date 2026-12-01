@@ -135,6 +135,10 @@ static void print_usage() {
                "  --auto-grade                   1-click editable auto-grade into standard IOPs\n"
                "  --impact <0..1.25>             Strength scale for --match-look / --auto-grade\n"
                "  --write-xmp <out.xmp>          Persist computed PipeState as darktable .xmp sidecar\n"
+               "  --hdr-gainmap                  Export ISO 21496-1 Adaptive HDR Gain Map (JPEG/HEIC)\n"
+               "  --hdr-pq                       Export 10-bit ITU-R BT.2100 PQ Rec.2020 HEIC\n"
+               "  --hdr-headroom <0.5..4.0>      HDR headroom stops above SDR white (default: 2.5)\n"
+               "  --auto-lens                    Zero-config embedded RAW optical correction + corner sharpness\n"
                "  --log-json, --compat-report, --on-unsupported=<error|warn|ignore>, --overwrite\n"
                "  --list-ai-models, --ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:...>\n"
                "  --ai-mask-out <mask.png>, --ai-raw-denoise [0..1], --ai-denoise [0..1], --ai-detail <0..1>, --ai-upscale <2|4>\n",
@@ -206,6 +210,10 @@ int main(int argc, char** argv) {
     bool auto_grade = false;
     float look_impact = 1.0f;
     std::string cli_write_xmp;
+    bool cli_hdr_gainmap = false;
+    bool cli_hdr_pq = false;
+    float cli_hdr_headroom = 2.5f;
+    bool cli_auto_lens = false;
     float jpeg_quality = 0.95f;
     int png_bpp = 16;
     int tiff_bpp = 16;
@@ -376,6 +384,14 @@ int main(int argc, char** argv) {
         std::string v; if (next_val(v)) look_impact = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.25f);
       } else if (a == "--write-xmp") {
         if (!next_val(cli_write_xmp)) return fail_fast(2, "MISSING_ARG", "--write-xmp requires an output .xmp path");
+      } else if (a == "--hdr-gainmap") {
+        cli_hdr_gainmap = true;
+      } else if (a == "--hdr-pq") {
+        cli_hdr_pq = true;
+      } else if (a == "--hdr-headroom") {
+        std::string v; if (next_val(v)) cli_hdr_headroom = std::clamp(float(std::atof(v.c_str())), 0.5f, 4.0f);
+      } else if (a == "--auto-lens") {
+        cli_auto_lens = true;
       } else if (a == "--no-fusion") { enable_fusion = false;
       } else if (a == "--quality") {
         std::string v; if (next_val(v)) jpeg_quality = std::clamp(float(std::atof(v.c_str())), 0.01f, 1.0f);
@@ -658,6 +674,17 @@ int main(int argc, char** argv) {
       }
       if (!icc_file_path.empty()) state.colorout.icc_file = icc_file_path;
       if (!icc_intent_str.empty()) state.colorout.intent = parse_icc_intent(icc_intent_str);
+      if (cli_hdr_gainmap) {
+        state.colorout.hdr_gainmap = true;
+        state.colorout.hdr_headroom_ev = cli_hdr_headroom;
+      }
+      if (cli_hdr_pq) {
+        state.colorout.hdr_pq = true;
+        state.colorout.hdr_headroom_ev = cli_hdr_headroom;
+      }
+      if (cli_auto_lens) {
+        state.lens.auto_lens = true;
+      }
       state.upscale = upscale;
 
       // CLI AI overrides
@@ -698,17 +725,35 @@ int main(int argc, char** argv) {
         if (e == ".tif" || e == ".tiff") bpp_hint = tiff_bpp;
       }
       const bt::ExportFormat fmt = bt::detect_export_format(output_path, bpp_hint);
-      const bool pack16 = (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
+      const bool pack16 = state.colorout.hdr_pq || (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
 
       bt::PipeStats stats{};
       if (!engine.process(state, vp_w, vp_h, pack16, stats, err)) return fail_fast(4, "GPU_PROCESS_FAILED", err);
 
       double exp_ms = 0.0;
-      if (!bt::export_image_media_engine(output_path, fmt, engine.output_pixels(),
-                                         engine.output_width(), engine.output_height(),
-                                         state.colorout.color_space, jpeg_quality, exp_ms, err,
-                                         state.colorout.icc_file, state.colorout.intent)) {
-        return fail_fast(4, "EXPORT_FAILED", err);
+      if (state.colorout.hdr_gainmap) {
+        if (!bt::export_hdr_gainmap_media_engine(output_path, fmt,
+                                                 static_cast<const uint8_t*>(engine.output_pixels()),
+                                                 engine.linear_hdr_pixels(),
+                                                 engine.output_width(), engine.output_height(),
+                                                 state.colorout.color_space, state.colorout.hdr_headroom_ev,
+                                                 jpeg_quality, exp_ms, err)) {
+          return fail_fast(4, "HDR_EXPORT_FAILED", err);
+        }
+      } else if (state.colorout.hdr_pq) {
+        if (!bt::export_hdr_pq10_media_engine(output_path,
+                                              static_cast<const uint16_t*>(engine.output_pixels()),
+                                              engine.output_width(), engine.output_height(),
+                                              jpeg_quality, exp_ms, err)) {
+          return fail_fast(4, "HDR_PQ_EXPORT_FAILED", err);
+        }
+      } else {
+        if (!bt::export_image_media_engine(output_path, fmt, engine.output_pixels(),
+                                           engine.output_width(), engine.output_height(),
+                                           state.colorout.color_space, jpeg_quality, exp_ms, err,
+                                           state.colorout.icc_file, state.colorout.intent)) {
+          return fail_fast(4, "EXPORT_FAILED", err);
+        }
       }
       stats.export_ms = exp_ms;
       const double total_ms = (inputs.size() == 1) ? (now_ms() - t_boot) : (now_ms() - t_item0);

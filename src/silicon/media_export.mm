@@ -1,13 +1,16 @@
 #import "silicon/media_export.h"
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <turbojpeg.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace bt {
 
@@ -160,6 +163,154 @@ bool export_image_media_engine(const std::string& out_path,
       err = "CGImageDestinationFinalize failed";
       return false;
     }
+    return true;
+  }
+}
+
+bool export_hdr_gainmap_media_engine(const std::string& out_path,
+                                     ExportFormat fmt,
+                                     const uint8_t* sdr_rgba8,
+                                     const float* hdr_linear_rec2020_f4,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     OutputColorSpace color_space,
+                                     float hdr_headroom_ev,
+                                     float quality,
+                                     double& out_ms,
+                                     std::string& err) {
+  const double t0 = now_ms();
+  if (!sdr_rgba8 || !hdr_linear_rec2020_f4 || width == 0 || height == 0) {
+    err = "Invalid buffers for ISO 21496-1 HDR Gain Map export";
+    out_ms = now_ms() - t0;
+    return false;
+  }
+
+  const float max_ev = std::clamp(hdr_headroom_ev, 0.5f, 4.0f);
+  const float max_lin = std::exp2(max_ev);
+  const uint32_t gw = (width >= 512) ? (width / 2) : width;
+  const uint32_t gh = (height >= 512) ? (height / 2) : height;
+  std::vector<uint8_t> gmap(size_t(gw) * gh, 0);
+
+  auto srgb_to_lin = [](float c) -> float {
+    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+  };
+
+  for (uint32_t gy = 0; gy < gh; ++gy) {
+    const uint32_t sy = std::min(height - 1u, (gy * height) / gh);
+    for (uint32_t gx = 0; gx < gw; ++gx) {
+      const uint32_t sx = std::min(width - 1u, (gx * width) / gw);
+      const size_t idx = (size_t(sy) * width + sx) * 4;
+      float sr = srgb_to_lin(sdr_rgba8[idx + 0] / 255.0f);
+      float sg = srgb_to_lin(sdr_rgba8[idx + 1] / 255.0f);
+      float sb = srgb_to_lin(sdr_rgba8[idx + 2] / 255.0f);
+      float y_sdr = std::max(1e-4f, 0.2126f * sr + 0.7152f * sg + 0.0722f * sb);
+      float hr = std::max(0.0f, hdr_linear_rec2020_f4[idx + 0]);
+      float hg = std::max(0.0f, hdr_linear_rec2020_f4[idx + 1]);
+      float hb = std::max(0.0f, hdr_linear_rec2020_f4[idx + 2]);
+      float y_hdr = std::clamp(0.2627f * hr + 0.6780f * hg + 0.0593f * hb, 0.0f, max_lin);
+      float ratio = (y_hdr + 0.015625f) / (y_sdr + 0.015625f);
+      float log2_g = std::log2(std::max(1.0f, ratio));
+      float norm = std::clamp(log2_g / max_ev, 0.0f, 1.0f);
+      gmap[size_t(gy) * gw + gx] = uint8_t(norm * 255.0f + 0.5f);
+    }
+  }
+
+  @autoreleasepool {
+    CGColorSpaceRef cs = create_cg_colorspace(
+        color_space == OutputColorSpace::SRGB ? OutputColorSpace::DisplayP3 : color_space, "", err);
+    if (!cs) { out_ms = now_ms() - t0; return false; }
+
+    CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, sdr_rgba8, size_t(width) * height * 4, nullptr);
+    CGBitmapInfo bi = CGBitmapInfo(uint32_t(kCGImageAlphaNoneSkipLast) | uint32_t(kCGBitmapByteOrderDefault));
+    CGImageRef baseImg = CGImageCreate(width, height, 8, 32, size_t(width) * 4, cs, bi, prov, nullptr, false, kCGRenderingIntentPerceptual);
+    CGDataProviderRelease(prov);
+    CGColorSpaceRelease(cs);
+    if (!baseImg) { err = "CGImageCreate failed for HDR base"; out_ms = now_ms() - t0; return false; }
+
+    NSString* uti = (fmt == ExportFormat::HEIF_HW) ? UTTypeHEIC.identifier : UTTypeJPEG.identifier;
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:out_path.c_str()]];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, (__bridge CFStringRef)uti, 1, nullptr);
+    if (!dest) { CGImageRelease(baseImg); err = "CGImageDestinationCreateWithURL failed"; out_ms = now_ms() - t0; return false; }
+
+    NSDictionary* makerApple = @{ @"33" : @(max_ev), @"48" : @(0.0f) };
+    NSDictionary* imgProps = @{
+      (id)kCGImageDestinationLossyCompressionQuality : @(quality),
+      (id)kCGImagePropertyMakerAppleDictionary : makerApple,
+    };
+    CGImageDestinationAddImage(dest, baseImg, (__bridge CFDictionaryRef)imgProps);
+
+    CGImageMetadataRef auxMeta = CGImageMetadataCreateMutable();
+    if (auxMeta) {
+      CGImageMetadataRegisterNamespaceForPrefix(
+          (CGMutableImageMetadataRef)auxMeta,
+          CFSTR("http://ns.apple.com/HDRGainMap/1.0/"), CFSTR("HDRGainMap"), nullptr);
+      CGImageMetadataSetValueWithPath(
+          (CGMutableImageMetadataRef)auxMeta, nullptr,
+          CFSTR("HDRGainMap:HDRGainMapVersion"), (__bridge CFTypeRef)@(131072));
+      CGImageMetadataSetValueWithPath(
+          (CGMutableImageMetadataRef)auxMeta, nullptr,
+          CFSTR("HDRGainMap:HDRGainMapHeadroom"), (__bridge CFTypeRef)@(double(max_lin)));
+    }
+    NSData* gdata = [NSData dataWithBytes:gmap.data() length:gmap.size()];
+    NSDictionary* auxDesc = @{
+      (id)kCGImagePropertyWidth : @(gw),
+      (id)kCGImagePropertyHeight : @(gh),
+      (id)kCGImagePropertyBytesPerRow : @(gw),
+      (id)kCGImagePropertyPixelFormat : @(kCVPixelFormatType_OneComponent8),
+    };
+    NSMutableDictionary* auxInfo = [NSMutableDictionary dictionaryWithDictionary:@{
+      (id)kCGImageAuxiliaryDataInfoData : gdata,
+      (id)kCGImageAuxiliaryDataInfoDataDescription : auxDesc,
+    }];
+    if (auxMeta) {
+      auxInfo[(id)kCGImageAuxiliaryDataInfoMetadata] = (__bridge id)auxMeta;
+    }
+    CGImageDestinationAddAuxiliaryDataInfo(
+        dest, kCGImageAuxiliaryDataTypeHDRGainMap, (__bridge CFDictionaryRef)auxInfo);
+    if (auxMeta) CFRelease(auxMeta);
+
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    CGImageRelease(baseImg);
+    out_ms = now_ms() - t0;
+    if (!ok) { err = "CGImageDestinationFinalize failed for HDR Gain Map"; return false; }
+    return true;
+  }
+}
+
+bool export_hdr_pq10_media_engine(const std::string& out_path,
+                                  const uint16_t* pq_rgba16,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  float quality,
+                                  double& out_ms,
+                                  std::string& err) {
+  const double t0 = now_ms();
+  if (!pq_rgba16 || width == 0 || height == 0) {
+    err = "Invalid PQ buffer";
+    out_ms = now_ms() - t0;
+    return false;
+  }
+  @autoreleasepool {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+    if (!cs) cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2020);
+    CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, pq_rgba16, size_t(width) * height * 8, nullptr);
+    CGBitmapInfo bi = CGBitmapInfo(uint32_t(kCGImageAlphaNoneSkipLast) | uint32_t(kCGBitmapByteOrder16Little));
+    CGImageRef img = CGImageCreate(width, height, 16, 64, size_t(width) * 8, cs, bi, prov, nullptr, false, kCGRenderingIntentPerceptual);
+    CGDataProviderRelease(prov);
+    CGColorSpaceRelease(cs);
+    if (!img) { err = "CGImageCreate(PQ16) failed"; out_ms = now_ms() - t0; return false; }
+
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:out_path.c_str()]];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, (__bridge CFStringRef)UTTypeHEIC.identifier, 1, nullptr);
+    if (!dest) { CGImageRelease(img); err = "CGImageDestinationCreateWithURL(HEIC PQ) failed"; out_ms = now_ms() - t0; return false; }
+    NSDictionary* props = @{ (id)kCGImageDestinationLossyCompressionQuality : @(quality) };
+    CGImageDestinationAddImage(dest, img, (__bridge CFDictionaryRef)props);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    CGImageRelease(img);
+    out_ms = now_ms() - t0;
+    if (!ok) { err = "Failed to finalize 10-bit PQ HEIC"; return false; }
     return true;
   }
 }

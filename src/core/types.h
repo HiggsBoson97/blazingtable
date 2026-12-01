@@ -447,6 +447,10 @@ struct ColorOutParams {
   std::string icc_file;
   bool display_p3 = false;
   bool edr_linear = false;
+  bool hdr_gainmap = false;     // v0.7.0 ISO 21496-1 Adaptive HDR Gain Map (JPEG/HEIC)
+  bool hdr_pq = false;          // v0.7.0 10-bit ITU-R BT.2100 PQ Rec.2020 HEIC
+  float hdr_headroom_ev = 2.5f; // +EV above SDR white (1.0..4.0 EV)
+  bool clipping_zebras = false; // Live Desktop highlight/shadow clipping zebras
 };
 
 // =============================================================================
@@ -489,11 +493,13 @@ struct AShiftParams {
 
 struct LensParams {
   bool enabled = false;
-  float k1 = 0.0f;            // native Brown-Conrady radial distortion (no lensfun!)
+  bool auto_lens = false;       // v0.7.0 zero-config embedded mirrorless RAW opcode lookup
+  float k1 = 0.0f;              // native Brown-Conrady radial distortion (no lensfun!)
   float k2 = 0.0f;
   float tca_r = 1.0f;
   float tca_b = 1.0f;
-  float vignette_corr = 0.0f; // positive brightens corners
+  float vignette_corr = 0.0f;   // positive brightens corners
+  float lens_sharpness = 0.0f;  // v0.7.0 spatially-varying corner-to-center lens sharpness opt
 };
 
 struct ScalePixelsParams {
@@ -909,9 +915,19 @@ struct RawImageInfo {
   float cam_to_srgb[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   std::string make;
   std::string model;
+  std::string lens_name;
+  float focal_mm = 0.0f;
   float iso = 100.0f;
   float shutter = 0.0f;
   float aperture = 0.0f;
+  // v0.7.0 Embedded optical metadata parsed directly from RAW / DNG (zero lensfun!)
+  bool has_auto_lens = false;
+  float auto_lens_k1 = 0.0f;
+  float auto_lens_k2 = 0.0f;
+  float auto_lens_tca_r = 1.0f;
+  float auto_lens_tca_b = 1.0f;
+  float auto_lens_vig = 0.0f;
+  float auto_lens_sharpness = 0.0f;
   double load_ms = 0.0;
 };
 

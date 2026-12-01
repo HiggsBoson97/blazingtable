@@ -30,6 +30,30 @@ bool export_image_media_engine(const std::string& out_path,
                                const std::string& icc_file_path = "",
                                int32_t rendering_intent = 0);
 
+// v0.7.0 ISO 21496-1 Adaptive HDR Gain Map export (JPEG / HEIC):
+// Embeds SDR base image + 8-bit log2 HDR Gain Map auxiliary image + Apple/ISO headroom metadata
+// natively via Apple ImageIO (renders HDR on XDR/iOS/Chrome, exact SDR base everywhere else).
+bool export_hdr_gainmap_media_engine(const std::string& out_path,
+                                     ExportFormat fmt,
+                                     const uint8_t* sdr_rgba8,
+                                     const float* hdr_linear_rec2020_f4,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     OutputColorSpace color_space,
+                                     float hdr_headroom_ev,
+                                     float quality,
+                                     double& out_ms,
+                                     std::string& err);
+
+// v0.7.0 10-bit ITU-R BT.2100 PQ (ST 2084) Rec.2020 HEIC export via Apple Media Engine.
+bool export_hdr_pq10_media_engine(const std::string& out_path,
+                                  const uint16_t* pq_rgba16,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  float quality,
+                                  double& out_ms,
+                                  std::string& err);
+
 // Convenience overload preserving v0.1.x signature
 inline bool export_image_media_engine(const std::string& out_path,
                                       ExportFormat fmt,

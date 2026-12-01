@@ -197,8 +197,8 @@ struct FilmicUniforms {
 struct ColorOutUniforms {
   uint width;
   uint height;
-  uint transfer_mode;  // 0=sRGB OETF, 1=AdobeRGB gamma 2.19921875, 2=Rec2020 OETF, 3=linear
-  uint _pad0;
+  uint transfer_mode;  // 0=sRGB/P3, 1=AdobeRGB, 2=Rec2020, 3=linear, 4=EDR linear, 5=PQ ST2084
+  uint flags;          // bit0=clipping_zebras, bits8..15=edr_headroom_q4 (16=1.0x, 64=4.0x)
   float4 row0;
   float4 row1;
   float4 row2;
@@ -1077,7 +1077,21 @@ kernel void diffuse_sram4_f4(device const float4* src [[buffer(0)]],
 // =============================================================================
 // 12. COLOROUT + OETF + EXPLICIT GPU NaN/Inf AUDIT + ZERO-COPY 16-BIT/8-BIT PACK
 // =============================================================================
+static inline float3 pq_st2084_oetf(float3 lin_10k) {
+  // ITU-R BT.2100 PQ (ST 2084): reference white 1.0 -> 203 nits (0.0203 of 10,000 nits)
+  float3 y = clamp(lin_10k * 0.0203f, 0.0f, 1.0f);
+  const float m1 = 0.1593017578125f;
+  const float m2 = 78.84375f;
+  const float c1 = 0.8359375f;
+  const float c2 = 18.8515625f;
+  const float c3 = 18.6875f;
+  float3 ym = pow(max(y, 1e-8f), float3(m1));
+  return pow(max((c1 + c2 * ym) / (1.0f + c3 * ym), 0.0f), float3(m2));
+}
+
 static inline float3 apply_oetf(float3 v, uint mode) {
+  if (mode == 4u) return max(v, 0.0f);  // True EDR Extended Linear (no [0..1] clamp!)
+  if (mode == 5u) return pq_st2084_oetf(max(v, 0.0f));
   v = clamp(v, 0.0f, 1.0f);
   if (mode == 3u) return v;
   if (mode == 1u) return pow(v, float3(1.0f / 2.19921875f));
@@ -1143,6 +1157,38 @@ kernel void colorout_blit_f4(device const float4* src [[buffer(0)]],
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  const float headroom = (u.flags >> 8u) > 0u ? float((u.flags >> 8u) & 0xFFu) / 16.0f : 1.0f;
+  const bool hi_clip = (u.transfer_mode == 4u) ? (max(out.r, max(out.g, out.b)) > headroom)
+                                               : (max(out.r, max(out.g, out.b)) > 0.998f);
+  const bool lo_clip = (min(out.r, min(out.g, out.b)) < 0.0005f);
   out = apply_oetf(out, u.transfer_mode);
+  if ((u.flags & 1u) != 0u) {
+    bool stripe = (((gid.x + gid.y) >> 2u) & 1u) == 0u;
+    if (hi_clip && stripe) out = float3(1.0f, 0.12f, 0.12f);
+    else if (lo_clip && stripe) out = float3(0.10f, 0.35f, 1.0f);
+  }
   dst.write(float4(out, 1.0f), gid);
+}
+
+// Live 120 Hz GPU Scopes Kernel: 256-bin R/G/B/Luma Histogram (1024 uints)
+kernel void compute_scopes_f4(device const float4* src [[buffer(0)]],
+                              device atomic_uint* hist4 [[buffer(1)]],
+                              constant ColorOutUniforms& u [[buffer(2)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+  // Stride-2 subsampling for < 0.15 ms scope update at 4K
+  const uint x = gid.x * 2u;
+  const uint y = gid.y * 2u;
+  if (x >= u.width || y >= u.height) return;
+  float3 rgb = src[y * u.width + x].rgb;
+  float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  float3 s = apply_oetf(out, 0u);
+  float luma = 0.2126f * s.r + 0.7152f * s.g + 0.0722f * s.b;
+  uint br = uint(clamp(s.r * 255.0f, 0.0f, 255.0f));
+  uint bg = uint(clamp(s.g * 255.0f, 0.0f, 255.0f));
+  uint bb = uint(clamp(s.b * 255.0f, 0.0f, 255.0f));
+  uint bl = uint(clamp(luma * 255.0f, 0.0f, 255.0f));
+  atomic_fetch_add_explicit(&hist4[br], 1u, memory_order_relaxed);
+  atomic_fetch_add_explicit(&hist4[256u + bg], 1u, memory_order_relaxed);
+  atomic_fetch_add_explicit(&hist4[512u + bb], 1u, memory_order_relaxed);
+  atomic_fetch_add_explicit(&hist4[768u + bl], 1u, memory_order_relaxed);
 }

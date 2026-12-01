@@ -334,6 +334,66 @@ bool bt_auto_grade(bt_engine_t* eng,
   return true;
 }
 
+void bt_set_display_options(bt_engine_t* eng,
+                            bool edr_linear,
+                            float hdr_headroom_ev,
+                            bool clipping_zebras,
+                            int32_t soft_proof_cs,
+                            bool auto_lens) {
+  if (!eng) return;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  eng->state.colorout.edr_linear = edr_linear;
+  eng->state.colorout.hdr_headroom_ev = std::clamp(hdr_headroom_ev, 0.5f, 4.0f);
+  eng->state.colorout.clipping_zebras = clipping_zebras;
+  switch (soft_proof_cs) {
+    case 0: eng->state.colorout.color_space = bt::OutputColorSpace::SRGB; eng->state.colorout.display_p3 = false; break;
+    case 2: eng->state.colorout.color_space = bt::OutputColorSpace::AdobeRGB; eng->state.colorout.display_p3 = false; break;
+    case 3: eng->state.colorout.color_space = bt::OutputColorSpace::Rec2020; eng->state.colorout.display_p3 = false; break;
+    case 1:
+    default: eng->state.colorout.color_space = bt::OutputColorSpace::DisplayP3; eng->state.colorout.display_p3 = true; break;
+  }
+  eng->state.lens.auto_lens = auto_lens;
+}
+
+bool bt_get_scopes_histogram(bt_engine_t* eng, uint32_t out_hist1024[1024]) {
+  if (!eng || !out_hist1024) return false;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  return eng->engine.copy_scopes_histogram(out_hist1024);
+}
+
+bool bt_export_hdr_gainmap(bt_engine_t* eng,
+                           const char* out_path,
+                           float hdr_headroom_ev,
+                           int jpeg_quality,
+                           double* out_export_ms,
+                           char* err_buf,
+                           int err_len) {
+  if (!eng || !out_path) return false;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  if (!eng->engine.has_raw()) { set_err(err_buf, err_len, "No RAW image loaded"); return false; }
+  bt::PipeState st = eng->state;
+  st.colorout.hdr_gainmap = true;
+  st.colorout.edr_linear = false;
+  st.colorout.hdr_headroom_ev = std::clamp(hdr_headroom_ev, 0.5f, 4.0f);
+  bt::PipeStats stats{};
+  std::string err;
+  if (!eng->engine.process(st, 0, 0, false, stats, err)) { set_err(err_buf, err_len, err); return false; }
+  double exp_ms = 0.0;
+  const bt::ExportFormat fmt = bt::detect_export_format(out_path, 8);
+  const float q = std::clamp(float(jpeg_quality > 0 ? jpeg_quality : 95) / 100.0f, 0.1f, 1.0f);
+  if (!bt::export_hdr_gainmap_media_engine(out_path, fmt,
+                                           static_cast<const uint8_t*>(eng->engine.output_pixels()),
+                                           eng->engine.linear_hdr_pixels(),
+                                           eng->engine.output_width(), eng->engine.output_height(),
+                                           st.colorout.color_space, st.colorout.hdr_headroom_ev,
+                                           q, exp_ms, err)) {
+    set_err(err_buf, err_len, err);
+    return false;
+  }
+  if (out_export_ms) *out_export_ms = exp_ms;
+  return true;
+}
+
 void bt_free_string(char* s) { std::free(s); }
 void bt_free_bytes(uint8_t* p) { std::free(p); }
 

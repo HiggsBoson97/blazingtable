@@ -1541,11 +1541,13 @@ bool compile_edit_json(const std::string& json_text,
     } else if (op == "lens") {
       out_state.lens.enabled = enabled;
       if (params && params->is_obj()) {
+        out_state.lens.auto_lens = params->get_b("auto_lens", false);
         out_state.lens.k1 = params->get_f("k1", 0.0f);
         out_state.lens.k2 = params->get_f("k2", 0.0f);
         out_state.lens.tca_r = params->get_f("tca_r", 1.0f);
         out_state.lens.tca_b = params->get_f("tca_b", 1.0f);
         out_state.lens.vignette_corr = params->get_f("vignette_corr", 0.0f);
+        out_state.lens.lens_sharpness = params->get_f("lens_sharpness", 0.0f);
       }
     } else if (op == "hazeremoval") {
       out_state.hazeremoval.enabled = enabled;

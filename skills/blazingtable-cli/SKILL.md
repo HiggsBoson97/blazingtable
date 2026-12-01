@@ -3,7 +3,7 @@ name: blazingtable-cli
 description: "Use when processing, color-grading, batch-exporting, AI-masking, denoising, or upscaling RAW/HEIC/JPG/PNG photos via blazingtable-cli or replacing darktable-cli workflows on Apple Silicon."
 ---
 
-# Blazingtable CLI (`blazingtable-cli` v0.6.0)
+# Blazingtable CLI (`blazingtable-cli` v0.7.0)
 
 Native Apple Silicon (Metal 4 FP32 + Apple Vision/CoreML ANE + MetalFX + Media Engine) drop-in replacement for `darktable-cli`, plus a declarative JSON↔`.xmp` compiler and 4 built-in native AI engines. Zero GTK, OpenCL, ONNX Runtime, `lcms2`, or `lensfun`; 100% isolated from `~/.config/darktable` and darktable's SQLite DBs.
 
@@ -30,6 +30,7 @@ Not for: editing Blazingtable's C++/Metal source code (see the repo's `AGENTS.md
 | Run AI masking, RAW/RGB denoise, or 2×/4× upscale | `--ai-mask`, `--ai-raw-denoise`, `--ai-denoise`, `--ai-upscale` | `references/edit-json-and-iops.md` |
 | Offline shoot culling (100 RAWs in <= 2s, eye/focus/EV) | `blazingtable-cli --cull <dir\|files...>` | `references/cli-flags-and-telemetry.md` |
 | Editable Match Look or 1-click Auto-Grade (0 LUTs) | `blazingtable-cli <in> <out> --match-look <ref> --impact 1.0 --write-xmp <xmp>` | `references/cli-flags-and-telemetry.md` |
+| ISO 21496-1 HDR Gain Map / 10-bit PQ / `--auto-lens` | `blazingtable-cli <in> <out.heic> --hdr-gainmap --hdr-headroom 3.0 --auto-lens` | `references/cli-flags-and-telemetry.md` |
 
 Verify installation first if unsure: `blazingtable-cli --version` (expect `0.4.0+`) and `blazingtable-cli --list-ai-models`.
 

@@ -46,8 +46,8 @@ struct AShiftLensUniforms {
   float tca_r;
   float tca_b;
   float vig_corr;
-  float par;       // scalepixels aspect ratio
-  float _pad0;
+  float par;            // scalepixels aspect ratio
+  float lens_sharpness; // v0.7.0 spatially-varying corner-to-center lens sharpness opt (0..1)
   float _pad1;
 };
 
@@ -248,6 +248,21 @@ kernel void ashift_lens_warp_f4(device const float4* src [[buffer(0)]],
   // 3. Radial lens vignetting compensation
   if (fabs(u.vig_corr) > 1e-5f) {
     rgb *= max(0.1f, 1.0f + u.vig_corr * r2);
+  }
+  // 4. Spatially-varying Lens Sharpness Optimization (stronger toward soft optical corners!)
+  if (u.lens_sharpness > 1e-4f) {
+    float2 texel = float2(1.0f / float(u.src_w), 1.0f / float(u.src_h));
+    float3 nb = 0.25f * (
+        sample_bilinear_f4(src, u.src_w, u.src_h, uv_g + float2(texel.x, 0.0f)).rgb +
+        sample_bilinear_f4(src, u.src_w, u.src_h, uv_g - float2(texel.x, 0.0f)).rgb +
+        sample_bilinear_f4(src, u.src_w, u.src_h, uv_g + float2(0.0f, texel.y)).rgb +
+        sample_bilinear_f4(src, u.src_w, u.src_h, uv_g - float2(0.0f, texel.y)).rgb);
+    // Radial gain: gentle 0.35x at crisp center -> full 1.25x at corners (r^2 -> 1.5)
+    float radial_w = u.lens_sharpness * (0.35f + 0.75f * clamp(r2, 0.0f, 1.4f));
+    float3 detail = rgb - nb;
+    // Edge-haloing clamp prevents ringing on high-contrast speculars
+    detail = clamp(detail, -0.25f * max(rgb, 0.05f), 0.25f * max(rgb, 0.05f));
+    rgb = max(rgb + detail * radial_w, 0.0f);
   }
   dst[gid.y * u.dst_w + gid.x] = float4(max(rgb, 0.0f), 1.0f);
 }

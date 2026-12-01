@@ -633,4 +633,87 @@ bool AneEngine::encode_metalfx_upscale(id<MTLCommandBuffer> cb,
   }
 }
 
+bool AneEngine::run_coreml_raw_denoise_u16(const uint16_t* raw_in,
+                                           uint16_t* raw_out,
+                                           uint32_t raw_w,
+                                           uint32_t raw_h,
+                                           const float black[4],
+                                           float white,
+                                           float strength,
+                                           std::string& out_backend,
+                                           double& out_ms) {
+  const double t0 = now_ms();
+  const std::string model_path = find_coreml_model("rawnind_bayer");
+  if (model_path.empty() || !raw_in || !raw_out || raw_w < 4 || raw_h < 4) {
+    return false;  // Caller falls back seamlessly to upgraded 7x7 directional Metal 4 Bayer denoiser
+  }
+  @autoreleasepool {
+    NSURL* murl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:model_path.c_str()]];
+    NSError* err = nil;
+    NSURL* compiledUrl = murl;
+    if ([murl.pathExtension isEqualToString:@"mlpackage"]) {
+      compiledUrl = [MLModel compileModelAtURL:murl error:&err];
+      if (!compiledUrl) return false;
+    }
+    MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = MLComputeUnitsAll;  // Dispatches straight to Apple Neural Engine (ANE)!
+    MLModel* model = [MLModel modelWithContentsOfURL:compiledUrl configuration:cfg error:&err];
+    if (!model) return false;
+
+    const uint32_t qw = raw_w / 2;
+    const uint32_t qh = raw_h / 2;
+    const uint32_t tile = 256;
+    const float inv_range = 1.0f / std::max(1.0f, white - black[0]);
+    std::memcpy(raw_out, raw_in, size_t(raw_w) * raw_h * sizeof(uint16_t));
+
+    MLMultiArray* inArr = [[MLMultiArray alloc] initWithShape:@[@1, @4, @(tile), @(tile)]
+                                                     dataType:MLMultiArrayDataTypeFloat32
+                                                        error:&err];
+    if (!inArr) return false;
+    float* inPtr = static_cast<float*>(inArr.dataPointer);
+    const size_t plane = size_t(tile) * tile;
+
+    for (uint32_t ty = 0; ty < qh; ty += tile) {
+      for (uint32_t tx = 0; tx < qw; tx += tile) {
+        for (uint32_t y = 0; y < tile; ++y) {
+          uint32_t sy = std::min(qh - 1u, ty + y) * 2;
+          for (uint32_t x = 0; x < tile; ++x) {
+            uint32_t sx = std::min(qw - 1u, tx + x) * 2;
+            size_t pi = size_t(y) * tile + x;
+            inPtr[0 * plane + pi] = std::clamp((float(raw_in[sy * raw_w + sx]) - black[0]) * inv_range, 0.0f, 1.0f);
+            inPtr[1 * plane + pi] = std::clamp((float(raw_in[sy * raw_w + sx + 1]) - black[1]) * inv_range, 0.0f, 1.0f);
+            inPtr[2 * plane + pi] = std::clamp((float(raw_in[(sy + 1) * raw_w + sx]) - black[2]) * inv_range, 0.0f, 1.0f);
+            inPtr[3 * plane + pi] = std::clamp((float(raw_in[(sy + 1) * raw_w + sx + 1]) - black[3]) * inv_range, 0.0f, 1.0f);
+          }
+        }
+        id<MLFeatureProvider> inp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{@"bayer_in": inArr} error:&err];
+        id<MLFeatureProvider> pred = [model predictionFromFeatures:inp error:&err];
+        MLMultiArray* outArr = [pred featureValueForName:@"bayer_out"].multiArrayValue;
+        if (!outArr) return false;
+        const float* outPtr = static_cast<const float*>(outArr.dataPointer);
+        const float range = std::max(1.0f, white - black[0]);
+        for (uint32_t y = 0; y < tile && (ty + y) < qh; ++y) {
+          uint32_t sy = (ty + y) * 2;
+          for (uint32_t x = 0; x < tile && (tx + x) < qw; ++x) {
+            uint32_t sx = (tx + x) * 2;
+            size_t pi = size_t(y) * tile + x;
+            auto blend_u16 = [&](uint16_t orig, float norm_v, float blk) -> uint16_t {
+              float den = norm_v * range + blk;
+              float v = float(orig) * (1.0f - strength) + den * strength;
+              return uint16_t(std::clamp(v, 0.0f, 65535.0f));
+            };
+            raw_out[sy * raw_w + sx]           = blend_u16(raw_in[sy * raw_w + sx],           outPtr[0 * plane + pi], black[0]);
+            raw_out[sy * raw_w + sx + 1]       = blend_u16(raw_in[sy * raw_w + sx + 1],       outPtr[1 * plane + pi], black[1]);
+            raw_out[(sy + 1) * raw_w + sx]     = blend_u16(raw_in[(sy + 1) * raw_w + sx],     outPtr[2 * plane + pi], black[2]);
+            raw_out[(sy + 1) * raw_w + sx + 1] = blend_u16(raw_in[(sy + 1) * raw_w + sx + 1], outPtr[3 * plane + pi], black[3]);
+          }
+        }
+      }
+    }
+    out_backend = "coreml_rawnind_ane";
+    out_ms = now_ms() - t0;
+    return true;
+  }
+}
+
 }  // namespace bt

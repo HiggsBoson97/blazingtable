@@ -56,6 +56,17 @@ class AneEngine {
                               std::string& out_backend,
                               std::string& err);
 
+  // Feature 5 (v0.7.0): Tiled CoreML ANE Joint Bayer Raw Denoise (auto-activates when rawnind_bayer.mlmodelc/.mlpackage is installed).
+  bool run_coreml_raw_denoise_u16(const uint16_t* raw_in,
+                                  uint16_t* raw_out,
+                                  uint32_t raw_w,
+                                  uint32_t raw_h,
+                                  const float black[4],
+                                  float white,
+                                  float strength,
+                                  std::string& out_backend,
+                                  double& out_ms);
+
   id<MTLTexture> dummy_mask_texture() const { return dummy_tex_; }
 
  private:

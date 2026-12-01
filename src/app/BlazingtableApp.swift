@@ -28,14 +28,16 @@ final class DarkroomCanvasView: MTKView, MTKViewDelegate {
     override init(frame frameRect: NSRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device)
         self.framebufferOnly = false
-        self.colorPixelFormat = .bgra8Unorm
+        // v0.7.0 True 16-bit Float EDR Canvas (+4 stops / 1,600 nits on Apple XDR displays!)
+        self.colorPixelFormat = .rgba16Float
         self.preferredFramesPerSecond = 120
         self.enableSetNeedsDisplay = false
         self.isPaused = false
         self.delegate = self
         self.wantsLayer = true
         if let layer = self.layer as? CAMetalLayer {
-            layer.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
+            layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+            layer.wantsExtendedDynamicRangeContent = true
             layer.framebufferOnly = false
         }
         registerForDraggedTypes([.fileURL])
@@ -230,10 +232,15 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
     var canvas: DarkroomCanvasView!
     var engine: OpaquePointer?
     var hudLabel: NSTextField!
+    var scopeView: ScopeHistogramView!
     var filmstripStack: NSStackView!
     var jsonTextView: NSTextView!
     var model = EditModel()
     var undoMgr = UndoManager()
+    var edrEnabled: Bool = true
+    var zebrasEnabled: Bool = false
+    var autoLensEnabled: Bool = true
+    var softProofCS: Int32 = 1  // Display P3
 
     var currentRawURL: URL?
     var filmstripURLs: [URL] = []
@@ -383,11 +390,18 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self else { return }
             let fps = st.wall_ms > 0.01 ? (1000.0 / st.wall_ms) : 120.0
             let ane = st.used_ane ? "ANE:ON" : "ANE:OFF"
-            let fus = st.used_fusion ? "FUSED(\(st.fused_ops))" : "UNFUSED"
+            let edrMax = self.window.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0
+            let edrTag = self.edrEnabled ? String(format: "EDR:%.1fx", edrMax) : "SDR"
             self.hudLabel.stringValue = String(
-                format: " GPU %.2fms | Wall %.2fms (%.0f FPS) | %@ | NaN:%u | %@ | --session %@ ",
-                st.gpu_ms, st.wall_ms, min(fps, 999.0), fus, st.nan_count, ane, self.liveSessionName
+                format: " %@ | GPU %.2fms (%.0f FPS) | NaN:%u | %@ | --session %@ ",
+                edrTag, st.gpu_ms, min(fps, 999.0), st.nan_count, ane, self.liveSessionName
             )
+            if let eng = self.engine {
+                var hist = [UInt32](repeating: 0, count: 1024)
+                if bt_get_scopes_histogram(eng, &hist) {
+                    self.scopeView?.updateHistogram(hist)
+                }
+            }
         }
 
         // Bottom Instant Filmstrip (powered by raw_loader.mm extract_embedded_preview)
@@ -462,6 +476,39 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
         let expBtn = NSButton(title: "Export…", target: self, action: #selector(exportDialog))
         for b in [openBtn, saveBtn, expBtn] { b.bezelStyle = .rounded; actRow.addArrangedSubview(b) }
         sidebar.addArrangedSubview(actRow)
+
+        addHeader("LIVE GPU SCOPES & XDR EDR (v0.7.0)")
+        scopeView = ScopeHistogramView(frame: NSRect(x: 0, y: 0, width: 300, height: 74))
+        scopeView.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        scopeView.heightAnchor.constraint(equalToConstant: 74).isActive = true
+        sidebar.addArrangedSubview(scopeView)
+
+        addToggle("16-bit XDR EDR Display (+4 EV)", on: true) { [weak self] v in
+            self?.edrEnabled = v; self?.applyDisplayOptions()
+        }
+        addToggle("Highlight/Shadow Clipping Zebras", on: false) { [weak self] v in
+            self?.zebrasEnabled = v; self?.applyDisplayOptions()
+        }
+        addToggle("Auto-Optics & Corner Sharpness", on: true) { [weak self] v in
+            self?.autoLensEnabled = v; self?.applyDisplayOptions()
+        }
+        let spPop = NSPopUpButton(frame: .zero, pullsDown: false)
+        spPop.addItems(withTitles: ["Soft-Proof: Display P3", "Soft-Proof: sRGB", "Soft-Proof: Adobe RGB", "Soft-Proof: Rec.2020"])
+        let spBox = PopupAction { [weak self] t in
+            guard let self = self else { return }
+            if t.contains("sRGB") { self.softProofCS = 0 }
+            else if t.contains("Adobe") { self.softProofCS = 2 }
+            else if t.contains("Rec.2020") { self.softProofCS = 3 }
+            else { self.softProofCS = 1 }
+            self.applyDisplayOptions()
+        }
+        spPop.target = spBox; spPop.action = #selector(PopupAction.picked(_:))
+        objc_setAssociatedObject(spPop, &PopupAction.key, spBox, .OBJC_ASSOCIATION_RETAIN)
+        sidebar.addArrangedSubview(spPop)
+
+        let hdrExpBtn = NSButton(title: "Export ISO 21496-1 HDR Gain Map…", target: self, action: #selector(exportHdrGainMapDialog))
+        hdrExpBtn.bezelStyle = .rounded
+        sidebar.addArrangedSubview(hdrExpBtn)
 
         addHeader("ZERO-CLICK SHOOT BRAIN (v0.6.0 ANE)")
         let brainRow = NSStackView()
@@ -727,6 +774,27 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func applyDisplayOptions() {
+        guard let eng = engine else { return }
+        let maxEdr = Float(window.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 4.0)
+        let ev = max(1.0, log2(max(1.0, maxEdr)))
+        bt_set_display_options(eng, edrEnabled, ev, zebrasEnabled, softProofCS, autoLensEnabled)
+        canvas.needsRender = true
+    }
+
+    @objc func exportHdrGainMapDialog() {
+        guard let eng = engine else { return }
+        let p = NSSavePanel()
+        p.nameFieldStringValue = (currentRawURL?.deletingPathExtension().lastPathComponent ?? "hdr_export") + "_hdr.heic"
+        if p.runModal() == .OK, let u = p.url {
+            var ms: Double = 0
+            var errBuf = [CChar](repeating: 0, count: 256)
+            if bt_export_hdr_gainmap(eng, u.path, 2.5, 95, &ms, &errBuf, Int32(errBuf.count)) {
+                hudLabel.stringValue = String(format: " Exported ISO 21496-1 HDR Gain Map %@ in %.1f ms ", u.lastPathComponent, ms)
+            }
+        }
+    }
+
     @objc func performUndo() { undoMgr.undo() }
     @objc func performRedo() { undoMgr.redo() }
     @objc func resetEdits() {
@@ -768,6 +836,42 @@ final class PopupAction: NSObject {
     init(_ cb: @escaping (String) -> Void) { self.cb = cb }
     @objc func picked(_ sender: NSPopUpButton) {
         if let t = sender.titleOfSelectedItem { cb(t) }
+    }
+}
+
+final class ScopeHistogramView: NSView {
+    private var hist = [UInt32](repeating: 0, count: 1024)
+
+    func updateHistogram(_ h: [UInt32]) {
+        guard h.count == 1024 else { return }
+        hist = h
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(white: 0.07, alpha: 1.0).setFill()
+        bounds.fill()
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let maxV = max(1, Int(hist[768..<1024].max() ?? 1))
+        let colors: [(Int, NSColor)] = [
+            (0, NSColor.systemRed.withAlphaComponent(0.55)),
+            (256, NSColor.systemGreen.withAlphaComponent(0.55)),
+            (512, NSColor.systemBlue.withAlphaComponent(0.55)),
+            (768, NSColor.white.withAlphaComponent(0.45)),
+        ]
+        for (off, col) in colors {
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: 0, y: 0))
+            for i in 0..<256 {
+                let x = CGFloat(i) / 255.0 * bounds.width
+                let y = min(1.0, CGFloat(hist[off + i]) / CGFloat(maxV)) * (bounds.height - 4)
+                ctx.addLine(to: CGPoint(x: x, y: y))
+            }
+            ctx.addLine(to: CGPoint(x: bounds.width, y: 0))
+            ctx.closePath()
+            col.setFill()
+            ctx.fillPath()
+        }
     }
 }
 

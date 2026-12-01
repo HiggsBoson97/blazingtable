@@ -102,6 +102,22 @@ bool bt_auto_grade(bt_engine_t* eng,
                    char* err_buf,
                    int err_len);
 
+// v0.7.0 True 16-bit EDR Display, Live GPU Scopes, Soft-Proofing, Auto-Optics & HDR Export
+void bt_set_display_options(bt_engine_t* eng,
+                            bool edr_linear,
+                            float hdr_headroom_ev,
+                            bool clipping_zebras,
+                            int32_t soft_proof_cs,  // 0=sRGB, 1=DisplayP3, 2=AdobeRGB, 3=Rec2020
+                            bool auto_lens);
+bool bt_get_scopes_histogram(bt_engine_t* eng, uint32_t out_hist1024[1024]);
+bool bt_export_hdr_gainmap(bt_engine_t* eng,
+                           const char* out_path,
+                           float hdr_headroom_ev,
+                           int jpeg_quality,
+                           double* out_export_ms,
+                           char* err_buf,
+                           int err_len);
+
 void bt_free_string(char* s);
 void bt_free_bytes(uint8_t* p);
 
