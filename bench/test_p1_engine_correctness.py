@@ -113,6 +113,25 @@ def main():
         want={o['op'] for o in ops}
         missing=want-got-{'temperature'}  # temperature is intentional core metadata, not a JSON dump edit op
         check('P1_5_xmp_roundtrip_modern_ops',rr.returncode==0 and val.returncode==0 and not missing,'missing='+repr(sorted(missing))+' val='+val.stderr[-100:])
+        write_png(t/'xmp_pixels.png',64,48,lambda x,y:((x*17+y*3)%256,(x*5+y*13)%256,(x*11+y*7)%256))
+        for op in [
+            {'op':'spektrafilm','params':{'contrast':1.2,'saturation':1.1}},
+            {'op':'blurs','params':{'type':1,'radius':3,'angle':30}},
+            {'op':'blurs','params':{'type':1,'radius':5,'angle':-45}},
+        ]:
+            name=op['op']+str(op['params'].get('angle',''))
+            sidecar=t/(name+'.xmp'); spec=t/(name+'.json')
+            direct=t/(name+'_direct.png'); restored=t/(name+'_restored.png')
+            spec.write_text(json.dumps({'write_xmp':str(sidecar),'ops':[op]}))
+            a=cli(t/'xmp_pixels.png',direct,'--edit-json',spec)
+            b=run([CLI,t/'xmp_pixels.png',sidecar,restored,'--overwrite','--log-json'])
+            d=run([CLI,'--dump-xmp-json',sidecar])
+            params={}
+            if d.returncode==0:
+                params=next((o.get('params',{}) for o in json.loads(d.stdout).get('ops',[]) if o['op']==op['op']),{})
+            lost={k:(v,params.get(k)) for k,v in op['params'].items() if k not in params or abs(params[k]-v)>1e-6}
+            check('P1_5_xmp_params_'+name,a.returncode==b.returncode==d.returncode==0 and not lost,repr(lost))
+            check('P1_5_xmp_pixels_'+name,a.returncode==b.returncode==0 and read_png16(direct)==read_png16(restored))
         # 6. Drawn masks affect toneequal outside fused fast path.
         write_png(t/'gray.png',64,64,lambda x,y:(90,90,90))
         mask={'shapes':[{'type':'circle','cx':0.2,'cy':0.5,'radius':0.18,'feather':0.01}]}

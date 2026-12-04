@@ -1132,6 +1132,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       }
     } else if (op == "spektrafilm") {
       state.spektrafilm.enabled = enabled;
+      if (b.size() >= 8) { read_at(b, 0, state.spektrafilm.contrast); read_at(b, 4, state.spektrafilm.saturation); }
     } else if (op == "monochrome") {
       state.monochrome.enabled = enabled;
       if (b.size() >= 16) { read_at(b, 0, state.monochrome.a); read_at(b, 4, state.monochrome.b); read_at(b, 8, state.monochrome.size); read_at(b, 12, state.monochrome.highlights); }
@@ -1153,6 +1154,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     } else if (op == "blurs") {
       state.blurs.enabled = enabled;
       if (b.size() >= 8) { read_at(b, 0, state.blurs.type); read_at(b, 4, state.blurs.radius); }
+      if (b.size() >= 12) read_at(b, 8, state.blurs.angle);
     } else if (op == "grain") {
       state.grain.enabled = enabled;
       if (b.size() >= 16) { read_at(b, 4, state.grain.scale); read_at(b, 8, state.grain.strength); read_at(b, 12, state.grain.midtones_bias); }

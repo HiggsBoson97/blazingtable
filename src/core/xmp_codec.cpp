@@ -1028,7 +1028,7 @@ std::string emit_darktable_xmp(const PipeState& state,
     emit_hist("vignette", true, 4, hexz(b), 0, "", "");
   }
   if (state.blurs.enabled) {
-    auto b = blob(8); write_at(b, 0, state.blurs.type); write_at(b, 4, state.blurs.radius);
+    auto b = blob(12); write_at(b, 0, state.blurs.type); write_at(b, 4, state.blurs.radius); write_at(b, 8, state.blurs.angle);
     emit_hist("blurs", true, 1, hexz(b), 0, "", "");
   }
   if (state.grain.enabled) {
@@ -1444,7 +1444,7 @@ std::string serialize_pipestate_to_json(const PipeState& st,
        << ",\"offset\":" << st.graduatednd.offset << ",\"hue\":" << st.graduatednd.hue << ",\"saturation\":" << st.graduatednd.saturation << "}}";
   }
   if (st.blurs.enabled) {
-    sep(); os << "    {\"op\":\"blurs\",\"enabled\":true,\"params\":{\"type\":" << st.blurs.type << ",\"radius\":" << st.blurs.radius << "}}";
+    sep(); os << "    {\"op\":\"blurs\",\"enabled\":true,\"params\":{\"type\":" << st.blurs.type << ",\"radius\":" << st.blurs.radius << ",\"angle\":" << st.blurs.angle << "}}";
   }
   if (st.bilat.enabled) {
     sep(); os << "    {\"op\":\"bilat\",\"enabled\":true,\"params\":{\"detail\":" << st.bilat.detail << ",\"midtone\":" << st.bilat.midtone << "}}";
