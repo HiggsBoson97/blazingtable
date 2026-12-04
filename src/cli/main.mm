@@ -574,7 +574,19 @@ int main(int argc, char** argv) {
           << ",\"height\":" << vp_h
           << ",\"quality\":" << int(std::round(jpeg_quality * 100.0f))
           << ",\"pack_16bit\":" << (pack16 ? "true" : "false")
-          << ",\"no_disk_write\":" << (no_disk_write ? "true" : "false") << "}";
+          << ",\"no_disk_write\":" << (no_disk_write ? "true" : "false")
+          << ",\"live_sync\":false"
+          << ",\"use_session_state\":false"
+          << ",\"display_p3\":" << (display_p3 ? "true" : "false")
+          << ",\"icc_type\":\"" << bt::json_escape(icc_type_str) << "\""
+          << ",\"icc_file\":\"" << bt::json_escape(icc_file_path) << "\""
+          << ",\"icc_intent\":\"" << bt::json_escape(icc_intent_str) << "\""
+          << ",\"upscale\":" << (upscale ? "true" : "false")
+          << ",\"no_fusion\":" << (!enable_fusion ? "true" : "false")
+          << ",\"hdr_gainmap\":" << (cli_hdr_gainmap ? "true" : "false")
+          << ",\"hdr_pq\":" << (cli_hdr_pq ? "true" : "false")
+          << ",\"hdr_headroom\":" << cli_hdr_headroom
+          << ",\"auto_lens\":" << (cli_auto_lens ? "true" : "false") << "}";
       std::string resp;
       if (!bt::daemon_request(session_name, req.str(), resp, derr, true)) {
         return fail_fast(4, "DAEMON_ERROR", derr);

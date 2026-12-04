@@ -1169,6 +1169,14 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       state.dither.enabled = enabled;
       if (b.size() >= 4) read_at(b, 0, state.dither.dither_type);
     } else if (op == "tonecurve" || op == "colorzones" || op == "retouch" || op == "liquify" || op == "overlay" || op == "watermark") {
+      if (enabled) {
+        const std::string sev = (opts.unsupported_policy == UnsupportedPolicy::Error) ? "error" :
+                                (opts.unsupported_policy == UnsupportedPolicy::Warn) ? "warning" : "info";
+        if (opts.unsupported_policy != UnsupportedPolicy::Ignore) {
+          add_diag(state, sev, "UNSUPPORTED_OP", op, r.multi_priority, r.multi_name, r.modversion,
+                   "Enabled operation '" + op + "' is recognized but its pixel pipeline is not implemented; refusing silent success");
+        }
+      }
       if (op == "tonecurve") state.tonecurve.enabled = enabled;
       else if (op == "colorzones") state.colorzones.enabled = enabled;
       else if (op == "retouch") state.retouch.enabled = enabled;

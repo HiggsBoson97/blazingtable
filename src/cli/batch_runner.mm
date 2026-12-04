@@ -69,6 +69,42 @@ struct JobMetric {
   bool ok = false;
 };
 
+
+static void estimate_export_size(const bt::LoadedRaw& raw, const bt::PipeState& st,
+                                 uint32_t vp_w, uint32_t vp_h,
+                                 uint32_t& out_w, uint32_t& out_h) {
+  int fw = std::max(1, int(raw.info.width) - st.rawprepare.crop_left - st.rawprepare.crop_right);
+  int fh = std::max(1, int(raw.info.height) - st.rawprepare.crop_top - st.rawprepare.crop_bottom);
+  const bool rotated = (raw.info.exif_orientation == 5 || raw.info.exif_orientation == 6 ||
+                        raw.info.exif_orientation == 7 || raw.info.exif_orientation == 8);
+  if (rotated) std::swap(fw, fh);
+  uint32_t cw = uint32_t(fw), ch = uint32_t(fh);
+  if (st.crop.enabled) {
+    cw = std::max(1u, uint32_t(std::lround(double(fw) * std::clamp(st.crop.cw - st.crop.cx, 0.0f, 1.0f))));
+    ch = std::max(1u, uint32_t(std::lround(double(fh) * std::clamp(st.crop.ch - st.crop.cy, 0.0f, 1.0f))));
+  }
+  double ww = cw, wh = ch;
+  if (vp_w || vp_h) {
+    double sx = vp_w ? double(vp_w) / cw : 1e9;
+    double sy = vp_h ? double(vp_h) / ch : 1e9;
+    double sc = std::min(sx, sy);
+    if (!st.upscale) sc = std::min(sc, 1.0);
+    ww = double(std::max(1L, std::lround(cw * sc)));
+    wh = double(std::max(1L, std::lround(ch * sc)));
+  }
+  uint32_t ow = uint32_t(ww), oh = uint32_t(wh);
+  if (st.borders.enabled) {
+    const uint32_t bpx = std::max(1u, uint32_t(std::lround(std::min(ow, oh) * std::clamp(st.borders.size, 0.005f, 0.4f))));
+    ow += 2u * bpx; oh += 2u * bpx;
+  } else if (st.enlargecanvas.enabled) {
+    ow += uint32_t(std::lround(ow * std::max(0.0f, st.enlargecanvas.percent_left * 0.01f))) +
+          uint32_t(std::lround(ow * std::max(0.0f, st.enlargecanvas.percent_right * 0.01f)));
+    oh += uint32_t(std::lround(oh * std::max(0.0f, st.enlargecanvas.percent_top * 0.01f))) +
+          uint32_t(std::lround(oh * std::max(0.0f, st.enlargecanvas.percent_bottom * 0.01f)));
+  }
+  out_w = ow; out_h = oh;
+}
+
 struct DecodedItem {
   size_t job_i = 0;
   bt::LoadedRaw raw;
@@ -191,12 +227,14 @@ int main(int argc, char** argv) {
         }
       }
 
-      // Allocate zero-copy Shared output ring buffers (96MB for 8-bit 24MP, 192MB for 16-bit)
-      const size_t max_out_bytes = (is16 ? 8ULL : 4ULL) * 6200ULL * 4200ULL;
+      // Allocate zero-copy Shared output ring slots. Slots start small and grow
+      // per image to the exact export byte size, so >26 MP RAWs cannot overrun
+      // a 24 MP-sized ring buffer.
+      const size_t min_out_bytes = (is16 ? 8ULL : 4ULL) * 1024ULL * 1024ULL;
       std::vector<id<MTLBuffer>> out_ring(kOutRing);
       std::deque<int> free_out_slots;
       for (int s = 0; s < kOutRing; ++s) {
-        out_ring[s] = [dev newBufferWithLength:max_out_bytes options:MTLResourceStorageModeShared];
+        out_ring[s] = [dev newBufferWithLength:min_out_bytes options:MTLResourceStorageModeShared];
         free_out_slots.push_back(s);
       }
 
@@ -276,6 +314,12 @@ int main(int argc, char** argv) {
           free_out_slots.pop_front();
         }
 
+        uint32_t est_w = 0, est_h = 0;
+        estimate_export_size(item.raw, parsed_states[i], vp_w, vp_h, est_w, est_h);
+        const size_t need_out_bytes = size_t(est_w) * est_h * (is16 ? 8u : 4u);
+        if (out_ring_p[out_slot].length < need_out_bytes) {
+          out_ring_p[out_slot] = [dev newBufferWithLength:need_out_bytes options:MTLResourceStorageModeShared];
+        }
         gpu_engines[lane].set_preloaded_raw(std::move(item.raw));
         id<MTLBuffer> target_buf = out_ring_p[out_slot];
         dispatch_semaphore_t lane_sem = sem_gpu_lane[lane];
@@ -292,7 +336,16 @@ int main(int argc, char** argv) {
               dispatch_semaphore_signal(lane_sem);
               dispatch_semaphore_signal(sem_dec_space);
 
-              if (do_export) {
+              const bool gpu_failed = (st.nan_count == UINT32_MAX && st.inf_count == UINT32_MAX);
+              if (gpu_failed) {
+                met_ptr[i].total_ms = met_ptr[i].load_ms + met_ptr[i].pipe_ms;
+                {
+                  std::lock_guard<std::mutex> lk(*out_mtx_p);
+                  free_slots_p->push_back(out_slot);
+                }
+                dispatch_semaphore_signal(sem_out_avail);
+                dispatch_group_leave(export_group);
+              } else if (do_export) {
                 const uint32_t ow = st.out_width;
                 const uint32_t oh = st.out_height;
                 dispatch_async(exp_queue, ^{

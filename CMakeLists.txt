@@ -64,35 +64,35 @@ set(METAL_LIB         ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
 
 add_custom_command(
   OUTPUT ${METAL_SPATIAL_AIR}
-  COMMAND xcrun -sdk macosx metal -O3 -std=metal3.2 -c ${METAL_SPATIAL_SRC} -o ${METAL_SPATIAL_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_SPATIAL_SRC} -o ${METAL_SPATIAL_AIR}
   DEPENDS ${METAL_SPATIAL_SRC}
   COMMENT "Compiling Metal compute kernels (spatial_kernels.metal)"
 )
 
 add_custom_command(
   OUTPUT ${METAL_P0_AIR}
-  COMMAND xcrun -sdk macosx metal -O3 -std=metal3.2 -c ${METAL_P0_SRC} -o ${METAL_P0_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_P0_SRC} -o ${METAL_P0_AIR}
   DEPENDS ${METAL_P0_SRC}
   COMMENT "Compiling Metal FP32 P0 kernels (p0_fp32_kernels.metal)"
 )
 
 add_custom_command(
   OUTPUT ${METAL_AI_AIR}
-  COMMAND xcrun -sdk macosx metal -O3 -std=metal3.2 -c ${METAL_AI_SRC} -o ${METAL_AI_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_AI_SRC} -o ${METAL_AI_AIR}
   DEPENDS ${METAL_AI_SRC}
   COMMENT "Compiling Metal FP32 AI kernels (ai_fp32_kernels.metal)"
 )
 
 add_custom_command(
   OUTPUT ${METAL_MOD_AIR}
-  COMMAND xcrun -sdk macosx metal -O3 -std=metal3.2 -c ${METAL_MOD_SRC} -o ${METAL_MOD_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_MOD_SRC} -o ${METAL_MOD_AIR}
   DEPENDS ${METAL_MOD_SRC}
   COMMENT "Compiling Metal FP32 Modern IOP kernels (modern_iops_fp32.metal)"
 )
 
 add_custom_command(
   OUTPUT ${METAL_LIB}
-  COMMAND xcrun -sdk macosx metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} -o ${METAL_LIB}
+  COMMAND xcrun metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} -o ${METAL_LIB}
   DEPENDS ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR}
   COMMENT "Linking spatial_kernels.metallib"
 )
@@ -174,6 +174,10 @@ target_compile_options(gen_torture_dng PRIVATE -O3)
 add_executable(parity_check bench/parity_check.cpp)
 target_compile_options(parity_check PRIVATE -O3)
 target_link_libraries(parity_check PRIVATE png z)
+
+add_executable(p1_bridge_probe bench/p1_bridge_probe.mm)
+target_compile_options(p1_bridge_probe PRIVATE ${COMMON_FLAGS})
+target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
 
 # Native Swift + MetalKit GUI + macOS .app bundle
 set(APP_BIN    ${CMAKE_BINARY_DIR}/blazingtable-app)

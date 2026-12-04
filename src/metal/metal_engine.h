@@ -219,6 +219,7 @@ class MetalEngine {
   bool demosaic_cache_valid_ = false;
   bool spatial_cache_valid_ = false;
   uint64_t cached_spatial_hash_ = 0;
+  uint64_t raw_generation_ = 0;
   uint64_t cached_te_hash_ = 0;
   uint64_t cached_mask_exp_hash_ = 0;
   uint64_t cached_mask_cb_hash_ = 0;

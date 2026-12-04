@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <set>
 #include <sstream>
 #include <variant>
 
@@ -823,6 +824,17 @@ std::string emit_darktable_xmp(const PipeState& state,
     emit_hist("rasterfile", rf.enabled, 1, encode_dt_blob_gz(pack_rasterfile_v1(rf)),
               rf.multi_priority, rf.multi_name, "");
   }
+  // White balance multipliers are stored by darktable as unnormalized
+  // red/green/blue camera coefficients.
+  if (state.temperature.enabled && state.temperature.override_wb) {
+    auto b = std::vector<uint8_t>(20, 0);
+    const float red = state.temperature.mul[0] * state.temperature.mul[1];
+    const float green = state.temperature.mul[1];
+    const float blue = state.temperature.mul[2] * state.temperature.mul[1];
+    const float g2 = state.temperature.mul[3] * state.temperature.mul[1];
+    write_at(b, 0, red); write_at(b, 4, green); write_at(b, 8, blue); write_at(b, 12, g2);
+    emit_hist("temperature", true, 4, encode_dt_blob_hex(b), 0, "", "");
+  }
   // Flip
   if (state.flip.enabled) {
     emit_hist("flip", true, 2, encode_dt_blob_hex(pack_flip_v2(state.flip)), 0, "", "");
@@ -881,6 +893,199 @@ std::string emit_darktable_xmp(const PipeState& state,
     emit_hist("agx", true, dt57 ? 8 : 7,
               encode_dt_blob_gz(pack_agx(state.agx, dt57)), 0, "", "");
   }
+  // v0.7.x modern IOP round-trip serialization. These writers intentionally
+  // use the same field offsets decoded by xmp_parser.cpp; zero padding preserves
+  // forward-compatible darktable struct tails.
+  auto blob = [](size_t n) { return std::vector<uint8_t>(n, 0); };
+  auto hexz = [](const std::vector<uint8_t>& b) { return encode_dt_blob_gz(b); };
+
+  if (state.hotpixels.enabled) {
+    auto b = blob(8);
+    write_at(b, 0, state.hotpixels.strength); write_at(b, 4, state.hotpixels.threshold);
+    emit_hist("hotpixels", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.rawdenoise.enabled) {
+    auto b = blob(4); write_at(b, 0, state.rawdenoise.threshold);
+    emit_hist("rawdenoise", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.cacorrectrgb.enabled) {
+    auto b = blob(12);
+    write_at(b, 0, state.cacorrectrgb.guide_channel); write_at(b, 4, state.cacorrectrgb.radius); write_at(b, 8, state.cacorrectrgb.strength);
+    emit_hist("cacorrectrgb", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.ashift.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.ashift.rotation); write_at(b, 4, state.ashift.lensshift_v);
+    write_at(b, 8, state.ashift.lensshift_h); write_at(b, 12, state.ashift.shear);
+    emit_hist("ashift", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.lens.enabled) {
+    auto b = blob(24);
+    write_at(b, 0, state.lens.k1); write_at(b, 4, state.lens.k2); write_at(b, 8, state.lens.tca_r);
+    write_at(b, 12, state.lens.tca_b); write_at(b, 16, state.lens.vignette_corr); write_at(b, 20, state.lens.lens_sharpness);
+    emit_hist("lens", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.hazeremoval.enabled) {
+    auto b = blob(8); write_at(b, 0, state.hazeremoval.strength); write_at(b, 4, state.hazeremoval.distance);
+    emit_hist("hazeremoval", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.denoiseprofile.enabled) {
+    auto b = blob(20); float radius = 1.0f;
+    write_at(b, 0, radius); write_at(b, 4, state.denoiseprofile.strength);
+    emit_hist("denoiseprofile", true, 12, hexz(b), 0, "", "");
+  }
+  if (state.diffuse.enabled) {
+    auto b = blob(48);
+    write_at(b, 0, state.diffuse.iterations); write_at(b, 4, state.diffuse.radius); write_at(b, 12, state.diffuse.sharpness);
+    emit_hist("diffuse", true, 2, hexz(b), state.diffuse.multi_priority, state.diffuse.multi_name,
+              emit_mask_and_blend(state.diffuse.mask));
+  }
+  if (state.primaries.enabled) {
+    auto b = blob(32);
+    write_at(b, 0, state.primaries.achromatic_tint_hue); write_at(b, 4, state.primaries.achromatic_tint_purity);
+    write_at(b, 8, state.primaries.red_hue); write_at(b, 12, state.primaries.red_purity);
+    write_at(b, 16, state.primaries.green_hue); write_at(b, 20, state.primaries.green_purity);
+    write_at(b, 24, state.primaries.blue_hue); write_at(b, 28, state.primaries.blue_purity);
+    emit_hist("primaries", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.primaries.mask));
+  }
+  if (state.rgblevels.enabled) {
+    auto b = blob(44); write_at(b, 0, state.rgblevels.autoscale);
+    for (int c = 0; c < 3; ++c) for (int k = 0; k < 3; ++k)
+      write_at(b, 8 + size_t(c * 3 + k) * 4, state.rgblevels.levels[c][k]);
+    emit_hist("rgblevels", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.rgblevels.mask));
+  }
+  if (state.colorharmonizer.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.colorharmonizer.rule); write_at(b, 4, state.colorharmonizer.anchor_hue);
+    write_at(b, 8, state.colorharmonizer.pull_strength); write_at(b, 12, state.colorharmonizer.neutral_protection);
+    emit_hist("colorharmonizer", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.contrastntexture.enabled) {
+    auto b = blob(20);
+    write_at(b, 0, state.contrastntexture.gain_coarse); write_at(b, 4, state.contrastntexture.gain_medium);
+    write_at(b, 8, state.contrastntexture.gain_fine); write_at(b, 16, state.contrastntexture.halo_control);
+    emit_hist("contrastntexture", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.lut3d.enabled) {
+    auto b = blob(520);
+    const size_t n = std::min<size_t>(511, state.lut3d.filepath.size());
+    if (n) std::memcpy(b.data(), state.lut3d.filepath.data(), n);
+    write_at(b, 512, state.lut3d.colorspace); write_at(b, 516, state.lut3d.interpolation);
+    emit_hist("lut3d", true, 3, hexz(b), 0, "", emit_mask_and_blend(state.lut3d.mask));
+  }
+  if (state.negadoctor.enabled) {
+    auto b = blob(68);
+    write_at(b, 0, state.negadoctor.film_stock);
+    for (int i = 0; i < 4; ++i) write_at(b, 4 + size_t(i) * 4, state.negadoctor.dmin[i]);
+    for (int i = 0; i < 4; ++i) write_at(b, 20 + size_t(i) * 4, state.negadoctor.wb_high[i]);
+    for (int i = 0; i < 4; ++i) write_at(b, 36 + size_t(i) * 4, state.negadoctor.offset[i]);
+    write_at(b, 52, state.negadoctor.dmax); write_at(b, 56, state.negadoctor.black);
+    write_at(b, 60, state.negadoctor.gamma); write_at(b, 64, state.negadoctor.soft_clip);
+    emit_hist("negadoctor", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.spektrafilm.enabled) {
+    auto b = blob(8); write_at(b, 0, state.spektrafilm.contrast); write_at(b, 4, state.spektrafilm.saturation);
+    emit_hist("spektrafilm", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.monochrome.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.monochrome.a); write_at(b, 4, state.monochrome.b);
+    write_at(b, 8, state.monochrome.size); write_at(b, 12, state.monochrome.highlights);
+    emit_hist("monochrome", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.colorcontrast.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.colorcontrast.a_steepness); write_at(b, 4, state.colorcontrast.a_offset);
+    write_at(b, 8, state.colorcontrast.b_steepness); write_at(b, 12, state.colorcontrast.b_offset);
+    emit_hist("colorcontrast", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.splittoning.enabled) {
+    auto b = blob(24);
+    write_at(b, 0, state.splittoning.shadow_hue); write_at(b, 4, state.splittoning.shadow_saturation);
+    write_at(b, 8, state.splittoning.highlight_hue); write_at(b, 12, state.splittoning.highlight_saturation);
+    write_at(b, 16, state.splittoning.balance); write_at(b, 20, state.splittoning.compress);
+    emit_hist("splittoning", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.graduatednd.enabled) {
+    auto b = blob(24);
+    write_at(b, 0, state.graduatednd.density); write_at(b, 4, state.graduatednd.hardness);
+    write_at(b, 8, state.graduatednd.rotation); write_at(b, 12, state.graduatednd.offset);
+    write_at(b, 16, state.graduatednd.hue); write_at(b, 20, state.graduatednd.saturation);
+    emit_hist("graduatednd", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.vignette.enabled) {
+    auto b = blob(28);
+    write_at(b, 0, state.vignette.scale); write_at(b, 4, state.vignette.falloff_scale);
+    write_at(b, 8, state.vignette.brightness); write_at(b, 12, state.vignette.saturation);
+    write_at(b, 16, state.vignette.cx); write_at(b, 20, state.vignette.cy);
+    emit_hist("vignette", true, 4, hexz(b), 0, "", "");
+  }
+  if (state.blurs.enabled) {
+    auto b = blob(8); write_at(b, 0, state.blurs.type); write_at(b, 4, state.blurs.radius);
+    emit_hist("blurs", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.grain.enabled) {
+    auto b = blob(16); uint32_t zero = 0;
+    write_at(b, 0, zero); write_at(b, 4, state.grain.scale); write_at(b, 8, state.grain.strength); write_at(b, 12, state.grain.midtones_bias);
+    emit_hist("grain", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.bilat.enabled) {
+    auto b = blob(20);
+    write_at(b, 0, state.bilat.mode); write_at(b, 4, state.bilat.sigma_r); write_at(b, 8, state.bilat.sigma_s);
+    write_at(b, 12, state.bilat.detail); write_at(b, 16, state.bilat.midtone);
+    emit_hist("bilat", true, 3, hexz(b), 0, "", "");
+  }
+  if (state.nlmeans.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.nlmeans.radius); write_at(b, 4, state.nlmeans.strength);
+    write_at(b, 8, state.nlmeans.luma); write_at(b, 12, state.nlmeans.chroma);
+    emit_hist("nlmeans", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.sharpen.enabled) {
+    auto b = blob(12);
+    write_at(b, 0, state.sharpen.radius); write_at(b, 4, state.sharpen.amount); write_at(b, 8, state.sharpen.threshold);
+    emit_hist("sharpen", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.highpass.enabled) {
+    auto b = blob(8); write_at(b, 0, state.highpass.sharpness); write_at(b, 4, state.highpass.contrast);
+    emit_hist("highpass", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.lowpass.enabled) {
+    auto b = blob(20);
+    write_at(b, 4, state.lowpass.radius); write_at(b, 8, state.lowpass.contrast);
+    write_at(b, 12, state.lowpass.brightness); write_at(b, 16, state.lowpass.saturation);
+    emit_hist("lowpass", true, 4, hexz(b), 0, "", "");
+  }
+  if (state.soften.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.soften.size); write_at(b, 4, state.soften.saturation);
+    write_at(b, 8, state.soften.brightness); write_at(b, 12, state.soften.amount);
+    emit_hist("soften", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.censorize.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.censorize.radius_1); write_at(b, 4, state.censorize.pixelate);
+    write_at(b, 8, state.censorize.radius_2); write_at(b, 12, state.censorize.noise);
+    emit_hist("censorize", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.censorize.mask));
+  }
+  if (state.borders.enabled) {
+    auto b = blob(24);
+    write_at(b, 0, state.borders.color[0]); write_at(b, 4, state.borders.color[1]);
+    write_at(b, 8, state.borders.color[2]); write_at(b, 20, state.borders.size);
+    emit_hist("borders", true, 4, hexz(b), 0, "", "");
+  }
+  if (state.enlargecanvas.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.enlargecanvas.percent_left); write_at(b, 4, state.enlargecanvas.percent_right);
+    write_at(b, 8, state.enlargecanvas.percent_top); write_at(b, 12, state.enlargecanvas.percent_bottom);
+    emit_hist("enlargecanvas", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.dither.enabled) {
+    auto b = blob(4); write_at(b, 0, state.dither.dither_type);
+    emit_hist("dither", true, 2, hexz(b), 0, "", "");
+  }
+
+
   // Opaque round-trip pass-through entries
   for (const auto& oe : state.opaque_entries) {
     emit_hist(oe.operation, oe.enabled, oe.modversion, oe.params_blob,
@@ -1147,6 +1352,106 @@ std::string serialize_pipestate_to_json(const PipeState& st,
        << "\"contrast\":" << cb.contrast << ",\"vibrance\":" << cb.vibrance
        << ",\"saturation_global\":" << cb.saturation_global << "}}";
   }
+  if (st.hotpixels.enabled) {
+    sep(); os << "    {\"op\":\"hotpixels\",\"enabled\":true,\"params\":{\"strength\":" << st.hotpixels.strength << ",\"threshold\":" << st.hotpixels.threshold << "}}";
+  }
+  if (st.rawdenoise.enabled) {
+    sep(); os << "    {\"op\":\"rawdenoise\",\"enabled\":true,\"params\":{\"threshold\":" << st.rawdenoise.threshold << "}}";
+  }
+  if (st.cacorrectrgb.enabled) {
+    sep(); os << "    {\"op\":\"cacorrectrgb\",\"enabled\":true,\"params\":{\"radius\":" << st.cacorrectrgb.radius << ",\"strength\":" << st.cacorrectrgb.strength << "}}";
+  }
+  if (st.ashift.enabled) {
+    sep(); os << "    {\"op\":\"ashift\",\"enabled\":true,\"params\":{\"rotation\":" << st.ashift.rotation << ",\"lensshift_v\":" << st.ashift.lensshift_v << ",\"lensshift_h\":" << st.ashift.lensshift_h << ",\"shear\":" << st.ashift.shear << "}}";
+  }
+  if (st.primaries.enabled) {
+    sep(); os << "    {\"op\":\"primaries\",\"enabled\":true,\"params\":{\"achromatic_tint_hue\":" << st.primaries.achromatic_tint_hue
+       << ",\"achromatic_tint_purity\":" << st.primaries.achromatic_tint_purity
+       << ",\"red_hue\":" << st.primaries.red_hue << ",\"red_purity\":" << st.primaries.red_purity
+       << ",\"green_hue\":" << st.primaries.green_hue << ",\"green_purity\":" << st.primaries.green_purity
+       << ",\"blue_hue\":" << st.primaries.blue_hue << ",\"blue_purity\":" << st.primaries.blue_purity << "}}";
+  }
+  if (st.rgblevels.enabled) {
+    sep(); os << "    {\"op\":\"rgblevels\",\"enabled\":true,\"params\":{\"black\":" << st.rgblevels.levels[0][0]
+       << ",\"gray\":" << st.rgblevels.levels[0][1] << ",\"white\":" << st.rgblevels.levels[0][2] << "}}";
+  }
+  if (st.colorharmonizer.enabled) {
+    sep(); os << "    {\"op\":\"colorharmonizer\",\"enabled\":true,\"params\":{\"anchor_hue\":" << st.colorharmonizer.anchor_hue
+       << ",\"pull_strength\":" << st.colorharmonizer.pull_strength << ",\"neutral_protection\":" << st.colorharmonizer.neutral_protection << "}}";
+  }
+  if (st.contrastntexture.enabled) {
+    sep(); os << "    {\"op\":\"contrastntexture\",\"enabled\":true,\"params\":{\"gain_coarse\":" << st.contrastntexture.gain_coarse
+       << ",\"gain_medium\":" << st.contrastntexture.gain_medium << ",\"gain_fine\":" << st.contrastntexture.gain_fine << "}}";
+  }
+  if (st.lut3d.enabled) {
+    sep(); os << "    {\"op\":\"lut3d\",\"enabled\":true,\"params\":{\"filepath\":\"" << json_escape(st.lut3d.filepath)
+       << "\",\"colorspace\":" << st.lut3d.colorspace << "}}";
+  }
+  if (st.negadoctor.enabled) {
+    sep(); os << "    {\"op\":\"negadoctor\",\"enabled\":true,\"params\":{\"dmax\":" << st.negadoctor.dmax
+       << ",\"black\":" << st.negadoctor.black << ",\"gamma\":" << st.negadoctor.gamma << "}}";
+  }
+  if (st.spektrafilm.enabled) {
+    sep(); os << "    {\"op\":\"spektrafilm\",\"enabled\":true,\"params\":{\"contrast\":" << st.spektrafilm.contrast
+       << ",\"saturation\":" << st.spektrafilm.saturation << "}}";
+  }
+  if (st.monochrome.enabled) {
+    sep(); os << "    {\"op\":\"monochrome\",\"enabled\":true,\"params\":{\"a\":" << st.monochrome.a << ",\"b\":" << st.monochrome.b << "}}";
+  }
+  if (st.colorcontrast.enabled) {
+    sep(); os << "    {\"op\":\"colorcontrast\",\"enabled\":true,\"params\":{\"a_steepness\":" << st.colorcontrast.a_steepness
+       << ",\"b_steepness\":" << st.colorcontrast.b_steepness << "}}";
+  }
+  if (st.splittoning.enabled) {
+    sep(); os << "    {\"op\":\"splittoning\",\"enabled\":true,\"params\":{\"shadow_hue\":" << st.splittoning.shadow_hue
+       << ",\"shadow_saturation\":" << st.splittoning.shadow_saturation
+       << ",\"highlight_hue\":" << st.splittoning.highlight_hue << ",\"highlight_saturation\":" << st.splittoning.highlight_saturation
+       << ",\"balance\":" << st.splittoning.balance << ",\"compress\":" << st.splittoning.compress << "}}";
+  }
+  if (st.graduatednd.enabled) {
+    sep(); os << "    {\"op\":\"graduatednd\",\"enabled\":true,\"params\":{\"density\":" << st.graduatednd.density
+       << ",\"hardness\":" << st.graduatednd.hardness << ",\"rotation\":" << st.graduatednd.rotation
+       << ",\"offset\":" << st.graduatednd.offset << ",\"hue\":" << st.graduatednd.hue << ",\"saturation\":" << st.graduatednd.saturation << "}}";
+  }
+  if (st.blurs.enabled) {
+    sep(); os << "    {\"op\":\"blurs\",\"enabled\":true,\"params\":{\"type\":" << st.blurs.type << ",\"radius\":" << st.blurs.radius << "}}";
+  }
+  if (st.bilat.enabled) {
+    sep(); os << "    {\"op\":\"bilat\",\"enabled\":true,\"params\":{\"detail\":" << st.bilat.detail << ",\"midtone\":" << st.bilat.midtone << "}}";
+  }
+  if (st.nlmeans.enabled) {
+    sep(); os << "    {\"op\":\"nlmeans\",\"enabled\":true,\"params\":{\"strength\":" << st.nlmeans.strength << "}}";
+  }
+  if (st.sharpen.enabled) {
+    sep(); os << "    {\"op\":\"sharpen\",\"enabled\":true,\"params\":{\"radius\":" << st.sharpen.radius
+       << ",\"amount\":" << st.sharpen.amount << ",\"threshold\":" << st.sharpen.threshold << "}}";
+  }
+  if (st.highpass.enabled) {
+    sep(); os << "    {\"op\":\"highpass\",\"enabled\":true,\"params\":{\"sharpness\":" << st.highpass.sharpness
+       << ",\"contrast\":" << st.highpass.contrast << "}}";
+  }
+  if (st.lowpass.enabled) {
+    sep(); os << "    {\"op\":\"lowpass\",\"enabled\":true,\"params\":{\"radius\":" << st.lowpass.radius
+       << ",\"contrast\":" << st.lowpass.contrast << ",\"brightness\":" << st.lowpass.brightness << "}}";
+  }
+  if (st.soften.enabled) {
+    sep(); os << "    {\"op\":\"soften\",\"enabled\":true,\"params\":{\"size\":" << st.soften.size << ",\"amount\":" << st.soften.amount << "}}";
+  }
+  if (st.censorize.enabled) {
+    sep(); os << "    {\"op\":\"censorize\",\"enabled\":true,\"params\":{\"pixelate\":" << st.censorize.pixelate << "}}";
+  }
+  if (st.borders.enabled) {
+    sep(); os << "    {\"op\":\"borders\",\"enabled\":true,\"params\":{\"size\":" << st.borders.size
+       << ",\"r\":" << st.borders.color[0] << ",\"g\":" << st.borders.color[1] << ",\"b\":" << st.borders.color[2] << "}}";
+  }
+  if (st.enlargecanvas.enabled) {
+    sep(); os << "    {\"op\":\"enlargecanvas\",\"enabled\":true,\"params\":{\"percent_left\":" << st.enlargecanvas.percent_left
+       << ",\"percent_right\":" << st.enlargecanvas.percent_right << ",\"percent_top\":" << st.enlargecanvas.percent_top
+       << ",\"percent_bottom\":" << st.enlargecanvas.percent_bottom << "}}";
+  }
+  if (st.dither.enabled) {
+    sep(); os << "    {\"op\":\"dither\",\"enabled\":true,\"params\":{\"dither_type\":" << st.dither.dither_type << "}}";
+  }
   if (st.vignette.enabled) {
     sep();
     os << "    {\"op\":\"vignette\",\"enabled\":true,\"params\":{\"scale\":" << st.vignette.scale
@@ -1277,6 +1582,25 @@ bool compile_edit_json(const std::string& json_text,
     }
   }
 
+  static const std::set<std::string> kKnownParamKeys = {
+      "a","a_steepness","achromatic_tint_hue","achromatic_tint_purity","adaptation","amount","anchor_hue","angle","auto_lens",
+      "b","b_steepness","balance","black","blend","blue_hue","blue_purity","brightness","brilliance_global","brilliance_highlights",
+      "brilliance_midtones","brilliance_shadows","ch","chroma_global","chroma_highlights","chroma_midtones","chroma_shadows","chroma_strength",
+      "clip","color_processing","colorspace","compensate_exposure_bias","compensate_hilite_pres","contrast","contrast_skewness",
+      "curve_contrast_around_pivot","curve_gamma","curve_pivot_x","curve_pivot_y_linear_output","curve_shoulder_power","curve_toe_power",
+      "cw","cx","cy","density","detail","detail_recovery","display_black_target","display_white_target","distance","dmax","ev",
+      "export_png","exposure","exposure_boost","falloff_scale","feather","feathering","file","filepath","g","gain_coarse","gain_fine",
+      "gain_medium","gamma","gamut","global_C","global_H","global_Y","gray","green_hue","green_purity","grey_fulcrum","hardness",
+      "highlight_hue","highlight_saturation","highlights_C","highlights_H","highlights_Y","hue_angle","hue_preservation","hue_shift",
+      "illuminant","invert","iterations","k1","k2","lens_sharpness","lensshift_h","lensshift_v","look_brightness","look_lift",
+      "look_original_hue_mix_ratio","look_saturation","look_slope","middle_grey_contrast","midtones_C","midtones_H","midtones_Y",
+      "midtones_bias","mode","neutral_protection","offset","orientation","path","percent_bottom","percent_left","percent_right",
+      "percent_top","pixelate","pull_strength","purity","r","radius","range_black_relative_ev","range_white_relative_ev","ratio",
+      "red","green","blue","red_hue","red_purity","rotation","saturation","saturation_global","saturation_highlights","saturation_midtones",
+      "saturation_shadows","scale","shadow_hue","shadow_saturation","shadows_C","shadows_H","shadows_Y","sharpness","shear","size",
+      "smoothing","smoothing_hue","strength","tca_b","tca_r","temperature","threshold","type","vibrance","vignette_corr","white","x","y","sat","hue","bright","box"
+  };
+
   auto apply_op_obj = [&](const JsonVal& jo, const std::string& ptr) {
     const std::string op = jo.get_s("op", "");
     const bool enabled = jo.get_b("enabled", true);
@@ -1284,6 +1608,25 @@ bool compile_edit_json(const std::string& json_text,
     const std::string mname = jo.get_s("multi_name", "");
     const JsonVal* params = jo.get("params");
     const JsonVal* mask = jo.get("mask");
+
+    if (params && params->is_obj()) {
+      for (const auto& [key, value] : params->obj) {
+        (void)value;
+        const bool dynamic_color_key =
+            (key.rfind("sat_", 0) == 0 || key.rfind("hue_", 0) == 0 || key.rfind("bright_", 0) == 0);
+        if (!kKnownParamKeys.count(key) && !dynamic_color_key) {
+          DiagnosticIssue d;
+          d.severity = "error";
+          d.code = "UNKNOWN_PARAM";
+          d.operation = op;
+          d.instance = inst;
+          d.json_pointer = ptr + "/params/" + key;
+          d.message = "Unknown parameter '" + key + "' for operation '" + op +
+                      "'; check for a typo or consult --print-schema";
+          out_state.diagnostics.push_back(std::move(d));
+        }
+      }
+    }
 
     if (jo.get_b("opaque", false)) {
       OpaqueHistoryEntry oe;
@@ -1318,6 +1661,20 @@ bool compile_edit_json(const std::string& json_text,
       }
       if (!replaced) out_state.exposure_instances.push_back(ep);
       if (inst == 0) out_state.exposure = ep;
+    } else if (op == "temperature") {
+      out_state.temperature.enabled = enabled;
+      out_state.temperature.override_wb = enabled;
+      if (params && params->is_obj()) {
+        const float green = params->get_f("green", 1.0f);
+        const float red = params->get_f("red", green);
+        const float blue = params->get_f("blue", green);
+        if (green > 1e-4f) {
+          out_state.temperature.mul[0] = red / green;
+          out_state.temperature.mul[1] = 1.0f;
+          out_state.temperature.mul[2] = blue / green;
+          out_state.temperature.mul[3] = 1.0f;
+        }
+      }
     } else if (op == "flip") {
       out_state.flip.enabled = enabled;
       if (params && params->is_obj()) out_state.flip.orientation = params->get_i("orientation", -1);

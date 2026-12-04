@@ -321,7 +321,8 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
       const int quality = std::clamp(ns_int(req, @"quality", 95), 1, 100);
       const bool pack_16bit = ns_bool(req, @"pack_16bit", false);
       const bool no_disk_write = ns_bool(req, @"no_disk_write", false);
-      const bool live_sync = ns_bool(req, @"live_sync", true);
+      const bool live_sync = ns_bool(req, @"live_sync", false);
+      const bool use_session_state = ns_bool(req, @"use_session_state", false);
 
       double t_load = 0.0;
       bool raw_cache_hit = false;
@@ -359,9 +360,54 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         if (!parse_darktable_xmp(xmp_path, st, err, xopts)) {
           return "{\"ok\":false,\"code\":\"XMP_PARSE_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
         }
-      } else {
+      } else if (use_session_state) {
         st = *state_;
+      } else {
+        st = PipeState{};
       }
+
+      // Render requests are self-contained: per-request flags never leak into
+      // the next photo or request.
+      st.upscale = ns_bool(req, @"upscale", false);
+      st.enable_fusion = !ns_bool(req, @"no_fusion", false);
+      if (ns_bool(req, @"display_p3", false)) {
+        st.colorout.color_space = OutputColorSpace::DisplayP3;
+        st.colorout.display_p3 = true;
+      }
+      const std::string icc_type = ns_str(req, @"icc_type");
+      if (!icc_type.empty()) {
+        std::string up = icc_type;
+        std::transform(up.begin(), up.end(), up.begin(), ::toupper);
+        if (up == "DISPLAYP3" || up == "DISPLAY_P3" || up == "P3") {
+          st.colorout.color_space = OutputColorSpace::DisplayP3; st.colorout.display_p3 = true;
+        } else if (up == "ADOBERGB" || up == "ADOBE_RGB") {
+          st.colorout.color_space = OutputColorSpace::AdobeRGB; st.colorout.display_p3 = false;
+        } else if (up == "REC2020" || up == "LIN_REC2020") {
+          st.colorout.color_space = OutputColorSpace::Rec2020; st.colorout.display_p3 = false;
+        } else if (up == "SRGB") {
+          st.colorout.color_space = OutputColorSpace::SRGB; st.colorout.display_p3 = false;
+        }
+      }
+      const std::string icc_file = ns_str(req, @"icc_file");
+      if (!icc_file.empty()) st.colorout.icc_file = icc_file;
+      const std::string icc_intent = ns_str(req, @"icc_intent");
+      if (!icc_intent.empty()) {
+        std::string il = icc_intent;
+        std::transform(il.begin(), il.end(), il.begin(), ::tolower);
+        if (il == "relative" || il == "relative_colorimetric") st.colorout.intent = 1;
+        else if (il == "saturation") st.colorout.intent = 2;
+        else if (il == "absolute" || il == "absolute_colorimetric") st.colorout.intent = 3;
+        else st.colorout.intent = 0;
+      }
+      if (ns_bool(req, @"hdr_gainmap", false)) {
+        st.colorout.hdr_gainmap = true;
+        st.colorout.hdr_headroom_ev = float(ns_int(req, @"hdr_headroom", 2));
+      }
+      if (ns_bool(req, @"hdr_pq", false)) {
+        st.colorout.hdr_pq = true;
+        st.colorout.hdr_headroom_ev = float(ns_int(req, @"hdr_headroom", 2));
+      }
+      if (ns_bool(req, @"auto_lens", false)) st.lens.auto_lens = true;
 
       if (live_sync) {
         *state_ = st;

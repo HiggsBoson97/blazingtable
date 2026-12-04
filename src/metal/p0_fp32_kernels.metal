@@ -220,6 +220,10 @@ struct ToneEqApplyF32Uniforms {
   uint height;
   float ev[9];
   float exposure_boost;
+  uint has_mask;
+  float opacity;
+  float _pad0;
+  float _pad1;
 };
 
 static inline uint cfa_col(uint x, uint y, uint pat) {
@@ -973,6 +977,7 @@ kernel void toneequal_apply_f4(device const float4* src [[buffer(0)]],
                                device float4* dst [[buffer(1)]],
                                texture2d<float, access::sample> te_map [[texture(0)]],
                                constant ToneEqApplyF32Uniforms& u [[buffer(2)]],
+                               device const float* mask_buf [[buffer(3)]],
                                uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   constexpr sampler s_lin(address::clamp_to_edge, filter::linear);
@@ -986,7 +991,10 @@ kernel void toneequal_apply_f4(device const float4* src [[buffer(0)]],
     wsum += w;
   }
   const uint idx = gid.y * u.width + gid.x;
-  dst[idx] = float4(src[idx].rgb * exp2(corr / wsum), 1.0f);
+  const float3 orig = src[idx].rgb;
+  const float3 mod = orig * exp2(corr / wsum);
+  const float w = u.has_mask ? (mask_buf[idx] * u.opacity) : u.opacity;
+  dst[idx] = float4(mix(orig, mod, w), 1.0f);
 }
 
 kernel void denoise_dual_sram_f4(device const float4* src [[buffer(0)]],
