@@ -94,7 +94,7 @@ def main():
           {'op':'spektrafilm','params':{'contrast':1.2,'saturation':1.1}}, {'op':'monochrome','params':{'a':0.1,'b':-0.1}},
           {'op':'colorcontrast','params':{'a_steepness':1.2,'b_steepness':0.8}}, {'op':'splittoning','params':{'shadow_hue':0.1,'shadow_saturation':0.2,'highlight_hue':0.6,'highlight_saturation':0.1}},
           {'op':'graduatednd','params':{'density':0.4,'rotation':0.2}}, {'op':'vignette','params':{'scale':0.9,'falloff_scale':1.2,'brightness':-0.2}},
-          {'op':'filmicrgb','params':{'black_ev':-8.2,'white_ev':4.3,'contrast':1.4,'latitude':0.25,'saturation':1.1}}, {'op':'blurs','params':{'type':1,'radius':3}}, {'op':'grain','params':{'scale':800,'strength':10}},
+          {'op':'filmicrgb','params':{'black_ev':-8.2,'white_ev':4.3,'contrast':1.4,'grey_source':0.22,'saturation':1.1}}, {'op':'blurs','params':{'type':1,'radius':3}}, {'op':'grain','params':{'scale':800,'strength':10}},
           {'op':'bilat','params':{'detail':0.4}}, {'op':'nlmeans','params':{'strength':30}}, {'op':'sharpen','params':{'radius':1.7,'amount':0.8,'threshold':0.02}},
           {'op':'highpass','params':{'contrast':20}}, {'op':'lowpass','params':{'radius':4,'contrast':1.1}}, {'op':'soften','params':{'amount':20}},
           {'op':'censorize','params':{'pixelate':8}}, {'op':'borders','params':{'size':0.02}}, {'op':'enlargecanvas','params':{'percent_left':1,'percent_right':2}},
@@ -115,6 +115,7 @@ def main():
         check('P1_5_xmp_roundtrip_modern_ops',rr.returncode==0 and val.returncode==0 and not missing,'missing='+repr(sorted(missing))+' val='+val.stderr[-100:])
         write_png(t/'xmp_pixels.png',64,48,lambda x,y:((x*17+y*3)%256,(x*5+y*13)%256,(x*11+y*7)%256))
         for op in [
+            {'op':'filmicrgb','params':{'grey_source':0.22,'black_ev':-8.2,'white_ev':4.3,'contrast':1.4,'saturation':1.1}},
             {'op':'spektrafilm','params':{'contrast':1.2,'saturation':1.1}},
             {'op':'blurs','params':{'type':1,'radius':3,'angle':30}},
             {'op':'blurs','params':{'type':1,'radius':5,'angle':-45}},
@@ -132,6 +133,22 @@ def main():
             lost={k:(v,params.get(k)) for k,v in op['params'].items() if k not in params or abs(params[k]-v)>1e-6}
             check('P1_5_xmp_params_'+name,a.returncode==b.returncode==d.returncode==0 and not lost,repr(lost))
             check('P1_5_xmp_pixels_'+name,a.returncode==b.returncode==0 and read_png16(direct)==read_png16(restored))
+            if name=='filmicrgb':
+                dumped=t/'filmic_dump.json'; dumped.write_text(d.stdout)
+                c=cli(t/'xmp_pixels.png',t/'filmic_dump.png','--edit-json',dumped)
+                check('P1_5_filmic_dump_recompile',a.returncode==d.returncode==c.returncode==0 and read_png16(direct)==read_png16(t/'filmic_dump.png'))
+        baseline=t/'filmic_baseline.json'
+        baseline.write_text(json.dumps({'ops':[{'op':'filmicrgb','params':{}}]}))
+        base=cli(t/'xmp_pixels.png',t/'filmic_baseline.png','--edit-json',baseline)
+        for key,value in {'grey_source':0.3,'black_ev':-5,'white_ev':2,'contrast':2,'saturation':0.3}.items():
+            spec=t/('filmic_effect_'+key+'.json'); sidecar=t/('filmic_effect_'+key+'.xmp')
+            spec.write_text(json.dumps({'write_xmp':str(sidecar),'ops':[{'op':'filmicrgb','params':{key:value}}]}))
+            direct=t/('filmic_effect_'+key+'.png'); replay=t/('filmic_replay_'+key+'.png')
+            a=cli(t/'xmp_pixels.png',direct,'--edit-json',spec)
+            b=run([CLI,t/'xmp_pixels.png',sidecar,replay,'--overwrite','--log-json'])
+            d=run([CLI,'--dump-xmp-json',sidecar])
+            params=next((o['params'] for o in json.loads(d.stdout).get('ops',[]) if o['op']=='filmicrgb'),{}) if d.returncode==0 else {}
+            check('P1_5_filmic_field_'+key,base.returncode==a.returncode==b.returncode==d.returncode==0 and abs(params.get(key,-999)-value)<1e-6 and read_png16(direct)==read_png16(replay) and read_png16(direct)!=read_png16(t/'filmic_baseline.png'))
         # 6. Drawn masks affect toneequal outside fused fast path.
         write_png(t/'gray.png',64,64,lambda x,y:(90,90,90))
         mask={'shapes':[{'type':'circle','cx':0.2,'cy':0.5,'radius':0.18,'feather':0.01}]}
@@ -171,6 +188,11 @@ def main():
         (t/'badmanifest.txt').write_text(f'0\t0\t{t}/a.dng\t{t}/invalid.xmp\n')
         rb=run([BATCH,t/'badmanifest.txt',t/'bout','jpg','--parallel','2'],timeout=30)
         check('P1_8_strict_validation_nonzero',r1.returncode!=0 and r2.returncode!=0 and r3.returncode!=0 and rb.returncode!=0 and 'UNSUPPORTED_OP' in (r1.stdout+r1.stderr) and 'UNKNOWN_PARAM' in (r2.stdout+r2.stderr),f'rc={r1.returncode},{r2.returncode},{r3.returncode},batch={rb.returncode}')
+        for key in ['latitude','radius','grey_sorce','sat_red']:
+            spec=t/('bad_filmic_'+key+'.json')
+            spec.write_text(json.dumps({'ops':[{'op':'filmicrgb','params':{key:0.8}}]}))
+            r=cli(t/'a.dng',t/('bad_filmic_'+key+'.png'),'--edit-json',spec,'--width',64)
+            check('P1_8_filmic_reject_'+key,r.returncode!=0 and 'UNKNOWN_PARAM' in r.stdout+r.stderr,f'rc={r.returncode}')
         # 9. 60 MP batch memory safety at full output resolution.
         g=run([GEN,t/'hi60.dng',8000,7500],timeout=120)
         (t/'manifest.txt').write_text(f'0\t0\t{t}/hi60.dng\t-\n')

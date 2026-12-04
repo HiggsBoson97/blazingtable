@@ -67,7 +67,7 @@ All internal working buffers are **pure FP32 scene-linear Rec2020** (zero early 
 | `vignette` | Single | `scale` (`%`), `falloff_scale` (`%`), `brightness` (EV), `ratio` |
 | `agx` | Single | `range_black_relative_ev` (`-10`), `range_white_relative_ev` (`6.5`), `curve_contrast_around_pivot` (`3.0`), `curve_toe_power`, `curve_shoulder_power`, `curve_gamma` (`2.2`), `look_lift/slope/brightness/saturation` |
 | `sigmoid` | Single | `middle_grey_contrast` (`1.5`), `contrast_skewness`, `display_white_target` (`100` %), `display_black_target` (`0.0152` %), `color_processing` (`0`=per-ch, `1`=rgb-ratio), `hue_preservation` (`0..100` %) |
-| `filmicrgb` | Single | `grey_source` (`0.1845`), `black_ev`, `white_ev`, `contrast`, `saturation` |
+| `filmicrgb` | Single | `grey_source` (`0.1845`, alias `gray`), `black_ev`, `white_ev`, `contrast`, `saturation`. Other keys, including unimplemented `latitude`, fail with `UNKNOWN_PARAM` (exit 3). |
 | `spektrafilm` | Single | `contrast`, `saturation` |
 
 ### Spatial, Frequency, Noise & Creative

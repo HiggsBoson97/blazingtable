@@ -1525,6 +1525,7 @@ std::string serialize_pipestate_to_json(const PipeState& st,
     sep();
     os << "    {\"op\":\"filmicrgb\",\"enabled\":true,\"params\":{\"contrast\":"
        << st.filmicrgb.contrast << ",\"saturation\":" << st.filmicrgb.saturation
+       << ",\"grey_source\":" << st.filmicrgb.grey_source
        << ",\"black_ev\":" << st.filmicrgb.black_ev << ",\"white_ev\":" << st.filmicrgb.white_ev << "}}";
   }
   if (st.ane.raw_denoise.enabled) {
@@ -1645,6 +1646,10 @@ bool compile_edit_json(const std::string& json_text,
       "smoothing","smoothing_hue","strength","tca_b","tca_r","temperature","threshold","type","vibrance","vignette_corr","white","white_ev","grey_source","latitude","x","y","sat","hue","bright","box","points","label","export_overlay"
   };
 
+  static const std::set<std::string> kFilmicParamKeys = {
+      "grey_source", "gray", "black_ev", "white_ev", "contrast", "saturation"
+  };
+
   auto apply_op_obj = [&](const JsonVal& jo, const std::string& ptr) {
     const std::string op = jo.get_s("op", "");
     const bool enabled = jo.get_b("enabled", true);
@@ -1658,7 +1663,9 @@ bool compile_edit_json(const std::string& json_text,
         (void)value;
         const bool dynamic_color_key =
             (key.rfind("sat_", 0) == 0 || key.rfind("hue_", 0) == 0 || key.rfind("bright_", 0) == 0);
-        if (!kKnownParamKeys.count(key) && !dynamic_color_key) {
+        const bool known_key = op == "filmicrgb" ? kFilmicParamKeys.count(key) != 0
+                                                    : kKnownParamKeys.count(key) || dynamic_color_key;
+        if (!known_key) {
           DiagnosticIssue d;
           d.severity = "error";
           d.code = "UNKNOWN_PARAM";
@@ -1842,7 +1849,6 @@ bool compile_edit_json(const std::string& json_text,
         out_state.filmicrgb.black_ev = params->get_f("black_ev", out_state.filmicrgb.black_ev);
         out_state.filmicrgb.white_ev = params->get_f("white_ev", out_state.filmicrgb.white_ev);
         out_state.filmicrgb.contrast = params->get_f("contrast", out_state.filmicrgb.contrast);
-        out_state.filmicrgb.latitude = params->get_f("latitude", out_state.filmicrgb.latitude);
         out_state.filmicrgb.saturation = params->get_f("saturation", out_state.filmicrgb.saturation);
       }
     } else if (op == "sigmoid") {
