@@ -161,8 +161,14 @@ int main(int argc, char** argv) {
 
     std::vector<bt::PipeState> parsed_states(jobs.size());
     for (size_t i = 0; i < jobs.size(); ++i) {
-      std::string xerr;
-      bt::parse_darktable_xmp(jobs[i].xmp_path, parsed_states[i], xerr);
+      if (!jobs[i].xmp_path.empty() && jobs[i].xmp_path != "-") {
+        std::string xerr;
+        if (!bt::parse_darktable_xmp(jobs[i].xmp_path, parsed_states[i], xerr)) {
+          std::fprintf(stderr, "XMP validation failed for job %d (%s): %s\n",
+                       jobs[i].idx, jobs[i].xmp_path.c_str(), xerr.c_str());
+          return 3;
+        }
+      }
       parsed_states[i].enable_fusion = true;
       if (ane_wf4 && jobs[i].wf_idx == 3) {
         parsed_states[i].ane.enabled = true;

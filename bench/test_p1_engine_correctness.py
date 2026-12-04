@@ -94,10 +94,11 @@ def main():
           {'op':'spektrafilm','params':{'contrast':1.2,'saturation':1.1}}, {'op':'monochrome','params':{'a':0.1,'b':-0.1}},
           {'op':'colorcontrast','params':{'a_steepness':1.2,'b_steepness':0.8}}, {'op':'splittoning','params':{'shadow_hue':0.1,'shadow_saturation':0.2,'highlight_hue':0.6,'highlight_saturation':0.1}},
           {'op':'graduatednd','params':{'density':0.4,'rotation':0.2}}, {'op':'vignette','params':{'scale':0.9,'falloff_scale':1.2,'brightness':-0.2}},
-          {'op':'blurs','params':{'type':1,'radius':3}}, {'op':'grain','params':{'scale':800,'strength':10}},
+          {'op':'filmicrgb','params':{'black_ev':-8.2,'white_ev':4.3,'contrast':1.4,'latitude':0.25,'saturation':1.1}}, {'op':'blurs','params':{'type':1,'radius':3}}, {'op':'grain','params':{'scale':800,'strength':10}},
           {'op':'bilat','params':{'detail':0.4}}, {'op':'nlmeans','params':{'strength':30}}, {'op':'sharpen','params':{'radius':1.7,'amount':0.8,'threshold':0.02}},
           {'op':'highpass','params':{'contrast':20}}, {'op':'lowpass','params':{'radius':4,'contrast':1.1}}, {'op':'soften','params':{'amount':20}},
           {'op':'censorize','params':{'pixelate':8}}, {'op':'borders','params':{'size':0.02}}, {'op':'enlargecanvas','params':{'percent_left':1,'percent_right':2}},
+          {'op':'ai_mask','params':{'mode':'point','feather':0.07,'invert':True,'points':[{'x':0.2,'y':0.3,'label':1}],'box':[0.1,0.2,0.8,0.9]}},
           {'op':'dither','params':{}}
         ]
         xmp=t/'roundtrip.xmp'
@@ -147,16 +148,23 @@ def main():
         r1=cli(t/'a.dng',t/'bad1.jpg','--edit-json',t/'badop.json')
         r2=cli(t/'a.dng',t/'bad2.jpg','--edit-json',t/'badparam.json')
         r3=cli(t/'a.dng',t/'bad3.jpg','--edit-json',t/'unimpl.json')
-        check('P1_8_strict_validation_nonzero',r1.returncode!=0 and r2.returncode!=0 and r3.returncode!=0 and 'UNSUPPORTED_OP' in (r1.stdout+r1.stderr) and 'UNKNOWN_PARAM' in (r2.stdout+r2.stderr),f'rc={r1.returncode},{r2.returncode},{r3.returncode}')
+        (t/'invalid.xmp').write_text('<x:xmpmeta><broken')
+        (t/'badmanifest.txt').write_text(f'0\t0\t{t}/a.dng\t{t}/invalid.xmp\n')
+        rb=run([BATCH,t/'badmanifest.txt',t/'bout','jpg','--parallel','2'],timeout=30)
+        check('P1_8_strict_validation_nonzero',r1.returncode!=0 and r2.returncode!=0 and r3.returncode!=0 and rb.returncode!=0 and 'UNSUPPORTED_OP' in (r1.stdout+r1.stderr) and 'UNKNOWN_PARAM' in (r2.stdout+r2.stderr),f'rc={r1.returncode},{r2.returncode},{r3.returncode},batch={rb.returncode}')
         # 9. 60 MP batch memory safety at full output resolution.
         g=run([GEN,t/'hi60.dng',8000,7500],timeout=120)
-        (t/'manifest.txt').write_text(f'0\t0\t{t}/hi60.dng\t/dev/null\n')
+        (t/'manifest.txt').write_text(f'0\t0\t{t}/hi60.dng\t-\n')
         (t/'bout').mkdir()
         br=run([BATCH,t/'manifest.txt',t/'bout','jpg','--parallel','2'],timeout=180)
         out=t/'bout'/'photo_000_wf1.jpg'
         dims=run(['sips','-g','pixelWidth','-g','pixelHeight',out]) if out.exists() else None
         ok=br.returncode==0 and out.exists() and dims and 'pixelWidth: 8000' in dims.stdout and 'pixelHeight: 7500' in dims.stdout and '"photos_ok": 1' in br.stdout
         check('P1_9_60mp_batch_memory_safety',bool(ok),(br.stderr+br.stdout)[-240:])
+        xg=run([GEN,t/'xtrans.dng',780,540,'xtrans'],timeout=30)
+        xr=cli(t/'xtrans.dng',t/'xtrans.jpg','--width',130,timeout=60)
+        xj=json.loads(xr.stdout) if xr.returncode==0 and xr.stdout.strip().startswith('{') else {}
+        check('P1_9b_xtrans_support_path',xg.returncode==0 and xr.returncode==0 and xj.get('geometry',{}).get('out_width')==130 and xj.get('audit',{}).get('nan_count')==0,(xr.stderr+xr.stdout)[-180:])
     print(f'P1_RESULT failures={len(fail)}')
     return 1 if fail else 0
 if __name__=='__main__': sys.exit(main())

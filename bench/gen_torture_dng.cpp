@@ -154,7 +154,7 @@ static inline void scene_rgb(float u, float v, float& r, float& g, float& b) {
   }
 }
 
-static bool write_dng(const std::string& path, uint32_t width, uint32_t height) {
+static bool write_dng(const std::string& path, uint32_t width, uint32_t height, bool xtrans) {
   std::vector<uint16_t> raw(size_t(width) * height);
 
   // Camera multipliers matching AsShotNeutral = [0.50, 1.00, 0.625]
@@ -178,10 +178,23 @@ static bool write_dng(const std::string& path, uint32_t width, uint32_t height) 
 
       // RGGB Bayer CFA selection
       float sig = 0.0f;
-      const bool odd_x = (x & 1u) != 0;
-      if (!odd_y && !odd_x) sig = r * kNeutralR;
-      else if (odd_y && odd_x) sig = b * kNeutralB;
-      else sig = g * kNeutralG;
+      if (xtrans) {
+        static constexpr uint8_t xt[6][6] = {
+            {1, 0, 1, 1, 2, 1},
+            {2, 1, 2, 0, 1, 0},
+            {1, 0, 1, 1, 2, 1},
+            {1, 2, 1, 1, 0, 1},
+            {0, 1, 0, 2, 1, 2},
+            {1, 2, 1, 1, 0, 1},
+        };
+        const uint8_t ch = xt[y % 6][x % 6];
+        sig = (ch == 0) ? r * kNeutralR : ((ch == 2) ? b * kNeutralB : g * kNeutralG);
+      } else {
+        const bool odd_x = (x & 1u) != 0;
+        if (!odd_y && !odd_x) sig = r * kNeutralR;
+        else if (odd_y && odd_x) sig = b * kNeutralB;
+        else sig = g * kNeutralG;
+      }
 
       // Realistic ISO 3200 shot + read noise (Box-Muller approx via sum of 2 uniforms)
       uint32_t seed = uint32_t(y * width + x) * 1664525u + 1013904223u;
@@ -211,8 +224,20 @@ static bool write_dng(const std::string& path, uint32_t width, uint32_t height) 
   entries.push_back(make_u32(279, {pixel_bytes}));                          // StripByteCounts
   entries.push_back(make_u16(284, {1}));                                    // PlanarConfiguration = Chunky
   entries.push_back(make_ascii(305, "blazingtable bench generator"));       // Software
-  entries.push_back(make_u16(33421, {2, 2}));                               // CFARepeatPatternDim
-  entries.push_back(make_bytes(33422, {0, 1, 1, 2}));                       // CFAPattern = RGGB
+  if (xtrans) {
+    entries.push_back(make_u16(33421, {6, 6}));                             // CFARepeatPatternDim
+    entries.push_back(make_bytes(33422, {
+        1, 0, 1, 1, 2, 1,
+        2, 1, 2, 0, 1, 0,
+        1, 0, 1, 1, 2, 1,
+        1, 2, 1, 1, 0, 1,
+        0, 1, 0, 2, 1, 2,
+        1, 2, 1, 1, 0, 1,
+    }));                                                                     // CFAPattern = X-Trans
+  } else {
+    entries.push_back(make_u16(33421, {2, 2}));                             // CFARepeatPatternDim
+    entries.push_back(make_bytes(33422, {0, 1, 1, 2}));                     // CFAPattern = RGGB
+  }
   entries.push_back(make_bytes(50706, {1, 4, 0, 0}));                       // DNGVersion 1.4.0.0
   entries.push_back(make_bytes(50707, {1, 1, 0, 0}));                       // DNGBackwardVersion 1.1.0.0
   entries.push_back(make_ascii(50708, "AppleM4Bench TortureSensor"));       // UniqueCameraModel
@@ -301,13 +326,15 @@ static bool write_dng(const std::string& path, uint32_t width, uint32_t height) 
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <out.dng> <width> <height>\n", argv[0]);
+    std::fprintf(stderr, "usage: %s <out.dng> <width> <height> [xtrans]\n", argv[0]);
     return 1;
   }
   const std::string out = argv[1];
-  const uint32_t w = uint32_t(std::strtoul(argv[2], nullptr, 10)) & ~1u;
-  const uint32_t h = uint32_t(std::strtoul(argv[3], nullptr, 10)) & ~1u;
-  if (!write_dng(out, w, h)) return 2;
+  const bool xtrans = (argc > 4 && std::string(argv[4]) == "xtrans");
+  uint32_t w = uint32_t(std::strtoul(argv[2], nullptr, 10)) & ~1u;
+  uint32_t h = uint32_t(std::strtoul(argv[3], nullptr, 10)) & ~1u;
+  if (xtrans) { w -= w % 6u; h -= h % 6u; }
+  if (!write_dng(out, w, h, xtrans)) return 2;
   std::printf("wrote %s (%ux%u, %.1f MP, %.1f MB)\n", out.c_str(), w, h,
               (double(w) * h) / 1e6, (double(w) * h * 2.0) / (1024.0 * 1024.0));
   return 0;

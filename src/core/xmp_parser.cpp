@@ -491,6 +491,25 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       state.ane.enabled = true;
       state.ane.mask.enabled = true;
       state.ane.mask.mode = m;
+      state.ane.mask.feather = desc.attribute("blazingtable:ai_mask_feather").as_float(0.02f);
+      state.ane.mask.invert = desc.attribute("blazingtable:ai_mask_invert").as_bool(false);
+      state.ane.mask.export_png_path = desc.attribute("blazingtable:ai_mask_export_png").as_string("");
+      if (auto pa = desc.attribute("blazingtable:ai_mask_points")) {
+        std::stringstream ss(pa.as_string(""));
+        std::string rec;
+        while (std::getline(ss, rec, ';')) {
+          float x = 0.5f, y = 0.5f; int label = 1;
+          if (std::sscanf(rec.c_str(), "%f,%f,%d", &x, &y, &label) >= 2)
+            state.ane.mask.points.push_back({x, y, label});
+        }
+      }
+      if (auto ba = desc.attribute("blazingtable:ai_mask_box")) {
+        float v[4] = {0, 0, 1, 1};
+        if (std::sscanf(ba.as_string(""), "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]) == 4) {
+          state.ane.mask.has_box = true;
+          for (int i = 0; i < 4; ++i) state.ane.mask.box[i] = v[i];
+        }
+      }
     }
   }
 

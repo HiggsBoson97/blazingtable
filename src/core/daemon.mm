@@ -1,6 +1,8 @@
 #import "core/daemon.h"
 #import "core/xmp_codec.h"
 #import "core/xmp_parser.h"
+#import "core/lut_style_loader.h"
+#import "core/scene_intel.h"
 #import "metal/metal_engine.h"
 #import "silicon/media_export.h"
 
@@ -235,6 +237,11 @@ static int32_t ns_int(NSDictionary* d, NSString* k, int32_t def = 0) {
   if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v intValue];
   return def;
 }
+static float ns_float(NSDictionary* d, NSString* k, float def = 0.0f) {
+  id v = d[k];
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v floatValue];
+  return def;
+}
 static bool ns_bool(NSDictionary* d, NSString* k, bool def = false) {
   id v = d[k];
   if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v boolValue];
@@ -370,6 +377,42 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
       // the next photo or request.
       st.upscale = ns_bool(req, @"upscale", false);
       st.enable_fusion = !ns_bool(req, @"no_fusion", false);
+
+      const std::string match_refs_text = ns_str(req, @"match_refs");
+      if (!match_refs_text.empty()) {
+        std::vector<std::string> refs;
+        std::stringstream rss(match_refs_text);
+        std::string line_item;
+        while (std::getline(rss, line_item)) if (!line_item.empty()) refs.push_back(line_item);
+        if (!refs.empty()) {
+          MatchLookOptions ml_opts;
+          ml_opts.impact = ns_float(req, @"look_impact", 1.0f);
+          ml_opts.force_match = ns_bool(req, @"force_match", false);
+          std::string mg = ns_str(req, @"match_groups");
+          std::transform(mg.begin(), mg.end(), mg.begin(), ::tolower);
+          ml_opts.group_normalize = (mg.find("normalize") != std::string::npos || mg == "all");
+          ml_opts.group_tone = (mg.find("tone") != std::string::npos || mg == "all");
+          ml_opts.group_color = (mg.find("color") != std::string::npos || mg == "all");
+          MatchLookReport ml_rep;
+          if (!solve_match_look(refs, input, ml_opts, st, ml_rep, engine_)) {
+            return "{\"ok\":false,\"code\":\"MATCH_LOOK_FAILED\",\"error\":\"" + json_escape(ml_rep.error) + "\"}";
+          }
+        }
+      } else if (ns_bool(req, @"auto_grade", false)) {
+        MatchLookReport ml_rep;
+        if (!solve_auto_grade(input, ns_float(req, @"look_impact", 1.0f), st, ml_rep)) {
+          return "{\"ok\":false,\"code\":\"AUTO_GRADE_FAILED\",\"error\":\"" + json_escape(ml_rep.error) + "\"}";
+        }
+      }
+      const std::string style_path = ns_str(req, @"style");
+      if (!style_path.empty()) {
+        std::string style_err;
+        XmpParseOptions style_opts;
+        if (!apply_dtstyle_file(style_path, ns_bool(req, @"style_overwrite", false), st, style_err, style_opts)) {
+          return "{\"ok\":false,\"code\":\"STYLE_ERROR\",\"error\":\"" + json_escape(style_err) + "\"}";
+        }
+      }
+
       if (ns_bool(req, @"display_p3", false)) {
         st.colorout.color_space = OutputColorSpace::DisplayP3;
         st.colorout.display_p3 = true;
@@ -408,6 +451,46 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         st.colorout.hdr_headroom_ev = float(ns_int(req, @"hdr_headroom", 2));
       }
       if (ns_bool(req, @"auto_lens", false)) st.lens.auto_lens = true;
+      if (ns_bool(req, @"export_masks", false)) {
+        st.export_masks = true;
+        fs::path op(output);
+        st.export_masks_prefix = (op.parent_path() / op.stem()).string();
+      }
+      if (ns_bool(req, @"ai_raw_denoise", false)) {
+        st.ane.enabled = true; st.ane.raw_denoise.enabled = true;
+        st.ane.raw_denoise.strength = ns_float(req, @"ai_raw_denoise_strength", 0.65f);
+      }
+      if (ns_bool(req, @"ai_rgb_denoise", false)) {
+        st.ane.enabled = true; st.ane.rgb_denoise.enabled = true;
+        st.ane.rgb_denoise.strength = ns_float(req, @"ai_rgb_denoise_strength", 0.65f);
+        st.ane.rgb_denoise.detail_recovery = ns_float(req, @"ai_detail", 0.35f);
+      }
+      const uint32_t ai_upscale = uint32_t(ns_int(req, @"ai_upscale", 0));
+      if (ai_upscale == 2u || ai_upscale == 4u) {
+        st.ane.enabled = true; st.ane.upscale.enabled = true; st.ane.upscale.scale = ai_upscale;
+      }
+      const std::string ai_mask_arg = ns_str(req, @"ai_mask_arg");
+      const std::string ai_mask_out = ns_str(req, @"ai_mask_out");
+      const std::string ai_mask_overlay = ns_str(req, @"ai_mask_overlay");
+      if (!ai_mask_arg.empty() || !ai_mask_out.empty() || !ai_mask_overlay.empty()) {
+        st.ane.enabled = true; st.ane.mask.enabled = true;
+        st.ane.mask.export_png_path = ai_mask_out;
+        st.ane.mask.export_overlay_path = ai_mask_overlay;
+        if (ai_mask_arg.rfind("point:", 0) == 0) {
+          st.ane.mask.mode = "point"; float px = 0.5f, py = 0.5f;
+          std::sscanf(ai_mask_arg.c_str() + 6, "%f,%f", &px, &py);
+          st.ane.mask.points.push_back({px, py, 1});
+        } else if (ai_mask_arg.rfind("box:", 0) == 0) {
+          st.ane.mask.mode = "box"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
+          std::sscanf(ai_mask_arg.c_str() + 4, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
+          st.ane.mask.has_box = true; st.ane.mask.box[0] = x0; st.ane.mask.box[1] = y0;
+          st.ane.mask.box[2] = x1; st.ane.mask.box[3] = y1;
+        } else if (!ai_mask_arg.empty()) {
+          st.ane.mask.mode = ai_mask_arg;
+        } else {
+          st.ane.mask.mode = "subject";
+        }
+      }
 
       if (live_sync) {
         *state_ = st;
@@ -445,7 +528,12 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         return "{\"ok\":false,\"code\":\"GPU_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
       }
 
-      if (!write_xmp_path.empty() && !emitted_xmp.empty()) {
+      const std::string cli_write_xmp = ns_str(req, @"write_xmp");
+      if (!cli_write_xmp.empty()) {
+        std::ofstream ofs(cli_write_xmp);
+        if (!ofs) return "{\"ok\":false,\"code\":\"WRITE_XMP_FAILED\",\"error\":\"Cannot write XMP: " + json_escape(cli_write_xmp) + "\"}";
+        ofs << emit_darktable_xmp(st, "5.6", engine_->raw_info().is_rgb_input);
+      } else if (!write_xmp_path.empty() && !emitted_xmp.empty()) {
         std::ofstream ofs(write_xmp_path);
         ofs << emitted_xmp;
       }
@@ -453,10 +541,29 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
       double export_ms = 0.0;
       if (!no_disk_write && !output.empty()) {
         ExportFormat fmt = detect_export_format(output, pack_16bit ? 16 : 8);
-        if (!export_image_media_engine(output, fmt, engine_->output_pixels(),
-                                       engine_->output_width(), engine_->output_height(),
-                                       st.colorout.color_space, float(quality) / 100.0f,
-                                       export_ms, err, st.colorout.icc_file, st.colorout.intent)) {
+        const OutputColorSpace effective_ocs =
+            (st.colorout.display_p3 && st.colorout.color_space == OutputColorSpace::SRGB)
+                ? OutputColorSpace::DisplayP3
+                : st.colorout.color_space;
+        bool export_ok = false;
+        if (st.colorout.hdr_gainmap) {
+          export_ok = export_hdr_gainmap_media_engine(
+              output, fmt, static_cast<const uint8_t*>(engine_->output_pixels()),
+              engine_->linear_hdr_pixels(), engine_->output_width(), engine_->output_height(),
+              effective_ocs, st.colorout.hdr_headroom_ev, float(quality) / 100.0f,
+              export_ms, err, engine_->hdr_gainmap_pixels());
+        } else if (st.colorout.hdr_pq) {
+          export_ok = export_hdr_pq10_media_engine(
+              output, static_cast<const uint16_t*>(engine_->output_pixels()),
+              engine_->output_width(), engine_->output_height(), float(quality) / 100.0f,
+              export_ms, err);
+        } else {
+          export_ok = export_image_media_engine(
+              output, fmt, engine_->output_pixels(), engine_->output_width(), engine_->output_height(),
+              effective_ocs, float(quality) / 100.0f, export_ms, err,
+              st.colorout.icc_file, st.colorout.intent);
+        }
+        if (!export_ok) {
           return "{\"ok\":false,\"code\":\"EXPORT_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
         }
       }
