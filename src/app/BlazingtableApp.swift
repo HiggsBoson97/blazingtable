@@ -184,7 +184,7 @@ struct EditModel: Equatable {
                 teHighlights * 0.75, teHighlights, teHighlights * 0.8
             ]
             ops.append(["op": "toneequal", "enabled": true,
-                        "params": ["ev": ev, "smoothing": 1.4, "feathering": 1.0]])
+                        "params": ["ev": ev, "smoothing": 1.4]])
         }
         if hazeEnabled {
             ops.append(["op": "hazeremoval", "enabled": true,

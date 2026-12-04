@@ -340,7 +340,7 @@ def main():
             ("spektrafilm", [{"op": "spektrafilm", "params": {"contrast": 1.2, "saturation": 1.1}}]),
             ("ashift_native_lens", [{"op": "ashift", "params": {"rotation": 2.5, "lensshift_v": 0.2}}, {"op": "lens", "params": {"k1": -0.08, "k2": 0.02, "vignette_corr": 0.2}}]),
             ("hazeremoval_cacorrectrgb", [{"op": "cacorrectrgb", "params": {"radius": 6.0, "strength": 0.8}}, {"op": "hazeremoval", "params": {"strength": 0.55, "distance": 0.2}}]),
-            ("hotpixels_rawdenoise", [{"op": "hotpixels", "params": {"strength": 0.5, "threshold": 0.04}}, {"op": "rawdenoise", "params": {"threshold": 0.02}}]),
+            ("hotpixels_rawdenoise", [{"op": "hotpixels", "params": {"strength": 0.5, "threshold": 0.04}}, {"op": "rawdenoise"}]),
             ("contrastntexture_bilat_sharpen", [{"op": "contrastntexture", "params": {"gain_coarse": 1.2, "gain_fine": 1.3}}, {"op": "bilat", "params": {"detail": 0.3}}, {"op": "sharpen", "params": {"amount": 0.6}}]),
             ("blurs_censorize", [{"op": "blurs", "params": {"type": 1, "radius": 5, "angle": 30.0}}, {"op": "censorize", "params": {"pixelate": 10.0}}]),
             ("grain_dither_borders", [{"op": "grain", "params": {"strength": 35.0, "scale": 1600.0}}, {"op": "dither"}, {"op": "borders", "params": {"size": 0.06, "r": 0.95, "g": 0.95, "b": 0.92}}]),

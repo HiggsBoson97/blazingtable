@@ -478,6 +478,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     state.ane.rgb_denoise.enabled = true;
     state.ane.rgb_denoise.strength = a.as_float(0.65f);
     state.ane.rgb_denoise.detail_recovery = desc.attribute("blazingtable:ai_denoise_detail").as_float(0.35f);
+    state.ane.rgb_denoise.chroma_strength = desc.attribute("blazingtable:ai_denoise_chroma").as_float(0.85f);
   }
   if (auto a = desc.attribute("blazingtable:ai_upscale_scale")) {
     state.ane.enabled = true;
@@ -1058,6 +1059,12 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     } else if (op == "lens") {
       state.lens.enabled = enabled;
       if (b.size() >= 20) { read_at(b, 0, state.lens.k1); read_at(b, 4, state.lens.k2); read_at(b, 8, state.lens.tca_r); read_at(b, 12, state.lens.tca_b); read_at(b, 16, state.lens.vignette_corr); }
+      if (r.modversion == 1 && b.size() >= 24) read_at(b, 20, state.lens.lens_sharpness);
+      if (r.modversion == 1 && b.size() >= 28) {
+        int32_t al = 0;
+        read_at(b, 24, al);
+        state.lens.auto_lens = al != 0;
+      }
     } else if (op == "scalepixels") {
       state.scalepixels.enabled = enabled;
       if (b.size() >= 4) read_at(b, 0, state.scalepixels.pixel_aspect_ratio);
@@ -1151,6 +1158,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     } else if (op == "vignette") {
       state.vignette.enabled = enabled;
       if (b.size() >= 28) { read_at(b, 0, state.vignette.scale); read_at(b, 4, state.vignette.falloff_scale); read_at(b, 8, state.vignette.brightness); read_at(b, 12, state.vignette.saturation); read_at(b, 16, state.vignette.cx); read_at(b, 20, state.vignette.cy); }
+      if (b.size() >= 32) read_at(b, 28, state.vignette.ratio);
     } else if (op == "blurs") {
       state.blurs.enabled = enabled;
       if (b.size() >= 8) { read_at(b, 0, state.blurs.type); read_at(b, 4, state.blurs.radius); }

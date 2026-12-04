@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json, os, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
+from edit_contract import Contract
 
 ROOT = Path(__file__).resolve().parent.parent
 B = ROOT / 'build'
@@ -51,8 +52,8 @@ def main():
         def cli(inp,out,*args,timeout=90):
             return run([CLI,inp,out,*args,'--overwrite','--log-json'],timeout)
         # 1. Warm-engine white balance + sharpen invalidation.
-        (t/'s0.json').write_text(json.dumps({'ops':[{'op':'temperature','params':{'red':1.0,'green':1.0,'blue':1.0}},{'op':'sharpen','params':{'radius':1,'amount':0.1,'threshold':0}}]}))
-        (t/'s1.json').write_text(json.dumps({'ops':[{'op':'temperature','params':{'red':1.8,'green':1.0,'blue':0.7}},{'op':'sharpen','params':{'radius':2,'amount':1,'threshold':0}}]}))
+        (t/'s0.json').write_text(json.dumps({'ops':[{'op':'temperature','params':{'red':1.0,'green':1.0,'blue':1.0}},{'op':'sharpen','params':{'amount':0.1,'threshold':0}}]}))
+        (t/'s1.json').write_text(json.dumps({'ops':[{'op':'temperature','params':{'red':1.8,'green':1.0,'blue':0.7}},{'op':'sharpen','params':{'amount':1,'threshold':0}}]}))
         sess='p1reg_'+str(os.getpid())
         try:
             a=cli(t/'a.dng',t/'warm0.jpg','--session',sess,'--edit-json',t/'s0.json','--width',160)
@@ -81,80 +82,14 @@ def main():
         # 4. Desktop bridge EDR display state cannot leak into full export.
         bp=run([BRIDGE,t/'a.dng',B/'spatial_kernels.metallib',t/'bridge'])
         check('P1_4_bridge_edr_export_tone_mapping',bp.returncode==0,bp.stderr[-160:])
-        # 5. Representative complete XMP round trip including formerly dropped modern ops.
-        ops=[
-          {'op':'temperature','params':{'red':1.3,'green':1.0,'blue':0.8}}, {'op':'hotpixels','params':{'strength':0.4,'threshold':0.2}},
-          {'op':'rawdenoise','params':{'threshold':0.02}}, {'op':'cacorrectrgb','params':{'radius':6,'strength':0.7}},
-          {'op':'ashift','params':{'rotation':0.3,'lensshift_v':0.01,'lensshift_h':-0.02,'shear':0.01}},
-          {'op':'lens','params':{'k1':0.01,'k2':-0.002,'tca_r':1.001,'tca_b':0.999,'vignette_corr':0.2}},
-          {'op':'hazeremoval','params':{'strength':0.2,'distance':0.3}}, {'op':'denoiseprofile','params':{'strength':1.2}},
-          {'op':'diffuse','params':{'iterations':5,'radius':3,'sharpness':0.2}}, {'op':'primaries','params':{'red_hue':0.02,'green_purity':0.03,'blue_hue':-0.01}},
-          {'op':'rgblevels','params':{'black':0.01,'gray':0.5,'white':0.98}}, {'op':'colorharmonizer','params':{'anchor_hue':0.2,'pull_strength':0.3}},
-          {'op':'contrastntexture','params':{'gain_coarse':1.1,'gain_medium':0.9,'gain_fine':1.2}}, {'op':'negadoctor','params':{'dmax':1.1,'black':-0.04,'gamma':3.8}},
-          {'op':'spektrafilm','params':{'contrast':1.2,'saturation':1.1}}, {'op':'monochrome','params':{'a':0.1,'b':-0.1}},
-          {'op':'colorcontrast','params':{'a_steepness':1.2,'b_steepness':0.8}}, {'op':'splittoning','params':{'shadow_hue':0.1,'shadow_saturation':0.2,'highlight_hue':0.6,'highlight_saturation':0.1}},
-          {'op':'graduatednd','params':{'density':0.4,'rotation':0.2}}, {'op':'vignette','params':{'scale':0.9,'falloff_scale':1.2,'brightness':-0.2}},
-          {'op':'filmicrgb','params':{'black_ev':-8.2,'white_ev':4.3,'contrast':1.4,'grey_source':0.22,'saturation':1.1}}, {'op':'blurs','params':{'type':1,'radius':3}}, {'op':'grain','params':{'scale':800,'strength':10}},
-          {'op':'bilat','params':{'detail':0.4}}, {'op':'nlmeans','params':{'strength':30}}, {'op':'sharpen','params':{'radius':1.7,'amount':0.8,'threshold':0.02}},
-          {'op':'highpass','params':{'contrast':20}}, {'op':'lowpass','params':{'radius':4,'contrast':1.1}}, {'op':'soften','params':{'amount':20}},
-          {'op':'censorize','params':{'pixelate':8}}, {'op':'borders','params':{'size':0.02}}, {'op':'enlargecanvas','params':{'percent_left':1,'percent_right':2}},
-          {'op':'ai_mask','params':{'mode':'point','feather':0.07,'invert':True,'points':[{'x':0.2,'y':0.3,'label':1}],'box':[0.1,0.2,0.8,0.9]}},
-          {'op':'dither','params':{}}
-        ]
-        xmp=t/'roundtrip.xmp'
-        (t/'xmp_spec.json').write_text(json.dumps({'write_xmp':str(xmp),'ops':ops}))
-        rr=cli(t/'a.dng',t/'roundtrip.jpg','--edit-json',t/'xmp_spec.json','--width',96)
-        val=run([CLI,'--validate',xmp])
-        dump=run([CLI,'--dump-xmp-json',xmp])
-        got=set()
-        if dump.returncode==0:
-            try: got={o['op'] for o in json.loads(dump.stdout).get('ops',[])}
-            except Exception: pass
-        want={o['op'] for o in ops}
-        missing=want-got-{'temperature'}  # temperature is intentional core metadata, not a JSON dump edit op
-        check('P1_5_xmp_roundtrip_modern_ops',rr.returncode==0 and val.returncode==0 and not missing,'missing='+repr(sorted(missing))+' val='+val.stderr[-100:])
-        write_png(t/'xmp_pixels.png',64,48,lambda x,y:((x*17+y*3)%256,(x*5+y*13)%256,(x*11+y*7)%256))
-        for op in [
-            {'op':'filmicrgb','params':{'grey_source':0.22,'black_ev':-8.2,'white_ev':4.3,'contrast':1.4,'saturation':1.1}},
-            {'op':'spektrafilm','params':{'contrast':1.2,'saturation':1.1}},
-            {'op':'blurs','params':{'type':1,'radius':3,'angle':30}},
-            {'op':'blurs','params':{'type':1,'radius':5,'angle':-45}},
-        ]:
-            name=op['op']+str(op['params'].get('angle',''))
-            sidecar=t/(name+'.xmp'); spec=t/(name+'.json')
-            direct=t/(name+'_direct.png'); restored=t/(name+'_restored.png')
-            spec.write_text(json.dumps({'write_xmp':str(sidecar),'ops':[op]}))
-            a=cli(t/'xmp_pixels.png',direct,'--edit-json',spec)
-            b=run([CLI,t/'xmp_pixels.png',sidecar,restored,'--overwrite','--log-json'])
-            d=run([CLI,'--dump-xmp-json',sidecar])
-            params={}
-            if d.returncode==0:
-                params=next((o.get('params',{}) for o in json.loads(d.stdout).get('ops',[]) if o['op']==op['op']),{})
-            lost={k:(v,params.get(k)) for k,v in op['params'].items() if k not in params or abs(params[k]-v)>1e-6}
-            check('P1_5_xmp_params_'+name,a.returncode==b.returncode==d.returncode==0 and not lost,repr(lost))
-            check('P1_5_xmp_pixels_'+name,a.returncode==b.returncode==0 and read_png16(direct)==read_png16(restored))
-            if name=='filmicrgb':
-                dumped=t/'filmic_dump.json'; dumped.write_text(d.stdout)
-                c=cli(t/'xmp_pixels.png',t/'filmic_dump.png','--edit-json',dumped)
-                check('P1_5_filmic_dump_recompile',a.returncode==d.returncode==c.returncode==0 and read_png16(direct)==read_png16(t/'filmic_dump.png'))
-        baseline=t/'filmic_baseline.json'
-        baseline.write_text(json.dumps({'ops':[{'op':'filmicrgb','params':{}}]}))
-        base=cli(t/'xmp_pixels.png',t/'filmic_baseline.png','--edit-json',baseline)
-        for key,value in {'grey_source':0.3,'black_ev':-5,'white_ev':2,'contrast':2,'saturation':0.3}.items():
-            spec=t/('filmic_effect_'+key+'.json'); sidecar=t/('filmic_effect_'+key+'.xmp')
-            spec.write_text(json.dumps({'write_xmp':str(sidecar),'ops':[{'op':'filmicrgb','params':{key:value}}]}))
-            direct=t/('filmic_effect_'+key+'.png'); replay=t/('filmic_replay_'+key+'.png')
-            a=cli(t/'xmp_pixels.png',direct,'--edit-json',spec)
-            b=run([CLI,t/'xmp_pixels.png',sidecar,replay,'--overwrite','--log-json'])
-            d=run([CLI,'--dump-xmp-json',sidecar])
-            params=next((o['params'] for o in json.loads(d.stdout).get('ops',[]) if o['op']=='filmicrgb'),{}) if d.returncode==0 else {}
-            check('P1_5_filmic_field_'+key,base.returncode==a.returncode==b.returncode==d.returncode==0 and abs(params.get(key,-999)-value)<1e-6 and read_png16(direct)==read_png16(replay) and read_png16(direct)!=read_png16(t/'filmic_baseline.png'))
+        # 5. Generic edit-recipe contract: every op/key round-trips through XMP and canonical JSON.
+        Contract(CLI, t/'contract', check).run_all()
         # 6. Drawn masks affect toneequal outside fused fast path.
         write_png(t/'gray.png',64,64,lambda x,y:(90,90,90))
         mask={'shapes':[{'type':'circle','cx':0.2,'cy':0.5,'radius':0.18,'feather':0.01}]}
         specs={
           'toneequal':{'op':'toneequal','params':{'ev':[4]*9,'smoothing':1.0},'mask':mask},
-          'channelmixerrgb':{'op':'channelmixerrgb','params':{'illuminant':1,'adaptation':1,'x':0.28,'y':0.30,'temperature':3200,'gamut':1.0},'mask':mask},
+          'channelmixerrgb':{'op':'channelmixerrgb','params':{'illuminant':7,'adaptation':1,'x':0.28,'y':0.30},'mask':mask},
           'colorequal':{'op':'colorequal','params':{'sat':[0.0]*8,'hue':[0.0]*8,'bright':[1.0]*8,'threshold':0.0},'mask':mask},
         }
         mask_ok=True; details=[]
@@ -188,11 +123,6 @@ def main():
         (t/'badmanifest.txt').write_text(f'0\t0\t{t}/a.dng\t{t}/invalid.xmp\n')
         rb=run([BATCH,t/'badmanifest.txt',t/'bout','jpg','--parallel','2'],timeout=30)
         check('P1_8_strict_validation_nonzero',r1.returncode!=0 and r2.returncode!=0 and r3.returncode!=0 and rb.returncode!=0 and 'UNSUPPORTED_OP' in (r1.stdout+r1.stderr) and 'UNKNOWN_PARAM' in (r2.stdout+r2.stderr),f'rc={r1.returncode},{r2.returncode},{r3.returncode},batch={rb.returncode}')
-        for key in ['latitude','radius','grey_sorce','sat_red']:
-            spec=t/('bad_filmic_'+key+'.json')
-            spec.write_text(json.dumps({'ops':[{'op':'filmicrgb','params':{key:0.8}}]}))
-            r=cli(t/'a.dng',t/('bad_filmic_'+key+'.png'),'--edit-json',spec,'--width',64)
-            check('P1_8_filmic_reject_'+key,r.returncode!=0 and 'UNKNOWN_PARAM' in r.stdout+r.stderr,f'rc={r.returncode}')
         # 9. 60 MP batch memory safety at full output resolution.
         g=run([GEN,t/'hi60.dng',8000,7500],timeout=120)
         (t/'manifest.txt').write_text(f'0\t0\t{t}/hi60.dng\t-\n')

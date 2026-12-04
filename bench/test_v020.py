@@ -320,7 +320,7 @@ def main():
                         "shapes": [{"type": "gradient", "cx": 0.5, "cy": 0.3, "rotation_deg": 0.0, "feather": 0.15}]
                     }
                 },
-                {"op": "channelmixerrgb", "params": {"illuminant": 7, "adaptation": 1, "x": 0.345, "y": 0.358, "gamut": 1.0}},
+                {"op": "channelmixerrgb", "params": {"illuminant": 7, "adaptation": 1, "x": 0.345, "y": 0.358}},
                 {"op": "colorequal", "params": {"sat_blue": 1.25, "hue_green": -12.0, "bright_orange": 1.1}},
                 {
                     "op": "colorbalancergb", "instance": 0, "multi_name": "grade",
