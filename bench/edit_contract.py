@@ -129,8 +129,10 @@ class Contract:
         return number_candidates(0.0 if d is None else d)
 
     def probe(self, op, key, value, alt, context):
-        a = self.render([{'op': op, 'params': {**context, key: value}}])
-        b = self.render([{'op': op, 'params': {**context, key: alt}}])
+        pa = {**context, key: value} if value is not None else {k: v for k, v in context.items() if k != key}
+        pb = {**context, key: alt} if alt is not None else {k: v for k, v in context.items() if k != key}
+        a = self.render([{'op': op, 'params': pa}])
+        b = self.render([{'op': op, 'params': pb}])
         if a[0] != 0 or b[0] != 0: return None
         return a[1] != b[1]
 

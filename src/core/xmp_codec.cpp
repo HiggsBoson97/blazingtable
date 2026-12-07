@@ -450,6 +450,10 @@ static void parse_json_mask(const JsonVal& jmask,
                             std::vector<DiagnosticIssue>& diags,
                             const std::string& ptr) {
   if (!jmask.is_obj()) return;
+  if (!jmask.get_b("enabled", true)) {
+    out.enabled = false;
+    return;
+  }
   out.has_blend = true;
   out.enabled = true;
   auto& bp = out.blend;
@@ -770,9 +774,11 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
   os << "}";
 }
 
-// True when the operation carries mask state worth serializing at all.
+// True when the operation carries mask or non-identity blend state worth serializing.
 static bool mask_is_meaningful(const ModuleMask& m) {
-  return m.enabled || m.has_blend || !m.shapes.empty() || m.parametric.enabled ||
+  const bool non_identity_blend =
+      m.has_blend && (m.blend.opacity < 99.99f || m.blend.blend_mode != 24u || (m.blend.mask_mode & 0x0Fu) != 0u);
+  return m.enabled || non_identity_blend || !m.shapes.empty() || m.parametric.enabled ||
          m.ai.enabled || (m.blend.mask_mode & 0x0Eu) != 0u;
 }
 
