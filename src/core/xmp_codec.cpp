@@ -2,13 +2,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <variant>
 
@@ -447,6 +450,10 @@ static void parse_json_mask(const JsonVal& jmask,
                             std::vector<DiagnosticIssue>& diags,
                             const std::string& ptr) {
   if (!jmask.is_obj()) return;
+  if (!jmask.get_b("enabled", true)) {
+    out.enabled = false;
+    return;
+  }
   out.has_blend = true;
   out.enabled = true;
   auto& bp = out.blend;
@@ -496,7 +503,12 @@ static void parse_json_mask(const JsonVal& jmask,
       s.rx = std::max(0.002f, rx);
       s.ry = std::max(0.002f, ry);
       s.rotation = deg * 3.14159265f / 180.0f;
-      s.feather = std::clamp(js.get_f("feather", 0.08f), 0.0f, 1.0f);
+      // Path/brush shapes carry no feather slot in darktable's mask_points blob,
+      // so the reader always reconstructs 0.04 for them. Defaulting to the same
+      // value here keeps compile -> render and dump -> render byte-identical.
+      const float feather_default = (s.kind == MaskShapeKind::Path || s.kind == MaskShapeKind::Brush)
+                                        ? 0.04f : 0.08f;
+      s.feather = std::clamp(js.get_f("feather", feather_default), 0.0f, 1.0f);
       s.opacity = std::clamp(js.get_f("opacity", 1.0f), 0.0f, 1.0f);
       s.invert = js.get_b("invert", false);
       std::string op_mode = js.get_s("op", "union");
@@ -589,12 +601,98 @@ static void parse_json_mask(const JsonVal& jmask,
   }
 }
 
+// -----------------------------------------------------------------------------
+// IEEE-754 finiteness predicates.
+//
+// This translation unit is compiled with -ffast-math, which enables
+// -ffinite-math-only: the compiler may then assume that no NaN/Inf can ever reach
+// any operation and folds std::isfinite()/std::isnan() to constants. It is even
+// aggressive enough to constant-fold a plain integer bit test, because the value it
+// reads is assumed finite. Both effects silently disabled every non-finite guard in
+// this codec: a `1e100` JSON literal became +Inf inside PipeState and was then
+// printed verbatim as the non-JSON token `inf`, so `--dump-xmp-json` emitted
+// documents that no JSON parser accepts. Forcing the value through a volatile
+// round-trip makes the read opaque to the optimizer, so the bit pattern that is
+// actually stored is the one tested. This is the only reliable finiteness test
+// available in a -ffast-math translation unit.
+static uint32_t fp_bits(float v) {
+  volatile float opaque = v;  // defeat -ffinite-math-only value propagation
+  const uint32_t b = [](float f) { uint32_t t = 0; std::memcpy(&t, &f, sizeof(t)); return t; }(opaque);
+  return b;
+}
+
+static uint64_t fp_bits(double v) {
+  volatile double opaque = v;  // defeat -ffinite-math-only value propagation
+  const uint64_t b = [](double d) { uint64_t t = 0; std::memcpy(&t, &d, sizeof(t)); return t; }(opaque);
+  return b;
+}
+
+// Exponent all ones => Inf or NaN.
+static bool fp_bits_finite(float v) { return ((fp_bits(v) >> 23) & 0xFFu) != 0xFFu; }
+static bool fp_bits_finite(double v) { return ((fp_bits(v) >> 52) & 0x7FFull) != 0x7FFull; }
+
+static bool fp_bits_nan(double v) {
+  const uint64_t b = fp_bits(v);
+  return ((b >> 52) & 0x7FFull) == 0x7FFull && (b & 0x000FFFFFFFFFFFFFull) != 0;
+}
+
+// -----------------------------------------------------------------------------
+// Canonical JSON number emission.
+//
+// JSON (RFC 8259) has no representation for Inf or NaN, so a non-finite float in
+// PipeState would produce a canonical dump that no JSON parser accepts. Every
+// scalar emitted by the codec goes through finite_or(), and a non-finite value is
+// reported loudly instead of being smuggled into the output.
+static bool g_emit_nonfinite_seen = false;
+static std::string g_emit_nonfinite_detail;
+
+static void note_nonfinite_emit(const char* what, double v) {
+  g_emit_nonfinite_seen = true;
+  if (g_emit_nonfinite_detail.empty()) {
+    g_emit_nonfinite_detail = std::string(what) + "=" + (fp_bits_nan(v) ? "NaN" : "Infinity");
+  }
+}
+
+static float finite_or(float v, const char* what = "value") {
+  if (fp_bits_finite(v)) return v;
+  note_nonfinite_emit(what, double(v));
+  return 0.0f;
+}
+
+static void emit_json_number(std::ostringstream& os, float v, const char* what = "value") {
+  os << finite_or(v, what);
+}
+
+static void emit_json_number(std::ostringstream& os, int64_t v) { os << v; }
+
+static const char* blend_mode_name(uint32_t bm) {
+  switch (bm) {
+    case 9: return "multiply";
+    case 19: return "luminance";
+    case 20: return "chroma";
+    default: return "normal";
+  }
+}
+
+static const char* mask_shape_op_name(uint32_t state) {
+  if (state & MASK_STATE_INTERSECTION) return "intersect";
+  if (state & MASK_STATE_DIFFERENCE) return "difference";
+  return "union";
+}
+
+// Single shared mask contract: every mask-capable operation emits (dump) and
+// parses (compile) exactly this structure, so a mask can never be silently lost
+// between a direct render, a canonical dump and a recompile from that dump.
 static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
   os << "{";
   os << "\"enabled\":" << (m.enabled ? "true" : "false");
-  os << ",\"opacity\":" << m.blend.opacity;
+  os << ",\"opacity\":";
+  emit_json_number(os, m.blend.opacity, "mask.opacity");
   os << ",\"invert\":" << (m.invert ? "true" : "false");
   os << ",\"space\":\"sensor\"";
+  os << ",\"combine\":\"" << (((m.blend.mask_combine & 2u) != 0u) ? "inclusive" : "exclusive") << "\"";
+  os << ",\"blend_mode\":\"" << blend_mode_name(m.blend.blend_mode) << "\"";
+
   if (!m.shapes.empty()) {
     os << ",\"shapes\":[";
     for (size_t i = 0; i < m.shapes.size(); ++i) {
@@ -606,24 +704,509 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
       else if (s.kind == MaskShapeKind::Path) kind = "path";
       else if (s.kind == MaskShapeKind::Brush) kind = "brush";
       os << "{\"type\":\"" << kind << "\""
-         << ",\"cx\":" << s.cx << ",\"cy\":" << s.cy
-         << ",\"rx\":" << s.rx << ",\"ry\":" << s.ry
-         << ",\"rotation_deg\":" << (s.rotation * 180.0f / 3.14159265f)
-         << ",\"feather\":" << s.feather
-         << ",\"opacity\":" << s.opacity
-         << ",\"invert\":" << (s.invert ? "true" : "false") << "}";
+         << ",\"cx\":";
+      emit_json_number(os, s.cx, "mask.shape.cx");
+      os << ",\"cy\":";
+      emit_json_number(os, s.cy, "mask.shape.cy");
+      os << ",\"rx\":";
+      emit_json_number(os, s.rx, "mask.shape.rx");
+      os << ",\"ry\":";
+      emit_json_number(os, s.ry, "mask.shape.ry");
+      os << ",\"rotation_deg\":";
+      emit_json_number(os, s.rotation * 180.0f / 3.14159265f, "mask.shape.rotation_deg");
+      os << ",\"feather\":";
+      emit_json_number(os, s.feather, "mask.shape.feather");
+      os << ",\"opacity\":";
+      emit_json_number(os, (s.opacity > 0.0f) ? s.opacity : 1.0f, "mask.shape.opacity");
+      os << ",\"invert\":" << (s.invert ? "true" : "false")
+         << ",\"op\":\"" << mask_shape_op_name(s.state) << "\"";
+      if (s.points.size() >= 4) {
+        os << ",\"points\":[";
+        for (size_t p = 0; p + 1 < s.points.size(); p += 2) {
+          if (p) os << ",";
+          os << "[";
+          emit_json_number(os, s.points[p], "mask.shape.points");
+          os << ",";
+          emit_json_number(os, s.points[p + 1], "mask.shape.points");
+          os << "]";
+        }
+        os << "]";
+      }
+      os << "}";
     }
     os << "]";
   }
   if (m.blend.mask_mode & 4u) {
-    os << ",\"parametric\":{\"blendif\":" << m.blend.blendif << "}";
+    // Full parametric state (per-channel min/low/high/max + boost) round-trips;
+    // the compile side accepts either these channel objects or the raw bitfield.
+    os << ",\"parametric\":{\"blendif\":" << m.blend.blendif;
+    static const char* const kChanNames[15] = {"gray", "red", "green", "blue", "gray", "red", "green",
+                                              "blue", "Jz", "Cz", "hz", "Jz", "Cz", "hz", nullptr};
+    std::set<std::string> emitted;
+    for (int c = 0; c < 15; ++c) {
+      if (!(m.blend.blendif & (1u << c)) || kChanNames[c] == nullptr) continue;
+      if (!emitted.insert(kChanNames[c]).second) continue;
+      os << ",\"" << kChanNames[c] << "\":{\"min\":";
+      emit_json_number(os, m.blend.blendif_parameters[c * 4 + 0], "mask.parametric.min");
+      os << ",\"low\":";
+      emit_json_number(os, m.blend.blendif_parameters[c * 4 + 1], "mask.parametric.low");
+      os << ",\"high\":";
+      emit_json_number(os, m.blend.blendif_parameters[c * 4 + 2], "mask.parametric.high");
+      os << ",\"max\":";
+      emit_json_number(os, m.blend.blendif_parameters[c * 4 + 3], "mask.parametric.max");
+      os << ",\"boost\":";
+      emit_json_number(os, m.blend.blendif_boost_factors[c], "mask.parametric.boost");
+      os << "}";
+    }
+    os << "}";
   }
   if (m.blend.mask_mode & 8u) {
     os << ",\"raster\":{\"source\":\"" << json_escape(m.blend.raster_mask_source)
        << "\",\"instance\":" << m.blend.raster_mask_instance
+       << ",\"id\":" << m.blend.raster_mask_id
        << ",\"invert\":" << (m.blend.raster_mask_invert ? "true" : "false") << "}";
   }
+  if (m.ai.enabled) {
+    os << ",\"ai\":{\"mode\":\"" << json_escape(m.ai.mode) << "\",\"feather\":";
+    emit_json_number(os, m.ai.feather, "mask.ai.feather");
+    os << ",\"invert\":" << (m.ai.invert ? "true" : "false") << "}";
+  }
   os << "}";
+}
+
+// True when the operation carries mask or non-identity blend state worth serializing.
+static bool mask_is_meaningful(const ModuleMask& m) {
+  const bool non_identity_blend =
+      m.has_blend && (m.blend.opacity < 99.99f || m.blend.blend_mode != 24u || (m.blend.mask_mode & 0x0Fu) != 0u);
+  return m.enabled || non_identity_blend || !m.shapes.empty() || m.parametric.enabled ||
+         m.ai.enabled || (m.blend.mask_mode & 0x0Eu) != 0u;
+}
+
+enum class ParamKind { Float, Int, UInt, Bool, String };
+
+struct ParamSpec {
+  const char* key;
+  ParamKind kind;
+  int count;
+  double def;
+  void* (*at)(PipeState&);
+  std::vector<int> values = {};
+  const char* alias = nullptr;
+};
+
+struct OpSpec {
+  const char* op;
+  bool* (*enabled)(PipeState&);
+  ModuleMask* (*mask)(PipeState&);
+  std::vector<ParamSpec> params;
+};
+
+#define BT_AT(expr) [](PipeState& s) -> void* { return &(s.expr); }
+#define BT_EN(expr) [](PipeState& s) -> bool* { return &(s.expr); }
+#define BT_MASK(expr) [](PipeState& s) -> ModuleMask* { return &(s.expr); }
+#define BT_F(op, field, def) ParamSpec{#field, ParamKind::Float, 1, def, BT_AT(op.field)}
+#define BT_I(op, field, def, ...) ParamSpec{#field, ParamKind::Int, 1, def, BT_AT(op.field), {__VA_ARGS__}}
+
+static const std::vector<OpSpec>& op_specs() {
+  static const std::vector<OpSpec> specs = {
+      {"toneequal", BT_EN(toneequal.enabled), BT_MASK(toneequal.mask),
+       {ParamSpec{"ev", ParamKind::Float, 9, 0.0, BT_AT(toneequal.ev)},
+        BT_F(toneequal, smoothing, 1.41421356), BT_F(toneequal, exposure_boost, 0.0)}},
+      {"denoiseprofile", BT_EN(denoiseprofile.enabled), nullptr, {BT_F(denoiseprofile, strength, 1.0)}},
+      {"diffuse", BT_EN(diffuse.enabled), BT_MASK(diffuse.mask),
+       {BT_I(diffuse, iterations, 8), BT_F(diffuse, sharpness, 0.25)}},
+      {"hazeremoval", BT_EN(hazeremoval.enabled), nullptr,
+       {BT_F(hazeremoval, strength, 0.5), BT_F(hazeremoval, distance, 0.2)}},
+      {"lens", BT_EN(lens.enabled), nullptr,
+       {BT_F(lens, k1, 0.0), BT_F(lens, k2, 0.0), BT_F(lens, tca_r, 1.0), BT_F(lens, tca_b, 1.0),
+        BT_F(lens, vignette_corr, 0.0), BT_F(lens, lens_sharpness, 0.0),
+        ParamSpec{"auto_lens", ParamKind::Bool, 1, 0.0, BT_AT(lens.auto_lens)}}},
+      {"channelmixerrgb", BT_EN(channelmixerrgb.enabled), BT_MASK(channelmixerrgb.mask),
+       {BT_I(channelmixerrgb, illuminant, 7, 7), BT_I(channelmixerrgb, adaptation, 1, 1, 4),
+        BT_F(channelmixerrgb, x, 0.3127), BT_F(channelmixerrgb, y, 0.3290),
+        ParamSpec{"clip", ParamKind::Bool, 1, 1.0, BT_AT(channelmixerrgb.clip)}}},
+      {"hotpixels", BT_EN(hotpixels.enabled), nullptr,
+       {BT_F(hotpixels, strength, 0.25), BT_F(hotpixels, threshold, 0.05)}},
+      {"rawdenoise", BT_EN(rawdenoise.enabled), nullptr, {}},
+      {"cacorrectrgb", BT_EN(cacorrectrgb.enabled), nullptr,
+       {BT_F(cacorrectrgb, radius, 8.0), BT_F(cacorrectrgb, strength, 1.0)}},
+      {"ashift", BT_EN(ashift.enabled), nullptr,
+       {BT_F(ashift, rotation, 0.0), BT_F(ashift, lensshift_v, 0.0), BT_F(ashift, lensshift_h, 0.0),
+        BT_F(ashift, shear, 0.0)}},
+      {"primaries", BT_EN(primaries.enabled), BT_MASK(primaries.mask),
+       {BT_F(primaries, achromatic_tint_hue, 0.0), BT_F(primaries, achromatic_tint_purity, 0.0),
+        BT_F(primaries, red_purity, 0.0), BT_F(primaries, green_purity, 0.0), BT_F(primaries, blue_purity, 0.0)}},
+      {"colorharmonizer", BT_EN(colorharmonizer.enabled), BT_MASK(colorharmonizer.mask),
+       {BT_F(colorharmonizer, anchor_hue, 0.0), BT_F(colorharmonizer, pull_strength, 0.25),
+        BT_F(colorharmonizer, neutral_protection, 0.1)}},
+      {"contrastntexture", BT_EN(contrastntexture.enabled), BT_MASK(contrastntexture.mask),
+       {BT_F(contrastntexture, gain_coarse, 1.0), BT_F(contrastntexture, gain_fine, 1.0)}},
+      {"lut3d", BT_EN(lut3d.enabled), BT_MASK(lut3d.mask),
+       {ParamSpec{"filepath", ParamKind::String, 1, 0.0, BT_AT(lut3d.filepath)},
+        BT_I(lut3d, colorspace, 0, 0, 1, 2)}},
+      {"negadoctor", BT_EN(negadoctor.enabled), nullptr,
+       {BT_F(negadoctor, dmax, 1.0), BT_F(negadoctor, black, -0.05), BT_F(negadoctor, gamma, 4.0),
+        ParamSpec{"dmin", ParamKind::Float, 4, 1.0, BT_AT(negadoctor.dmin)},
+        ParamSpec{"wb_high", ParamKind::Float, 4, 1.0, BT_AT(negadoctor.wb_high)}}},
+      {"spektrafilm", BT_EN(spektrafilm.enabled), nullptr,
+       {BT_F(spektrafilm, contrast, 1.15), BT_F(spektrafilm, saturation, 1.05)}},
+      {"monochrome", BT_EN(monochrome.enabled), BT_MASK(monochrome.mask),
+       {BT_F(monochrome, a, 0.0), BT_F(monochrome, b, 0.0)}},
+      {"colorcontrast", BT_EN(colorcontrast.enabled), BT_MASK(colorcontrast.mask),
+       {BT_F(colorcontrast, a_steepness, 1.0), BT_F(colorcontrast, b_steepness, 1.0)}},
+      {"splittoning", BT_EN(splittoning.enabled), BT_MASK(splittoning.mask),
+       {BT_F(splittoning, shadow_hue, 0.0), BT_F(splittoning, shadow_saturation, 0.0),
+        BT_F(splittoning, highlight_hue, 0.2), BT_F(splittoning, highlight_saturation, 0.0),
+        BT_F(splittoning, balance, 0.5)}},
+      {"graduatednd", BT_EN(graduatednd.enabled), BT_MASK(graduatednd.mask),
+       {BT_F(graduatednd, density, 1.0), BT_F(graduatednd, hardness, 0.0), BT_F(graduatednd, rotation, 0.0),
+        BT_F(graduatednd, offset, 50.0)}},
+      {"vignette", BT_EN(vignette.enabled), BT_MASK(vignette.mask),
+       {BT_F(vignette, scale, 80.0), BT_F(vignette, falloff_scale, 50.0), BT_F(vignette, brightness, -1.0),
+        BT_F(vignette, cx, 0.0), BT_F(vignette, cy, 0.0),
+        BT_F(vignette, ratio, 1.0)}},
+      {"blurs", BT_EN(blurs.enabled), BT_MASK(blurs.mask),
+       {BT_I(blurs, type, 2, 1, 2), BT_I(blurs, radius, 4), BT_F(blurs, angle, 0.0)}},
+      {"grain", BT_EN(grain.enabled), BT_MASK(grain.mask),
+       {BT_F(grain, strength, 25.0), BT_F(grain, scale, 1600.0), BT_F(grain, midtones_bias, 1.0)}},
+      {"bilat", BT_EN(bilat.enabled), BT_MASK(bilat.mask), {BT_F(bilat, detail, 0.25)}},
+      {"nlmeans", BT_EN(nlmeans.enabled), BT_MASK(nlmeans.mask), {BT_F(nlmeans, strength, 50.0)}},
+      {"sharpen", BT_EN(sharpen.enabled), BT_MASK(sharpen.mask),
+       {BT_F(sharpen, amount, 0.5), BT_F(sharpen, threshold, 0.5)}},
+      {"highpass", BT_EN(highpass.enabled), BT_MASK(highpass.mask), {BT_F(highpass, contrast, 50.0)}},
+      {"lowpass", BT_EN(lowpass.enabled), BT_MASK(lowpass.mask),
+       {BT_F(lowpass, radius, 10.0), BT_F(lowpass, contrast, 1.0), BT_F(lowpass, brightness, 0.0)}},
+      {"soften", BT_EN(soften.enabled), BT_MASK(soften.mask), {BT_F(soften, amount, 50.0)}},
+      {"censorize", BT_EN(censorize.enabled), BT_MASK(censorize.mask), {BT_F(censorize, pixelate, 12.0)}},
+      {"borders", BT_EN(borders.enabled), nullptr,
+       {BT_F(borders, size, 0.05), ParamSpec{"r", ParamKind::Float, 1, 1.0, BT_AT(borders.color[0])},
+        ParamSpec{"g", ParamKind::Float, 1, 1.0, BT_AT(borders.color[1])},
+        ParamSpec{"b", ParamKind::Float, 1, 1.0, BT_AT(borders.color[2])}}},
+      {"enlargecanvas", BT_EN(enlargecanvas.enabled), nullptr,
+       {BT_F(enlargecanvas, percent_left, 0.0), BT_F(enlargecanvas, percent_right, 0.0),
+        BT_F(enlargecanvas, percent_top, 0.0), BT_F(enlargecanvas, percent_bottom, 0.0)}},
+      {"dither", BT_EN(dither.enabled), nullptr, {}},
+      {"sigmoid", BT_EN(sigmoid.enabled), nullptr,
+       {BT_F(sigmoid, middle_grey_contrast, 1.5), BT_F(sigmoid, contrast_skewness, 0.0),
+        BT_F(sigmoid, display_white_target, 100.0), BT_F(sigmoid, display_black_target, 0.0152),
+        BT_I(sigmoid, color_processing, 0, 0, 1), BT_F(sigmoid, hue_preservation, 100.0),
+        BT_F(sigmoid, red_inset, 0.0), BT_F(sigmoid, green_inset, 0.0), BT_F(sigmoid, blue_inset, 0.0)}},
+      {"agx", BT_EN(agx.enabled), nullptr,
+       {BT_F(agx, look_lift, 0.0), BT_F(agx, look_slope, 1.0), BT_F(agx, look_brightness, 1.0),
+        BT_F(agx, look_saturation, 1.0), BT_F(agx, range_black_relative_ev, -10.0),
+        BT_F(agx, range_white_relative_ev, 6.5), BT_F(agx, curve_pivot_x, 0.606060606061),
+        BT_F(agx, curve_pivot_y_linear_output, 0.18), BT_F(agx, curve_contrast_around_pivot, 3.0),
+        BT_F(agx, curve_toe_power, 1.5), BT_F(agx, curve_shoulder_power, 3.3), BT_F(agx, curve_gamma, 2.2),
+        BT_F(agx, curve_target_display_black_ratio, 0.0), BT_F(agx, curve_target_display_white_ratio, 1.0),
+        BT_F(agx, red_inset, 0.0), BT_F(agx, green_inset, 0.0), BT_F(agx, blue_inset, 0.0),
+        ParamSpec{"disable_primaries_adjustments", ParamKind::Bool, 1, 0.0, BT_AT(agx.disable_primaries_adjustments)}}},
+      {"filmicrgb", BT_EN(filmicrgb.enabled), nullptr,
+       {ParamSpec{"grey_source", ParamKind::Float, 1, 0.1845, BT_AT(filmicrgb.grey_source), {}, "gray"},
+        BT_F(filmicrgb, black_ev, -8.0), BT_F(filmicrgb, white_ev, 4.0), BT_F(filmicrgb, contrast, 1.25),
+        BT_F(filmicrgb, saturation, 0.0)}},
+      {"ai_raw_denoise", BT_EN(ane.raw_denoise.enabled), nullptr,
+       {BT_F(ane.raw_denoise, strength, 0.65), BT_F(ane.raw_denoise, blend, 1.0)}},
+      {"ai_denoise", BT_EN(ane.rgb_denoise.enabled), nullptr,
+       {BT_F(ane.rgb_denoise, strength, 0.65), BT_F(ane.rgb_denoise, detail_recovery, 0.35),
+        BT_F(ane.rgb_denoise, chroma_strength, 0.85)}},
+      {"ai_upscale", BT_EN(ane.upscale.enabled), nullptr,
+       {ParamSpec{"scale", ParamKind::UInt, 1, 2.0, BT_AT(ane.upscale.scale), {2, 4}},
+        BT_F(ane.upscale, sharpness, 0.25)}},
+  };
+  return specs;
+}
+
+#undef BT_AT
+#undef BT_EN
+#undef BT_MASK
+#undef BT_F
+#undef BT_I
+
+static const OpSpec* find_op_spec(const std::string& op) {
+  const std::string name = (op == "cacorrect") ? "cacorrectrgb" : op;
+  for (const auto& s : op_specs()) if (name == s.op) return &s;
+  return nullptr;
+}
+
+static const char* const kColorEqualNames[8] = {"red", "orange", "yellow", "green", "cyan", "blue", "lavender", "magenta"};
+
+struct CustomKey {
+  std::string key;
+  const char* type;
+  int count = 1;
+  std::string alias = {};
+  bool optional = false;
+  const char* effect = "pixels";
+};
+
+static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
+  static const std::map<std::string, std::vector<CustomKey>> keys = [] {
+    auto nums = [](std::initializer_list<const char*> names) {
+      std::vector<CustomKey> v;
+      for (const char* n : names) v.push_back({n, "number"});
+      return v;
+    };
+    std::map<std::string, std::vector<CustomKey>> k = {
+        {"exposure", {{"exposure", "number"}, {"ev", "number", 1, "exposure"}, {"black", "number"}}},
+        {"temperature", nums({"red", "green", "blue"})},
+        {"flip", {{"orientation", "integer"}}},
+        {"crop", nums({"cx", "cy", "cw", "ch"})},
+        {"rgblevels", nums({"black", "gray", "white"})},
+        {"rasterfile", {{"mode", "integer"}, {"path", "string"}, {"file", "string"}}},
+        {"ai_mask", {{"mode", "string"}, {"feather", "number"}, {"invert", "boolean"}, {"export_png", "string", 1, "", true, "writes_file"},
+                     {"points", "points", 1, "", true}, {"box", "number", 4, "", true}}},
+        {"colorbalancergb",
+         nums({"shadows_Y", "shadows_C", "shadows_H", "midtones_Y", "midtones_C", "midtones_H", "highlights_Y",
+               "highlights_C", "highlights_H", "global_Y", "global_C", "global_H", "shadows_weight",
+               "highlights_weight", "chroma_shadows", "chroma_midtones", "chroma_highlights", "chroma_global",
+               "saturation_shadows", "saturation_midtones", "saturation_highlights", "saturation_global",
+               "brilliance_shadows", "brilliance_midtones", "brilliance_highlights", "brilliance_global",
+               "mask_grey_fulcrum", "vibrance", "contrast", "grey_fulcrum"})},
+        {"colorequal", {{"hue_shift", "number"}, {"smoothing_hue", "number"}, {"threshold", "number"},
+                        {"sat", "number", 8}, {"hue", "number", 8}, {"bright", "number", 8}}},
+    };
+    for (int i = 0; i < 8; ++i)
+      for (const char* p : {"sat", "hue", "bright"})
+        k["colorequal"].push_back({std::string(p) + "_" + kColorEqualNames[i], "number", 1,
+                                   std::string(p) + "[" + std::to_string(i) + "]"});
+    return k;
+  }();
+  return keys;
+}
+
+static bool op_accepts_key(const std::string& op, const std::string& key) {
+  if (const auto* spec = find_op_spec(op)) {
+    for (const auto& p : spec->params)
+      if (key == p.key || (p.alias && key == p.alias)) return true;
+    return false;
+  }
+  const auto& custom = custom_op_keys();
+  if (auto it = custom.find(op); it != custom.end())
+    return std::any_of(it->second.begin(), it->second.end(), [&](const CustomKey& c) { return c.key == key; });
+  return true;
+}
+
+static void add_param_diag(std::vector<DiagnosticIssue>& diags, const std::string& code, const std::string& op,
+                           int32_t inst, const std::string& ptr, const std::string& msg) {
+  DiagnosticIssue d;
+  d.severity = "error";
+  d.code = code;
+  d.operation = op;
+  d.instance = inst;
+  d.json_pointer = ptr;
+  d.message = msg;
+  diags.push_back(std::move(d));
+}
+
+static bool json_matches_kind(const JsonVal& v, ParamKind kind) {
+  switch (kind) {
+    case ParamKind::Bool: return v.is_bool() || v.is_num();
+    case ParamKind::String: return v.is_str();
+    case ParamKind::Int:
+    case ParamKind::UInt: return v.is_num() && v.num == std::floor(v.num);
+    case ParamKind::Float: return v.is_num();
+  }
+  return false;
+}
+
+// A number is only usable if it survives the double -> float conversion the
+// PipeState structs need: JSON can carry 1e100 or a huge exponent that silently
+// becomes +Inf (or overflows an integer) after the cast.
+static bool number_is_float_representable(double v) {
+  if (!fp_bits_finite(v)) return false;
+  const double max_f = double(std::numeric_limits<float>::max());
+  return v >= -max_f && v <= max_f;
+}
+
+static bool number_is_int_representable(double v, bool is_unsigned) {
+  if (!fp_bits_finite(v) || v != std::floor(v)) return false;
+  if (is_unsigned) return v >= 0.0 && v <= double(std::numeric_limits<uint32_t>::max());
+  return v >= double(std::numeric_limits<int32_t>::min()) && v <= double(std::numeric_limits<int32_t>::max());
+}
+
+// The single gate every scalar parameter passes through, whatever its kind.
+static bool number_fits_kind(double v, ParamKind kind) {
+  switch (kind) {
+    case ParamKind::Float: return number_is_float_representable(v);
+    case ParamKind::Int: return number_is_int_representable(v, false);
+    case ParamKind::UInt: return number_is_int_representable(v, true);
+    case ParamKind::Bool: return fp_bits_finite(v) && v >= 0.0 && v <= 1.0;
+    case ParamKind::String: return false;
+  }
+  return false;
+}
+
+static std::string number_convert_error(const std::string& key, double v, ParamKind kind) {
+  if (!fp_bits_finite(v)) {
+    return "Parameter '" + key + "' must be a finite JSON number (got " +
+           std::string(fp_bits_nan(v) ? "NaN" : "Infinity") + ")";
+  }
+  if (kind == ParamKind::Int || kind == ParamKind::UInt) {
+    return "Parameter '" + key + "' must be a whole number in the representable " +
+           std::string(kind == ParamKind::UInt ? "unsigned 32-bit" : "signed 32-bit") + " integer range";
+  }
+  return "Parameter '" + key + "' is out of the representable range [-FLT_MAX, FLT_MAX]";
+}
+
+static void assign_param(const ParamSpec& p, void* dst, int idx, double v) {
+  switch (p.kind) {
+    case ParamKind::Float: static_cast<float*>(dst)[idx] = float(v); break;
+    case ParamKind::Int: static_cast<int32_t*>(dst)[idx] = int32_t(std::llround(v)); break;
+    case ParamKind::UInt: static_cast<uint32_t*>(dst)[idx] = uint32_t(std::llround(v)); break;
+    case ParamKind::Bool: static_cast<bool*>(dst)[idx] = v != 0.0; break;
+    case ParamKind::String: break;
+  }
+}
+
+static void apply_op_spec(const OpSpec& spec, PipeState& st, const JsonVal* params, int32_t inst,
+                          const std::string& ptr) {
+  if (!params || !params->is_obj()) return;
+  for (const auto& p : spec.params) {
+    void* dst = p.at(st);
+    if (p.kind == ParamKind::String) {
+      *static_cast<std::string*>(dst) = std::string();
+    } else {
+      for (int i = 0; i < p.count; ++i) assign_param(p, dst, i, p.def);
+    }
+    const JsonVal* v = params->get(p.key);
+    if (!v && p.alias) v = params->get(p.alias);
+    if (!v) continue;
+    const std::string kp = ptr + "/params/" + p.key;
+    if (p.count > 1) {
+      bool ok = v->is_arr() && int(v->arr.size()) == p.count;
+      for (size_t i = 0; ok && i < v->arr.size(); ++i) {
+        ok = json_matches_kind(v->arr[i], p.kind) && number_fits_kind(v->arr[i].num, p.kind);
+      }
+      if (!ok) {
+        add_param_diag(st.diagnostics, "INVALID_PARAM_VALUE", spec.op, inst, kp,
+                       "Parameter '" + std::string(p.key) + "' for operation '" + spec.op + "' must be an array of " +
+                           std::to_string(p.count) + " finite numbers in the representable range");
+        continue;
+      }
+      for (int i = 0; i < p.count; ++i) assign_param(p, dst, i, v->arr[size_t(i)].num);
+      continue;
+    }
+    if (!json_matches_kind(*v, p.kind)) {
+      add_param_diag(st.diagnostics, "INVALID_PARAM_VALUE", spec.op, inst, kp,
+                     "Parameter '" + std::string(p.key) + "' for operation '" + spec.op + "' has the wrong type");
+      continue;
+    }
+    if (p.kind == ParamKind::String) {
+      *static_cast<std::string*>(dst) = v->str;
+      continue;
+    }
+    const double num = v->is_bool() ? (v->b ? 1.0 : 0.0) : v->num;
+    if (!number_fits_kind(num, p.kind)) {
+      add_param_diag(st.diagnostics, "INVALID_PARAM_VALUE", spec.op, inst, kp,
+                     number_convert_error(std::string(p.key), num, p.kind) + " for operation '" + spec.op + "'");
+      continue;
+    }
+    if (!p.values.empty() && std::find(p.values.begin(), p.values.end(), int(num)) == p.values.end()) {
+      std::string allowed;
+      for (int a : p.values) allowed += (allowed.empty() ? "" : ", ") + std::to_string(a);
+      add_param_diag(st.diagnostics, "INVALID_PARAM_VALUE", spec.op, inst, kp,
+                     "Parameter '" + std::string(p.key) + "' for operation '" + spec.op +
+                         "' only supports: " + allowed);
+      continue;
+    }
+    assign_param(p, dst, 0, num);
+  }
+  // Every operation that owns a ModuleMask parses the shared mask contract from
+  // the operation object itself (see apply_op_obj), so a masked edit survives
+  // dump/recompile for all mask-capable operations.
+}
+
+static int64_t canonical_enum(const ParamSpec& p, int64_t v) {
+  if (p.values.empty() || std::find(p.values.begin(), p.values.end(), int(v)) != p.values.end()) return v;
+  return int64_t(p.def);
+}
+
+static void emit_param_value(std::ostringstream& os, const ParamSpec& p, const void* src, int idx) {
+  switch (p.kind) {
+    case ParamKind::Float: emit_json_number(os, static_cast<const float*>(src)[idx], p.key); break;
+    case ParamKind::Int: emit_json_number(os, canonical_enum(p, static_cast<const int32_t*>(src)[idx])); break;
+    case ParamKind::UInt: emit_json_number(os, canonical_enum(p, static_cast<const uint32_t*>(src)[idx])); break;
+    case ParamKind::Bool: os << (static_cast<const bool*>(src)[idx] ? "true" : "false"); break;
+    case ParamKind::String: os << "\"" << json_escape(*static_cast<const std::string*>(src)) << "\""; break;
+  }
+}
+
+static void emit_mask_for(std::ostringstream& os, const OpSpec& spec, PipeState& st) {
+  if (!spec.mask) return;
+  const ModuleMask& m = *spec.mask(st);
+  if (!mask_is_meaningful(m)) return;
+  os << ",\"mask\":";
+  emit_mask_json(os, m);
+}
+
+static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeState& st) {
+  os << "    {\"op\":\"" << spec.op << "\",\"enabled\":true,\"params\":{";
+  for (size_t i = 0; i < spec.params.size(); ++i) {
+    const auto& p = spec.params[i];
+    os << (i ? "," : "") << "\"" << p.key << "\":";
+    const void* src = p.at(st);
+    if (p.count > 1) {
+      os << "[";
+      for (int k = 0; k < p.count; ++k) {
+        if (k) os << ",";
+        emit_param_value(os, p, src, k);
+      }
+      os << "]";
+    } else {
+      emit_param_value(os, p, src, 0);
+    }
+  }
+  os << "}";
+  emit_mask_for(os, spec, st);
+  os << "}";
+}
+
+static std::string edit_contract_json() {
+  std::ostringstream os;
+  os << std::setprecision(std::numeric_limits<float>::max_digits10);
+  os << "{";
+  bool first_op = true;
+  auto open_op = [&](const std::string& op) {
+    os << (first_op ? "" : ",") << "\n      \"" << op << "\": {";
+    first_op = false;
+  };
+  for (const auto& spec : op_specs()) {
+    open_op(spec.op);
+    os << "\"mask\":" << (spec.mask ? "true" : "false") << ",\"params\":{";
+    for (size_t i = 0; i < spec.params.size(); ++i) {
+      const auto& p = spec.params[i];
+      const char* type = p.kind == ParamKind::Float ? "number"
+                         : p.kind == ParamKind::Bool ? "boolean"
+                         : p.kind == ParamKind::String ? "string" : "integer";
+      os << (i ? "," : "") << "\"" << p.key << "\":{\"type\":\"" << type << "\"";
+      if (p.count > 1) os << ",\"count\":" << p.count;
+      if (!p.values.empty()) {
+        os << ",\"enum\":[";
+        for (size_t k = 0; k < p.values.size(); ++k) os << (k ? "," : "") << p.values[k];
+        os << "]";
+      }
+      os << "}";
+      if (p.alias) os << ",\"" << p.alias << "\":{\"type\":\"" << type << "\",\"alias_of\":\"" << p.key << "\"}";
+    }
+    os << "}}";
+  }
+  for (const auto& [op, keys] : custom_op_keys()) {
+    open_op(op);
+    os << "\"mask\":" << ((op == "exposure" || op == "colorbalancergb" || op == "colorequal") ? "true" : "false");
+    if (op == "temperature") os << ",\"normalized\":\"red and blue are stored as ratios to green\"";
+    os << ",\"params\":{";
+    for (size_t i = 0; i < keys.size(); ++i) {
+      os << (i ? "," : "") << "\"" << keys[i].key << "\":{\"type\":\"" << keys[i].type << "\"";
+      if (keys[i].count > 1) os << ",\"count\":" << keys[i].count;
+      if (!keys[i].alias.empty()) os << ",\"alias_of\":\"" << keys[i].alias << "\"";
+      if (keys[i].optional) os << ",\"optional\":true";
+      if (std::string(keys[i].effect) != "pixels") os << ",\"effect\":\"" << keys[i].effect << "\"";
+      os << "}";
+    }
+    os << "}}";
+  }
+  os << "\n    }";
+  return os.str();
 }
 
 }  // namespace
@@ -823,6 +1406,17 @@ std::string emit_darktable_xmp(const PipeState& state,
     emit_hist("rasterfile", rf.enabled, 1, encode_dt_blob_gz(pack_rasterfile_v1(rf)),
               rf.multi_priority, rf.multi_name, "");
   }
+  // White balance multipliers are stored by darktable as unnormalized
+  // red/green/blue camera coefficients.
+  if (state.temperature.enabled && state.temperature.override_wb) {
+    auto b = std::vector<uint8_t>(20, 0);
+    const float red = state.temperature.mul[0] * state.temperature.mul[1];
+    const float green = state.temperature.mul[1];
+    const float blue = state.temperature.mul[2] * state.temperature.mul[1];
+    const float g2 = state.temperature.mul[3] * state.temperature.mul[1];
+    write_at(b, 0, red); write_at(b, 4, green); write_at(b, 8, blue); write_at(b, 12, g2);
+    emit_hist("temperature", true, 4, encode_dt_blob_hex(b), 0, "", "");
+  }
   // Flip
   if (state.flip.enabled) {
     emit_hist("flip", true, 2, encode_dt_blob_hex(pack_flip_v2(state.flip)), 0, "", "");
@@ -873,6 +1467,13 @@ std::string emit_darktable_xmp(const PipeState& state,
               0, state.colorbalancergb.multi_name, emit_mask_and_blend(state.colorbalancergb.mask));
   }
   // Tone mappers
+  if (state.filmicrgb.enabled) {
+    auto b = std::vector<uint8_t>(36, 0);
+    write_at(b, 0, state.filmicrgb.grey_source); write_at(b, 4, state.filmicrgb.black_ev);
+    write_at(b, 8, state.filmicrgb.white_ev); write_at(b, 20, state.filmicrgb.contrast);
+    write_at(b, 24, state.filmicrgb.latitude); write_at(b, 32, state.filmicrgb.saturation);
+    emit_hist("filmicrgb", true, 6, encode_dt_blob_gz(b), 0, "", "");
+  }
   if (state.sigmoid.enabled) {
     emit_hist("sigmoid", true, dt57 ? 4 : 3,
               encode_dt_blob_gz(pack_sigmoid_v3(state.sigmoid, dt57)), 0, "", "");
@@ -881,6 +1482,205 @@ std::string emit_darktable_xmp(const PipeState& state,
     emit_hist("agx", true, dt57 ? 8 : 7,
               encode_dt_blob_gz(pack_agx(state.agx, dt57)), 0, "", "");
   }
+  // v0.7.x modern IOP round-trip serialization. These writers intentionally
+  // use the same field offsets decoded by xmp_parser.cpp; zero padding preserves
+  // forward-compatible darktable struct tails.
+  auto blob = [](size_t n) { return std::vector<uint8_t>(n, 0); };
+  auto hexz = [](const std::vector<uint8_t>& b) { return encode_dt_blob_gz(b); };
+
+  if (state.hotpixels.enabled) {
+    auto b = blob(8);
+    write_at(b, 0, state.hotpixels.strength); write_at(b, 4, state.hotpixels.threshold);
+    emit_hist("hotpixels", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.rawdenoise.enabled) {
+    auto b = blob(4); write_at(b, 0, state.rawdenoise.threshold);
+    emit_hist("rawdenoise", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.cacorrectrgb.enabled) {
+    auto b = blob(12);
+    write_at(b, 0, state.cacorrectrgb.guide_channel); write_at(b, 4, state.cacorrectrgb.radius); write_at(b, 8, state.cacorrectrgb.strength);
+    emit_hist("cacorrectrgb", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.ashift.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.ashift.rotation); write_at(b, 4, state.ashift.lensshift_v);
+    write_at(b, 8, state.ashift.lensshift_h); write_at(b, 12, state.ashift.shear);
+    emit_hist("ashift", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.lens.enabled) {
+    auto b = blob(28);
+    const int32_t auto_lens = state.lens.auto_lens ? 1 : 0;
+    write_at(b, 0, state.lens.k1); write_at(b, 4, state.lens.k2); write_at(b, 8, state.lens.tca_r);
+    write_at(b, 12, state.lens.tca_b); write_at(b, 16, state.lens.vignette_corr); write_at(b, 20, state.lens.lens_sharpness);
+    write_at(b, 24, auto_lens);
+    emit_hist("lens", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.hazeremoval.enabled) {
+    auto b = blob(8); write_at(b, 0, state.hazeremoval.strength); write_at(b, 4, state.hazeremoval.distance);
+    emit_hist("hazeremoval", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.denoiseprofile.enabled) {
+    auto b = blob(20); float radius = 1.0f;
+    write_at(b, 0, radius); write_at(b, 4, state.denoiseprofile.strength);
+    emit_hist("denoiseprofile", true, 12, hexz(b), 0, "", "");
+  }
+  if (state.diffuse.enabled) {
+    auto b = blob(48);
+    write_at(b, 0, state.diffuse.iterations); write_at(b, 4, state.diffuse.radius); write_at(b, 12, state.diffuse.sharpness);
+    emit_hist("diffuse", true, 2, hexz(b), state.diffuse.multi_priority, state.diffuse.multi_name,
+              emit_mask_and_blend(state.diffuse.mask));
+  }
+  if (state.primaries.enabled) {
+    auto b = blob(32);
+    write_at(b, 0, state.primaries.achromatic_tint_hue); write_at(b, 4, state.primaries.achromatic_tint_purity);
+    write_at(b, 8, state.primaries.red_hue); write_at(b, 12, state.primaries.red_purity);
+    write_at(b, 16, state.primaries.green_hue); write_at(b, 20, state.primaries.green_purity);
+    write_at(b, 24, state.primaries.blue_hue); write_at(b, 28, state.primaries.blue_purity);
+    emit_hist("primaries", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.primaries.mask));
+  }
+  if (state.rgblevels.enabled) {
+    auto b = blob(44); write_at(b, 0, state.rgblevels.autoscale);
+    for (int c = 0; c < 3; ++c) for (int k = 0; k < 3; ++k)
+      write_at(b, 8 + size_t(c * 3 + k) * 4, state.rgblevels.levels[c][k]);
+    emit_hist("rgblevels", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.rgblevels.mask));
+  }
+  if (state.colorharmonizer.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.colorharmonizer.rule); write_at(b, 4, state.colorharmonizer.anchor_hue);
+    write_at(b, 8, state.colorharmonizer.pull_strength); write_at(b, 12, state.colorharmonizer.neutral_protection);
+    emit_hist("colorharmonizer", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.contrastntexture.enabled) {
+    auto b = blob(20);
+    write_at(b, 0, state.contrastntexture.gain_coarse); write_at(b, 4, state.contrastntexture.gain_medium);
+    write_at(b, 8, state.contrastntexture.gain_fine); write_at(b, 16, state.contrastntexture.halo_control);
+    emit_hist("contrastntexture", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.lut3d.enabled) {
+    auto b = blob(520);
+    const size_t n = std::min<size_t>(511, state.lut3d.filepath.size());
+    if (n) std::memcpy(b.data(), state.lut3d.filepath.data(), n);
+    write_at(b, 512, state.lut3d.colorspace); write_at(b, 516, state.lut3d.interpolation);
+    emit_hist("lut3d", true, 3, hexz(b), 0, "", emit_mask_and_blend(state.lut3d.mask));
+  }
+  if (state.negadoctor.enabled) {
+    auto b = blob(68);
+    write_at(b, 0, state.negadoctor.film_stock);
+    for (int i = 0; i < 4; ++i) write_at(b, 4 + size_t(i) * 4, state.negadoctor.dmin[i]);
+    for (int i = 0; i < 4; ++i) write_at(b, 20 + size_t(i) * 4, state.negadoctor.wb_high[i]);
+    for (int i = 0; i < 4; ++i) write_at(b, 36 + size_t(i) * 4, state.negadoctor.offset[i]);
+    write_at(b, 52, state.negadoctor.dmax); write_at(b, 56, state.negadoctor.black);
+    write_at(b, 60, state.negadoctor.gamma); write_at(b, 64, state.negadoctor.soft_clip);
+    emit_hist("negadoctor", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.spektrafilm.enabled) {
+    auto b = blob(8); write_at(b, 0, state.spektrafilm.contrast); write_at(b, 4, state.spektrafilm.saturation);
+    emit_hist("spektrafilm", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.monochrome.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.monochrome.a); write_at(b, 4, state.monochrome.b);
+    write_at(b, 8, state.monochrome.size); write_at(b, 12, state.monochrome.highlights);
+    emit_hist("monochrome", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.colorcontrast.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.colorcontrast.a_steepness); write_at(b, 4, state.colorcontrast.a_offset);
+    write_at(b, 8, state.colorcontrast.b_steepness); write_at(b, 12, state.colorcontrast.b_offset);
+    emit_hist("colorcontrast", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.splittoning.enabled) {
+    auto b = blob(24);
+    write_at(b, 0, state.splittoning.shadow_hue); write_at(b, 4, state.splittoning.shadow_saturation);
+    write_at(b, 8, state.splittoning.highlight_hue); write_at(b, 12, state.splittoning.highlight_saturation);
+    write_at(b, 16, state.splittoning.balance); write_at(b, 20, state.splittoning.compress);
+    emit_hist("splittoning", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.graduatednd.enabled) {
+    auto b = blob(24);
+    write_at(b, 0, state.graduatednd.density); write_at(b, 4, state.graduatednd.hardness);
+    write_at(b, 8, state.graduatednd.rotation); write_at(b, 12, state.graduatednd.offset);
+    write_at(b, 16, state.graduatednd.hue); write_at(b, 20, state.graduatednd.saturation);
+    emit_hist("graduatednd", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.vignette.enabled) {
+    auto b = blob(44);
+    const int32_t autoratio = 0, dithering = 0, unbound = 1;
+    const float shape = 1.0f;
+    write_at(b, 0, state.vignette.scale); write_at(b, 4, state.vignette.falloff_scale);
+    write_at(b, 8, state.vignette.brightness); write_at(b, 12, state.vignette.saturation);
+    write_at(b, 16, state.vignette.cx); write_at(b, 20, state.vignette.cy);
+    write_at(b, 24, autoratio); write_at(b, 28, state.vignette.ratio); write_at(b, 32, shape);
+    write_at(b, 36, dithering); write_at(b, 40, unbound);
+    emit_hist("vignette", true, 4, hexz(b), 0, "", "");
+  }
+  if (state.blurs.enabled) {
+    auto b = blob(12); write_at(b, 0, state.blurs.type); write_at(b, 4, state.blurs.radius); write_at(b, 8, state.blurs.angle);
+    emit_hist("blurs", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.grain.enabled) {
+    auto b = blob(16); uint32_t zero = 0;
+    write_at(b, 0, zero); write_at(b, 4, state.grain.scale); write_at(b, 8, state.grain.strength); write_at(b, 12, state.grain.midtones_bias);
+    emit_hist("grain", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.bilat.enabled) {
+    auto b = blob(20);
+    write_at(b, 0, state.bilat.mode); write_at(b, 4, state.bilat.sigma_r); write_at(b, 8, state.bilat.sigma_s);
+    write_at(b, 12, state.bilat.detail); write_at(b, 16, state.bilat.midtone);
+    emit_hist("bilat", true, 3, hexz(b), 0, "", "");
+  }
+  if (state.nlmeans.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.nlmeans.radius); write_at(b, 4, state.nlmeans.strength);
+    write_at(b, 8, state.nlmeans.luma); write_at(b, 12, state.nlmeans.chroma);
+    emit_hist("nlmeans", true, 2, hexz(b), 0, "", "");
+  }
+  if (state.sharpen.enabled) {
+    auto b = blob(12);
+    write_at(b, 0, state.sharpen.radius); write_at(b, 4, state.sharpen.amount); write_at(b, 8, state.sharpen.threshold);
+    emit_hist("sharpen", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.highpass.enabled) {
+    auto b = blob(8); write_at(b, 0, state.highpass.sharpness); write_at(b, 4, state.highpass.contrast);
+    emit_hist("highpass", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.lowpass.enabled) {
+    auto b = blob(20);
+    write_at(b, 4, state.lowpass.radius); write_at(b, 8, state.lowpass.contrast);
+    write_at(b, 12, state.lowpass.brightness); write_at(b, 16, state.lowpass.saturation);
+    emit_hist("lowpass", true, 4, hexz(b), 0, "", "");
+  }
+  if (state.soften.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.soften.size); write_at(b, 4, state.soften.saturation);
+    write_at(b, 8, state.soften.brightness); write_at(b, 12, state.soften.amount);
+    emit_hist("soften", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.censorize.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.censorize.radius_1); write_at(b, 4, state.censorize.pixelate);
+    write_at(b, 8, state.censorize.radius_2); write_at(b, 12, state.censorize.noise);
+    emit_hist("censorize", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.censorize.mask));
+  }
+  if (state.borders.enabled) {
+    auto b = blob(24);
+    write_at(b, 0, state.borders.color[0]); write_at(b, 4, state.borders.color[1]);
+    write_at(b, 8, state.borders.color[2]); write_at(b, 20, state.borders.size);
+    emit_hist("borders", true, 4, hexz(b), 0, "", "");
+  }
+  if (state.enlargecanvas.enabled) {
+    auto b = blob(16);
+    write_at(b, 0, state.enlargecanvas.percent_left); write_at(b, 4, state.enlargecanvas.percent_right);
+    write_at(b, 8, state.enlargecanvas.percent_top); write_at(b, 12, state.enlargecanvas.percent_bottom);
+    emit_hist("enlargecanvas", true, 1, hexz(b), 0, "", "");
+  }
+  if (state.dither.enabled) {
+    auto b = blob(4); write_at(b, 0, state.dither.dither_type);
+    emit_hist("dither", true, 2, hexz(b), 0, "", "");
+  }
+
+
   // Opaque round-trip pass-through entries
   for (const auto& oe : state.opaque_entries) {
     emit_hist(oe.operation, oe.enabled, oe.modversion, oe.params_blob,
@@ -967,6 +1767,7 @@ std::string emit_darktable_xmp(const PipeState& state,
   }
 
   std::ostringstream doc;
+  doc << std::setprecision(std::numeric_limits<float>::max_digits10);
   doc << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
       << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Blazingtable 0.4.0\">\n"
       << " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
@@ -982,14 +1783,32 @@ std::string emit_darktable_xmp(const PipeState& state,
   }
   if (state.ane.rgb_denoise.enabled) {
     doc << "\n    blazingtable:ai_denoise_strength=\"" << state.ane.rgb_denoise.strength << "\""
-        << "\n    blazingtable:ai_denoise_detail=\"" << state.ane.rgb_denoise.detail_recovery << "\"";
+        << "\n    blazingtable:ai_denoise_detail=\"" << state.ane.rgb_denoise.detail_recovery << "\""
+        << "\n    blazingtable:ai_denoise_chroma=\"" << state.ane.rgb_denoise.chroma_strength << "\"";
   }
   if (state.ane.upscale.enabled) {
     doc << "\n    blazingtable:ai_upscale_scale=\"" << state.ane.upscale.scale << "\""
         << "\n    blazingtable:ai_upscale_sharpness=\"" << state.ane.upscale.sharpness << "\"";
   }
   if (state.ane.mask.enabled && !state.ane.mask.mode.empty()) {
-    doc << "\n    blazingtable:ai_mask_mode=\"" << state.ane.mask.mode << "\"";
+    doc << "\n    blazingtable:ai_mask_mode=\"" << state.ane.mask.mode << "\""
+        << "\n    blazingtable:ai_mask_feather=\"" << state.ane.mask.feather << "\""
+        << "\n    blazingtable:ai_mask_invert=\"" << (state.ane.mask.invert ? 1 : 0) << "\"";
+    if (!state.ane.mask.export_png_path.empty())
+      doc << "\n    blazingtable:ai_mask_export_png=\"" << xml_escape(state.ane.mask.export_png_path) << "\"";
+    if (!state.ane.mask.points.empty()) {
+      doc << "\n    blazingtable:ai_mask_points=\"";
+      for (size_t i = 0; i < state.ane.mask.points.size(); ++i) {
+        const auto& pt = state.ane.mask.points[i];
+        if (i) doc << ";";
+        doc << pt.x << "," << pt.y << "," << pt.label;
+      }
+      doc << "\"";
+    }
+    if (state.ane.mask.has_box) {
+      doc << "\n    blazingtable:ai_mask_box=\"" << state.ane.mask.box[0] << "," << state.ane.mask.box[1]
+          << "," << state.ane.mask.box[2] << "," << state.ane.mask.box[3] << "\"";
+    }
   }
   if (out_order_ver == 0 && !full_order_list.empty()) {
     doc << "\n    darktable:iop_order_list=\"" << full_order_list << "\"";
@@ -1009,10 +1828,14 @@ std::string emit_darktable_xmp(const PipeState& state,
   return doc.str();
 }
 
-std::string serialize_pipestate_to_json(const PipeState& st,
+std::string serialize_pipestate_to_json(const PipeState& in_state,
                                         const std::string& source_xmp) {
+  PipeState st = in_state;
+  g_emit_nonfinite_seen = false;
+  g_emit_nonfinite_detail.clear();
+
   std::ostringstream os;
-  os << std::setprecision(7);
+  os << std::setprecision(std::numeric_limits<float>::max_digits10);
   os << "{\n";
   os << "  \"schema_version\": \"0.5.0\",\n";
   if (!source_xmp.empty()) {
@@ -1023,7 +1846,100 @@ std::string serialize_pipestate_to_json(const PipeState& st,
   os << "  \"ops\": [\n";
   bool first = true;
   auto sep = [&]() { if (!first) os << ",\n"; first = false; };
+  auto emit_spec = [&](const char* op) {
+    const OpSpec* spec = find_op_spec(op);
+    if (!spec || !*spec->enabled(st)) return;
+    sep();
+    emit_op_spec_json(os, *spec, st);
+  };
+  // Shared mask tail so the hand-written emit paths below use the exact same
+  // contract as emit_op_spec_json().
+  auto emit_mask_tail = [&](const ModuleMask& m) {
+    if (!mask_is_meaningful(m)) return;
+    os << ",\"mask\":";
+    emit_mask_json(os, m);
+  };
+  auto emit_cb = [&](const ColorBalanceRGBParams& cb, bool with_instance) {
+    sep();
+    os << "    {\"op\":\"colorbalancergb\",\"enabled\":" << (cb.enabled ? "true" : "false");
+    if (with_instance)
+      os << ",\"instance\":" << cb.multi_priority << ",\"multi_name\":\"" << json_escape(cb.multi_name) << "\"";
+    os << ",\"params\":{\"shadows_Y\":";
+    emit_json_number(os, cb.shadows_Y, "shadows_Y");
+    os << ",\"shadows_C\":";
+    emit_json_number(os, cb.shadows_C, "shadows_C");
+    os << ",\"shadows_H\":";
+    emit_json_number(os, cb.shadows_H, "shadows_H");
+    os << ",\"midtones_Y\":";
+    emit_json_number(os, cb.midtones_Y, "midtones_Y");
+    os << ",\"midtones_C\":";
+    emit_json_number(os, cb.midtones_C, "midtones_C");
+    os << ",\"midtones_H\":";
+    emit_json_number(os, cb.midtones_H, "midtones_H");
+    os << ",\"highlights_Y\":";
+    emit_json_number(os, cb.highlights_Y, "highlights_Y");
+    os << ",\"highlights_C\":";
+    emit_json_number(os, cb.highlights_C, "highlights_C");
+    os << ",\"highlights_H\":";
+    emit_json_number(os, cb.highlights_H, "highlights_H");
+    os << ",\"global_Y\":";
+    emit_json_number(os, cb.global_Y, "global_Y");
+    os << ",\"global_C\":";
+    emit_json_number(os, cb.global_C, "global_C");
+    os << ",\"global_H\":";
+    emit_json_number(os, cb.global_H, "global_H");
+    os << ",\"shadows_weight\":";
+    emit_json_number(os, cb.shadows_weight, "shadows_weight");
+    os << ",\"highlights_weight\":";
+    emit_json_number(os, cb.highlights_weight, "highlights_weight");
+    os << ",\"chroma_shadows\":";
+    emit_json_number(os, cb.chroma_shadows, "chroma_shadows");
+    os << ",\"chroma_midtones\":";
+    emit_json_number(os, cb.chroma_midtones, "chroma_midtones");
+    os << ",\"chroma_highlights\":";
+    emit_json_number(os, cb.chroma_highlights, "chroma_highlights");
+    os << ",\"chroma_global\":";
+    emit_json_number(os, cb.chroma_global, "chroma_global");
+    os << ",\"saturation_shadows\":";
+    emit_json_number(os, cb.saturation_shadows, "saturation_shadows");
+    os << ",\"saturation_midtones\":";
+    emit_json_number(os, cb.saturation_midtones, "saturation_midtones");
+    os << ",\"saturation_highlights\":";
+    emit_json_number(os, cb.saturation_highlights, "saturation_highlights");
+    os << ",\"saturation_global\":";
+    emit_json_number(os, cb.saturation_global, "saturation_global");
+    os << ",\"brilliance_shadows\":";
+    emit_json_number(os, cb.brilliance_shadows, "brilliance_shadows");
+    os << ",\"brilliance_midtones\":";
+    emit_json_number(os, cb.brilliance_midtones, "brilliance_midtones");
+    os << ",\"brilliance_highlights\":";
+    emit_json_number(os, cb.brilliance_highlights, "brilliance_highlights");
+    os << ",\"brilliance_global\":";
+    emit_json_number(os, cb.brilliance_global, "brilliance_global");
+    os << ",\"mask_grey_fulcrum\":";
+    emit_json_number(os, cb.mask_grey_fulcrum, "mask_grey_fulcrum");
+    os << ",\"vibrance\":";
+    emit_json_number(os, cb.vibrance, "vibrance");
+    os << ",\"contrast\":";
+    emit_json_number(os, cb.contrast, "contrast");
+    os << ",\"grey_fulcrum\":";
+    emit_json_number(os, cb.grey_fulcrum, "grey_fulcrum");
+    os << "}";
+    emit_mask_tail(cb.mask);
+    os << "}";
+  };
 
+  if (st.temperature.enabled && st.temperature.override_wb) {
+    sep();
+    const float green = st.temperature.mul[1];
+    os << "    {\"op\":\"temperature\",\"enabled\":true,\"params\":{\"red\":";
+    emit_json_number(os, st.temperature.mul[0] * green, "temperature.red");
+    os << ",\"green\":";
+    emit_json_number(os, green, "temperature.green");
+    os << ",\"blue\":";
+    emit_json_number(os, st.temperature.mul[2] * green, "temperature.blue");
+    os << "}}";
+  }
   if (st.flip.enabled) {
     sep();
     os << "    {\"op\":\"flip\",\"enabled\":true,\"params\":{\"orientation\":" << st.flip.orientation << "}}";
@@ -1043,176 +1959,119 @@ std::string serialize_pipestate_to_json(const PipeState& st,
       os << "    {\"op\":\"exposure\",\"enabled\":" << (ep.enabled ? "true" : "false")
          << ",\"instance\":" << ep.multi_priority
          << ",\"multi_name\":\"" << json_escape(ep.multi_name)
-         << "\",\"params\":{\"mode\":" << ep.mode
-         << ",\"black\":" << ep.black
-         << ",\"exposure\":" << ep.ev
-         << ",\"compensate_exposure_bias\":" << (ep.compensate_exposure_bias ? "true" : "false")
-         << ",\"compensate_hilite_pres\":" << (ep.compensate_hilite_pres ? "true" : "false") << "}";
-      if (ep.mask.enabled || ep.mask.has_blend) {
-        os << ",\"mask\":";
-        emit_mask_json(os, ep.mask);
-      }
+         << "\",\"params\":{\"black\":";
+      emit_json_number(os, ep.black, "exposure.black");
+      os << ",\"exposure\":";
+      emit_json_number(os, ep.ev, "exposure.exposure");
+      os << "}";
+      emit_mask_tail(ep.mask);
       os << "}";
     }
   } else if (st.exposure.enabled) {
     sep();
-    os << "    {\"op\":\"exposure\",\"enabled\":true,\"instance\":0,\"params\":{\"exposure\":"
-       << st.exposure.ev << ",\"black\":" << st.exposure.black << "}}";
+    os << "    {\"op\":\"exposure\",\"enabled\":true,\"instance\":0,\"params\":{\"exposure\":";
+    emit_json_number(os, st.exposure.ev, "exposure.exposure");
+    os << ",\"black\":";
+    emit_json_number(os, st.exposure.black, "exposure.black");
+    os << "}";
+    emit_mask_tail(st.exposure.mask);
+    os << "}";
   }
   if (st.crop.enabled) {
     sep();
-    os << "    {\"op\":\"crop\",\"enabled\":true,\"params\":{\"cx\":" << st.crop.cx
-       << ",\"cy\":" << st.crop.cy << ",\"cw\":" << st.crop.cw << ",\"ch\":" << st.crop.ch << "}}";
+    os << "    {\"op\":\"crop\",\"enabled\":true,\"params\":{\"cx\":";
+    emit_json_number(os, st.crop.cx, "crop.cx");
+    os << ",\"cy\":";
+    emit_json_number(os, st.crop.cy, "crop.cy");
+    os << ",\"cw\":";
+    emit_json_number(os, st.crop.cw, "crop.cw");
+    os << ",\"ch\":";
+    emit_json_number(os, st.crop.ch, "crop.ch");
+    os << "}}";
   }
-  if (st.toneequal.enabled) {
-    sep();
-    os << "    {\"op\":\"toneequal\",\"enabled\":true,\"params\":{\"ev\":[";
-    for (int i = 0; i < 9; ++i) os << (i ? "," : "") << st.toneequal.ev[i];
-    os << "],\"smoothing\":" << st.toneequal.smoothing
-       << ",\"feathering\":" << st.toneequal.feathering
-       << ",\"exposure_boost\":" << st.toneequal.exposure_boost << "}}";
-  }
-  if (st.denoiseprofile.enabled) {
-    sep();
-    os << "    {\"op\":\"denoiseprofile\",\"enabled\":true,\"params\":{\"strength\":"
-       << st.denoiseprofile.strength << "}}";
-  }
-  if (st.diffuse.enabled) {
-    sep();
-    os << "    {\"op\":\"diffuse\",\"enabled\":true,\"params\":{\"iterations\":"
-       << st.diffuse.iterations << ",\"radius\":" << st.diffuse.radius
-       << ",\"sharpness\":" << st.diffuse.sharpness << "}}";
-  }
-  if (st.hazeremoval.enabled) {
-    sep();
-    os << "    {\"op\":\"hazeremoval\",\"enabled\":true,\"params\":{\"strength\":"
-       << st.hazeremoval.strength << ",\"distance\":" << st.hazeremoval.distance << "}}";
-  }
-  if (st.lens.enabled) {
-    sep();
-    os << "    {\"op\":\"lens\",\"enabled\":true,\"params\":{\"k1\":" << st.lens.k1
-       << ",\"k2\":" << st.lens.k2 << ",\"tca_r\":" << st.lens.tca_r
-       << ",\"tca_b\":" << st.lens.tca_b << ",\"vignette_corr\":" << st.lens.vignette_corr << "}}";
-  }
-  if (st.channelmixerrgb.enabled) {
-    sep();
-    os << "    {\"op\":\"channelmixerrgb\",\"enabled\":true,\"params\":{"
-       << "\"illuminant\":" << st.channelmixerrgb.illuminant
-       << ",\"adaptation\":" << st.channelmixerrgb.adaptation
-       << ",\"x\":" << st.channelmixerrgb.x
-       << ",\"y\":" << st.channelmixerrgb.y
-       << ",\"temperature\":" << st.channelmixerrgb.temperature
-       << ",\"gamut\":" << st.channelmixerrgb.gamut
-       << ",\"clip\":" << (st.channelmixerrgb.clip ? "true" : "false") << "}}";
-  }
+  for (const char* op : {"toneequal", "denoiseprofile", "diffuse", "hazeremoval", "lens", "channelmixerrgb"})
+    emit_spec(op);
   if (st.colorequal.enabled) {
     sep();
-    os << "    {\"op\":\"colorequal\",\"enabled\":true,\"params\":{\"hue_shift\":" << st.colorequal.hue_shift
-       << ",\"smoothing_hue\":" << st.colorequal.smoothing_hue
-       << ",\"threshold\":" << st.colorequal.threshold
-       << ",\"sat\":[";
-    for (int i = 0; i < 8; ++i) os << (i ? "," : "") << st.colorequal.sat[i];
+    os << "    {\"op\":\"colorequal\",\"enabled\":true,\"params\":{\"hue_shift\":";
+    emit_json_number(os, st.colorequal.hue_shift, "colorequal.hue_shift");
+    os << ",\"smoothing_hue\":";
+    emit_json_number(os, st.colorequal.smoothing_hue, "colorequal.smoothing_hue");
+    os << ",\"threshold\":";
+    emit_json_number(os, st.colorequal.threshold, "colorequal.threshold");
+    os << ",\"sat\":[";
+    for (int i = 0; i < 8; ++i) {
+      if (i) os << ",";
+      emit_json_number(os, st.colorequal.sat[i], "colorequal.sat");
+    }
     os << "],\"hue\":[";
-    for (int i = 0; i < 8; ++i) os << (i ? "," : "") << st.colorequal.hue[i];
+    for (int i = 0; i < 8; ++i) {
+      if (i) os << ",";
+      emit_json_number(os, st.colorequal.hue[i], "colorequal.hue");
+    }
     os << "],\"bright\":[";
-    for (int i = 0; i < 8; ++i) os << (i ? "," : "") << st.colorequal.bright[i];
-    os << "]}}";
+    for (int i = 0; i < 8; ++i) {
+      if (i) os << ",";
+      emit_json_number(os, st.colorequal.bright[i], "colorequal.bright");
+    }
+    os << "]}";
+    emit_mask_tail(st.colorequal.mask);
+    os << "}";
   }
   if (!st.colorbalancergb_instances.empty()) {
-    for (const auto& cb : st.colorbalancergb_instances) {
-      sep();
-      os << "    {\"op\":\"colorbalancergb\",\"enabled\":" << (cb.enabled ? "true" : "false")
-         << ",\"instance\":" << cb.multi_priority
-         << ",\"multi_name\":\"" << json_escape(cb.multi_name)
-         << "\",\"params\":{\"shadows_Y\":" << cb.shadows_Y
-         << ",\"shadows_C\":" << cb.shadows_C << ",\"shadows_H\":" << cb.shadows_H
-         << ",\"midtones_Y\":" << cb.midtones_Y << ",\"midtones_C\":" << cb.midtones_C << ",\"midtones_H\":" << cb.midtones_H
-         << ",\"highlights_Y\":" << cb.highlights_Y << ",\"highlights_C\":" << cb.highlights_C << ",\"highlights_H\":" << cb.highlights_H
-         << ",\"global_Y\":" << cb.global_Y << ",\"global_C\":" << cb.global_C << ",\"global_H\":" << cb.global_H
-         << ",\"chroma_global\":" << cb.chroma_global
-         << ",\"saturation_global\":" << cb.saturation_global
-         << ",\"vibrance\":" << cb.vibrance
-         << ",\"contrast\":" << cb.contrast
-         << ",\"grey_fulcrum\":" << cb.grey_fulcrum << "}";
-      if (cb.mask.enabled || cb.mask.has_blend) {
-        os << ",\"mask\":";
-        emit_mask_json(os, cb.mask);
-      }
-      os << "}";
-    }
+    for (const auto& cb : st.colorbalancergb_instances) emit_cb(cb, true);
   } else if (st.colorbalancergb.enabled) {
-    sep();
-    const auto& cb = st.colorbalancergb;
-    os << "    {\"op\":\"colorbalancergb\",\"enabled\":true,\"instance\":0,\"params\":{"
-       << "\"contrast\":" << cb.contrast << ",\"vibrance\":" << cb.vibrance
-       << ",\"saturation_global\":" << cb.saturation_global << "}}";
+    emit_cb(st.colorbalancergb, false);
   }
-  if (st.vignette.enabled) {
+  for (const char* op : {"hotpixels", "rawdenoise", "cacorrectrgb", "ashift", "primaries"}) emit_spec(op);
+  if (st.rgblevels.enabled) {
     sep();
-    os << "    {\"op\":\"vignette\",\"enabled\":true,\"params\":{\"scale\":" << st.vignette.scale
-       << ",\"falloff_scale\":" << st.vignette.falloff_scale
-       << ",\"brightness\":" << st.vignette.brightness << "}}";
+    os << "    {\"op\":\"rgblevels\",\"enabled\":true,\"params\":{\"black\":";
+    emit_json_number(os, st.rgblevels.levels[0][0], "rgblevels.black");
+    os << ",\"gray\":";
+    emit_json_number(os, st.rgblevels.levels[0][1], "rgblevels.gray");
+    os << ",\"white\":";
+    emit_json_number(os, st.rgblevels.levels[0][2], "rgblevels.white");
+    os << "}";
+    emit_mask_tail(st.rgblevels.mask);
+    os << "}";
   }
-  if (st.grain.enabled) {
-    sep();
-    os << "    {\"op\":\"grain\",\"enabled\":true,\"params\":{\"strength\":" << st.grain.strength
-       << ",\"scale\":" << st.grain.scale << "}}";
-  }
-  if (st.sigmoid.enabled) {
-    sep();
-    os << "    {\"op\":\"sigmoid\",\"enabled\":true,\"params\":{"
-       << "\"middle_grey_contrast\":" << st.sigmoid.middle_grey_contrast
-       << ",\"contrast_skewness\":" << st.sigmoid.contrast_skewness
-       << ",\"display_white_target\":" << st.sigmoid.display_white_target
-       << ",\"display_black_target\":" << st.sigmoid.display_black_target
-       << ",\"color_processing\":" << st.sigmoid.color_processing
-       << ",\"hue_preservation\":" << st.sigmoid.hue_preservation
-       << ",\"purity\":" << st.sigmoid.purity << "}}";
-  }
-  if (st.agx.enabled) {
-    sep();
-    os << "    {\"op\":\"agx\",\"enabled\":true,\"params\":{"
-       << "\"look_lift\":" << st.agx.look_lift
-       << ",\"look_slope\":" << st.agx.look_slope
-       << ",\"look_brightness\":" << st.agx.look_brightness
-       << ",\"look_saturation\":" << st.agx.look_saturation
-       << ",\"look_original_hue_mix_ratio\":" << st.agx.look_original_hue_mix_ratio
-       << ",\"range_black_relative_ev\":" << st.agx.range_black_relative_ev
-       << ",\"range_white_relative_ev\":" << st.agx.range_white_relative_ev
-       << ",\"curve_pivot_x\":" << st.agx.curve_pivot_x
-       << ",\"curve_pivot_y_linear_output\":" << st.agx.curve_pivot_y_linear_output
-       << ",\"curve_contrast_around_pivot\":" << st.agx.curve_contrast_around_pivot
-       << ",\"curve_toe_power\":" << st.agx.curve_toe_power
-       << ",\"curve_shoulder_power\":" << st.agx.curve_shoulder_power
-       << ",\"curve_gamma\":" << st.agx.curve_gamma << "}}";
-  }
-  if (st.filmicrgb.enabled) {
-    sep();
-    os << "    {\"op\":\"filmicrgb\",\"enabled\":true,\"params\":{\"contrast\":"
-       << st.filmicrgb.contrast << ",\"saturation\":" << st.filmicrgb.saturation
-       << ",\"black_ev\":" << st.filmicrgb.black_ev << ",\"white_ev\":" << st.filmicrgb.white_ev << "}}";
-  }
-  if (st.ane.raw_denoise.enabled) {
-    sep();
-    os << "    {\"op\":\"ai_raw_denoise\",\"enabled\":true,\"params\":{\"strength\":"
-       << st.ane.raw_denoise.strength << ",\"blend\":" << st.ane.raw_denoise.blend << "}}";
-  }
-  if (st.ane.rgb_denoise.enabled) {
-    sep();
-    os << "    {\"op\":\"ai_denoise\",\"enabled\":true,\"params\":{\"strength\":"
-       << st.ane.rgb_denoise.strength << ",\"detail_recovery\":" << st.ane.rgb_denoise.detail_recovery << "}}";
-  }
+  for (const char* op : {"colorharmonizer", "contrastntexture", "lut3d", "negadoctor", "spektrafilm", "monochrome",
+                         "colorcontrast", "splittoning", "graduatednd", "blurs", "bilat", "nlmeans", "sharpen",
+                         "highpass", "lowpass", "soften", "censorize", "borders", "enlargecanvas", "dither",
+                         "vignette", "grain", "sigmoid", "agx", "filmicrgb", "ai_raw_denoise", "ai_denoise"})
+    emit_spec(op);
   if (st.ane.mask.enabled) {
     sep();
     os << "    {\"op\":\"ai_mask\",\"enabled\":true,\"params\":{\"mode\":\""
        << json_escape(st.ane.mask.mode) << "\",\"invert\":"
-       << (st.ane.mask.invert ? "true" : "false") << "}}";
+       << (st.ane.mask.invert ? "true" : "false") << ",\"feather\":";
+    emit_json_number(os, st.ane.mask.feather, "ai_mask.feather");
+    if (!st.ane.mask.export_png_path.empty())
+      os << ",\"export_png\":\"" << json_escape(st.ane.mask.export_png_path) << "\"";
+    if (!st.ane.mask.points.empty()) {
+      os << ",\"points\":[";
+      for (size_t i = 0; i < st.ane.mask.points.size(); ++i) {
+        if (i) os << ",";
+        os << "{\"x\":";
+        emit_json_number(os, st.ane.mask.points[i].x, "ai_mask.points.x");
+        os << ",\"y\":";
+        emit_json_number(os, st.ane.mask.points[i].y, "ai_mask.points.y");
+        os << ",\"label\":" << st.ane.mask.points[i].label << "}";
+      }
+      os << "]";
+    }
+    if (st.ane.mask.has_box) {
+      os << ",\"box\":[";
+      for (int i = 0; i < 4; ++i) {
+        if (i) os << ",";
+        emit_json_number(os, st.ane.mask.box[i], "ai_mask.box");
+      }
+      os << "]";
+    }
+    os << "}}";
   }
-  if (st.ane.upscale.enabled) {
-    sep();
-    os << "    {\"op\":\"ai_upscale\",\"enabled\":true,\"params\":{\"scale\":"
-       << st.ane.upscale.scale << ",\"sharpness\":" << st.ane.upscale.sharpness << "}}";
-  }
+  emit_spec("ai_upscale");
   for (const auto& oe : st.opaque_entries) {
     sep();
     os << "    {\"op\":\"" << json_escape(oe.operation) << "\",\"enabled\":" << (oe.enabled ? "true" : "false")
@@ -1239,7 +2098,160 @@ bool dump_xmp_to_json(const std::string& xmp_path,
     return false;
   }
   out_json = serialize_pipestate_to_json(st, xmp_path);
+  if (g_emit_nonfinite_seen) {
+    DiagnosticIssue d;
+    d.severity = "warning";
+    d.code = "NONFINITE_COERCED";
+    d.message = "Canonical JSON cannot represent non-finite numbers; coerced " +
+                g_emit_nonfinite_detail + " to 0";
+    st.diagnostics.push_back(std::move(d));
+  }
   return true;
+}
+
+// -----------------------------------------------------------------------------
+// Custom-operation parameter validation.
+//
+// The operations handled outside OpSpec (exposure, temperature, flip, crop,
+// rgblevels, rasterfile, ai_mask, colorequal, colorbalancergb) used to read their
+// fields with JsonVal::get_f()/get_i(), which silently falls back to a default on
+// a type mismatch and happily converts 1e400 into a float infinity. This routine
+// is the single gate in front of them: it enforces the declared type, the exact
+// array length, the finite/representable float range and alias consistency.
+static void validate_custom_params(const std::string& op,
+                                   const JsonVal& params,
+                                   int32_t inst,
+                                   const std::string& ptr,
+                                   std::vector<DiagnosticIssue>& diags) {
+  const auto& custom = custom_op_keys();
+  auto it = custom.find(op);
+  if (it == custom.end()) return;
+  const auto& keys = it->second;
+
+  for (const auto& [key, value] : params.obj) {
+    const std::string kp = ptr + "/params/" + key;
+    const CustomKey* ck = nullptr;
+    for (const auto& c : keys) {
+      if (c.key == key) { ck = &c; break; }
+    }
+    if (!ck) {
+      add_param_diag(diags, "UNKNOWN_PARAM", op, inst, kp,
+                     "Unknown parameter '" + key + "' for operation '" + op +
+                         "'; check for a typo or consult --print-schema");
+      continue;
+    }
+    const std::string type = ck->type;
+    if (type == "string") {
+      if (!value.is_str()) {
+        add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
+                       "Parameter '" + key + "' for operation '" + op + "' must be a string");
+      }
+      continue;
+    }
+    if (type == "boolean") {
+      if (!value.is_bool()) {
+        add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
+                       "Parameter '" + key + "' for operation '" + op + "' must be a boolean");
+      }
+      continue;
+    }
+    if (type == "points") {
+      if (!value.is_arr()) {
+        add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
+                       "Parameter '" + key + "' for operation '" + op +
+                           "' must be an array of {x, y, label} objects");
+        continue;
+      }
+      for (size_t i = 0; i < value.arr.size(); ++i) {
+        const auto& pt = value.arr[i];
+        const std::string pp = kp + "/" + std::to_string(i);
+        if (!pt.is_obj()) {
+          add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, pp,
+                         "Parameter '" + key + "' entry must be an object with x, y and optional label");
+          continue;
+        }
+        for (const char* f : {"x", "y"}) {
+          const JsonVal* fv = pt.get(f);
+          if (!fv || !fv->is_num() || !number_is_float_representable(fv->num)) {
+            add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, pp + "/" + f,
+                           "Parameter '" + key + "." + f + "' for operation '" + op +
+                               "' must be a finite number in the representable range");
+          }
+        }
+        if (const JsonVal* lv = pt.get("label"); lv &&
+            (!lv->is_num() || !number_is_int_representable(lv->num, false))) {
+          add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, pp + "/label",
+                         "Parameter '" + key + ".label' for operation '" + op + "' must be an integer");
+        }
+      }
+      continue;
+    }
+
+    const bool wants_integer = (type == "integer");
+    if (ck->count > 1) {
+      if (!value.is_arr() || int(value.arr.size()) != ck->count) {
+        add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
+                       "Parameter '" + key + "' for operation '" + op + "' must be an array of exactly " +
+                           std::to_string(ck->count) + " numbers");
+        continue;
+      }
+      for (size_t i = 0; i < value.arr.size(); ++i) {
+        const auto& e = value.arr[i];
+        if (!e.is_num() || !number_is_float_representable(e.num) ||
+            (wants_integer && !number_is_int_representable(e.num, false))) {
+          add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp + "/" + std::to_string(i),
+                         "Parameter '" + key + "' for operation '" + op +
+                             "' must contain only " + (wants_integer ? "integers" : "finite numbers") +
+                             " in the representable range");
+        }
+      }
+      continue;
+    }
+    if (!value.is_num()) {
+      add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
+                     "Parameter '" + key + "' for operation '" + op + "' must be " +
+                         (wants_integer ? "an integer" : "a finite number"));
+      continue;
+    }
+    if (!number_is_float_representable(value.num) ||
+        (wants_integer && !number_is_int_representable(value.num, false))) {
+      add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
+                     number_convert_error(key, value.num, wants_integer ? ParamKind::Int : ParamKind::Float) + " for operation '" + op + "'");
+    }
+  }
+
+  // Alias conflicts: an alias and its target are the same darktable field, so
+  // supplying both with different values is ambiguous and must be rejected.
+  for (const auto& c : keys) {
+    if (c.alias.empty()) continue;
+    const JsonVal* alias_val = params.get(c.key);
+    std::string target = c.alias;
+    if (const auto* arr = params.get(target); arr && arr->is_arr()) continue;
+    auto bracket = target.find('[');
+    if (bracket != std::string::npos) {
+      const std::string base = target.substr(0, bracket);
+      const size_t idx = size_t(std::atoi(target.c_str() + bracket + 1));
+      const JsonVal* arr = params.get(base);
+      if (!arr || !arr->is_arr() || idx >= arr->arr.size() || !alias_val) continue;
+      const double a = alias_val->is_num() ? alias_val->num : 0.0;
+      const double b = arr->arr[idx].is_num() ? arr->arr[idx].num : 0.0;
+      if (alias_val->is_num() && arr->arr[idx].is_num() &&
+          std::fabs(a - b) > 1e-9 * std::max(1.0, std::fabs(a))) {
+        add_param_diag(diags, "ALIAS_CONFLICT", op, inst, ptr + "/params/" + c.key,
+                       "Parameter '" + c.key + "' conflicts with alias target '" + c.alias +
+                           "' for operation '" + op + "'; provide only one of them or identical values");
+      }
+      continue;
+    }
+    const JsonVal* target_val = params.get(target);
+    if (!alias_val || !target_val || !alias_val->is_num() || !target_val->is_num()) continue;
+    if (std::fabs(alias_val->num - target_val->num) >
+        1e-9 * std::max(1.0, std::fabs(alias_val->num))) {
+      add_param_diag(diags, "ALIAS_CONFLICT", op, inst, ptr + "/params/" + c.key,
+                     "Parameter '" + c.key + "' conflicts with alias target '" + c.alias +
+                         "' for operation '" + op + "'; provide only one of them or identical values");
+    }
+  }
 }
 
 bool compile_edit_json(const std::string& json_text,
@@ -1285,6 +2297,20 @@ bool compile_edit_json(const std::string& json_text,
     const JsonVal* params = jo.get("params");
     const JsonVal* mask = jo.get("mask");
 
+    if (params && params->is_obj() && !jo.get_b("opaque", false)) {
+      for (const auto& [key, value] : params->obj) {
+        (void)value;
+        if (!op_accepts_key(op, key)) {
+          add_param_diag(out_state.diagnostics, "UNKNOWN_PARAM", op, inst, ptr + "/params/" + key,
+                         "Unknown parameter '" + key + "' for operation '" + op +
+                             "'; check for a typo or consult --print-schema");
+        }
+      }
+      // Type / length / finite-range / alias validation for the operations that
+      // are parsed outside the OpSpec table.
+      validate_custom_params(op, *params, inst, ptr, out_state.diagnostics);
+    }
+
     if (jo.get_b("opaque", false)) {
       OpaqueHistoryEntry oe;
       oe.operation = op;
@@ -1298,17 +2324,26 @@ bool compile_edit_json(const std::string& json_text,
       return;
     }
 
+    if (const OpSpec* spec = find_op_spec(op)) {
+      *spec->enabled(out_state) = enabled;
+      apply_op_spec(*spec, out_state, params, inst, ptr);
+      if (op == "channelmixerrgb") {
+        out_state.channelmixerrgb.multi_priority = inst;
+        out_state.channelmixerrgb.multi_name = mname;
+      }
+      if (op == "diffuse") out_state.diffuse.iterations = std::clamp(out_state.diffuse.iterations, 1, 32);
+      if (op.rfind("ai_", 0) == 0) out_state.ane.enabled = true;
+      if (mask && spec->mask) parse_json_mask(*mask, exif_orient, *spec->mask(out_state), out_state.diagnostics, ptr + "/mask");
+      return;
+    }
     if (op == "exposure") {
       ExposureParams ep;
       ep.enabled = enabled;
       ep.multi_priority = inst;
       ep.multi_name = mname;
       if (params && params->is_obj()) {
-        ep.mode = params->get_i("mode", 0);
         ep.black = params->get_f("black", 0.0f);
         ep.ev = params->get_f("exposure", params->get_f("ev", 0.0f));
-        ep.compensate_exposure_bias = params->get_b("compensate_exposure_bias", false);
-        ep.compensate_hilite_pres = params->get_b("compensate_hilite_pres", true);
       }
       if (mask) parse_json_mask(*mask, exif_orient, ep.mask, out_state.diagnostics, ptr + "/mask");
       // Replace existing instance if present, else append
@@ -1318,6 +2353,20 @@ bool compile_edit_json(const std::string& json_text,
       }
       if (!replaced) out_state.exposure_instances.push_back(ep);
       if (inst == 0) out_state.exposure = ep;
+    } else if (op == "temperature") {
+      out_state.temperature.enabled = enabled;
+      out_state.temperature.override_wb = enabled;
+      if (params && params->is_obj()) {
+        const float green = params->get_f("green", 1.0f);
+        const float red = params->get_f("red", green);
+        const float blue = params->get_f("blue", green);
+        if (green > 1e-4f) {
+          out_state.temperature.mul[0] = red / green;
+          out_state.temperature.mul[1] = 1.0f;
+          out_state.temperature.mul[2] = blue / green;
+          out_state.temperature.mul[3] = 1.0f;
+        }
+      }
     } else if (op == "flip") {
       out_state.flip.enabled = enabled;
       if (params && params->is_obj()) out_state.flip.orientation = params->get_i("orientation", -1);
@@ -1328,45 +2377,6 @@ bool compile_edit_json(const std::string& json_text,
         out_state.crop.cy = params->get_f("cy", 0.0f);
         out_state.crop.cw = params->get_f("cw", 1.0f);
         out_state.crop.ch = params->get_f("ch", 1.0f);
-      }
-    } else if (op == "toneequal") {
-      out_state.toneequal.enabled = enabled;
-      if (params && params->is_obj()) {
-        if (const auto* ev = params->get("ev"); ev && ev->is_arr()) {
-          for (size_t i = 0; i < std::min<size_t>(9, ev->arr.size()); ++i) {
-            if (ev->arr[i].is_num()) out_state.toneequal.ev[i] = float(ev->arr[i].num);
-          }
-        }
-        out_state.toneequal.smoothing = params->get_f("smoothing", 1.41421356f);
-        out_state.toneequal.feathering = params->get_f("feathering", 1.0f);
-        out_state.toneequal.exposure_boost = params->get_f("exposure_boost", 0.0f);
-      }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.toneequal.mask, out_state.diagnostics, ptr + "/mask");
-    } else if (op == "channelmixerrgb") {
-      out_state.channelmixerrgb.enabled = enabled;
-      out_state.channelmixerrgb.multi_priority = inst;
-      out_state.channelmixerrgb.multi_name = mname;
-      if (params && params->is_obj()) {
-        out_state.channelmixerrgb.illuminant = params->get_i("illuminant", 5);
-        out_state.channelmixerrgb.adaptation = params->get_i("adaptation", 1);
-        out_state.channelmixerrgb.x = params->get_f("x", 0.3127f);
-        out_state.channelmixerrgb.y = params->get_f("y", 0.3290f);
-        out_state.channelmixerrgb.temperature = params->get_f("temperature", 5003.0f);
-        out_state.channelmixerrgb.gamut = params->get_f("gamut", 1.0f);
-        out_state.channelmixerrgb.clip = params->get_b("clip", true);
-      }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.channelmixerrgb.mask, out_state.diagnostics, ptr + "/mask");
-    } else if (op == "diffuse") {
-      out_state.diffuse.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.diffuse.iterations = std::clamp(params->get_i("iterations", 8), 1, 32);
-        out_state.diffuse.radius = std::clamp(params->get_i("radius", 4), 1, 16);
-        out_state.diffuse.sharpness = params->get_f("sharpness", 0.25f);
-      }
-    } else if (op == "denoiseprofile") {
-      out_state.denoiseprofile.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.denoiseprofile.strength = params->get_f("strength", 1.0f);
       }
     } else if (op == "colorequal") {
       out_state.colorequal.enabled = enabled;
@@ -1425,7 +2435,9 @@ bool compile_edit_json(const std::string& json_text,
         cb.vibrance = params->get_f("vibrance", 0.0f);
         cb.contrast = params->get_f("contrast", 0.0f);
         cb.grey_fulcrum = params->get_f("grey_fulcrum", 0.1845f);
-        cb.hue_angle = params->get_f("hue_angle", 0.0f);
+        cb.shadows_weight = params->get_f("shadows_weight", 1.0f);
+        cb.highlights_weight = params->get_f("highlights_weight", 1.0f);
+        cb.mask_grey_fulcrum = params->get_f("mask_grey_fulcrum", 0.1845f);
       }
       if (mask) parse_json_mask(*mask, exif_orient, cb.mask, out_state.diagnostics, ptr + "/mask");
       bool replaced = false;
@@ -1434,34 +2446,6 @@ bool compile_edit_json(const std::string& json_text,
       }
       if (!replaced) out_state.colorbalancergb_instances.push_back(cb);
       if (inst == 0) out_state.colorbalancergb = cb;
-    } else if (op == "sigmoid") {
-      out_state.sigmoid.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.sigmoid.middle_grey_contrast = params->get_f("middle_grey_contrast", 1.5f);
-        out_state.sigmoid.contrast_skewness = params->get_f("contrast_skewness", 0.0f);
-        out_state.sigmoid.display_white_target = params->get_f("display_white_target", 100.0f);
-        out_state.sigmoid.display_black_target = params->get_f("display_black_target", 0.0152f);
-        out_state.sigmoid.color_processing = params->get_i("color_processing", 0);
-        out_state.sigmoid.hue_preservation = params->get_f("hue_preservation", 100.0f);
-        out_state.sigmoid.purity = params->get_f("purity", 0.0f);
-      }
-    } else if (op == "agx") {
-      out_state.agx.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.agx.look_lift = params->get_f("look_lift", 0.0f);
-        out_state.agx.look_slope = params->get_f("look_slope", 1.0f);
-        out_state.agx.look_brightness = params->get_f("look_brightness", 1.0f);
-        out_state.agx.look_saturation = params->get_f("look_saturation", 1.0f);
-        out_state.agx.look_original_hue_mix_ratio = params->get_f("look_original_hue_mix_ratio", 0.6f);
-        out_state.agx.range_black_relative_ev = params->get_f("range_black_relative_ev", -10.0f);
-        out_state.agx.range_white_relative_ev = params->get_f("range_white_relative_ev", 6.5f);
-        out_state.agx.curve_pivot_x = params->get_f("curve_pivot_x", 0.606060606061f);
-        out_state.agx.curve_pivot_y_linear_output = params->get_f("curve_pivot_y_linear_output", 0.18f);
-        out_state.agx.curve_contrast_around_pivot = params->get_f("curve_contrast_around_pivot", 3.0f);
-        out_state.agx.curve_toe_power = params->get_f("curve_toe_power", 1.5f);
-        out_state.agx.curve_shoulder_power = params->get_f("curve_shoulder_power", 3.3f);
-        out_state.agx.curve_gamma = params->get_f("curve_gamma", 2.2f);
-      }
     } else if (op == "rasterfile") {
       RasterFileInstance rf;
       rf.enabled = enabled;
@@ -1473,29 +2457,6 @@ bool compile_edit_json(const std::string& json_text,
         rf.file = params->get_s("file", "");
       }
       out_state.rasterfiles.push_back(std::move(rf));
-    } else if (op == "ai_raw_denoise") {
-      out_state.ane.enabled = true;
-      out_state.ane.raw_denoise.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.ane.raw_denoise.strength = params->get_f("strength", 0.65f);
-        out_state.ane.raw_denoise.blend = params->get_f("blend", 1.0f);
-      }
-    } else if (op == "ai_denoise") {
-      out_state.ane.enabled = true;
-      out_state.ane.rgb_denoise.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.ane.rgb_denoise.strength = params->get_f("strength", 0.65f);
-        out_state.ane.rgb_denoise.detail_recovery = params->get_f("detail_recovery", 0.35f);
-        out_state.ane.rgb_denoise.chroma_strength = params->get_f("chroma_strength", 0.85f);
-      }
-    } else if (op == "ai_upscale") {
-      out_state.ane.enabled = true;
-      out_state.ane.upscale.enabled = enabled;
-      if (params && params->is_obj()) {
-        int32_t sc = params->get_i("scale", 2);
-        out_state.ane.upscale.scale = (sc == 4) ? 4u : 2u;
-        out_state.ane.upscale.sharpness = params->get_f("sharpness", 0.25f);
-      }
     } else if (op == "ai_mask") {
       out_state.ane.enabled = true;
       out_state.ane.mask.enabled = enabled;
@@ -1515,58 +2476,6 @@ bool compile_edit_json(const std::string& json_text,
           for (int i = 0; i < 4; ++i) out_state.ane.mask.box[i] = float(bx->arr[i].num);
         }
       }
-    } else if (op == "hotpixels") {
-      out_state.hotpixels.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.hotpixels.strength = params->get_f("strength", 0.25f);
-        out_state.hotpixels.threshold = params->get_f("threshold", 0.05f);
-      }
-    } else if (op == "rawdenoise") {
-      out_state.rawdenoise.enabled = enabled;
-      if (params && params->is_obj()) out_state.rawdenoise.threshold = params->get_f("threshold", 0.01f);
-    } else if (op == "cacorrect" || op == "cacorrectrgb") {
-      out_state.cacorrectrgb.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.cacorrectrgb.radius = params->get_f("radius", 8.0f);
-        out_state.cacorrectrgb.strength = params->get_f("strength", 1.0f);
-      }
-    } else if (op == "ashift") {
-      out_state.ashift.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.ashift.rotation = params->get_f("rotation", 0.0f);
-        out_state.ashift.lensshift_v = params->get_f("lensshift_v", 0.0f);
-        out_state.ashift.lensshift_h = params->get_f("lensshift_h", 0.0f);
-        out_state.ashift.shear = params->get_f("shear", 0.0f);
-      }
-    } else if (op == "lens") {
-      out_state.lens.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.lens.auto_lens = params->get_b("auto_lens", false);
-        out_state.lens.k1 = params->get_f("k1", 0.0f);
-        out_state.lens.k2 = params->get_f("k2", 0.0f);
-        out_state.lens.tca_r = params->get_f("tca_r", 1.0f);
-        out_state.lens.tca_b = params->get_f("tca_b", 1.0f);
-        out_state.lens.vignette_corr = params->get_f("vignette_corr", 0.0f);
-        out_state.lens.lens_sharpness = params->get_f("lens_sharpness", 0.0f);
-      }
-    } else if (op == "hazeremoval") {
-      out_state.hazeremoval.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.hazeremoval.strength = params->get_f("strength", 0.5f);
-        out_state.hazeremoval.distance = params->get_f("distance", 0.2f);
-      }
-    } else if (op == "primaries") {
-      out_state.primaries.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.primaries.achromatic_tint_hue = params->get_f("achromatic_tint_hue", 0.0f);
-        out_state.primaries.achromatic_tint_purity = params->get_f("achromatic_tint_purity", 0.0f);
-        out_state.primaries.red_hue = params->get_f("red_hue", 0.0f);
-        out_state.primaries.red_purity = params->get_f("red_purity", 0.0f);
-        out_state.primaries.green_hue = params->get_f("green_hue", 0.0f);
-        out_state.primaries.green_purity = params->get_f("green_purity", 0.0f);
-        out_state.primaries.blue_hue = params->get_f("blue_hue", 0.0f);
-        out_state.primaries.blue_purity = params->get_f("blue_purity", 0.0f);
-      }
     } else if (op == "rgblevels") {
       out_state.rgblevels.enabled = enabled;
       if (params && params->is_obj()) {
@@ -1577,138 +2486,7 @@ bool compile_edit_json(const std::string& json_text,
           out_state.rgblevels.levels[c][2] = wh;
         }
       }
-    } else if (op == "colorharmonizer") {
-      out_state.colorharmonizer.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.colorharmonizer.anchor_hue = params->get_f("anchor_hue", 0.0f);
-        out_state.colorharmonizer.pull_strength = params->get_f("pull_strength", 0.25f);
-        out_state.colorharmonizer.neutral_protection = params->get_f("neutral_protection", 0.1f);
-      }
-    } else if (op == "contrastntexture") {
-      out_state.contrastntexture.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.contrastntexture.gain_coarse = params->get_f("gain_coarse", 1.0f);
-        out_state.contrastntexture.gain_medium = params->get_f("gain_medium", 1.0f);
-        out_state.contrastntexture.gain_fine = params->get_f("gain_fine", 1.0f);
-      }
-    } else if (op == "lut3d") {
-      out_state.lut3d.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.lut3d.filepath = params->get_s("filepath", "");
-        out_state.lut3d.colorspace = params->get_i("colorspace", 0);
-      }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.lut3d.mask, out_state.diagnostics, ptr + "/mask");
-    } else if (op == "negadoctor") {
-      out_state.negadoctor.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.negadoctor.dmax = params->get_f("dmax", 1.0f);
-        out_state.negadoctor.black = params->get_f("black", -0.05f);
-        out_state.negadoctor.gamma = params->get_f("gamma", 4.0f);
-      }
-    } else if (op == "spektrafilm") {
-      out_state.spektrafilm.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.spektrafilm.contrast = params->get_f("contrast", 1.15f);
-        out_state.spektrafilm.saturation = params->get_f("saturation", 1.05f);
-      }
-    } else if (op == "monochrome") {
-      out_state.monochrome.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.monochrome.a = params->get_f("a", 0.0f);
-        out_state.monochrome.b = params->get_f("b", 0.0f);
-      }
-    } else if (op == "colorcontrast") {
-      out_state.colorcontrast.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.colorcontrast.a_steepness = params->get_f("a_steepness", 1.0f);
-        out_state.colorcontrast.b_steepness = params->get_f("b_steepness", 1.0f);
-      }
-    } else if (op == "splittoning") {
-      out_state.splittoning.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.splittoning.shadow_hue = params->get_f("shadow_hue", 0.0f);
-        out_state.splittoning.shadow_saturation = params->get_f("shadow_saturation", 0.0f);
-        out_state.splittoning.highlight_hue = params->get_f("highlight_hue", 0.2f);
-        out_state.splittoning.highlight_saturation = params->get_f("highlight_saturation", 0.0f);
-        out_state.splittoning.balance = params->get_f("balance", 0.5f);
-      }
-    } else if (op == "graduatednd") {
-      out_state.graduatednd.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.graduatednd.density = params->get_f("density", 1.0f);
-        out_state.graduatednd.hardness = params->get_f("hardness", 0.0f);
-        out_state.graduatednd.rotation = params->get_f("rotation", 0.0f);
-        out_state.graduatednd.offset = params->get_f("offset", 50.0f);
-      }
-    } else if (op == "vignette") {
-      out_state.vignette.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.vignette.scale = params->get_f("scale", 80.0f);
-        out_state.vignette.falloff_scale = params->get_f("falloff_scale", 50.0f);
-        out_state.vignette.brightness = params->get_f("brightness", -1.0f);
-        out_state.vignette.ratio = params->get_f("ratio", 1.0f);
-      }
-    } else if (op == "blurs") {
-      out_state.blurs.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.blurs.type = params->get_i("type", 2);
-        out_state.blurs.radius = params->get_i("radius", 4);
-        out_state.blurs.angle = params->get_f("angle", 0.0f);
-      }
-    } else if (op == "grain") {
-      out_state.grain.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.grain.scale = params->get_f("scale", 1600.0f);
-        out_state.grain.strength = params->get_f("strength", 25.0f);
-        out_state.grain.midtones_bias = params->get_f("midtones_bias", 1.0f);
-      }
-    } else if (op == "bilat") {
-      out_state.bilat.enabled = enabled;
-      if (params && params->is_obj()) out_state.bilat.detail = params->get_f("detail", 0.25f);
-    } else if (op == "nlmeans") {
-      out_state.nlmeans.enabled = enabled;
-      if (params && params->is_obj()) out_state.nlmeans.strength = params->get_f("strength", 50.0f);
-    } else if (op == "sharpen") {
-      out_state.sharpen.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.sharpen.radius = params->get_f("radius", 2.0f);
-        out_state.sharpen.amount = params->get_f("amount", 0.5f);
-        out_state.sharpen.threshold = params->get_f("threshold", 0.5f);
-      }
-    } else if (op == "highpass") {
-      out_state.highpass.enabled = enabled;
-      if (params && params->is_obj()) out_state.highpass.contrast = params->get_f("contrast", 50.0f);
-    } else if (op == "lowpass") {
-      out_state.lowpass.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.lowpass.radius = params->get_f("radius", 10.0f);
-        out_state.lowpass.contrast = params->get_f("contrast", 1.0f);
-      }
-    } else if (op == "soften") {
-      out_state.soften.enabled = enabled;
-      if (params && params->is_obj()) out_state.soften.amount = params->get_f("amount", 50.0f);
-    } else if (op == "censorize") {
-      out_state.censorize.enabled = enabled;
-      if (params && params->is_obj()) out_state.censorize.pixelate = params->get_f("pixelate", 12.0f);
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.censorize.mask, out_state.diagnostics, ptr + "/mask");
-    } else if (op == "borders") {
-      out_state.borders.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.borders.size = params->get_f("size", 0.05f);
-        out_state.borders.color[0] = params->get_f("r", 1.0f);
-        out_state.borders.color[1] = params->get_f("g", 1.0f);
-        out_state.borders.color[2] = params->get_f("b", 1.0f);
-      }
-    } else if (op == "enlargecanvas") {
-      out_state.enlargecanvas.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.enlargecanvas.percent_left = params->get_f("percent_left", 0.0f);
-        out_state.enlargecanvas.percent_right = params->get_f("percent_right", 0.0f);
-        out_state.enlargecanvas.percent_top = params->get_f("percent_top", 0.0f);
-        out_state.enlargecanvas.percent_bottom = params->get_f("percent_bottom", 0.0f);
-      }
-    } else if (op == "dither") {
-      out_state.dither.enabled = enabled;
+      if (mask) parse_json_mask(*mask, exif_orient, out_state.rgblevels.mask, out_state.diagnostics, ptr + "/mask");
     } else if (enabled) {
       DiagnosticIssue d;
       d.severity = (opts.unsupported_policy == UnsupportedPolicy::Error) ? "error" : "warning";
@@ -1791,7 +2569,7 @@ std::string format_diagnostics_json(const std::vector<DiagnosticIssue>& diags,
 }
 
 std::string get_edit_json_schema() {
-  return R"JSON({
+  std::string schema = R"JSON({
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Blazingtable Declarative Edit Spec v0.4.0",
   "type": "object",
@@ -1806,7 +2584,7 @@ std::string get_edit_json_schema() {
         "type": "object",
         "required": ["op"],
         "properties": {
-          "op": { "type": "string", "enum": ["rawprepare","temperature","rasterfile","highlights","demosaic","flip","crop","exposure","toneequal","colorin","channelmixerrgb","denoiseprofile","diffuse","atrous","colorequal","colorbalancergb","filmicrgb","sigmoid","agx","colorout","gamma","ai_mask","ai_raw_denoise","ai_denoise","ai_upscale"] },
+          "op": { "type": "string", "enum": @OPS@ },
           "enabled": { "type": "boolean", "default": true },
           "instance": { "type": "integer", "default": 0 },
           "multi_name": { "type": "string" },
@@ -1831,9 +2609,17 @@ std::string get_edit_json_schema() {
       }
     },
     "patches": { "type": "array" }
-  }
+  },
+  "x-blazingtable-ops": @CONTRACT@
 }
 )JSON";
+  std::string ops = "[";
+  for (const auto& spec : op_specs()) ops += std::string(ops.size() > 1 ? "," : "") + "\"" + spec.op + "\"";
+  for (const auto& [op, keys] : custom_op_keys()) ops += ",\"" + op + "\"";
+  ops += "]";
+  schema.replace(schema.find("@OPS@"), 5, ops);
+  schema.replace(schema.find("@CONTRACT@"), 10, edit_contract_json());
+  return schema;
 }
 
 }  // namespace bt

@@ -478,6 +478,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     state.ane.rgb_denoise.enabled = true;
     state.ane.rgb_denoise.strength = a.as_float(0.65f);
     state.ane.rgb_denoise.detail_recovery = desc.attribute("blazingtable:ai_denoise_detail").as_float(0.35f);
+    state.ane.rgb_denoise.chroma_strength = desc.attribute("blazingtable:ai_denoise_chroma").as_float(0.85f);
   }
   if (auto a = desc.attribute("blazingtable:ai_upscale_scale")) {
     state.ane.enabled = true;
@@ -491,6 +492,25 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       state.ane.enabled = true;
       state.ane.mask.enabled = true;
       state.ane.mask.mode = m;
+      state.ane.mask.feather = desc.attribute("blazingtable:ai_mask_feather").as_float(0.02f);
+      state.ane.mask.invert = desc.attribute("blazingtable:ai_mask_invert").as_bool(false);
+      state.ane.mask.export_png_path = desc.attribute("blazingtable:ai_mask_export_png").as_string("");
+      if (auto pa = desc.attribute("blazingtable:ai_mask_points")) {
+        std::stringstream ss(pa.as_string(""));
+        std::string rec;
+        while (std::getline(ss, rec, ';')) {
+          float x = 0.5f, y = 0.5f; int label = 1;
+          if (std::sscanf(rec.c_str(), "%f,%f,%d", &x, &y, &label) >= 2)
+            state.ane.mask.points.push_back({x, y, label});
+        }
+      }
+      if (auto ba = desc.attribute("blazingtable:ai_mask_box")) {
+        float v[4] = {0, 0, 1, 1};
+        if (std::sscanf(ba.as_string(""), "%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3]) == 4) {
+          state.ane.mask.has_box = true;
+          for (int i = 0; i < 4; ++i) state.ane.mask.box[i] = v[i];
+        }
+      }
     }
   }
 
@@ -1039,6 +1059,12 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     } else if (op == "lens") {
       state.lens.enabled = enabled;
       if (b.size() >= 20) { read_at(b, 0, state.lens.k1); read_at(b, 4, state.lens.k2); read_at(b, 8, state.lens.tca_r); read_at(b, 12, state.lens.tca_b); read_at(b, 16, state.lens.vignette_corr); }
+      if (r.modversion == 1 && b.size() >= 24) read_at(b, 20, state.lens.lens_sharpness);
+      if (r.modversion == 1 && b.size() >= 28) {
+        int32_t al = 0;
+        read_at(b, 24, al);
+        state.lens.auto_lens = al != 0;
+      }
     } else if (op == "scalepixels") {
       state.scalepixels.enabled = enabled;
       if (b.size() >= 4) read_at(b, 0, state.scalepixels.pixel_aspect_ratio);
@@ -1113,6 +1139,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       }
     } else if (op == "spektrafilm") {
       state.spektrafilm.enabled = enabled;
+      if (b.size() >= 8) { read_at(b, 0, state.spektrafilm.contrast); read_at(b, 4, state.spektrafilm.saturation); }
     } else if (op == "monochrome") {
       state.monochrome.enabled = enabled;
       if (b.size() >= 16) { read_at(b, 0, state.monochrome.a); read_at(b, 4, state.monochrome.b); read_at(b, 8, state.monochrome.size); read_at(b, 12, state.monochrome.highlights); }
@@ -1131,9 +1158,11 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     } else if (op == "vignette") {
       state.vignette.enabled = enabled;
       if (b.size() >= 28) { read_at(b, 0, state.vignette.scale); read_at(b, 4, state.vignette.falloff_scale); read_at(b, 8, state.vignette.brightness); read_at(b, 12, state.vignette.saturation); read_at(b, 16, state.vignette.cx); read_at(b, 20, state.vignette.cy); }
+      if (b.size() >= 32) read_at(b, 28, state.vignette.ratio);
     } else if (op == "blurs") {
       state.blurs.enabled = enabled;
       if (b.size() >= 8) { read_at(b, 0, state.blurs.type); read_at(b, 4, state.blurs.radius); }
+      if (b.size() >= 12) read_at(b, 8, state.blurs.angle);
     } else if (op == "grain") {
       state.grain.enabled = enabled;
       if (b.size() >= 16) { read_at(b, 4, state.grain.scale); read_at(b, 8, state.grain.strength); read_at(b, 12, state.grain.midtones_bias); }
@@ -1169,6 +1198,14 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       state.dither.enabled = enabled;
       if (b.size() >= 4) read_at(b, 0, state.dither.dither_type);
     } else if (op == "tonecurve" || op == "colorzones" || op == "retouch" || op == "liquify" || op == "overlay" || op == "watermark") {
+      if (enabled) {
+        const std::string sev = (opts.unsupported_policy == UnsupportedPolicy::Error) ? "error" :
+                                (opts.unsupported_policy == UnsupportedPolicy::Warn) ? "warning" : "info";
+        if (opts.unsupported_policy != UnsupportedPolicy::Ignore) {
+          add_diag(state, sev, "UNSUPPORTED_OP", op, r.multi_priority, r.multi_name, r.modversion,
+                   "Enabled operation '" + op + "' is recognized but its pixel pipeline is not implemented; refusing silent success");
+        }
+      }
       if (op == "tonecurve") state.tonecurve.enabled = enabled;
       else if (op == "colorzones") state.colorzones.enabled = enabled;
       else if (op == "retouch") state.retouch.enabled = enabled;

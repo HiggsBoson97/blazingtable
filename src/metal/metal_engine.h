@@ -64,10 +64,8 @@ class MetalEngine {
   uint32_t output_width() const { return cur_w_; }
   uint32_t output_height() const { return cur_h_; }
 
-  void invalidate_demosaic_cache() {
-    demosaic_cache_valid_ = false;
-    spatial_cache_valid_ = false;
-  }
+  // Forces a full replay of the sensor/demosaic + spatial stages on the next render.
+  void invalidate_demosaic_cache() { invalidate_cache_state(); }
 
   void set_raster_root_override(const std::string& root) { raster_root_override_ = root; }
 
@@ -97,6 +95,34 @@ class MetalEngine {
                PipeStats& stats,
                std::string& err);
   bool ensure_buffers(uint32_t full_w, uint32_t full_h, uint32_t work_w, uint32_t work_h);
+  // The demosaic/spatial/TE/mask caches are only reusable if the GPU work that
+  // filled them actually completed. `execute()` therefore accumulates into a
+  // local CacheCommit the state it *would* record while encoding, and applies it
+  // only once the command buffer reports success. Every failing or
+  // early-returning render calls invalidate_cache_state() first, so a later warm
+  // render can never reuse pixels that were never written (or that an abandoned
+  // render wrote).
+  //
+  // A flag gates the members it protects: `demosaic` gates cached_wb_/cached_hl_/
+  // cached_raw_denoise_*, `spatial` gates cached_spatial_hash_, `te` gates
+  // cached_te_hash_, `mask_exp`/`mask_cb` gate their respective mask hashes.
+  struct CacheCommit {
+    bool demosaic = false;
+    bool spatial = false;
+    bool te = false;
+    bool mask_exp = false;
+    bool mask_cb = false;
+    uint64_t spatial_hash = 0;
+    uint64_t te_hash = 0;
+    uint64_t mask_exp_hash = 0;
+    uint64_t mask_cb_hash = 0;
+    float wb[3] = {0.0f, 0.0f, 0.0f};
+    bool hl = false;
+    bool raw_denoise = false;
+    float raw_denoise_str = 0.0f;
+  };
+  void commit_cache_state(const CacheCommit& c);
+  void invalidate_cache_state();
   bool ensure_rasters(const PipeState& state, std::string& err);
   bool ensure_lut3d(const Lut3DParams& p, std::string& err);
   void encode_mask_f4(id<MTLComputeCommandEncoder> enc,
@@ -219,6 +245,7 @@ class MetalEngine {
   bool demosaic_cache_valid_ = false;
   bool spatial_cache_valid_ = false;
   uint64_t cached_spatial_hash_ = 0;
+  uint64_t raw_generation_ = 0;
   uint64_t cached_te_hash_ = 0;
   uint64_t cached_mask_exp_hash_ = 0;
   uint64_t cached_mask_cb_hash_ = 0;

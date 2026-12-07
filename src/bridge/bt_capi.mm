@@ -221,9 +221,14 @@ bool bt_export_full(bt_engine_t* eng,
   }
   const bt::ExportFormat fmt = bt::detect_export_format(out_path, bpp > 0 ? bpp : 16);
   const bool pack16 = (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
+  bt::PipeState export_state = eng->state;
+  export_state.colorout.edr_linear = false;
+  export_state.colorout.hdr_gainmap = false;
+  export_state.colorout.hdr_pq = false;
+  export_state.colorout.clipping_zebras = false;
   bt::PipeStats stats;
   std::string err;
-  if (!eng->engine.process(eng->state, 0, 0, pack16, stats, err)) {
+  if (!eng->engine.process(export_state, 0, 0, pack16, stats, err)) {
     set_err(err_buf, err_len, err);
     return false;
   }
@@ -231,8 +236,8 @@ bool bt_export_full(bt_engine_t* eng,
   const float q = std::clamp(float(jpeg_quality > 0 ? jpeg_quality : 95) / 100.0f, 0.1f, 1.0f);
   if (!bt::export_image_media_engine(out_path, fmt, eng->engine.output_pixels(),
                                      eng->engine.output_width(), eng->engine.output_height(),
-                                     eng->state.colorout.color_space, q, exp_ms, err,
-                                     eng->state.colorout.icc_file, eng->state.colorout.intent)) {
+                                     export_state.colorout.color_space, q, exp_ms, err,
+                                     export_state.colorout.icc_file, export_state.colorout.intent)) {
     set_err(err_buf, err_len, err);
     return false;
   }

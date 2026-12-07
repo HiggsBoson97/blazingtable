@@ -43,6 +43,7 @@ test: audit
 	python3 bench/test_v060.py
 	python3 bench/test_v070.py
 	python3 bench/test_v071_visual_invariants.py
+	python3 bench/test_p1_engine_correctness.py
 	./$(BUILD)/gen_torture_dng /tmp/bt_make_test.dng 6000 4000
 	./$(BUILD)/blazingtable-bench /tmp/bt_make_test.dng bench/stacks/torture_multi_tier.xmp /tmp 15
 	rm -f /tmp/bt_make_test.dng

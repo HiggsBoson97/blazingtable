@@ -496,6 +496,64 @@ bool load_raw_zero_copy(id<MTLDevice> device,
   const auto& ip = lr.imgdata.idata;
   const auto& oth = lr.imgdata.other;
 
+  // X-Trans CFA data cannot be fed to the Bayer RCD kernel. Use LibRaw's
+  // validated X-Trans interpolator once, then continue through the same
+  // zero-copy Metal RGB pipeline as other RGB inputs. This is a correctness
+  // fallback; Bayer files still use the fully native GPU path.
+  if (ip.filters == 9) {
+    lr.imgdata.params.output_bps = 16;
+    lr.imgdata.params.use_camera_wb = 1;
+    lr.imgdata.params.output_color = 1;  // sRGB primaries + transfer
+    rc = lr.dcraw_process();
+    if (rc != LIBRAW_SUCCESS) {
+      err = std::string("LibRaw X-Trans demosaic failed: ") + libraw_strerror(rc);
+      return false;
+    }
+    int mem_err = LIBRAW_SUCCESS;
+    libraw_processed_image_t* pi = lr.dcraw_make_mem_image(&mem_err);
+    if (!pi || mem_err != LIBRAW_SUCCESS || pi->type != LIBRAW_IMAGE_BITMAP || pi->colors < 3 || pi->bits != 16) {
+      err = "LibRaw X-Trans demosaic did not produce 16-bit RGB bitmap data";
+      if (pi) libraw_dcraw_clear_mem(pi);
+      return false;
+    }
+    const uint32_t w = pi->width, h = pi->height;
+    const size_t nbytes = size_t(w) * h * sizeof(float) * 4;
+    out.raw_buffer = [device newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+    if (!out.raw_buffer) {
+      libraw_dcraw_clear_mem(pi);
+      err = "Failed to allocate MTLStorageModeShared FP32 buffer for X-Trans image";
+      return false;
+    }
+    const uint16_t* src16 = reinterpret_cast<const uint16_t*>(pi->data);
+    float* dst = static_cast<float*>(out.raw_buffer.contents);
+    constexpr float inv65535 = 1.0f / 65535.0f;
+    const size_t npix = size_t(w) * h;
+    for (size_t i = 0; i < npix; ++i) {
+      const float r = srgb_eotf(src16[i * pi->colors + 0] * inv65535);
+      const float g = srgb_eotf(src16[i * pi->colors + 1] * inv65535);
+      const float b = srgb_eotf(src16[i * pi->colors + 2] * inv65535);
+      dst[i * 4 + 0] = kSrgbToRec2020[0] * r + kSrgbToRec2020[1] * g + kSrgbToRec2020[2] * b;
+      dst[i * 4 + 1] = kSrgbToRec2020[3] * r + kSrgbToRec2020[4] * g + kSrgbToRec2020[5] * b;
+      dst[i * 4 + 2] = kSrgbToRec2020[6] * r + kSrgbToRec2020[7] * g + kSrgbToRec2020[8] * b;
+      dst[i * 4 + 3] = 1.0f;
+    }
+    libraw_dcraw_clear_mem(pi);
+    out.info.is_rgb_input = true;
+    out.info.raw_width = w; out.info.raw_height = h;
+    out.info.width = w; out.info.height = h;
+    out.info.rawprepare_width = w; out.info.rawprepare_height = h;
+    out.info.exif_width = (sz.iwidth > 0) ? sz.iwidth : w;
+    out.info.exif_height = (sz.iheight > 0) ? sz.iheight : h;
+    out.info.flip = sz.flip;
+    out.info.exif_orientation = libraw_flip_to_exif_orient(sz.flip);
+    out.info.make = ip.make; out.info.model = ip.model;
+    out.info.lens_name = lr.imgdata.lens.Lens;
+    out.info.focal_mm = oth.focal_len; out.info.iso = oth.iso_speed;
+    out.info.shutter = oth.shutter; out.info.aperture = oth.aperture;
+    out.info.load_ms = now_ms() - t0;
+    return true;
+  }
+
   const uint16_t* raw_img = lr.imgdata.rawdata.raw_image;
   if (!raw_img) {
     err = "RAW file does not contain Bayer 16-bit CFA data";

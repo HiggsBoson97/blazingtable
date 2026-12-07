@@ -189,6 +189,10 @@ struct ToneEqApplyF32UniformsGPU {
   uint32_t width, height;
   float ev[9];
   float exposure_boost;
+  uint32_t has_mask;
+  float opacity;
+  float _pad0;
+  float _pad1;
 };
 
 struct ToneEqBlurUniformsGPU {
@@ -378,6 +382,34 @@ static uint32_t resolve_effective_flip(const FlipParams& fp, const RawImageInfo&
 MetalEngine::MetalEngine() = default;
 MetalEngine::~MetalEngine() = default;
 
+void MetalEngine::commit_cache_state(const CacheCommit& c) {
+  if (c.demosaic) {
+    demosaic_cache_valid_ = true;
+    cached_wb_[0] = c.wb[0]; cached_wb_[1] = c.wb[1]; cached_wb_[2] = c.wb[2];
+    cached_hl_ = c.hl; cached_raw_denoise_ = c.raw_denoise;
+    cached_raw_denoise_str_ = c.raw_denoise_str;
+  }
+  if (c.spatial) { spatial_cache_valid_ = true; cached_spatial_hash_ = c.spatial_hash; }
+  if (c.te) cached_te_hash_ = c.te_hash;
+  if (c.mask_exp) cached_mask_exp_hash_ = c.mask_exp_hash;
+  if (c.mask_cb) cached_mask_cb_hash_ = c.mask_cb_hash;
+}
+
+void MetalEngine::invalidate_cache_state() {
+  demosaic_cache_valid_ = false;
+  spatial_cache_valid_ = false;
+  cached_spatial_hash_ = 0;
+  cached_te_hash_ = 0;
+  cached_mask_exp_hash_ = 0;
+  cached_mask_cb_hash_ = 0;
+  // The recorded demosaic inputs are dropped too, so a stale wb/hl/rawdenoise
+  // fingerprint can never make a later render believe buf_demosaic_f4_ is fresh.
+  cached_wb_[0] = cached_wb_[1] = cached_wb_[2] = 0.0f;
+  cached_hl_ = false;
+  cached_raw_denoise_ = false;
+  cached_raw_denoise_str_ = 0.0f;
+}
+
 bool MetalEngine::init(const std::string& metallib_path, std::string& err) {
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
   if (!dev) { err = "No Apple Silicon Metal device found"; return false; }
@@ -468,14 +500,23 @@ bool MetalEngine::load_raw(const std::string& path, std::string& err) {
   demosaic_cache_valid_ = false;
   spatial_cache_valid_ = false;
   raster_cache_.clear();
-  return load_raw_zero_copy(device_, path, raw_, err);
+  cached_te_hash_ = 0;
+  cached_mask_exp_hash_ = 0;
+  cached_mask_cb_hash_ = 0;
+  if (!load_raw_zero_copy(device_, path, raw_, err)) return false;
+  ++raw_generation_;
+  return true;
 }
 
 void MetalEngine::set_preloaded_raw(LoadedRaw&& raw) {
   demosaic_cache_valid_ = false;
   spatial_cache_valid_ = false;
   raster_cache_.clear();
+  cached_te_hash_ = 0;
+  cached_mask_exp_hash_ = 0;
+  cached_mask_cb_hash_ = 0;
   raw_ = std::move(raw);
+  ++raw_generation_;
 }
 
 bool MetalEngine::ensure_buffers(uint32_t full_w, uint32_t full_h, uint32_t work_w, uint32_t work_h) {
@@ -936,9 +977,25 @@ bool MetalEngine::execute(const PipeState& state,
                           PipeStats& stats,
                           std::string& err) {
   const double t_wall0 = now_ms();
-  if (!has_raw()) { err = "No image loaded"; return false; }
-  if (!ensure_rasters(state, err)) return false;
-  if (!ensure_lut3d(state.lut3d, err)) return false;
+
+  // Cache validity for the demosaic / spatial / tone-equalizer / mask stages is
+  // accumulated here while encoding and applied only once the GPU work has
+  // actually completed. A render that returns early (or whose command buffer
+  // errors) invalidates instead, so a warm retry can never reuse pixels that
+  // were never written by an abandoned render.
+  CacheCommit commit{};
+  auto abort_render = [&](const std::string& msg) {
+    // Nothing this render encoded can be trusted to have reached its
+    // destination buffer (the command buffer is dropped uncommitted, or it
+    // errored), so every downstream cache is dropped rather than reused.
+    invalidate_cache_state();
+    err = msg;
+    return false;
+  };
+
+  if (!has_raw()) return abort_render("No image loaded");
+  if (!ensure_rasters(state, err)) return abort_render(err);
+  if (!ensure_lut3d(state.lut3d, err)) return abort_render(err);
 
   const uint32_t rp_l = (!raw_.info.is_rgb_input && state.rawprepare.enabled) ? uint32_t(std::max(0, state.rawprepare.crop_left)) : 0u;
   const uint32_t rp_t = (!raw_.info.is_rgb_input && state.rawprepare.enabled) ? uint32_t(std::max(0, state.rawprepare.crop_top)) : 0u;
@@ -978,22 +1035,46 @@ bool MetalEngine::execute(const PipeState& state,
 
   // Compute DAG hash of ALL upstream spatial/sensor/geometry stages!
   uint64_t sh = 14695981039346656037ULL;
+  sh = fnv_val(sh, raw_generation_);
   sh = fnv_val(sh, full_w); sh = fnv_val(sh, full_h); sh = fnv_val(sh, work_w); sh = fnv_val(sh, work_h);
   sh = fnv_val(sh, flip_mode); sh = fnv_val(sh, state.crop.enabled); sh = fnv_val(sh, state.crop.cx);
   sh = fnv_val(sh, state.crop.cy); sh = fnv_val(sh, state.crop.cw); sh = fnv_val(sh, state.crop.ch);
-  sh = fnv_val(sh, state.hotpixels.enabled); sh = fnv_val(sh, state.rawdenoise.enabled);
-  sh = fnv_val(sh, state.ane.raw_denoise.enabled); sh = fnv_val(sh, state.ane.raw_denoise.strength);
+  sh = fnv_val(sh, state.temperature.enabled); sh = fnv_val(sh, state.temperature.override_wb);
+  for (float v : state.temperature.mul) sh = fnv_val(sh, v);
+  sh = fnv_val(sh, state.highlights.enabled); sh = fnv_val(sh, state.highlights.mode);
+  sh = fnv_val(sh, state.highlights.blendL); sh = fnv_val(sh, state.highlights.blendC);
+  sh = fnv_val(sh, state.highlights.strength); sh = fnv_val(sh, state.highlights.clip);
+  sh = fnv_val(sh, state.rawprepare.enabled); sh = fnv_val(sh, state.rawprepare.override_levels);
+  sh = fnv_val(sh, state.rawprepare.crop_left); sh = fnv_val(sh, state.rawprepare.crop_top);
+  sh = fnv_val(sh, state.rawprepare.crop_right); sh = fnv_val(sh, state.rawprepare.crop_bottom);
+  for (float v : state.rawprepare.black) sh = fnv_val(sh, v);
+  sh = fnv_val(sh, state.rawprepare.white);
+  sh = fnv_val(sh, state.hotpixels.enabled); sh = fnv_val(sh, state.hotpixels.strength); sh = fnv_val(sh, state.hotpixels.threshold);
+  sh = fnv_val(sh, state.rawdenoise.enabled); sh = fnv_val(sh, state.rawdenoise.threshold);
+  sh = fnv_val(sh, state.ane.raw_denoise.enabled); sh = fnv_val(sh, state.ane.raw_denoise.strength); sh = fnv_val(sh, state.ane.raw_denoise.blend);
   sh = fnv_val(sh, state.denoiseprofile.enabled); sh = fnv_val(sh, state.denoiseprofile.strength);
-  sh = fnv_val(sh, state.cacorrectrgb.enabled); sh = fnv_val(sh, state.ashift.enabled);
-  sh = fnv_val(sh, state.ashift.rotation); sh = fnv_val(sh, state.ashift.lensshift_v); sh = fnv_val(sh, state.ashift.lensshift_h);
-  sh = fnv_val(sh, state.lens.enabled); sh = fnv_val(sh, state.lens.k1); sh = fnv_val(sh, state.lens.k2);
-  sh = fnv_val(sh, state.hazeremoval.enabled); sh = fnv_val(sh, state.hazeremoval.strength);
-  sh = fnv_val(sh, state.diffuse.enabled); sh = fnv_val(sh, state.diffuse.iterations); sh = fnv_val(sh, state.diffuse.sharpness);
-  sh = fnv_val(sh, state.contrastntexture.enabled); sh = fnv_val(sh, state.bilat.enabled);
-  sh = fnv_val(sh, state.nlmeans.enabled); sh = fnv_val(sh, state.blurs.enabled);
-  sh = fnv_val(sh, state.sharpen.enabled); sh = fnv_val(sh, state.highpass.enabled);
-  sh = fnv_val(sh, state.lowpass.enabled); sh = fnv_val(sh, state.soften.enabled);
-  sh = fnv_val(sh, state.censorize.enabled); sh = fnv_val(sh, state.lut3d.enabled);
+  sh = fnv_val(sh, state.cacorrect.enabled); sh = fnv_val(sh, state.cacorrectrgb.enabled);
+  sh = fnv_val(sh, state.cacorrectrgb.guide_channel); sh = fnv_val(sh, state.cacorrectrgb.radius); sh = fnv_val(sh, state.cacorrectrgb.strength);
+  sh = fnv_val(sh, state.ashift.enabled);
+  sh = fnv_val(sh, state.ashift.rotation); sh = fnv_val(sh, state.ashift.lensshift_v); sh = fnv_val(sh, state.ashift.lensshift_h); sh = fnv_val(sh, state.ashift.shear);
+  sh = fnv_val(sh, state.scalepixels.enabled); sh = fnv_val(sh, state.scalepixels.pixel_aspect_ratio);
+  sh = fnv_val(sh, state.lens.enabled); sh = fnv_val(sh, state.lens.auto_lens); sh = fnv_val(sh, state.lens.k1); sh = fnv_val(sh, state.lens.k2);
+  sh = fnv_val(sh, state.lens.tca_r); sh = fnv_val(sh, state.lens.tca_b); sh = fnv_val(sh, state.lens.vignette_corr); sh = fnv_val(sh, state.lens.lens_sharpness);
+  sh = fnv_val(sh, state.hazeremoval.enabled); sh = fnv_val(sh, state.hazeremoval.strength); sh = fnv_val(sh, state.hazeremoval.distance);
+  sh = fnv_val(sh, state.diffuse.enabled); sh = fnv_val(sh, state.diffuse.iterations); sh = fnv_val(sh, state.diffuse.radius);
+  sh = fnv_val(sh, state.diffuse.sharpness); sh = fnv_val(sh, state.diffuse.speed); sh = fnv_val(sh, state.diffuse.anisotropy);
+  sh = fnv_val(sh, state.contrastntexture.enabled); sh = fnv_val(sh, state.contrastntexture.gain_coarse);
+  sh = fnv_val(sh, state.contrastntexture.gain_medium); sh = fnv_val(sh, state.contrastntexture.gain_fine);
+  sh = fnv_val(sh, state.bilat.enabled); sh = fnv_val(sh, state.bilat.detail); sh = fnv_val(sh, state.bilat.midtone);
+  sh = fnv_val(sh, state.nlmeans.enabled); sh = fnv_val(sh, state.nlmeans.strength);
+  sh = fnv_val(sh, state.blurs.enabled); sh = fnv_val(sh, state.blurs.type); sh = fnv_val(sh, state.blurs.radius); sh = fnv_val(sh, state.blurs.angle);
+  sh = fnv_val(sh, state.sharpen.enabled); sh = fnv_val(sh, state.sharpen.radius); sh = fnv_val(sh, state.sharpen.amount); sh = fnv_val(sh, state.sharpen.threshold);
+  sh = fnv_val(sh, state.highpass.enabled); sh = fnv_val(sh, state.highpass.contrast); sh = fnv_val(sh, state.highpass.sharpness);
+  sh = fnv_val(sh, state.lowpass.enabled); sh = fnv_val(sh, state.lowpass.radius); sh = fnv_val(sh, state.lowpass.contrast); sh = fnv_val(sh, state.lowpass.brightness);
+  sh = fnv_val(sh, state.soften.enabled); sh = fnv_val(sh, state.soften.amount);
+  sh = fnv_val(sh, state.censorize.enabled); sh = fnv_val(sh, state.censorize.pixelate);
+  sh = fnv_val(sh, hash_mask(state.censorize.mask, work_w, work_h, flip_mode, state.crop));
+  sh = fnv_val(sh, state.lut3d.enabled);
 
   // Check if we can take the ULTRA-FAST 1-DISPATCH FUSED FP32 PATH!
   const bool has_multi_exp = state.exposure_instances.size() > 1;
@@ -1016,13 +1097,25 @@ bool MetalEngine::execute(const PipeState& state,
                               (state.colorequal.enabled ? 1 : 0) + (cb0.enabled ? 1 : 0) +
                               (state.sigmoid.enabled || state.agx.enabled || state.filmicrgb.enabled ? 1 : 0);
   // Avoid ~180 ms one-shot MSL JIT overhead on cold trivial <=2-op proxies when precompiled PSOs run in <0.5 ms!
-  const bool cold_trivial_skip = (fuser_->cache_size() == 0 && !spatial_cache_valid_ &&
-                                  !has_modern_pw && simple_pw_count <= 2 && (work_w * work_h <= 2500000u));
+  const bool cold_trivial_skip = false;
+  (void)simple_pw_count;
   const bool has_hdr_or_edr = state.colorout.hdr_gainmap || state.colorout.hdr_pq ||
                               state.colorout.edr_linear || state.colorout.clipping_zebras ||
                               drawable_tex != nil;
-  const bool can_fuse_single_pass = state.enable_fusion && !cold_trivial_skip && !has_multi_exp && !has_multi_cb &&
-                                    !has_ai_ops && !has_post_spatial && !has_hdr_or_edr;
+  const bool masked_pointwise_needs_reference_path =
+      (state.toneequal.enabled && state.toneequal.mask.enabled) ||
+      (state.channelmixerrgb.enabled && state.channelmixerrgb.mask.enabled) ||
+      (state.colorequal.enabled && state.colorequal.mask.enabled);
+  const bool can_fuse_single_pass = !cold_trivial_skip && !has_multi_exp && !has_multi_cb &&
+                                    !has_ai_ops && !has_post_spatial && !has_hdr_or_edr &&
+                                    !masked_pointwise_needs_reference_path;
+
+  // Mid-pipeline synchronisation points (Vision/CoreML AI masks, mask PNG
+  // export) commit intermediate command buffers. A failure there means the
+  // pixels handed to the following stage are garbage, so it is recorded and
+  // turned into a full cache invalidation instead of being swallowed.
+  bool sync_failed = false;
+  std::string sync_err;
 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -1123,9 +1216,10 @@ bool MetalEngine::execute(const PipeState& state,
           [enc dispatchThreadgroups:MTLSizeMake((full_w + 15) / 16, (full_h + 7) / 8, 1)
               threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
           stats.dispatch_count += 1; stats.spatial_passes += 1;
-          demosaic_cache_valid_ = true;
-          cached_wb_[0] = wb[0]; cached_wb_[1] = wb[1]; cached_wb_[2] = wb[2];
-          cached_hl_ = state.highlights.enabled; cached_raw_denoise_ = raw_den; cached_raw_denoise_str_ = raw_den_str;
+          commit.demosaic = true;
+          commit.wb[0] = wb[0]; commit.wb[1] = wb[1]; commit.wb[2] = wb[2];
+          commit.hl = state.highlights.enabled;
+          commit.raw_denoise = raw_den; commit.raw_denoise_str = raw_den_str;
         }
       }
 
@@ -1290,8 +1384,8 @@ bool MetalEngine::execute(const PipeState& state,
                       size:size_t(work_w) * work_h * sizeof(float) * 4];
       [blit endEncoding];
       enc = [cb computeCommandEncoder];
-      spatial_cache_valid_ = true;
-      cached_spatial_hash_ = sh;
+      commit.spatial = true;
+      commit.spatial_hash = sh;
     }
 
     // =========================================================================
@@ -1324,7 +1418,8 @@ bool MetalEngine::execute(const PipeState& state,
           [enc setBytes:&tbu length:sizeof(tbu) atIndex:1];
           dispatch_2d(enc, pso_te_q4_v_, te_map_w_, te_map_h_);
           stats.dispatch_count += 3;
-          cached_te_hash_ = teh;
+          commit.te = true;
+          commit.te_hash = teh;
         }
       }
 
@@ -1335,7 +1430,8 @@ bool MetalEngine::execute(const PipeState& state,
         uint64_t mh = hash_mask(exp0.mask, work_w, work_h, flip_mode, state.crop) ^ (exp0.mask.blend.mask_mode & 4u ? sh : 0ULL);
         if (mh != cached_mask_exp_hash_) {
           encode_mask_f4(enc, base_in, buf_mask_exp_f32_, exp0.mask, work_w, work_h, flip_mode, state.crop, stats.dispatch_count, stats.mask_passes);
-          cached_mask_exp_hash_ = mh;
+          commit.mask_exp = true;
+          commit.mask_exp_hash = mh;
         }
       }
       const bool cb_has_mask = cb0.enabled && cb0.mask.enabled &&
@@ -1344,7 +1440,8 @@ bool MetalEngine::execute(const PipeState& state,
         uint64_t mh = hash_mask(cb0.mask, work_w, work_h, flip_mode, state.crop) ^ (cb0.mask.blend.mask_mode & 4u ? sh : 0ULL);
         if (mh != cached_mask_cb_hash_) {
           encode_mask_f4(enc, base_in, buf_mask_cb_f32_, cb0.mask, work_w, work_h, flip_mode, state.crop, stats.dispatch_count, stats.mask_passes);
-          cached_mask_cb_hash_ = mh;
+          commit.mask_cb = true;
+          commit.mask_cb_hash = mh;
         }
       }
 
@@ -1355,9 +1452,20 @@ bool MetalEngine::execute(const PipeState& state,
       fill_fused_fp32_uniforms(state, work_w, work_h, !raw_.info.is_rgb_input,
                                exp_has_mask, cb_has_mask, out_mode_bit, sbits, mbits, fu);
       id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(sbits, mbits, fused_ops);
-      if (!pso) { [enc endEncoding]; err = "FP32 ShaderGraphFuser pipeline compile failed"; return false; }
+      if (!pso) {
+        [enc endEncoding];
+        return abort_render("FP32 ShaderGraphFuser pipeline compile failed");
+      }
 
       id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
+      if (custom_out_buf && drawable_tex == nil) {
+        const size_t need = size_t(work_w) * work_h * (pack_16bit ? 8u : 4u);
+        if (custom_out_buf.length < need) {
+          [enc endEncoding];
+          return abort_render("Custom output buffer too small for fused export: need " + std::to_string(need) +
+                              " bytes, have " + std::to_string(custom_out_buf.length));
+        }
+      }
       [enc setBuffer:base_in offset:0 atIndex:0];
       [enc setBuffer:target_out offset:0 atIndex:1];
       [enc setBytes:&fu length:sizeof(fu) atIndex:2];
@@ -1390,6 +1498,11 @@ bool MetalEngine::execute(const PipeState& state,
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (!sync_failed && cb.error) {
+          sync_failed = true;
+          sync_err = std::string("Metal command buffer error (pipeline sync): ") +
+                     cb.error.localizedDescription.UTF8String;
+        }
         cb = [queue_ commandBuffer];
         enc = [cb computeCommandEncoder];
       };
@@ -1417,7 +1530,8 @@ bool MetalEngine::execute(const PipeState& state,
         if (!top_spec.enabled) { top_spec.enabled = true; top_spec.mode = "subject"; }
         flush_for_sync();
         if (!compute_ai_mask_into_buf(cur, top_spec, state.ane.ai_mask_strength, false, work_w, work_h, stats, err)) {
-          [enc endEncoding]; return false;
+          [enc endEncoding];
+          return abort_render(err);
         }
         if (state.ane.ai_subject_mask && std::fabs(state.ane.ai_mask_exposure_boost) > 1e-4f) {
           ExposureInstUniformsGPU eu{work_w, work_h, 1u, 24u, 0.0f, std::exp2(state.ane.ai_mask_exposure_boost), state.ane.ai_mask_strength, 0.0f};
@@ -1440,7 +1554,8 @@ bool MetalEngine::execute(const PipeState& state,
           flush_for_sync();
           float op = ep.mask.has_blend ? std::clamp(ep.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : ep.mask.opacity;
           if (!compute_ai_mask_into_buf(cur, ep.mask.ai, op, ep.mask.invert, work_w, work_h, stats, err)) {
-            [enc endEncoding]; return false;
+            [enc endEncoding];
+            return abort_render(err);
           }
           maybe_export_mask("exposure", ep.multi_priority);
         } else if (needs_mask) {
@@ -1459,6 +1574,12 @@ bool MetalEngine::execute(const PipeState& state,
 
       // ToneEqualizer
       if (state.toneequal.enabled) {
+        // The general path always rebuilds tex_te_q4_ with a different filter
+        // (no exposure/black pre-boost), so it must never be reused by the fused
+        // path afterwards. Reported through the commit so a failed render can
+        // drop it instead of leaving a stale-map fingerprint behind.
+        commit.te = true;
+        commit.te_hash = 0;
         SpatialF32UniformsGPU tu{work_w, work_h, te_map_w_, te_map_h_, state.toneequal.exposure_boost, 0, 0, 0};
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:1]; [enc setBytes:&tu length:sizeof(tu) atIndex:2];
         dispatch_2d(enc, pso_te_ext_f4_, te_map_w_, te_map_h_);
@@ -1467,21 +1588,38 @@ bool MetalEngine::execute(const PipeState& state,
         dispatch_2d(enc, pso_te_q4_h_, te_map_w_, te_map_h_);
         [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:0]; [enc setTexture:tex_te_q4_ atIndex:0]; [enc setBytes:&tbu length:sizeof(tbu) atIndex:1];
         dispatch_2d(enc, pso_te_q4_v_, te_map_w_, te_map_h_);
+        const bool te_needs_mask = state.toneequal.mask.enabled &&
+            ((state.toneequal.mask.has_blend && (state.toneequal.mask.blend.mask_mode & 0x0Eu)) || !state.toneequal.mask.shapes.empty());
+        if (te_needs_mask) {
+          encode_mask_f4(enc, cur, buf_mask_f32_, state.toneequal.mask, work_w, work_h, flip_mode, state.crop, stats.dispatch_count, stats.mask_passes);
+          maybe_export_mask("toneequal", 0);
+        }
         ToneEqApplyF32UniformsGPU tau{}; tau.width = work_w; tau.height = work_h; tau.exposure_boost = state.toneequal.exposure_boost;
+        tau.has_mask = te_needs_mask ? 1u : 0u;
+        tau.opacity = state.toneequal.mask.has_blend ? std::clamp(state.toneequal.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
         for (int i = 0; i < 9; ++i) tau.ev[i] = state.toneequal.ev[i];
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setTexture:tex_te_q4_ atIndex:0]; [enc setBytes:&tau length:sizeof(tau) atIndex:2];
+        [enc setBuffer:(te_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
         dispatch_2d(enc, pso_te_apply_f4_, work_w, work_h);
         swap_io(); stats.dispatch_count += 4; stats.spatial_passes += 1;
       }
 
       // ChannelMixerRGB
       if (state.channelmixerrgb.enabled) {
+        const bool cm_needs_mask = state.channelmixerrgb.mask.enabled &&
+            ((state.channelmixerrgb.mask.has_blend && (state.channelmixerrgb.mask.blend.mask_mode & 0x0Eu)) || !state.channelmixerrgb.mask.shapes.empty());
+        if (cm_needs_mask) {
+          encode_mask_f4(enc, cur, buf_mask_f32_, state.channelmixerrgb.mask, work_w, work_h, flip_mode, state.crop, stats.dispatch_count, stats.mask_passes);
+          maybe_export_mask("channelmixerrgb", state.channelmixerrgb.multi_priority);
+        }
         float m[9]; compute_channelmixerrgb_matrix(state.channelmixerrgb, m);
         Mat3UniformsGPU mu{}; mu.width = work_w; mu.height = work_h; mu.clip_neg = state.channelmixerrgb.clip ? 1u : 0u;
-        set_mat3_rows(mu.row0, mu.row1, mu.row2, m); mu.opacity = 1.0f;
+        mu.has_mask = cm_needs_mask ? 1u : 0u;
+        set_mat3_rows(mu.row0, mu.row1, mu.row2, m);
+        mu.opacity = state.channelmixerrgb.mask.has_blend ? std::clamp(state.channelmixerrgb.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:2]; [enc setBytes:&mu length:sizeof(mu) atIndex:3];
+        [enc setBuffer:(cm_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2]; [enc setBytes:&mu length:sizeof(mu) atIndex:3];
         dispatch_2d(enc, pso_chmix_f4_, work_w, work_h);
         swap_io(); stats.dispatch_count += 1;
       }
@@ -1508,7 +1646,15 @@ bool MetalEngine::execute(const PipeState& state,
 
       // ColorEqual
       if (state.colorequal.enabled) {
-        ColorEqualUniformsGPU ceu{}; ceu.width = work_w; ceu.height = work_h; ceu.opacity = 1.0f;
+        const bool ce_needs_mask = state.colorequal.mask.enabled &&
+            ((state.colorequal.mask.has_blend && (state.colorequal.mask.blend.mask_mode & 0x0Eu)) || !state.colorequal.mask.shapes.empty());
+        if (ce_needs_mask) {
+          encode_mask_f4(enc, cur, buf_mask_f32_, state.colorequal.mask, work_w, work_h, flip_mode, state.crop, stats.dispatch_count, stats.mask_passes);
+          maybe_export_mask("colorequal", state.colorequal.multi_priority);
+        }
+        ColorEqualUniformsGPU ceu{}; ceu.width = work_w; ceu.height = work_h;
+        ceu.has_mask = ce_needs_mask ? 1u : 0u;
+        ceu.opacity = state.colorequal.mask.has_blend ? std::clamp(state.colorequal.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
         ceu.threshold = state.colorequal.threshold; ceu.smoothing_hue = state.colorequal.smoothing_hue;
         ceu.hue_shift_rad = state.colorequal.hue_shift * 3.14159265f / 180.0f;
         for (int i = 0; i < 8; ++i) {
@@ -1516,7 +1662,7 @@ bool MetalEngine::execute(const PipeState& state,
           ceu.bright[i] = state.colorequal.bright[i];
         }
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:2]; [enc setBytes:&ceu length:sizeof(ceu) atIndex:3];
+        [enc setBuffer:(ce_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2]; [enc setBytes:&ceu length:sizeof(ceu) atIndex:3];
         dispatch_2d(enc, pso_colorequal_f4_, work_w, work_h);
         swap_io(); stats.dispatch_count += 1;
       }
@@ -1533,7 +1679,8 @@ bool MetalEngine::execute(const PipeState& state,
           flush_for_sync();
           float op = cb_p.mask.has_blend ? std::clamp(cb_p.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : cb_p.mask.opacity;
           if (!compute_ai_mask_into_buf(cur, cb_p.mask.ai, op, cb_p.mask.invert, work_w, work_h, stats, err)) {
-            [enc endEncoding]; return false;
+            [enc endEncoding];
+            return abort_render(err);
           }
           maybe_export_mask("colorbalancergb", cb_p.multi_priority);
         } else if (needs_mask) {
@@ -1698,8 +1845,10 @@ bool MetalEngine::execute(const PipeState& state,
         dispatch_2d(enc, pso_mfx_buf_to_tex_, out_w, out_h);
         [enc endEncoding];
         std::string up_backend;
-        if (!ane_->encode_metalfx_upscale(cb, tex_in, tex_s1, up_backend, err)) return false;
-        if (scale == 4u && !ane_->encode_metalfx_upscale(cb, tex_s1, tex_fin, up_backend, err)) return false;
+        if (!ane_->encode_metalfx_upscale(cb, tex_in, tex_s1, up_backend, err))
+          return abort_render(err);
+        if (scale == 4u && !ane_->encode_metalfx_upscale(cb, tex_s1, tex_fin, up_backend, err))
+          return abort_render(err);
         enc = [cb computeCommandEncoder];
         final_f4 = [device_ newBufferWithLength:size_t(target_w) * target_h * sizeof(float) * 4 options:MTLResourceStorageModePrivate];
         AiMetalFxBridgeUniformsGPU bu_out{target_w, target_h, state.ane.upscale.sharpness, 0.0f};
@@ -1742,6 +1891,14 @@ bool MetalEngine::execute(const PipeState& state,
         stats.dispatch_count += 2;
       } else {
         id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
+        if (custom_out_buf) {
+          const size_t need = size_t(out_w) * out_h * (pack_16bit ? 8u : 4u);
+          if (custom_out_buf.length < need) {
+            [enc endEncoding];
+            return abort_render("Custom output buffer too small for export: need " + std::to_string(need) +
+                                " bytes, have " + std::to_string(custom_out_buf.length));
+          }
+        }
         [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setBuffer:target_out offset:0 atIndex:1];
         [enc setBuffer:buf_audit_ offset:0 atIndex:2]; [enc setBytes:&cou length:sizeof(cou) atIndex:3];
         dispatch_2d(enc, pack_16bit ? pso_pack16_f4_ : pso_pack8_f4_, out_w, out_h);
@@ -1781,16 +1938,30 @@ bool MetalEngine::execute(const PipeState& state,
       [enc endEncoding];
     }
 
+    if (sync_failed) {
+      [enc endEncoding];
+      return abort_render(sync_err);
+    }
+
     if (on_done != nil) {
       PipeStats base_stats = stats;
       id<MTLBuffer> audit_ref = buf_audit_;
+      const CacheCommit pending = commit;
       [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         PipeStats fin = base_stats;
+        const bool failed = completed.error != nil;
+        // Publish (or drop) cache validity BEFORE releasing the caller, which is
+        // what hands this engine to the next submission.
+        if (failed) invalidate_cache_state(); else commit_cache_state(pending);
         if (completed.GPUEndTime > completed.GPUStartTime) fin.gpu_ms = (completed.GPUEndTime - completed.GPUStartTime) * 1000.0;
         auto* ap = static_cast<const uint32_t*>(audit_ref.contents);
         fin.nan_count = ap[0]; fin.inf_count = ap[1];
         fin.wall_ms = now_ms() - t_wall0;
         fin.peak_rss_mb = current_rss_mb();
+        if (failed) {
+          fin.nan_count = UINT32_MAX;
+          fin.inf_count = UINT32_MAX;
+        }
         on_done(fin);
       }];
       [cb commit];
@@ -1799,7 +1970,11 @@ bool MetalEngine::execute(const PipeState& state,
 
     [cb commit];
     [cb waitUntilCompleted];
-    if (cb.error) { err = std::string("Metal command buffer error: ") + cb.error.localizedDescription.UTF8String; return false; }
+    if (cb.error) {
+      return abort_render(std::string("Metal command buffer error: ") +
+                          cb.error.localizedDescription.UTF8String);
+    }
+    commit_cache_state(commit);
     if (cb.GPUEndTime > cb.GPUStartTime) stats.gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
     stats.nan_count = audit_ptr[0];
     stats.inf_count = audit_ptr[1];

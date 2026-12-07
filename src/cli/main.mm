@@ -563,6 +563,11 @@ int main(int argc, char** argv) {
       }
       const bt::ExportFormat fmt = bt::detect_export_format(abs_out.empty() ? "out.jpg" : abs_out, png_bpp);
       const bool pack16 = (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
+      std::ostringstream mlrefs;
+      for (size_t mi = 0; mi < match_look_refs.size(); ++mi) {
+        if (mi) mlrefs << "\n";
+        mlrefs << fs::absolute(match_look_refs[mi]).string();
+      }
       std::ostringstream req;
       req << "{\"cmd\":\"render\""
           << ",\"input\":\"" << bt::json_escape(abs_in) << "\""
@@ -574,7 +579,38 @@ int main(int argc, char** argv) {
           << ",\"height\":" << vp_h
           << ",\"quality\":" << int(std::round(jpeg_quality * 100.0f))
           << ",\"pack_16bit\":" << (pack16 ? "true" : "false")
-          << ",\"no_disk_write\":" << (no_disk_write ? "true" : "false") << "}";
+          << ",\"no_disk_write\":" << (no_disk_write ? "true" : "false")
+          << ",\"live_sync\":false"
+          << ",\"use_session_state\":false"
+          << ",\"display_p3\":" << (display_p3 ? "true" : "false")
+          << ",\"icc_type\":\"" << bt::json_escape(icc_type_str) << "\""
+          << ",\"icc_file\":\"" << bt::json_escape(icc_file_path) << "\""
+          << ",\"icc_intent\":\"" << bt::json_escape(icc_intent_str) << "\""
+          << ",\"upscale\":" << (upscale ? "true" : "false")
+          << ",\"no_fusion\":" << (!enable_fusion ? "true" : "false")
+          << ",\"hdr_gainmap\":" << (cli_hdr_gainmap ? "true" : "false")
+          << ",\"hdr_pq\":" << (cli_hdr_pq ? "true" : "false")
+          << ",\"hdr_headroom\":" << cli_hdr_headroom
+          << ",\"auto_lens\":" << (cli_auto_lens ? "true" : "false")
+          << ",\"export_masks\":" << (export_masks ? "true" : "false")
+          << ",\"write_xmp\":\"" << bt::json_escape(cli_write_xmp) << "\""
+          << ",\"style\":\"" << bt::json_escape(style_arg) << "\""
+          << ",\"style_overwrite\":" << (style_overwrite ? "true" : "false")
+          << ",\"match_refs\":\"" << bt::json_escape(mlrefs.str()) << "\""
+          << ",\"look_impact\":" << look_impact
+          << ",\"force_match\":" << (force_match ? "true" : "false")
+          << ",\"match_groups\":\"" << bt::json_escape(match_groups_str) << "\""
+          << ",\"auto_grade\":" << (auto_grade ? "true" : "false")
+          << ",\"ai_raw_denoise\":" << (cli_ai_raw_denoise ? "true" : "false")
+          << ",\"ai_raw_denoise_strength\":" << cli_ai_raw_denoise_str
+          << ",\"ai_rgb_denoise\":" << (cli_ai_rgb_denoise ? "true" : "false")
+          << ",\"ai_rgb_denoise_strength\":" << cli_ai_rgb_denoise_str
+          << ",\"ai_detail\":" << cli_ai_detail
+          << ",\"ai_upscale\":" << cli_ai_upscale
+          << ",\"ai_mask_arg\":\"" << bt::json_escape(cli_ai_mask_arg) << "\""
+          << ",\"ai_mask_out\":\"" << bt::json_escape(cli_ai_mask_out) << "\""
+          << ",\"ai_mask_overlay\":\"" << bt::json_escape(cli_ai_mask_overlay) << "\""
+          << "}";
       std::string resp;
       if (!bt::daemon_request(session_name, req.str(), resp, derr, true)) {
         return fail_fast(4, "DAEMON_ERROR", derr);
