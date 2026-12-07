@@ -496,35 +496,26 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         *state_ = st;
       }
 
-      // Compute aspect-preserving bounding box (never upscales unless upscale enabled)
-      const auto& ri = engine_->raw_info();
-      const uint32_t rp_w = (ri.raw_width > 0 && !ri.is_rgb_input && st.rawprepare.enabled)
-          ? uint32_t(std::max<int32_t>(1, int32_t(ri.raw_width) - st.rawprepare.crop_left - st.rawprepare.crop_right))
-          : ri.width;
-      const uint32_t rp_h = (ri.raw_height > 0 && !ri.is_rgb_input && st.rawprepare.enabled)
-          ? uint32_t(std::max<int32_t>(1, int32_t(ri.raw_height) - st.rawprepare.crop_top - st.rawprepare.crop_bottom))
-          : ri.height;
-      int32_t orient = st.flip.enabled ? st.flip.orientation : -1;
-      if (orient < 0) orient = ri.flip;
-      const bool rot90 = (orient == 5 || orient == 6);
-      uint32_t src_w = rot90 ? rp_h : rp_w;
-      uint32_t src_h = rot90 ? rp_w : rp_h;
-      if (st.crop.enabled) {
-        src_w = std::max(1u, uint32_t(std::round(src_w * std::clamp(st.crop.cw - st.crop.cx, 0.01f, 1.0f))));
-        src_h = std::max(1u, uint32_t(std::round(src_h * std::clamp(st.crop.ch - st.crop.cy, 0.01f, 1.0f))));
-      }
-      uint32_t out_w = src_w, out_h = src_h;
-      if (vp_w > 0 || vp_h > 0) {
-        double sx = (vp_w > 0) ? double(vp_w) / double(src_w) : 1.0;
-        double sy = (vp_h > 0) ? double(vp_h) / double(src_h) : 1.0;
-        double s = std::min(1.0, std::min(sx, sy));
-        out_w = std::max(1u, uint32_t(std::round(src_w * s)));
-        out_h = std::max(1u, uint32_t(std::round(src_h * s)));
-      }
+      // Geometry and packing are derived exactly like the cold CLI path
+      // (src/cli/main.mm). The requested viewport is handed straight to the
+      // engine, which applies rawprepare crop + EXIF flip and only clamps the
+      // scale to 1:1 when `state.upscale` is false. Re-deriving an
+      // aspect-preserving bounding box here unconditionally clamped the scale
+      // to <= 1.0, so a requested 1280x960 upscale of a 640x480 frame came out
+      // 640x480 and the session output diverged from cold CLI output.
+      const std::string fmt_probe_path = output.empty() ? std::string("out.png") : output;
+      const ExportFormat fmt = detect_export_format(fmt_probe_path, pack_16bit ? 16 : 8);
+      // HDR-PQ HEIC reads its source pixels as native uint16 PQ samples, so the
+      // pack stage must emit 16-bit even when the requested container is HEIC
+      // and `pack_16bit` was derived from png/tiff bpp alone. Packing 8-bit here
+      // fed byte-garbage into the PQ writer and the decoded HDR output differed
+      // from cold CLI output, which ORs in `state.colorout.hdr_pq`.
+      const bool pack16 = st.colorout.hdr_pq || pack_16bit ||
+                          fmt == ExportFormat::PNG16 || fmt == ExportFormat::TIFF16;
 
       PipeStats stats;
       std::string err;
-      if (!engine_->process(st, out_w, out_h, pack_16bit, stats, err)) {
+      if (!engine_->process(st, vp_w, vp_h, pack16, stats, err)) {
         return "{\"ok\":false,\"code\":\"GPU_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
       }
 
@@ -540,7 +531,6 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
 
       double export_ms = 0.0;
       if (!no_disk_write && !output.empty()) {
-        ExportFormat fmt = detect_export_format(output, pack_16bit ? 16 : 8);
         const OutputColorSpace effective_ocs =
             (st.colorout.display_p3 && st.colorout.color_space == OutputColorSpace::SRGB)
                 ? OutputColorSpace::DisplayP3
@@ -577,6 +567,7 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
          << ",\"input\":\"" << json_escape(*raw_path_) << "\""
          << ",\"output\":\"" << json_escape(output) << "\""
          << ",\"fp32_pipeline\":true"
+         << ",\"pack_16bit\":" << (pack16 ? "true" : "false")
          << ",\"geometry\":{\"out_width\":" << engine_->output_width()
          << ",\"out_height\":" << engine_->output_height() << "}"
          << ",\"audit\":{\"nan_count\":" << stats.nan_count

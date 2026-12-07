@@ -56,10 +56,12 @@ set(METAL_SPATIAL_SRC ${CMAKE_SOURCE_DIR}/src/metal/spatial_kernels.metal)
 set(METAL_P0_SRC      ${CMAKE_SOURCE_DIR}/src/metal/p0_fp32_kernels.metal)
 set(METAL_AI_SRC      ${CMAKE_SOURCE_DIR}/src/metal/ai_fp32_kernels.metal)
 set(METAL_MOD_SRC     ${CMAKE_SOURCE_DIR}/src/metal/modern_iops_fp32.metal)
+set(METAL_XTRANS_SRC  ${CMAKE_SOURCE_DIR}/src/metal/xtrans_demosaic.metal)
 set(METAL_SPATIAL_AIR ${CMAKE_BINARY_DIR}/spatial_kernels.air)
 set(METAL_P0_AIR      ${CMAKE_BINARY_DIR}/p0_fp32_kernels.air)
 set(METAL_AI_AIR      ${CMAKE_BINARY_DIR}/ai_fp32_kernels.air)
 set(METAL_MOD_AIR     ${CMAKE_BINARY_DIR}/modern_iops_fp32.air)
+set(METAL_XTRANS_AIR  ${CMAKE_BINARY_DIR}/xtrans_demosaic.air)
 set(METAL_LIB         ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
 
 add_custom_command(
@@ -91,9 +93,16 @@ add_custom_command(
 )
 
 add_custom_command(
+  OUTPUT ${METAL_XTRANS_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_XTRANS_SRC} -o ${METAL_XTRANS_AIR}
+  DEPENDS ${METAL_XTRANS_SRC}
+  COMMENT "Compiling Metal FP32 X-Trans demosaic kernel (xtrans_demosaic.metal)"
+)
+
+add_custom_command(
   OUTPUT ${METAL_LIB}
-  COMMAND xcrun metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} -o ${METAL_LIB}
-  DEPENDS ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR}
+  COMMAND xcrun metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} -o ${METAL_LIB}
+  DEPENDS ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR}
   COMMENT "Linking spatial_kernels.metallib"
 )
 
