@@ -369,6 +369,17 @@ static void set_mat3_packed12(float dst[12], const float m[9]) {
   dst[8] = m[6]; dst[9] = m[7]; dst[10] = m[8]; dst[11] = 0.0f;
 }
 
+// Canonical pointwise stage order. The fused kernel, the --no-fusion reference
+// walk and the modern creative tail all iterate exactly this order, so every
+// fusion mode evaluates the same math in the same sequence.
+static const uint32_t kPointwiseStageOrder[] = {
+    STAGE_COLORIN, STAGE_EXPOSURE, STAGE_TONEEQUAL, STAGE_CHANNELMIXER,
+    STAGE_PRIMARIES, STAGE_NEGADOCTOR, STAGE_RGBLEVELS, STAGE_COLOREQUAL,
+    STAGE_COLORBALANCERGB, STAGE_COLORHARMONIZER, STAGE_MONOCHROME,
+    STAGE_COLORCONTRAST, STAGE_SPLITTONING, STAGE_GRADUATEDND,
+    STAGE_VIGNETTE, STAGE_SIGMOID, STAGE_AGX, STAGE_FILMICRGB,
+    STAGE_SPEKTRAFILM};
+
 static void dispatch_2d(id<MTLComputeCommandEncoder> enc,
                         id<MTLComputePipelineState> pso,
                         uint32_t w, uint32_t h,
@@ -1118,7 +1129,14 @@ bool MetalEngine::execute(const PipeState& state,
       (state.toneequal.enabled && state.toneequal.mask.enabled) ||
       (state.channelmixerrgb.enabled && state.channelmixerrgb.mask.enabled) ||
       (state.colorequal.enabled && state.colorequal.mask.enabled);
-  const bool can_fuse_single_pass = !cold_trivial_skip && !has_multi_exp && !has_multi_cb &&
+  // PipeState::enable_fusion is the --no-fusion contract. It must not change
+  // WHICH pipe is selected (that would silently swap in the general path, whose
+  // stage order differs from the fused one); it only decides whether the
+  // pointwise stages of the selected pipe are collapsed into one dispatch or
+  // walked one stage per dispatch, in the exact same order. fused_ops_count is
+  // only ever incremented when a stage really was fused.
+  const bool fusion_allowed = state.enable_fusion;
+  const bool single_pass_eligible = !cold_trivial_skip && !has_multi_exp && !has_multi_cb &&
                                     !has_ai_ops && !has_post_spatial && !has_hdr_or_edr &&
                                     !masked_pointwise_needs_reference_path;
 
@@ -1423,10 +1441,12 @@ bool MetalEngine::execute(const PipeState& state,
     }
 
     // =========================================================================
-    // FAST PATH: 1-DISPATCH PURE FP32 RUNTIME MSL SHADER-GRAPH FUSION!
-    // (120 Hz ProMotion 4K Scrubbing + Minimal-Bandwidth 24 MP Export!)
+    // POINTWISE STAGE PLAN: 1-DISPATCH PURE FP32 RUNTIME MSL SHADER-GRAPH FUSION
+    // when PipeState::enable_fusion is set (120 Hz ProMotion 4K Scrubbing +
+    // Minimal-Bandwidth 24 MP Export!), otherwise the very same stage plan is
+    // walked one stage per dispatch (--no-fusion reference path).
     // =========================================================================
-    if (can_fuse_single_pass) {
+    if (single_pass_eligible) {
       id<MTLBuffer> base_in = buf_spatial_cache_f4_;
 
       // 1/4-res Tone Equalizer guided map (dirty-tracked, includes pre-stage exposure.ev & black for exact fused==unfused parity!)
@@ -1485,11 +1505,6 @@ bool MetalEngine::execute(const PipeState& state,
       FusedPointwiseUniforms fu{};
       fill_fused_fp32_uniforms(state, work_w, work_h, !raw_.info.is_rgb_input,
                                exp_has_mask, cb_has_mask, out_mode_bit, sbits, mbits, fu);
-      id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(sbits, mbits, fused_ops);
-      if (!pso) {
-        [enc endEncoding];
-        return abort_render("FP32 ShaderGraphFuser pipeline compile failed");
-      }
 
       id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
       if (custom_out_buf && drawable_tex == nil) {
@@ -1500,21 +1515,86 @@ bool MetalEngine::execute(const PipeState& state,
                               " bytes, have " + std::to_string(custom_out_buf.length));
         }
       }
-      [enc setBuffer:base_in offset:0 atIndex:0];
-      [enc setBuffer:target_out offset:0 atIndex:1];
-      [enc setBytes:&fu length:sizeof(fu) atIndex:2];
-      [enc setBuffer:(exp_has_mask ? buf_mask_exp_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
-      [enc setBuffer:(cb_has_mask ? buf_mask_cb_f32_ : buf_dummy_f32_) offset:0 atIndex:4];
-      [enc setBuffer:buf_audit_ offset:0 atIndex:5];
-      [enc setTexture:tex_te_q4_ atIndex:0];
-      if (drawable_tex != nil) {
-        [enc setTexture:drawable_tex atIndex:1];
-        dispatch_2d(enc, pso, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height));
+
+      if (fusion_allowed) {
+        id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(sbits, mbits, fused_ops);
+        if (!pso) {
+          [enc endEncoding];
+          return abort_render("FP32 ShaderGraphFuser pipeline compile failed");
+        }
+        [enc setBuffer:base_in offset:0 atIndex:0];
+        [enc setBuffer:target_out offset:0 atIndex:1];
+        [enc setBytes:&fu length:sizeof(fu) atIndex:2];
+        [enc setBuffer:(exp_has_mask ? buf_mask_exp_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
+        [enc setBuffer:(cb_has_mask ? buf_mask_cb_f32_ : buf_dummy_f32_) offset:0 atIndex:4];
+        [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+        [enc setTexture:tex_te_q4_ atIndex:0];
+        if (drawable_tex != nil) {
+          [enc setTexture:drawable_tex atIndex:1];
+          dispatch_2d(enc, pso, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height));
+        } else {
+          dispatch_2d(enc, pso, work_w, work_h);
+        }
+        stats.dispatch_count += 1;
+        stats.fused_ops_count = fused_ops;
       } else {
-        dispatch_2d(enc, pso, work_w, work_h);
+        // `--no-fusion`: the SAME stage plan, one dispatch per stage, in exactly
+        // the order the fused kernel evaluates it. Every intermediate result is
+        // written back as float4 (identical FP32 values, no precision change), so
+        // the reference path is pixel-identical to the fused path by construction
+        // while performing N real round-trips through memory.
+        const uint32_t pointwise_bits = sbits & ~out_mode_bit;
+        id<MTLBuffer> step_src = base_in;
+        id<MTLBuffer> step_dst = buf_ping_f4_;
+        bool use_ping = true;
+        for (uint32_t stage_bit : kPointwiseStageOrder) {
+          if ((pointwise_bits & stage_bit) == 0u) continue;
+          uint32_t stage_mask_bits = 0u;
+          if (stage_bit == STAGE_EXPOSURE && (mbits & 1u)) stage_mask_bits = 1u;
+          else if (stage_bit == STAGE_COLORBALANCERGB && (mbits & 2u)) stage_mask_bits = 2u;
+          uint32_t stage_ops = 0;
+          id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(stage_bit, stage_mask_bits, stage_ops);
+          if (!pso) {
+            [enc endEncoding];
+            return abort_render("FP32 single-stage pipeline compile failed for unfused stage plan");
+          }
+          [enc setBuffer:step_src offset:0 atIndex:0];
+          [enc setBuffer:step_dst offset:0 atIndex:1];
+          [enc setBytes:&fu length:sizeof(fu) atIndex:2];
+          [enc setBuffer:((stage_mask_bits & 1u) ? buf_mask_exp_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
+          [enc setBuffer:((stage_mask_bits & 2u) ? buf_mask_cb_f32_ : buf_dummy_f32_) offset:0 atIndex:4];
+          [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+          [enc setTexture:tex_te_q4_ atIndex:0];
+          dispatch_2d(enc, pso, work_w, work_h);
+          stats.dispatch_count += 1;
+          step_src = step_dst;
+          step_dst = use_ping ? buf_pong_f4_ : buf_ping_f4_;
+          use_ping = !use_ping;
+        }
+        if (out_mode_bit != 0u) {
+          uint32_t out_ops = 0;
+          id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(out_mode_bit, 0u, out_ops);
+          if (!pso) {
+            [enc endEncoding];
+            return abort_render("FP32 colorout pipeline compile failed for unfused stage plan");
+          }
+          [enc setBuffer:step_src offset:0 atIndex:0];
+          [enc setBuffer:target_out offset:0 atIndex:1];
+          [enc setBytes:&fu length:sizeof(fu) atIndex:2];
+          [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3];
+          [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
+          [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+          [enc setTexture:tex_te_q4_ atIndex:0];
+          if (drawable_tex != nil) {
+            [enc setTexture:drawable_tex atIndex:1];
+            dispatch_2d(enc, pso, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height));
+          } else {
+            dispatch_2d(enc, pso, work_w, work_h);
+          }
+          stats.dispatch_count += 1;
+        }
+        // Nothing was fused: fused_ops_count stays 0 for the reference path.
       }
-      stats.dispatch_count += 1;
-      stats.fused_ops_count = fused_ops;
       [enc endEncoding];
     } else {
       // =======================================================================
@@ -1756,7 +1836,10 @@ bool MetalEngine::execute(const PipeState& state,
         enc = [cb computeCommandEncoder];
       }
 
-      // Fused Modern Creative Pointwise Tail (primaries/rgblevels/harmonizer/negadoctor/monochrome/colorcontrast/splittoning/gnd/vignette/tone-mapper -> float4)
+      // Modern Creative Pointwise Tail (primaries/rgblevels/harmonizer/negadoctor/monochrome/colorcontrast/splittoning/gnd/vignette/tone-mapper -> float4)
+      // Fused when PipeState::enable_fusion is set (1 dispatch for the whole
+      // tail); with --no-fusion each enabled stage runs through its own
+      // single-stage FP32 kernel and the fused_ops counter stays at 0.
       {
         uint32_t sbits = 0, mbits = 0, fops = 0;
         FusedPointwiseUniforms fu{};
@@ -1774,14 +1857,35 @@ bool MetalEngine::execute(const PipeState& state,
         }
         fill_fused_fp32_uniforms(tail, work_w, work_h, false, false, false, 0u, sbits, mbits, fu);
         if (sbits != 0u) {
-          id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(sbits, 0u, fops);
-          if (pso) {
-            [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-            [enc setBytes:&fu length:sizeof(fu) atIndex:2];
-            [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
-            [enc setBuffer:buf_audit_ offset:0 atIndex:5]; [enc setTexture:tex_te_q4_ atIndex:0];
-            dispatch_2d(enc, pso, work_w, work_h);
-            swap_io(); stats.dispatch_count += 1; stats.fused_ops_count += fops;
+          if (fusion_allowed) {
+            id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(sbits, 0u, fops);
+            if (pso) {
+              [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
+              [enc setBytes:&fu length:sizeof(fu) atIndex:2];
+              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
+              [enc setBuffer:buf_audit_ offset:0 atIndex:5]; [enc setTexture:tex_te_q4_ atIndex:0];
+              dispatch_2d(enc, pso, work_w, work_h);
+              swap_io(); stats.dispatch_count += 1; stats.fused_ops_count += fops;
+            }
+          } else {
+            // Unfused tail: one dispatch per enabled stage, in pipeline order
+            // (identical per-stage math, but no cross-stage fusion and a real
+            // float4 round-trip through memory between dispatches).
+            for (uint32_t stage_bit : kPointwiseStageOrder) {
+              if ((sbits & stage_bit) == 0u) continue;
+              uint32_t single_ops = 0;
+              id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(stage_bit, 0u, single_ops);
+              if (!pso) {
+                [enc endEncoding];
+                return abort_render("FP32 single-stage pipeline compile failed for unfused tail");
+              }
+              [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
+              [enc setBytes:&fu length:sizeof(fu) atIndex:2];
+              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
+              [enc setBuffer:buf_audit_ offset:0 atIndex:5]; [enc setTexture:tex_te_q4_ atIndex:0];
+              dispatch_2d(enc, pso, work_w, work_h);
+              swap_io(); stats.dispatch_count += 1;
+            }
           }
         }
       }
