@@ -649,6 +649,10 @@ kernel void mask_eval_f4(device const float4* img [[buffer(0)]],
 
   if (!any_component) combined = 1.0f;
   if (u.mask_combine & 1u) combined = 1.0f - combined;
+  // SINGLE SOURCE OF TRUTH for blend opacity: the mask buffer stores the final
+  // blended weight (drawn/parametric/raster coverage * module blend opacity).
+  // Every consumer must use mask_buf[idx] verbatim; multiplying by any module
+  // opacity uniform again would square the opacity (50% masked == 25% uniform).
   mask_out[idx] = clamp(combined * u.opacity, 0.0f, 1.0f);
 }
 
@@ -993,7 +997,8 @@ kernel void toneequal_apply_f4(device const float4* src [[buffer(0)]],
   const uint idx = gid.y * u.width + gid.x;
   const float3 orig = src[idx].rgb;
   const float3 mod = orig * exp2(corr / wsum);
-  const float w = u.has_mask ? (mask_buf[idx] * u.opacity) : u.opacity;
+  // mask_buf already folds in blend opacity (see mask_eval_f4) -> use verbatim.
+  const float w = u.has_mask ? mask_buf[idx] : u.opacity;
   dst[idx] = float4(mix(orig, mod, w), 1.0f);
 }
 
