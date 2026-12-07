@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, struct, subprocess, sys, tempfile, zlib
+import json, os, shutil, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 from edit_contract import Contract
 
@@ -124,14 +124,36 @@ def main():
         rb=run([BATCH,t/'badmanifest.txt',t/'bout','jpg','--parallel','2'],timeout=30)
         check('P1_8_strict_validation_nonzero',r1.returncode!=0 and r2.returncode!=0 and r3.returncode!=0 and rb.returncode!=0 and 'UNSUPPORTED_OP' in (r1.stdout+r1.stderr) and 'UNKNOWN_PARAM' in (r2.stdout+r2.stderr),f'rc={r1.returncode},{r2.returncode},{r3.returncode},batch={rb.returncode}')
         # 9. 60 MP batch memory safety at full output resolution.
+        #    Uses an isolated (freshly created) output directory so no stale export can
+        #    satisfy the dimension check, a valid 4-column workflow manifest with real
+        #    workflow XMPs so jobs are actually parsed and processed, and asserts the
+        #    reported job counters before inspecting any output pixel dimensions.
         g=run([GEN,t/'hi60.dng',8000,7500],timeout=120)
-        (t/'manifest.txt').write_text(f'0\t0\t{t}/hi60.dng\t-\n')
-        (t/'bout').mkdir()
-        br=run([BATCH,t/'manifest.txt',t/'bout','jpg','--parallel','2'],timeout=180)
-        out=t/'bout'/'photo_000_wf1.jpg'
-        dims=run(['sips','-g','pixelWidth','-g','pixelHeight',out]) if out.exists() else None
-        ok=br.returncode==0 and out.exists() and dims and 'pixelWidth: 8000' in dims.stdout and 'pixelHeight: 7500' in dims.stdout and '"photos_ok": 1' in br.stdout
-        check('P1_9_60mp_batch_memory_safety',bool(ok),(br.stderr+br.stdout)[-240:])
+        wf1=ROOT/'bench'/'workflows'/'wf1_lowlight_denoise.xmp'
+        wf2=ROOT/'bench'/'workflows'/'wf2_landscape_sharpen.xmp'
+        manifest=t/'batch60_manifest.txt'
+        manifest.write_text(f'0\t0\t{t}/hi60.dng\t{wf1}\n1\t1\t{t}/hi60.dng\t{wf2}\n')
+        out60=t/'bout60'
+        if out60.exists(): shutil.rmtree(out60)
+        out60.mkdir()
+        before=sorted(p.name for p in out60.iterdir())
+        br=run([BATCH,manifest,out60,'jpg','--parallel','2'],timeout=180)
+        try:
+            bj=json.loads(br.stdout)
+        except ValueError:
+            bj={}
+        total=bj.get('photos_total',0); done=bj.get('photos_ok',0)
+        expect=['photo_000_wf1.jpg','photo_001_wf2.jpg']
+        after=sorted(p.name for p in out60.iterdir())
+        jobs_ok=g.returncode==0 and total>0 and done==total and after==expect and before==[]
+        dims=[]
+        if jobs_ok:
+            for name in expect:
+                d=run(['sips','-g','pixelWidth','-g','pixelHeight',out60/name])
+                dims.append('pixelWidth: 8000' in d.stdout and 'pixelHeight: 7500' in d.stdout)
+        ok=br.returncode==0 and jobs_ok and dims==[True,True]
+        detail=f'rc={br.returncode} photos_ok={done}/{total} files={after} dims={dims} '+(br.stderr or '')
+        check('P1_9_60mp_batch_memory_safety',bool(ok),detail[-240:])
         xg=run([GEN,t/'xtrans.dng',780,540,'xtrans'],timeout=30)
         xr=cli(t/'xtrans.dng',t/'xtrans.jpg','--width',130,timeout=60)
         xj=json.loads(xr.stdout) if xr.returncode==0 and xr.stdout.strip().startswith('{') else {}
