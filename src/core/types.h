@@ -906,6 +906,12 @@ struct RawImageInfo {
   int32_t flip = 0;               // LibRaw orientation: 0=none, 3=180, 5=90CCW(EXIF 8), 6=90CW(EXIF 6)
   int32_t exif_orientation = 1;   // Standard EXIF 1..8
   bool is_rgb_input = false;      // true for HEIC/JPG/PNG/TIFF (non-Bayer, uses v50_jpg_order)
+  // Fujifilm X-Trans: 6x6 CFA tags (0=R, 1=G, 2=B) tiled over the raw plane.
+  // The Metal X-Trans demosaic indexes (y + crop_top) % 6, (x + crop_left) % 6,
+  // exactly like LibRaw's fcol(), so the GPU reconstructs the same mosaic the
+  // sensor recorded while orientation is applied once, later, in Metal.
+  bool is_xtrans = false;
+  uint8_t xtrans[6][6] = {{0}};
   CfaPattern cfa = CfaPattern::RGGB;
   float black[4] = {0.f, 0.f, 0.f, 0.f};
   float white = 16383.f;

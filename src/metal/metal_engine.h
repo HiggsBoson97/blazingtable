@@ -162,6 +162,7 @@ class MetalEngine {
 
   // Pure FP32 P0 Metal 4 Compute Pipelines
   id<MTLComputePipelineState> pso_rcd_f4_ = nil;
+  id<MTLComputePipelineState> pso_xtrans_f4_ = nil;
   id<MTLComputePipelineState> pso_flip_crop_f4_ = nil;
   id<MTLComputePipelineState> pso_mask_eval_f4_ = nil;
   id<MTLComputePipelineState> pso_colorin_f4_ = nil;

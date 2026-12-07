@@ -97,6 +97,17 @@ struct RawPrepFP32UniformsGPU {
   float white, hl_clip, rcd_inv_scale, _pad;
 };
 
+struct alignas(16) XTransPrepUniformsGPU {
+  uint32_t raw_width, raw_height, crop_left, crop_top;
+  uint32_t out_width, out_height, hl_enabled, _pad0;
+  float black[4];
+  float wb_mul[4];
+  float white, hl_clip, rcd_inv_scale, _pad1;
+  uint8_t xtrans[36];
+  uint8_t _pad2[12];
+};
+static_assert(sizeof(XTransPrepUniformsGPU) == 128, "XTransPrepUniformsGPU layout must match Metal XTransPrepUniforms");
+
 struct FlipCropUniformsGPU {
   uint32_t src_w, src_h, dst_w, dst_h, flip_mode, _pad0;
   float cx, cy, cw, ch;
@@ -443,6 +454,7 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
   };
 
   if (!(pso_rcd_f4_ = make_pso(@"rawprepare_rcd_singlepass_sram_f4"))) return false;
+  if (!(pso_xtrans_f4_ = make_pso(@"xtrans_demosaic_f4"))) return false;
   if (!(pso_flip_crop_f4_ = make_pso(@"flip_crop_scale_f4"))) return false;
   if (!(pso_mask_eval_f4_ = make_pso(@"mask_eval_f4"))) return false;
   if (!(pso_colorin_f4_ = make_pso(@"colorin_f4"))) return false;
@@ -1156,7 +1168,7 @@ bool MetalEngine::execute(const PipeState& state,
             cfa_source = buf_raw_denoised_;
             stats.dispatch_count += 1;
           }
-          if (raw_den) {
+          if (raw_den && !raw_.info.is_xtrans) {
             id<MTLBuffer> dst_raw = (cfa_source == buf_raw_denoised_)
                 ? [device_ newBufferWithLength:raw_bytes options:MTLResourceStorageModePrivate]
                 : (buf_raw_denoised_ && buf_raw_denoised_.length >= raw_bytes ? buf_raw_denoised_
@@ -1199,22 +1211,44 @@ bool MetalEngine::execute(const PipeState& state,
             }
           }
 
-          RawPrepFP32UniformsGPU rpu{};
-          rpu.raw_width = raw_.info.raw_width; rpu.raw_height = raw_.info.raw_height;
-          rpu.crop_left = raw_.info.crop_left + rp_l; rpu.crop_top = raw_.info.crop_top + rp_t;
-          rpu.out_width = full_w; rpu.out_height = full_h; rpu.cfa_pattern = uint32_t(raw_.info.cfa);
-          rpu.hl_enabled = state.highlights.enabled ? 1u : 0u;
-          for (int i = 0; i < 4; ++i) rpu.black[i] = state.rawprepare.override_levels ? state.rawprepare.black[i] : raw_.info.black[i];
-          rpu.white = state.rawprepare.override_levels ? state.rawprepare.white : raw_.info.white;
-          rpu.wb_mul[0] = wb[0]; rpu.wb_mul[1] = wb[1]; rpu.wb_mul[2] = wb[2]; rpu.wb_mul[3] = 1.0f;
-          rpu.hl_clip = state.highlights.clip;
-          rpu.rcd_inv_scale = 1.0f / std::max(1.0f, std::max({wb[0], wb[1], wb[2]}));
-          [enc setComputePipelineState:pso_rcd_f4_];
-          [enc setBuffer:cfa_source offset:0 atIndex:0];
-          [enc setBuffer:buf_demosaic_f4_ offset:0 atIndex:1];
-          [enc setBytes:&rpu length:sizeof(rpu) atIndex:2];
-          [enc dispatchThreadgroups:MTLSizeMake((full_w + 15) / 16, (full_h + 7) / 8, 1)
-              threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+          if (raw_.info.is_xtrans) {
+            XTransPrepUniformsGPU xtu{};
+            xtu.raw_width = raw_.info.raw_width; xtu.raw_height = raw_.info.raw_height;
+            xtu.crop_left = raw_.info.crop_left + rp_l; xtu.crop_top = raw_.info.crop_top + rp_t;
+            xtu.out_width = full_w; xtu.out_height = full_h;
+            xtu.hl_enabled = state.highlights.enabled ? 1u : 0u;
+            for (int i = 0; i < 4; ++i) xtu.black[i] = state.rawprepare.override_levels ? state.rawprepare.black[i] : raw_.info.black[i];
+            xtu.white = state.rawprepare.override_levels ? state.rawprepare.white : raw_.info.white;
+            xtu.wb_mul[0] = wb[0]; xtu.wb_mul[1] = wb[1]; xtu.wb_mul[2] = wb[2]; xtu.wb_mul[3] = 1.0f;
+            xtu.hl_clip = state.highlights.clip;
+            xtu.rcd_inv_scale = 1.0f / std::max(1.0f, std::max({wb[0], wb[1], wb[2]}));
+            for (int y = 0; y < 6; ++y)
+              for (int x = 0; x < 6; ++x)
+                xtu.xtrans[y * 6 + x] = raw_.info.xtrans[y][x];
+            [enc setComputePipelineState:pso_xtrans_f4_];
+            [enc setBuffer:cfa_source offset:0 atIndex:0];
+            [enc setBuffer:buf_demosaic_f4_ offset:0 atIndex:1];
+            [enc setBytes:&xtu length:sizeof(xtu) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((full_w + 15) / 16, (full_h + 15) / 16, 1)
+                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+          } else {
+            RawPrepFP32UniformsGPU rpu{};
+            rpu.raw_width = raw_.info.raw_width; rpu.raw_height = raw_.info.raw_height;
+            rpu.crop_left = raw_.info.crop_left + rp_l; rpu.crop_top = raw_.info.crop_top + rp_t;
+            rpu.out_width = full_w; rpu.out_height = full_h; rpu.cfa_pattern = uint32_t(raw_.info.cfa);
+            rpu.hl_enabled = state.highlights.enabled ? 1u : 0u;
+            for (int i = 0; i < 4; ++i) rpu.black[i] = state.rawprepare.override_levels ? state.rawprepare.black[i] : raw_.info.black[i];
+            rpu.white = state.rawprepare.override_levels ? state.rawprepare.white : raw_.info.white;
+            rpu.wb_mul[0] = wb[0]; rpu.wb_mul[1] = wb[1]; rpu.wb_mul[2] = wb[2]; rpu.wb_mul[3] = 1.0f;
+            rpu.hl_clip = state.highlights.clip;
+            rpu.rcd_inv_scale = 1.0f / std::max(1.0f, std::max({wb[0], wb[1], wb[2]}));
+            [enc setComputePipelineState:pso_rcd_f4_];
+            [enc setBuffer:cfa_source offset:0 atIndex:0];
+            [enc setBuffer:buf_demosaic_f4_ offset:0 atIndex:1];
+            [enc setBytes:&rpu length:sizeof(rpu) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((full_w + 15) / 16, (full_h + 7) / 8, 1)
+                threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+          }
           stats.dispatch_count += 1; stats.spatial_passes += 1;
           commit.demosaic = true;
           commit.wb[0] = wb[0]; commit.wb[1] = wb[1]; commit.wb[2] = wb[2];
