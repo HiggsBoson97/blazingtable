@@ -158,6 +158,55 @@ def main():
         xr=cli(t/'xtrans.dng',t/'xtrans.jpg','--width',130,timeout=60)
         xj=json.loads(xr.stdout) if xr.returncode==0 and xr.stdout.strip().startswith('{') else {}
         check('P1_9b_xtrans_support_path',xg.returncode==0 and xr.returncode==0 and xj.get('geometry',{}).get('out_width')==130 and xj.get('audit',{}).get('nan_count')==0,(xr.stderr+xr.stdout)[-180:])
+        # 10. Round 5 #1: Mask state survives canonical --dump-xmp-json and recompiles pixel-identically.
+        r5_mask={'opacity':0.75,'invert':False,'shapes':[{'type':'circle','cx':0.35,'cy':0.5,'radius':0.22,'feather':0.04}]}
+        r5_mask_ok=True; r5_mask_det=[]
+        for name,op in [
+            ('toneequal',{'op':'toneequal','params':{'ev':[1.5]*9,'smoothing':1.2},'mask':r5_mask}),
+            ('colorequal',{'op':'colorequal','params':{'sat':[0.2]*8,'hue':[0.0]*8,'bright':[0.5]*8,'threshold':0.0},'mask':r5_mask}),
+            ('exposure',{'op':'exposure','params':{'exposure':1.2},'mask':r5_mask}),
+        ]:
+            xmp=t/f'r5m_{name}.xmp'; j1=t/f'r5m_{name}_1.json'; j2=t/f'r5m_{name}_2.json'
+            j1.write_text(json.dumps({'ops':[op],'write_xmp':str(xmp)}))
+            a=cli(t/'a.dng',t/f'r5m_{name}_1.png','--edit-json',j1,'--no-sidecar-autoload')
+            d=run([CLI,'--dump-xmp-json',xmp])
+            doc=json.loads(d.stdout) if d.returncode==0 else {}
+            dumped=[o for o in doc.get('ops',[]) if o.get('op')==name]
+            if a.returncode!=0 or d.returncode!=0 or not dumped or not dumped[0].get('mask',{}).get('enabled'):
+                r5_mask_ok=False; r5_mask_det.append(f'{name}:dump'); continue
+            j2.write_text(json.dumps({'ops':doc['ops']}))
+            b=cli(t/'a.dng',t/f'r5m_{name}_2.png','--edit-json',j2,'--no-sidecar-autoload')
+            if b.returncode!=0 or (t/f'r5m_{name}_1.png').read_bytes()!=(t/f'r5m_{name}_2.png').read_bytes():
+                r5_mask_ok=False; r5_mask_det.append(f'{name}:pixels')
+        check('P1_10_r5_mask_dump_roundtrip',r5_mask_ok,';'.join(r5_mask_det))
+        # 11. Round 5 #2 & #8: Non-finite / float-overflowing numbers and invalid custom-op params are rejected.
+        r5_val_ok=True; r5_val_det=[]
+        for name,ops,code in [
+            ('haze_1e100',[{'op':'hazeremoval','params':{'strength':1e100}}],'INVALID_PARAM_VALUE'),
+            ('exp_1e100',[{'op':'exposure','params':{'exposure':1e100}}],'INVALID_PARAM_VALUE'),
+            ('exp_str',[{'op':'exposure','params':{'exposure':'loud'}}],'INVALID_PARAM_VALUE'),
+            ('flip_float',[{'op':'flip','params':{'orientation':1.5}}],'INVALID_PARAM_VALUE'),
+            ('ce_short',[{'op':'colorequal','params':{'sat':[0.1,0.2]}}],'INVALID_PARAM_VALUE'),
+            ('exp_alias',[{'op':'exposure','params':{'exposure':1.0,'ev':2.0}}],'ALIAS_CONFLICT'),
+        ]:
+            jf=t/f'r5v_{name}.json'; jf.write_text(json.dumps({'ops':ops}))
+            rv=cli(t/'a.dng',t/f'r5v_{name}.png','--edit-json',jf,'--no-sidecar-autoload')
+            if rv.returncode==0 or code not in (rv.stdout+rv.stderr):
+                r5_val_ok=False; r5_val_det.append(f'{name}:rc={rv.returncode}')
+        check('P1_11_r5_nonfinite_and_custom_validation',r5_val_ok,';'.join(r5_val_det))
+        # 12. Round 5 #4: Parallel batch with XMP 90-degree flip exports full rotated geometry and exits non-zero on failure.
+        fxmp=t/'r5_flip.xmp'; fjson=t/'r5_flip.json'
+        fjson.write_text(json.dumps({'ops':[{'op':'flip','params':{'orientation':5}}],'write_xmp':str(fxmp)}))
+        fr=cli(t/'a.dng',t/'r5_flip_ref.jpg','--edit-json',fjson,'--no-sidecar-autoload')
+        fout=t/'bout_flip'; fout.mkdir()
+        (t/'flip_manifest.txt').write_text(f'0\t0\t{t}/a.dng\t{fxmp}\n')
+        fb=run([BATCH,t/'flip_manifest.txt',fout,'jpg','--parallel','2'],timeout=60)
+        fjpg=fout/'photo_000_wf1.jpg'
+        fdims=run(['sips','-g','pixelWidth','-g','pixelHeight',fjpg]) if fjpg.exists() else None
+        (t/'missing_manifest.txt').write_text(f'0\t0\t{t}/does_not_exist.dng\t{fxmp}\n')
+        fmiss=run([BATCH,t/'missing_manifest.txt',t/'bout_miss','jpg','--parallel','2'],timeout=30)
+        flip_ok=fr.returncode==0 and fb.returncode==0 and fjpg.exists() and fdims and 'pixelWidth: 480' in fdims.stdout and 'pixelHeight: 640' in fdims.stdout and fmiss.returncode!=0
+        check('P1_12_r5_parallel_batch_xmp_flip',bool(flip_ok),f'fb={fb.returncode} miss={fmiss.returncode} '+(fdims.stdout if fdims else ''))
     print(f'P1_RESULT failures={len(fail)}')
     return 1 if fail else 0
 if __name__=='__main__': sys.exit(main())
