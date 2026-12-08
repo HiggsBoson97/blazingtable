@@ -1,0 +1,81 @@
+#pragma once
+
+// Studio Kernel C ABI — the thin surface Step 3's SwiftUI Desktop app links to.
+//
+//   bt_studio_create()             one kernel = one MTLDevice/queue + one store
+//   bt_studio_rpc()                full JSON-RPC 2.0 dispatcher (same methods as
+//                                  blazingtable-studio --rpc and the MCP server)
+//   bt_studio_render_to_texture()  zero-copy live viewport render into an
+//                                  MTKView/CAMetalLayer MTLTexture. ViewOptions
+//                                  are display-only and never touch the grade.
+//   bt_studio_destroy()            tears the kernel down
+//   bt_studio_free_string()        frees any char* returned by this ABI
+//
+// The SwiftUI side owns zero duplicated state: every document, branch, commit,
+// ledger entry and render lives in the kernel.
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct bt_studio_t bt_studio_t;
+
+// Display-only viewport options. Never persisted, never hashed into a grade.
+typedef struct bt_studio_view_opts_c {
+  bool edr;                 // 16-bit EDR/linear extended-range display
+  bool zebras;              // highlight/shadow clipping zebras
+  bool soft_proof;          // soft-proof against soft_proof_color_space
+  int32_t soft_proof_color_space;  // 0=sRGB 1=DisplayP3 2=AdobeRGB 3=Rec2020
+  float zoom;               // viewport-only zoom (1.0 = fit)
+} bt_studio_view_opts_c;
+
+typedef struct bt_studio_stats_c {
+  double gpu_ms;
+  double wall_ms;
+  double ane_ms;
+  uint32_t dispatches;
+  uint32_t fused_ops;
+  uint32_t out_width;
+  uint32_t out_height;
+  uint32_t nan_count;
+  uint32_t inf_count;
+  bool used_ane;
+  bool used_fusion;
+} bt_studio_stats_c;
+
+// Creates a kernel. `metallib_path` may be NULL (auto-resolved);
+// `store_dir` may be NULL ("./studio-store"). Returns NULL on failure.
+bt_studio_t* bt_studio_create(const char* metallib_path, const char* store_dir);
+
+void bt_studio_destroy(bt_studio_t* studio);
+
+// Executes one JSON-RPC 2.0 request and returns the response JSON.
+// The caller must free the result with bt_studio_free_string().
+char* bt_studio_rpc(bt_studio_t* studio, const char* req_json);
+
+// Live viewport render straight into a drawable MTLTexture (zero-copy).
+// `ref_or_commit` is a branch name, "HEAD" or a commit hash.
+// Returns false and fills err_buf on failure.
+bool bt_studio_render_to_texture(bt_studio_t* studio,
+                                const char* doc_id,
+                                const char* ref_or_commit,
+                                void* mtl_texture,
+                                const bt_studio_view_opts_c* view_opts,
+                                bt_studio_stats_c* out_stats,
+                                char* err_buf,
+                                int err_len);
+
+// Shared decoded-RAW cache probe: 1 per unique source across all branches.
+uint64_t bt_studio_decode_count(bt_studio_t* studio);
+
+// Kernel descriptor JSON (version, GPU, methods). Free with bt_studio_free_string.
+char* bt_studio_describe(bt_studio_t* studio);
+
+void bt_studio_free_string(char* s);
+
+#ifdef __cplusplus
+}
+#endif

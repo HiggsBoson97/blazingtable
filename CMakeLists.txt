@@ -120,6 +120,8 @@ add_library(blazingtable_core STATIC
   src/studio/edit_ledger.cpp
   src/studio/studio_store.cpp
   src/studio/xmp_boundary.cpp
+  src/studio/studio_kernel.mm
+  src/studio/studio_capi.mm
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
   src/silicon/ane_engine.mm
@@ -174,6 +176,12 @@ target_compile_options(blazingtable-batch PRIVATE ${COMMON_FLAGS})
 target_compile_definitions(blazingtable-batch PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(blazingtable-batch PRIVATE blazingtable_core)
 
+# Unified Studio Kernel CLI + in-process MCP server (Stage 2)
+add_executable(blazingtable-studio src/cli/studio_main.mm)
+target_compile_options(blazingtable-studio PRIVATE ${COMMON_FLAGS})
+target_compile_definitions(blazingtable-studio PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
+target_link_libraries(blazingtable-studio PRIVATE blazingtable_core)
+
 # Slider-scrub benchmark executable
 add_executable(blazingtable-bench src/cli/bench_slider.mm)
 target_compile_options(blazingtable-bench PRIVATE ${COMMON_FLAGS})
@@ -196,6 +204,17 @@ target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
 add_executable(test_studio_core bench/test_studio_core.cpp)
 target_compile_options(test_studio_core PRIVATE ${COMMON_FLAGS})
 target_link_libraries(test_studio_core PRIVATE blazingtable_core)
+
+# Studio Kernel C ABI probe (proves the header is plain C/C++, and the ABI is a
+# thin pass-through to the same kernel the CLI/MCP use)
+add_executable(test_studio_capi bench/test_studio_capi.cpp)
+target_compile_options(test_studio_capi PRIVATE ${COMMON_FLAGS})
+target_link_libraries(test_studio_capi PRIVATE blazingtable_core)
+
+# Live-drawable probe: ViewOptions must never alter a rendered drawable
+add_executable(test_studio_drawable bench/test_studio_drawable.mm)
+target_compile_options(test_studio_drawable PRIVATE ${COMMON_FLAGS})
+target_link_libraries(test_studio_drawable PRIVATE blazingtable_core)
 
 # Native Swift + MetalKit GUI + macOS .app bundle
 set(APP_BIN    ${CMAKE_BINARY_DIR}/blazingtable-app)
@@ -227,7 +246,7 @@ add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/C
 
 # Standard install layout (Homebrew & tarball ready)
 include(GNUInstallDirs)
-install(TARGETS blazingtable-cli blazingtabled blazingtable-batch blazingtable-bench
+install(TARGETS blazingtable-cli blazingtabled blazingtable-batch blazingtable-bench blazingtable-studio
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(PROGRAMS ${APP_BIN}
