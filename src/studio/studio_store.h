@@ -9,9 +9,18 @@
 //   reflog/<branch>.ndjson     per-branch undo/redo history
 //   ledger.ndjson              EditLedger (managed by EditLedger, not here)
 //
-// All writes are temp-file + fsync + rename, so a crash never yields a partial
-// object or ref. Commits use compare-and-swap on `expect_head` and return
-// REVISION_CONFLICT instead of ever silently overwriting a newer head.
+// All writes are temp-file + fsync + rename + parent-dir fsync, so a crash never
+// yields a partial object or ref. Commits use compare-and-swap on `expect_head`
+// and return REVISION_CONFLICT instead of ever silently overwriting a newer
+// head. Every ref-mutating operation additionally takes an advisory
+// cross-process `flock()` on <doc_dir>/.store.lock, so two Blazingtable
+// processes can never interleave a CAS read/compare/write.
+//
+// Security: document IDs and branch names are the only caller-controlled path
+// components. They are validated against a strict allow-list
+// ([A-Za-z0-9._:-], <= 128 chars, no "..") before any path is built, and
+// init() additionally proves the canonical document directory stays inside the
+// store root, so no RPC/MCP input can escape the store.
 //
 // MUST NOT depend on darktable XMP parser or codec headers.
 
@@ -39,6 +48,24 @@ enum class StoreError {
 };
 
 const char* store_error_name(StoreError e);
+
+// ---------------------------------------------------------------------------
+// Path-component validation (single authority for store, kernel, C ABI, tests)
+// ---------------------------------------------------------------------------
+constexpr size_t kMaxDocIdLength = 128;
+constexpr size_t kMaxBranchNameLength = 128;
+
+// Document IDs: [A-Za-z0-9._:-], 1..128 chars, no ".." anywhere. Rejects
+// empty IDs, '/' and '\\' (path separators), NUL, control characters and any
+// Unicode/non-ASCII byte.
+bool valid_doc_id(const std::string& id);
+
+// Branch names: same allow-list without ':' being optional, 1..128 chars, and
+// never "..". A branch name is one path component under refs/heads.
+bool valid_branch_name(const std::string& name);
+
+// Human-readable rule text used in INVALID_PARAM diagnostics.
+const char* doc_id_rule_text();
 
 // ---------------------------------------------------------------------------
 // Object payloads
@@ -78,7 +105,8 @@ class StudioStore {
  public:
   explicit StudioStore(std::string root, std::string doc_id = "default");
 
-  // Creates the directory skeleton (idempotent).
+  // Creates the directory skeleton (idempotent). Fails with INVALID_ARGUMENT
+  // when the document ID is illegal or would resolve outside the store root.
   bool init(std::string& err);
 
   const std::string& root() const { return root_; }
@@ -136,6 +164,7 @@ class StudioStore {
   std::string ref_path(const std::string& branch) const;
   std::string reflog_path(const std::string& branch) const;
   std::string redo_state_path(const std::string& branch) const;
+  std::string lock_path() const;
 
   std::string root_;
   std::string doc_id_;

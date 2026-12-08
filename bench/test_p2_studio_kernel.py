@@ -676,6 +676,148 @@ def main():
               all(any(t.get("name") == mn for t in json.loads(
                   run([STUDIO, "--store", str(td / "s9"), "--describe"]).stdout).get("tools", []))
                   for mn in methods), "every method has an MCP tool")
+
+        # ---------------------------------------------------------------
+        # 7. Hardening regressions (F1-F7 + CLI UX)
+        # ---------------------------------------------------------------
+        st8 = td / "store8"
+        # F1: hostile document IDs and branch names must never escape --store.
+        escaped = td / "escaped_doc"
+        hostile_docs = ["../escaped_doc", "/tmp/pwn", "a/b", "a\\b", "", "x" * 200]
+        f1_ok = True
+        for hdoc in hostile_docs:
+            resp, _ = rpc(st8, "doc.open", {"doc": hdoc, "path": str(dng)})
+            if err_type(resp) != "INVALID_PARAM":
+                f1_ok = False
+        check("P2_7a_f1_doc_id_sandbox", f1_ok and not escaped.exists(),
+              f"escaped={escaped.exists()}")
+
+        # Open a valid doc and seed an initial commit for subsequent F1..F6 checks.
+        utf8_msg = "Warm sunset \u2014 \u5915\u713c\u3051 \U0001f305"
+        open8, _ = rpc_seq(st8, [
+            {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+             "params": {"doc": "h1", "path": str(dng)}},
+            {"jsonrpc": "2.0", "id": 2, "method": "branch.create",
+             "params": {"doc": "h1", "name": "../pwn"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "branch.create",
+             "params": {"doc": "h1", "name": "a/b"}},
+            {"jsonrpc": "2.0", "id": 4, "method": "grade.apply",
+             "params": {"doc": "h1", "branch": "main", "expect_head": "*", "ops": GRADE_A,
+                        "actor": {"kind": "agent", "id": "a1", "model": "test-model"},
+                        "message": utf8_msg}},
+            {"jsonrpc": "2.0", "id": 5, "method": "grade.validate",
+             "params": {"doc": "h1", "ops": GRADE_A}},
+            {"jsonrpc": "2.0", "id": 6, "method": "grade.validate",
+             "params": {"doc": "h1", "ops": [{"op": "studio_note", "text": "agent annotation"}]}},
+            {"jsonrpc": "2.0", "id": 7, "method": "ledger.list", "params": {"doc": "h1"}},
+            {"jsonrpc": "2.0", "id": 8, "method": "ledger.verify", "params": {"doc": "h1"}},
+        ])
+        check("P2_7b_f1_branch_name_sandbox",
+              err_type(open8[1]) == "INVALID_PARAM" and err_type(open8[2]) == "INVALID_PARAM",
+              f"{err_type(open8[1])}/{err_type(open8[2])}")
+
+        # F2: grade.validate reports real valid/operable/errors fields.
+        va, vs = res(open8[4]), res(open8[5])
+        check("P2_7c_f2_grade_validate_fields",
+              va.get("valid") is True and va.get("operable") is True and va.get("errors") == []
+              and vs.get("valid") is True and vs.get("operable") is False and vs.get("xmp_lossless") is False,
+              f"va={va} vs={vs}")
+
+        # F4: 3-byte UTF-8 + 4-byte emoji round-trip through the ledger.
+        entries = res(open8[6]).get("entries", [])
+        lv_clean = res(open8[7])
+        check("P2_7d_f4_utf8_ledger_roundtrip",
+              any(e.get("message") == utf8_msg for e in entries) and lv_clean.get("ok") is True,
+              f"entries={len(entries)} ok={lv_clean.get('ok')} msgs={[e.get('message') for e in entries][:2]}")
+        head_before_race = res(open8[3]).get("commit", "")
+
+        # F5: cross-process flock() CAS lock under concurrent contention.
+        from concurrent.futures import ThreadPoolExecutor
+        def race_commit(idx):
+            return rpc_seq(st8, [
+                {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+                 "params": {"doc": "h1", "path": str(dng)}},
+                {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+                 "params": {"doc": "h1", "branch": "main", "expect_head": head_before_race,
+                            "ops": [{"op": "exposure", "params": {"exposure": 0.1 * (idx + 1)}}],
+                            "actor": {"kind": "agent", "id": f"w{idx}", "model": "test-model"},
+                            "message": f"race {idx}"}},
+            ])[0][1]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            race_res = list(pool.map(race_commit, range(6)))
+        race_wins = [r for r in race_res if "result" in r]
+        race_conflicts = [r for r in race_res if err_type(r) == "REVISION_CONFLICT"]
+        check("P2_7e_f5_cross_process_cas_flock",
+              len(race_wins) == 1 and len(race_conflicts) == 5,
+              f"wins={len(race_wins)} conflicts={len(race_conflicts)}")
+
+        # F3 + F6: tampered ledger is reported cleanly by ledger.verify (result.ok=False,
+        # no bogus top-level RPC error) AND xmp.import propagates ledger append failure.
+        xmp_tmp = td / "h1.xmp"
+        exp_out, _ = rpc_seq(st8, [
+            {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+             "params": {"doc": "h1", "path": str(dng)}},
+            {"jsonrpc": "2.0", "id": 2, "method": "xmp.export",
+             "params": {"doc": "h1", "branch": "main", "path": str(xmp_tmp)}},
+        ])
+        ledger_path = st8 / "docs" / "h1" / "ledger.ndjson"
+        orig_ledger = ledger_path.read_text(encoding="utf-8")
+        ledger_path.write_text(orig_ledger.replace("Warm sunset", "Tampered!!!"), encoding="utf-8")
+        tamper_out, _ = rpc_seq(st8, [
+            {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+             "params": {"doc": "h1", "path": str(dng)}},
+            {"jsonrpc": "2.0", "id": 2, "method": "ledger.verify", "params": {"doc": "h1"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "xmp.import",
+             "params": {"doc": "h1", "branch": "imp_fail", "path": str(xmp_tmp),
+                        "actor": {"kind": "agent", "id": "a1", "model": "test-model"},
+                        "message": "import"}},
+        ])
+        lv_bad = tamper_out[1]
+        check("P2_7f_f3_ledger_verify_tamper_envelope",
+              "error" not in lv_bad and res(lv_bad).get("ok") is False and bool(res(lv_bad).get("error")),
+              str(lv_bad)[:200])
+        check("P2_7g_f6_xmp_import_propagates_ledger_error",
+              err_type(tamper_out[2]) == "STORE_FAILURE",
+              str(tamper_out[2])[:200])
+
+        # F7: SourceCache invalidates when the underlying file changes on disk.
+        st8_cache = td / "store8_cache"
+        mut_dng = td / "mutable.dng"
+        shutil.copy2(dng, mut_dng)
+        proc = subprocess.Popen(
+            [str(STUDIO), "--store", str(st8_cache), "--rpc-file", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            def send_one(req):
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                return json.loads(proc.stdout.readline())
+            r1 = send_one({"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+                           "params": {"doc": "m1", "path": str(mut_dng)}})
+            s1 = send_one({"jsonrpc": "2.0", "id": 2, "method": "studio.status"})
+            # Replace mutable.dng with xtrans.dng (different size/content/mtime).
+            shutil.copy2(xt, mut_dng)
+            now = os.stat(mut_dng).st_mtime + 2.0
+            os.utime(mut_dng, (now, now))
+            r2 = send_one({"jsonrpc": "2.0", "id": 3, "method": "doc.open",
+                           "params": {"doc": "m2", "path": str(mut_dng)}})
+            s2 = send_one({"jsonrpc": "2.0", "id": 4, "method": "studio.status"})
+            proc.stdin.close()
+            proc.wait(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        check("P2_7h_f7_source_cache_invalidation",
+              res(s1).get("decode_count") == 1 and res(s2).get("decode_count") == 2
+              and res(r1).get("source_hash") != res(r2).get("source_hash"),
+              f"decodes={res(s1).get('decode_count')}->{res(s2).get('decode_count')}")
+
+        # F8 / CLI UX: --help exits 0 and writes structured help to stdout.
+        hlp = run([STUDIO, "--help"])
+        check("P2_7i_f8_cli_help_stdout",
+              hlp.returncode == 0 and "Exit codes:" in hlp.stdout and "Error codes" in hlp.stdout
+              and hlp.stderr == "",
+              f"rc={hlp.returncode} stderr_len={len(hlp.stderr)}")
     finally:
         shutil.rmtree(td, ignore_errors=True)
 

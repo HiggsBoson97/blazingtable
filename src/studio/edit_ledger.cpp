@@ -5,12 +5,17 @@
 #include "studio/grade_graph.h"
 
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace bt {
 namespace studio {
@@ -87,15 +92,41 @@ bool parse_flat_object(const std::string& text, FlatJson& out, std::string& err)
               else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(h - 'A' + 10);
               else return false;
             }
-            if (code < 0x80) {
+            // UTF-16 surrogate pair (an emoji / astral code point above the BMP)
+            // -> one 4-byte UTF-8 sequence. The high surrogate must be followed
+            // by a low surrogate escape ("\\uXXXX\\uXXXX").
+            if (code >= 0xD800 && code <= 0xDBFF) {
+              if (i + 6 > text.size() || text[i] != '\\' || text[i + 1] != 'u') return false;
+              i += 2;
+              unsigned low = 0;
+              for (int k = 0; k < 4; ++k) {
+                const char h = text[i++];
+                low <<= 4;
+                if (h >= '0' && h <= '9') low |= static_cast<unsigned>(h - '0');
+                else if (h >= 'a' && h <= 'f') low |= static_cast<unsigned>(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') low |= static_cast<unsigned>(h - 'A' + 10);
+                else return false;
+              }
+              if (low < 0xDC00 || low > 0xDFFF) return false;  // lone high surrogate
+              code = 0x10000u + ((code - 0xD800u) << 10) + (low - 0xDC00u);
+            } else if (code >= 0xDC00 && code <= 0xDFFF) {
+              return false;  // lone low surrogate
+            }
+            // Correct UTF-8 width by code point, never by "3 bytes or nothing".
+            if (code <= 0x7Fu) {
               acc.push_back(static_cast<char>(code));
-            } else if (code < 0x800) {
-              acc.push_back(static_cast<char>(0xC0 | (code >> 6)));
-              acc.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+            } else if (code <= 0x7FFu) {
+              acc.push_back(static_cast<char>(0xC0u | (code >> 6)));
+              acc.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
+            } else if (code <= 0xFFFFu) {
+              acc.push_back(static_cast<char>(0xE0u | (code >> 12)));
+              acc.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
+              acc.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
             } else {
-              acc.push_back(static_cast<char>(0xE0 | (code >> 12)));
-              acc.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-              acc.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+              acc.push_back(static_cast<char>(0xF0u | (code >> 18)));
+              acc.push_back(static_cast<char>(0x80u | ((code >> 12) & 0x3Fu)));
+              acc.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
+              acc.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
             }
             break;
           }
@@ -428,6 +459,23 @@ bool EditLedger::append_raw_line(const std::string& line, std::string& err) cons
   out.flush();
   if (!out) {
     err = std::string(ledger_error_name(LedgerError::WriteFailed)) + ": short write to '" + path_ + "'";
+    return false;
+  }
+  out.close();
+  // Provenance must be durable: an audit line that survives only in the page
+  // cache is worthless after a crash. fsync() the ledger file itself.
+  const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    err = std::string(ledger_error_name(LedgerError::WriteFailed)) + ": cannot reopen '" + path_ +
+          "' for fsync: " + std::strerror(errno);
+    return false;
+  }
+  const int rc = ::fsync(fd);
+  const int saved = errno;
+  ::close(fd);
+  if (rc != 0) {
+    err = std::string(ledger_error_name(LedgerError::WriteFailed)) + ": fsync '" + path_ +
+          "' failed: " + std::strerror(saved);
     return false;
   }
   return true;

@@ -23,9 +23,10 @@ install-app: build
 
 install-skill:
 	mkdir -p "$(HOME)/.empryo/skills"
-	rm -rf "$(HOME)/.empryo/skills/blazingtable-cli"
+	rm -rf "$(HOME)/.empryo/skills/blazingtable-cli" "$(HOME)/.empryo/skills/blazingtable-studio"
 	cp -R "skills/blazingtable-cli" "$(HOME)/.empryo/skills/blazingtable-cli"
-	@echo "Installed skill to $(HOME)/.empryo/skills/blazingtable-cli"
+	cp -R "skills/blazingtable-studio" "$(HOME)/.empryo/skills/blazingtable-studio"
+	@echo "Installed skills to $(HOME)/.empryo/skills/blazingtable-cli and $(HOME)/.empryo/skills/blazingtable-studio"
 
 audit: build
 	@for b in blazingtable-cli blazingtabled blazingtable-bench blazingtable-batch blazingtable-studio Blazingtable.app/Contents/MacOS/Blazingtable; do \

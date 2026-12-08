@@ -3,24 +3,35 @@
 #include "studio/studio_store.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace bt {
 namespace studio {
 namespace fs = std::filesystem;
 namespace {
 
-bool valid_id(const std::string& s) {
-  if (s.empty() || s.size() > 200) return false;
+// Branch names and doc IDs are single path components, so the allow-list must
+// never admit a separator, a NUL, a control byte, or a ".." sequence.
+bool valid_component(const std::string& s, size_t max_len) {
+  if (s.empty() || s.size() > max_len) return false;
+  if (s == "." || s == "..") return false;
+  if (s.find("..") != std::string::npos) return false;
   for (char c : s) {
-    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                    c == '-' || c == '_' || c == '.' || c == '/';
-    if (!ok) return false;
-    if (c == '.' && s.find("..") != std::string::npos) return false;
+    const unsigned char u = static_cast<unsigned char>(c);
+    const bool alnum = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9');
+    const bool punct = (u == '-' || u == '_' || u == '.' || u == ':');
+    if (!alnum && !punct) return false;
   }
   return true;
 }
@@ -34,8 +45,87 @@ bool is_hex_hash(const std::string& s) {
   return true;
 }
 
-// Atomic replace: temp file in the same directory, fsync, rename.
+std::string io_error(const std::string& what) {
+  return std::string(store_error_name(StoreError::IoError)) + ": " + what + ": " + std::strerror(errno);
+}
+
+// fsync() the file at `path` (data + metadata) and, when `dir` is non-empty,
+// the directory itself so the new directory entry is durable across a crash.
+bool fsync_path(const std::string& path, bool directory, std::string& err) {
+  const int flags = directory ? (O_RDONLY | O_DIRECTORY | O_CLOEXEC) : (O_RDONLY | O_CLOEXEC);
+  const int fd = ::open(path.c_str(), flags);
+  if (fd < 0) {
+    err = io_error("open for fsync '" + path + "'");
+    return false;
+  }
+  const int rc = ::fsync(fd);
+  const int saved = errno;
+  ::close(fd);
+  if (rc != 0) {
+    errno = saved;
+    err = io_error("fsync '" + path + "'");
+    return false;
+  }
+  return true;
+}
+
+// Advisory cross-process lock: RAII around flock(LOCK_EX) on <doc>/.store.lock.
+// An advisory lock cannot protect against a malicious process that ignores it,
+// but it makes the CAS branch mutations (commit/undo/redo/branch create/delete)
+// mutually exclusive between two cooperating Blazingtable processes.
+class StoreLock {
+ public:
+  StoreLock() = default;
+  StoreLock(const StoreLock&) = delete;
+  StoreLock& operator=(const StoreLock&) = delete;
+  ~StoreLock() { release(); }
+
+  bool acquire(const std::string& path, std::string& err) {
+    release();
+    std::error_code ec;
+    const fs::path p(path);
+    if (p.has_parent_path()) {
+      fs::create_directories(p.parent_path(), ec);
+      if (ec) {
+        err = std::string(store_error_name(StoreError::IoError)) + ": " + ec.message();
+        return false;
+      }
+    }
+    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd_ < 0) {
+      err = io_error("open lock '" + path + "'");
+      return false;
+    }
+    while (::flock(fd_, LOCK_EX) != 0) {
+      if (errno == EINTR) continue;
+      err = io_error("flock '" + path + "'");
+      ::close(fd_);
+      fd_ = -1;
+      return false;
+    }
+    return true;
+  }
+
+  void release() {
+    if (fd_ < 0) return;
+    ::flock(fd_, LOCK_UN);
+    ::close(fd_);
+    fd_ = -1;
+  }
+
+ private:
+  int fd_ = -1;
+};
+
 }  // namespace
+
+bool valid_doc_id(const std::string& id) { return valid_component(id, kMaxDocIdLength); }
+
+bool valid_branch_name(const std::string& name) { return valid_component(name, kMaxBranchNameLength); }
+
+const char* doc_id_rule_text() {
+  return "[A-Za-z0-9._:-]{1,128}, no '..', no '/', no control characters";
+}
 
 const char* store_error_name(StoreError e) {
   switch (e) {
@@ -88,8 +178,51 @@ std::string StudioStore::redo_state_path(const std::string& branch) const {
   return doc_dir() + "/reflog/" + branch + ".redo";
 }
 
+std::string StudioStore::lock_path() const { return doc_dir() + "/.store.lock"; }
+
 bool StudioStore::init(std::string& err) {
   err.clear();
+  if (!valid_doc_id(doc_id_)) {
+    err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal document id '" + doc_id_ +
+          "' (expected " + doc_id_rule_text() + ")";
+    return false;
+  }
+  {
+    // Prove the canonical document directory stays inside the store root, so no
+    // caller-controlled ID can ever create a file outside it.
+    std::error_code ec;
+    const fs::path root_canon = fs::weakly_canonical(fs::absolute(root_, ec), ec);
+    if (ec) {
+      err = std::string(store_error_name(StoreError::IoError)) + ": cannot resolve store root: " + ec.message();
+      return false;
+    }
+    fs::create_directories(root_canon, ec);
+    if (ec) {
+      err = std::string(store_error_name(StoreError::IoError)) + ": " + ec.message();
+      return false;
+    }
+    const fs::path doc_canon = fs::weakly_canonical(root_canon / "docs" / doc_id_, ec);
+    if (ec) {
+      err = std::string(store_error_name(StoreError::IoError)) + ": cannot resolve document dir: " +
+            ec.message();
+      return false;
+    }
+    const fs::path docs_root = root_canon / "docs";
+    auto ri = docs_root.begin();
+    auto di = doc_canon.begin();
+    for (; ri != docs_root.end(); ++ri, ++di) {
+      if (di == doc_canon.end() || *ri != *di) {
+        err = std::string(store_error_name(StoreError::InvalidArgument)) + ": document id '" + doc_id_ +
+              "' escapes the store root";
+        return false;
+      }
+    }
+    if (di == doc_canon.end()) {
+      err = std::string(store_error_name(StoreError::InvalidArgument)) + ": document id '" + doc_id_ +
+            "' resolves to the docs root itself";
+      return false;
+    }
+  }
   std::error_code ec;
   fs::create_directories(doc_dir() + "/objects", ec);
   if (ec) {
@@ -123,7 +256,8 @@ bool StudioStore::write_atomic(const std::string& path, const std::string& bytes
       return false;
     }
   }
-  const std::string tmp = path + ".tmp." + std::to_string(std::rand());
+  // Temp file in the SAME directory as the target, so rename() is atomic.
+  const std::string tmp = path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(std::rand());
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -139,12 +273,20 @@ bool StudioStore::write_atomic(const std::string& path, const std::string& bytes
       return false;
     }
   }
+  // Data must be on the platter before the rename is published, otherwise a
+  // crash can leave a renamed-but-empty ref.
+  if (!fsync_path(tmp, false, err)) {
+    fs::remove(tmp, ec);
+    return false;
+  }
   fs::rename(tmp, path, ec);
   if (ec) {
     err = std::string(store_error_name(StoreError::IoError)) + ": rename failed: " + ec.message();
     fs::remove(tmp, ec);
     return false;
   }
+  // Persist the directory entry itself.
+  if (p.has_parent_path() && !fsync_path(p.parent_path().string(), true, err)) return false;
   return true;
 }
 
@@ -159,7 +301,7 @@ bool StudioStore::read_file(const std::string& path, std::string& out, std::stri
 }
 
 bool StudioStore::write_ref(const std::string& branch, const std::string& commit, std::string& err) const {
-  if (!valid_id(branch)) {
+  if (!valid_branch_name(branch)) {
     err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal branch name";
     return false;
   }
@@ -266,7 +408,7 @@ bool StudioStore::head_branch(std::string& out_branch, std::string& err) const {
 bool StudioStore::branch_head(const std::string& branch, std::string& out_commit, std::string& err) const {
   err.clear();
   out_commit.clear();
-  if (!valid_id(branch)) {
+  if (!valid_branch_name(branch)) {
     err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal branch name";
     return false;
   }
@@ -288,10 +430,15 @@ bool StudioStore::head_commit(std::string& out_commit, std::string& err) const {
 }
 
 bool StudioStore::create_branch(const std::string& branch, const std::string& from_commit, std::string& err) {
-  if (!valid_id(branch)) {
-    err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal branch name";
+  if (!valid_branch_name(branch)) {
+    err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal branch name '" + branch +
+          "' (expected [A-Za-z0-9._:-]{1,128}, no '..')";
     return false;
   }
+  // Cross-process: the existence check and the ref write must be one atomic
+  // unit, otherwise two processes can both "create" the same branch.
+  StoreLock lock;
+  if (!lock.acquire(lock_path(), err)) return false;
   if (fs::exists(ref_path(branch))) {
     err = std::string(store_error_name(StoreError::InvalidArgument)) + ": branch already exists: " + branch;
     return false;
@@ -308,6 +455,13 @@ bool StudioStore::create_branch(const std::string& branch, const std::string& fr
 }
 
 bool StudioStore::delete_branch(const std::string& branch, std::string& err) {
+  if (!valid_branch_name(branch)) {
+    err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal branch name '" + branch +
+          "' (expected [A-Za-z0-9._:-]{1,128}, no '..')";
+    return false;
+  }
+  StoreLock lock;
+  if (!lock.acquire(lock_path(), err)) return false;
   std::string current;
   if (!head_branch(current, err)) return false;
   if (current == branch) {
@@ -326,6 +480,8 @@ bool StudioStore::delete_branch(const std::string& branch, std::string& err) {
     err = std::string(store_error_name(StoreError::IoError)) + ": " + ec.message();
     return false;
   }
+  // The unlink is only durable once the containing directory is synced.
+  if (!fsync_path(doc_dir() + "/refs/heads", true, err)) return false;
   return append_reflog(branch, ReflogAction::BranchDelete, head, std::string(), "delete " + branch, err);
 }
 
@@ -347,6 +503,12 @@ bool StudioStore::list_branches(std::vector<std::string>& out, std::string& err)
 }
 
 bool StudioStore::checkout(const std::string& branch, std::string& err) {
+  if (!valid_branch_name(branch)) {
+    err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal branch name '" + branch + "'";
+    return false;
+  }
+  StoreLock lock;
+  if (!lock.acquire(lock_path(), err)) return false;
   if (!fs::exists(ref_path(branch))) {
     err = std::string(store_error_name(StoreError::BranchNotFound)) + ": " + branch;
     return false;
@@ -373,7 +535,18 @@ bool StudioStore::commit_branch_code(const std::string& branch, const std::strin
     return false;
   };
 
-  if (!valid_id(branch)) return fail(StoreError::InvalidArgument, "illegal branch name");
+  if (!valid_branch_name(branch)) {
+    return fail(StoreError::InvalidArgument,
+                "illegal branch name '" + branch + "' (expected [A-Za-z0-9._:-]{1,128}, no '..')");
+  }
+  // The whole read-compare-write of the CAS below runs under one advisory
+  // cross-process lock, so two Blazingtable processes can never both observe
+  // the same head and then both publish a commit.
+  StoreLock lock;
+  if (!lock.acquire(lock_path(), err)) {
+    out_code = StoreError::IoError;
+    return false;
+  }
   std::string current_branch;
   if (!head_branch(current_branch, err)) {
     out_code = StoreError::DetachedHead;
@@ -470,7 +643,9 @@ bool StudioStore::append_reflog(const std::string& branch, ReflogAction action, 
     err = std::string(store_error_name(StoreError::IoError)) + ": reflog write failed for " + branch;
     return false;
   }
-  return true;
+  out.close();
+  // The append must survive a crash, exactly like a ref write.
+  return fsync_path(reflog_path(branch), false, err);
 }
 
 bool StudioStore::reflog(const std::string& branch, std::vector<ReflogEntry>& out, std::string& err) const {
@@ -530,6 +705,12 @@ bool read_lines(const std::string& path, std::vector<std::string>& out) {
 }  // namespace
 
 bool StudioStore::undo(const std::string& branch, std::string& out_commit, std::string& err) {
+  if (!valid_branch_name(branch)) {
+    err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal branch name '" + branch + "'";
+    return false;
+  }
+  StoreLock lock;
+  if (!lock.acquire(lock_path(), err)) return false;
   std::string head;
   if (!branch_head(branch, head, err)) return false;
   if (head.empty()) {
@@ -566,6 +747,12 @@ bool StudioStore::undo(const std::string& branch, std::string& out_commit, std::
 }
 
 bool StudioStore::redo(const std::string& branch, std::string& out_commit, std::string& err) {
+  if (!valid_branch_name(branch)) {
+    err = std::string(store_error_name(StoreError::InvalidArgument)) + ": illegal branch name '" + branch + "'";
+    return false;
+  }
+  StoreLock lock;
+  if (!lock.acquire(lock_path(), err)) return false;
   std::string head;
   if (!branch_head(branch, head, err)) return false;
   std::vector<std::string> stack;
