@@ -28,7 +28,7 @@ install-skill:
 	@echo "Installed skill to $(HOME)/.empryo/skills/blazingtable-cli"
 
 audit: build
-	@for b in blazingtable-cli blazingtabled blazingtable-bench blazingtable-batch Blazingtable.app/Contents/MacOS/Blazingtable; do \
+	@for b in blazingtable-cli blazingtabled blazingtable-bench blazingtable-batch blazingtable-studio Blazingtable.app/Contents/MacOS/Blazingtable; do \
 	  hits=$$(otool -L "$(BUILD)/$$b" | grep -iE 'gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord' || true); \
 	  if [ -n "$$hits" ]; then echo "FAIL $$b: $$hits"; exit 1; else echo "PASS $$b: 0 forbidden libraries"; fi; \
 	done
@@ -45,6 +45,13 @@ test: audit
 	python3 bench/test_v071_visual_invariants.py
 	python3 bench/test_p1_engine_correctness.py
 	python3 bench/test_p1b_rendering_parity.py
+	./$(BUILD)/test_studio_core
+	./$(BUILD)/blazingtable-studio --version
+	./$(BUILD)/gen_torture_dng /tmp/bt_capi_probe.dng 320 240
+	rm -rf /tmp/bt_capi_store && ./$(BUILD)/test_studio_capi /tmp/bt_capi_store /tmp/bt_capi_probe.dng
+	rm -rf /tmp/bt_draw_store && ./$(BUILD)/test_studio_drawable /tmp/bt_draw_store /tmp/bt_capi_probe.dng
+	rm -rf /tmp/bt_capi_store /tmp/bt_draw_store /tmp/bt_capi_probe.dng
+	python3 bench/test_p2_studio_kernel.py
 	./$(BUILD)/gen_torture_dng /tmp/bt_make_test.dng 6000 4000
 	./$(BUILD)/blazingtable-bench /tmp/bt_make_test.dng bench/stacks/torture_multi_tier.xmp /tmp 15
 	rm -f /tmp/bt_make_test.dng
