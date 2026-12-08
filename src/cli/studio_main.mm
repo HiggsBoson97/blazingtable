@@ -26,32 +26,65 @@ namespace {
 
 constexpr const char* kServerName = "blazingtable-studio";
 
-void usage() {
-  std::fprintf(stderr,
+void usage(FILE* out = stderr) {
+  std::fprintf(out,
                "blazingtable-studio %s — unified Studio Kernel (CLI + MCP)\n"
                "\n"
                "Usage:\n"
                "  blazingtable-studio --version\n"
+               "  blazingtable-studio --help\n"
                "  blazingtable-studio [--store DIR] [--metallib PATH] --rpc '<json>'\n"
-               "  blazingtable-studio [--store DIR] --rpc-file <path>\n"
-               "  blazingtable-studio [--store DIR] --mcp\n"
+               "  blazingtable-studio [--store DIR] [--metallib PATH] --rpc-file <path>\n"
+               "  blazingtable-studio [--store DIR] [--metallib PATH] --mcp\n"
+               "  blazingtable-studio [--store DIR] --describe\n"
                "\n"
                "Options:\n"
                "  --store DIR        content-addressed store root (default ./studio-store)\n"
                "  --metallib PATH    override the Metal library path (auto-resolved by default)\n"
                "  --rpc JSON         execute one JSON-RPC 2.0 request and print the response\n"
-               "  --rpc-file PATH    read the JSON-RPC request from PATH ('-' for stdin)\n"
+               "                     (newline-delimited requests are run in one kernel session)\n"
+               "  --rpc-file PATH    read the JSON-RPC request from PATH ('-' for stdin; stdin\n"
+               "                     is consumed line by line and each reply is flushed at once,\n"
+               "                     so one request/one reply works without closing stdin)\n"
                "  --mcp              run the Model Context Protocol server over stdio\n"
                "  --describe         print the kernel descriptor + MCP tool catalogue\n"
-               "  --version          print the version and exit\n",
+               "  --version          print the version and exit\n"
+               "  -h, --help         print this help and exit\n"
+               "\n"
+               "Exit codes:\n"
+               "  0   request(s) executed (per-call failures are reported in the JSON\n"
+               "      envelope as {\"error\":{\"data\":{\"type\":<CODE>}}})\n"
+               "  1   kernel init / store / Metal library failure\n"
+               "  2   malformed command line, unknown flag, or no request given\n"
+               "\n"
+               "Error codes (error.data.type):\n"
+               "  UNKNOWN_METHOD    method not in studio.describe\n"
+               "  UNKNOWN_FIELD     request params carry a field the method does not take\n"
+               "  INVALID_PARAM     bad type/range, illegal doc id or branch name, bad .xmp\n"
+               "  REVISION_CONFLICT expect_head did not match the branch head (retry after re-reading)\n"
+               "  DOC_NOT_FOUND / BRANCH_NOT_FOUND / COMMIT_NOT_FOUND\n"
+               "  XMP_LOSSY_EXPORT  export refused: graph has constructs .xmp cannot express\n"
+               "  DECODE_FAILED / EXPORT_FAILED / RENDER_FAILED\n"
+               "  STORE_FAILURE     content-addressed store or ledger write failed\n"
+               "  INTERNAL          unexpected kernel failure\n"
+               "\n"
+               "Document ids and branch names are single store-relative tokens\n"
+               "([A-Za-z0-9._:-]{1,128}, no '/', no '..', no control characters); they can\n"
+               "never address a path outside --store.\n",
                BLAZINGTABLE_VERSION);
 }
 
 // Executes newline-delimited JSON-RPC requests in ONE kernel session (the same
-// way the MCP server consumes a stream), printing one response line each. A
-// single request behaves exactly like a one-shot --rpc call.
-int run_requests(bt::studio::StudioKernel& kernel, const std::string& body) {
-  std::istringstream in(body);
+// way the MCP server consumes a stream), printing one response line each and
+// flushing it immediately. A single request behaves exactly like a one-shot
+// --rpc call.
+//
+// The stream is consumed incrementally (never slurped): with `--rpc-file -` this
+// makes the CLI usable interactively — a client can write one request line and
+// read one reply line before sending the next, without closing stdin. Slurping
+// stdin until EOF would deadlock exactly that handshake (the kernel would block
+// on a pipe nobody closes while the client blocks on a reply nobody writes).
+int run_requests(bt::studio::StudioKernel& kernel, std::istream& in) {
   std::string line;
   int printed = 0;
   while (std::getline(in, line)) {
@@ -63,6 +96,7 @@ int run_requests(bt::studio::StudioKernel& kernel, const std::string& body) {
     const std::string resp = kernel.dispatch_rpc(req);
     if (!resp.empty()) {
       std::printf("%s\n", resp.c_str());
+      std::fflush(stdout);
       ++printed;
     }
   }
@@ -75,12 +109,6 @@ int run_requests(bt::studio::StudioKernel& kernel, const std::string& body) {
 }
 
 bool read_file(const std::string& path, std::string& out) {
-  if (path == "-") {
-    std::ostringstream ss;
-    ss << std::cin.rdbuf();
-    out = ss.str();
-    return true;
-  }
   std::ifstream f(path, std::ios::binary);
   if (!f) return false;
   std::ostringstream ss;
@@ -266,7 +294,7 @@ int main(int argc, char** argv) {
         std::printf("blazingtable-studio %s\n", BLAZINGTABLE_VERSION);
         return 0;
       }
-      if (a == "--help" || a == "-h") { usage(); return 0; }
+      if (a == "--help" || a == "-h") { usage(stdout); return 0; }
       if (a == "--store") { store = next("--store"); continue; }
       if (a == "--metallib") { metallib = next("--metallib"); continue; }
       if (a == "--rpc") { rpc = next("--rpc"); have_rpc = true; continue; }
@@ -296,13 +324,21 @@ int main(int argc, char** argv) {
     }
     if (mcp) return run_mcp(kernel);
 
-    if (have_rpc) return run_requests(kernel, rpc);
+    if (have_rpc) {
+      std::istringstream in(rpc);
+      return run_requests(kernel, in);
+    }
 
+    if (rpc_file == "-") {
+      // Streaming stdin: answer each request line as it arrives.
+      return run_requests(kernel, std::cin);
+    }
     std::string body;
     if (!read_file(rpc_file, body)) {
       std::fprintf(stderr, "blazingtable-studio: cannot read '%s'\n", rpc_file.c_str());
       return 1;
     }
-    return run_requests(kernel, body);
+    std::istringstream in(body);
+    return run_requests(kernel, in);
   }
 }

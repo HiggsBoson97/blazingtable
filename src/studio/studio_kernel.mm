@@ -17,6 +17,11 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <CommonCrypto/CommonDigest.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -182,11 +187,64 @@ std::string join_list(const std::vector<const char*>& v) {
   return s;
 }
 
-bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return false;
-  out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+// Streaming SHA-256 over a file: 64 KiB chunks through CC_SHA256_Init/Update/
+// Final, so hashing a 60+ MP RAW never allocates the whole file (peak RSS stays
+// flat regardless of source size). Returns the hex digest in `out_hash`.
+constexpr size_t kHashChunkBytes = 64 * 1024;
+
+bool sha256_file_streaming(const std::string& path, std::string& out_hash, uint64_t& out_size,
+                          std::string& err) {
+  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    err = std::string("cannot open '") + path + "': " + std::strerror(errno);
+    return false;
+  }
+  CC_SHA256_CTX ctx;
+  CC_SHA256_Init(&ctx);
+  std::vector<uint8_t> buf(kHashChunkBytes);
+  uint64_t total = 0;
+  for (;;) {
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      err = std::string("read failed for '") + path + "': " + std::strerror(errno);
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) break;
+    CC_SHA256_Update(&ctx, buf.data(), static_cast<CC_LONG>(n));
+    total += static_cast<uint64_t>(n);
+  }
+  ::close(fd);
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256_Final(digest, &ctx);
+  out_hash = to_hex(std::vector<uint8_t>(digest, digest + CC_SHA256_DIGEST_LENGTH));
+  out_size = total;
   return true;
+}
+
+// Identity of a source file on disk: changes to any of these mean the bytes we
+// already decoded are stale and must be re-decoded.
+struct FileStamp {
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  uint64_t size = 0;
+  int64_t mtime_ns = 0;
+};
+
+bool stat_file(const std::string& path, FileStamp& out) {
+  struct ::stat st{};
+  if (::stat(path.c_str(), &st) != 0) return false;
+  out.dev = static_cast<uint64_t>(st.st_dev);
+  out.ino = static_cast<uint64_t>(st.st_ino);
+  out.size = static_cast<uint64_t>(st.st_size);
+  out.mtime_ns = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+                 static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+  return true;
+}
+
+bool same_stamp(const FileStamp& a, const FileStamp& b) {
+  return a.dev == b.dev && a.ino == b.ino && a.size == b.size && a.mtime_ns == b.mtime_ns;
 }
 
 std::string hex_ptr(const void* p) {
@@ -243,6 +301,8 @@ struct StudioKernel::Impl {
     std::string content_hash;  // SHA-256 of the source file bytes (path free)
     std::string cfa_ptr;       // zero-copy MTLBuffer address (identity proof)
     std::string source_identity;  // sensor fingerprint actually rendered
+    FileStamp stamp;              // (dev, ino, size, mtime_ns) of the cached bytes
+    uint64_t hashed_bytes = 0;    // bytes streamed through CC_SHA256_Update
   };
 
   struct DocState {
@@ -307,13 +367,29 @@ StudioKernel::Impl::CachedSource* StudioKernel::Impl::ensure_source(const std::s
   std::error_code ec;
   const fs::path abs = fs::absolute(path, ec);
   const std::string key = ec ? path : abs.lexically_normal().string();
-  auto it = sources.find(key);
-  if (it != sources.end() && it->second.valid) return &it->second;
 
-  std::vector<uint8_t> bytes;
-  if (!read_file_bytes(key, bytes)) {
+  FileStamp stamp;
+  if (!stat_file(key, stamp)) {
     code = RpcError::DecodeFailed;
-    err = "cannot read source file: " + path;
+    err = "cannot stat source file: " + path;
+    return nullptr;
+  }
+  auto it = sources.find(key);
+  if (it != sources.end() && it->second.valid) {
+    // Cache invalidation: the file on disk is authoritative. If any identity
+    // field moved (dev/ino/size/mtime) the decoded buffer is stale, so drop it
+    // and re-hash + re-decode below instead of rendering yesterday's pixels.
+    if (same_stamp(it->second.stamp, stamp)) return &it->second;
+    sources.erase(it);
+  }
+
+  // Stream the hash (64 KiB chunks): constant memory for a 60+ MP RAW.
+  std::string content_hash;
+  uint64_t hashed_bytes = 0;
+  std::string herr;
+  if (!sha256_file_streaming(key, content_hash, hashed_bytes, herr)) {
+    code = RpcError::DecodeFailed;
+    err = "cannot hash source file: " + herr;
     return nullptr;
   }
 
@@ -324,9 +400,11 @@ StudioKernel::Impl::CachedSource* StudioKernel::Impl::ensure_source(const std::s
     err = derr;
     return nullptr;
   }
-  cs.content_hash = sha256_hex(bytes);
+  cs.content_hash = content_hash;
   cs.cfa_ptr = hex_ptr((__bridge void*)cs.raw.raw_buffer);
   cs.source_identity = cs.content_hash.substr(0, 16);
+  cs.stamp = stamp;
+  cs.hashed_bytes = hashed_bytes;
   cs.valid = true;
   ++decode_count;
   auto ins = sources.emplace(key, std::move(cs));
@@ -345,6 +423,18 @@ bool StudioKernel::Impl::attach_source(DocState& d, RpcError& code, std::string&
     code = RpcError::DecodeFailed;
     err = "source not decoded: " + d.raw_path;
     return false;
+  }
+  // Re-validate the cached decode against the file on disk before rendering:
+  // if the source was rewritten between two requests, we must never render the
+  // stale buffer nor claim a source hash that no longer matches the bytes.
+  FileStamp stamp;
+  if (!stat_file(d.raw_path, stamp) || !same_stamp(stamp, it->second.stamp)) {
+    CachedSource* fresh = ensure_source(d.raw_path, code, err);
+    if (!fresh) return false;
+    d.source_hash = fresh->content_hash;
+    d.cfa_ptr = fresh->cfa_ptr;
+    d.source_identity = fresh->source_identity;
+    d.attached_hash.clear();  // force set_preloaded_raw() with the new buffer
   }
   if (d.attached_hash == d.source_hash && d.engine && d.engine->has_raw()) return true;
   std::string eerr;
@@ -449,13 +539,11 @@ std::vector<StudioOpField> studio_fields(const std::string& op) {
   if (op == "channelmixerrgb") return {{"illuminant", false, true}, {"adaptation", false, true},
                                       {"x", false, false}, {"y", false, false}, {"clip", true, false}};
   if (op == "colorequal") {
-    std::vector<StudioOpField> f = {{"threshold", false, false}, {"smoothing_hue", false, false},
-                                    {"hue_shift", false, false}};
-    for (int i = 0; i < 8; ++i) { f.push_back({"sat", false, false}); f.pop_back(); }
-    f.push_back({"sat", false, false});
-    f.push_back({"hue", false, false});
-    f.push_back({"bright", false, false});
-    return f;
+    // sat/hue/bright are fixed 8-band f32 arrays; the table only needs one key
+    // each because array_ok (see lower_op) accepts arrays for this op.
+    return {{"threshold", false, false}, {"smoothing_hue", false, false},
+            {"hue_shift", false, false},   {"sat", false, false},
+            {"hue", false, false},         {"bright", false, false}};
   }
   if (op == "toneequal") return {{"ev", false, false}, {"smoothing", false, false},
                                 {"exposure_boost", false, false}};
@@ -817,13 +905,13 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
       return false;
     }
     out.export_ms = exp_ms;
-    std::vector<uint8_t> fbytes;
-    if (!read_file_bytes(path, fbytes)) {
+    uint64_t file_bytes = 0;
+    std::string fherr;
+    if (!sha256_file_streaming(path, out.file_sha256, file_bytes, fherr)) {
       code = RpcError::ExportFailed;
-      err = "EXPORT_FAILED: cannot read back " + path;
+      err = "EXPORT_FAILED: cannot hash back " + path + ": " + fherr;
       return false;
     }
-    out.file_sha256 = sha256_hex(fbytes);
   } else {
     out.output_path.clear();
   }
@@ -985,6 +1073,7 @@ std::string StudioKernel::Impl::describe_methods_json() const {
 RpcResponse StudioKernel::Impl::handle_impl(NSDictionary* req) {
   RpcResponse r;
   if (!req) {
+    r.ok = false;
     r.error = RpcError::InvalidParam;
     r.error_message = "INVALID_PARAM: request body must be a JSON object";
     return r;
@@ -1004,14 +1093,48 @@ RpcResponse StudioKernel::Impl::handle_impl(NSDictionary* req) {
   }
   std::string method;
   if (!jv_str(req, "method", method) || method.empty()) {
+    r.ok = false;
     r.error = RpcError::InvalidParam;
     r.error_message = "INVALID_PARAM: request must carry a string 'method'";
     return r;
   }
   const std::string resp = call_method(method, jv_dict(req, "params"), r.id_json);
-  r.ok = resp.find("\"error\"") == std::string::npos;
   r.result_json = resp;
-  if (!r.ok) {
+  // `ok` is a top-level JSON-RPC property, not a substring: a successful result
+  // may legally carry the word "error" (ledger.verify answers
+  // {"verified":false,...,"error":"..."}), so parse the envelope instead of
+  // scanning the payload text.
+  NSError* perr = nil;
+  id envelope = [NSJSONSerialization JSONObjectWithData:
+                                        [NSData dataWithBytes:resp.data() length:resp.size()]
+                                                    options:0
+                                                      error:&perr];
+  if ([envelope isKindOfClass:[NSDictionary class]]) {
+    id errv = ((NSDictionary*)envelope)[@"error"];
+    r.ok = (errv == nil);
+    if (!r.ok) {
+      r.error = RpcError::Internal;
+      if ([errv isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* e = (NSDictionary*)errv;
+        NSString* msg = [e[@"message"] isKindOfClass:[NSString class]] ? (NSString*)e[@"message"] : nil;
+        r.error_message = msg ? [msg UTF8String] : resp;
+        NSDictionary* data = [e[@"data"] isKindOfClass:[NSDictionary class]] ? (NSDictionary*)e[@"data"] : nil;
+        NSString* type = data && [data[@"type"] isKindOfClass:[NSString class]]
+                             ? (NSString*)data[@"type"]
+                             : nil;
+        if (type) {
+          const std::string tn = [type UTF8String];
+          for (int i = 0; i <= static_cast<int>(RpcError::Internal); ++i) {
+            const RpcError ce = static_cast<RpcError>(i);
+            if (tn == rpc_error_name(ce)) { r.error = ce; break; }
+          }
+        }
+      } else {
+        r.error_message = resp;
+      }
+    }
+  } else {
+    r.ok = false;
     r.error = RpcError::Internal;
     r.error_message = resp;
   }
@@ -1048,7 +1171,18 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   std::string doc_id = "default";
-  jv_str(p, "doc", doc_id);
+  if (jv(p, "doc") != nil && !jv_str(p, "doc", doc_id)) {
+    return fail(RpcError::InvalidParam, "INVALID_PARAM: 'doc' must be a string");
+  }
+  // Security boundary: the document id becomes a path component under the store
+  // root. Reject anything that is not a plain [A-Za-z0-9._:-] token, so no RPC
+  // or MCP caller can ever reach /tmp, .., or a sibling of the store.
+  if (!valid_doc_id(doc_id)) {
+    return fail(RpcError::InvalidParam,
+                "INVALID_PARAM: illegal document id '" + doc_id + "' (expected " + doc_id_rule_text() +
+                    ")",
+                {"document ids are single store-relative tokens, never paths"});
+  }
 
   if (method == "studio.describe") {
     std::ostringstream os;
@@ -1245,7 +1379,12 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     std::string name;
     if (!jv_str(p, "name", name) || name.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: branch.create needs a 'name'",
-                  {"branch names are [A-Za-z0-9._-] and may not contain '/'"});
+                  {"branch names are [A-Za-z0-9._:-]{1,128} and may not contain '/', '..', or control characters"});
+    }
+    if (!valid_branch_name(name)) {
+      return fail(RpcError::InvalidParam,
+                  "INVALID_PARAM: illegal branch name '" + name +
+                      "' (expected [A-Za-z0-9._:-]{1,128}, no '..')");
     }
     std::string from;
     jv_str(p, "from", from);
@@ -1267,6 +1406,11 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     std::string name;
     if (!jv_str(p, "name", name) || name.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: branch.checkout needs a 'name'");
+    }
+    if (!valid_branch_name(name)) {
+      return fail(RpcError::InvalidParam,
+                  "INVALID_PARAM: illegal branch name '" + name +
+                      "' (expected [A-Za-z0-9._:-]{1,128}, no '..')");
     }
     // branch_head() reports an empty head for a name that simply does not exist,
     // so existence must be checked explicitly before checkout.
@@ -1296,6 +1440,11 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     std::string name;
     if (!jv_str(p, "name", name) || name.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: branch.delete needs a 'name'");
+    }
+    if (!valid_branch_name(name)) {
+      return fail(RpcError::InvalidParam,
+                  "INVALID_PARAM: illegal branch name '" + name +
+                      "' (expected [A-Za-z0-9._:-]{1,128}, no '..')");
     }
     std::string head;
     if (!d->store->branch_head(name, head, err)) {
@@ -1473,18 +1622,36 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
     }
 
+    // `valid` means the graph is a well-formed grade with zero validation
+    // errors (validate_graph() passes, every hash is computable, no non-finite
+    // parameter). Two independent axes stay separate:
+    //   * lowers_to_pipeline — has a native darktable pipe equivalent (a
+    //     Studio-only op like studio_note is valid but not operable);
+    //   * xmp_lossless — every construct round-trips through .xmp.
     bt::PipeState ps;
-    std::string lerr;
     std::string lower_err;
     const bool lowers = lower_graph_to_pipestate(
         g, fs::path(d->raw_path).parent_path().string(), d->info, ps, lower_err);
+    std::string verr;
+    const bool graph_ok = validate_graph(g, verr);
+    std::vector<std::string> errors;
+    if (!graph_ok) errors.push_back(verr);
+    std::string hash_err;
+    std::string checked_hash;
+    if (!graph_hash(g, checked_hash, hash_err)) errors.push_back(hash_err);
+    const bool valid = errors.empty();
     const auto lossy = lossy_constructs(g);
     std::ostringstream os;
-    os << "{\"valid\":" << (!lossy.empty() ? "true" : "true")
+    os << "{\"valid\":" << (valid ? "true" : "false")
        << ",\"operable\":" << (lowers ? "true" : "false")
        << ",\"lowers_to_pipeline\":" << (lowers ? "true" : "false")
        << ",\"lowering_error\":" << q(lowers ? std::string() : lower_err)
-       << ",\"xmp_lossless\":" << (lossy.empty() ? "true" : "false")
+       << ",\"errors\":[";
+    for (size_t i = 0; i < errors.size(); ++i) {
+      if (i) os << ",";
+      os << q(errors[i]);
+    }
+    os << "],\"xmp_lossless\":" << (lossy.empty() ? "true" : "false")
        << ",\"lossy_constructs\":[";
     for (size_t i = 0; i < lossy.size(); ++i) {
       if (i) os << ",";
@@ -1673,8 +1840,15 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     std::vector<LedgerEntry> entries;
     size_t bad_seq = 0;
     const bool verified = d->ledger->verify_chain(entries, bad_seq, err);
+    // F3: the verdict is published BOTH as the JSON-RPC envelope (no top-level
+    // "error" member: a tampered ledger is a successful call reporting bad
+    // news) AND as an explicit `ok` field inside the result, so MCP clients
+    // that unwrap `result` can tell tampering from a transport failure without
+    // re-inspecting the envelope. `error` stays a result field (the forensic
+    // reason), never a JSON-RPC error object.
     std::ostringstream os;
     os << "{\"doc\":" << q(d->doc_id)
+       << ",\"ok\":" << (verified ? "true" : "false")
        << ",\"verified\":" << (verified ? "true" : "false")
        << ",\"entries\":" << entries.size()
        << ",\"tampered\":" << (verified ? "false" : "true")
@@ -1770,7 +1944,15 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     entry.changed_ops = changed_ops(GradeGraph(), imported);
     LedgerEntry written;
     std::string lerr2;
-    d->ledger->append(entry, written, lerr2);
+    // The commit already landed in the store, so a ledger failure must be
+    // surfaced loudly (structured, non-ok) rather than silently dropping the
+    // audit record: an agent that only checks ok/error must see it.
+    if (!d->ledger->append(entry, written, lerr2)) {
+      return fail(RpcError::StoreFailure,
+                  "STORE_FAILURE: xmp.import committed " + new_commit +
+                      " on branch " + branch + " but the ledger append failed: " + lerr2,
+                  {"the commit is present in the store; re-run ledger.verify and re-append the audit entry"});
+    }
 
     std::ostringstream os;
     os << "{\"doc\":" << q(d->doc_id) << ",\"branch\":" << q(branch)
@@ -1902,6 +2084,7 @@ void* StudioKernel::mtl_queue() const {
 RpcResponse StudioKernel::handle(const std::string& req_json) {
   RpcResponse r;
   if (!impl_ || !impl_->device) {
+    r.ok = false;
     r.error = RpcError::Internal;
     r.error_message = "INTERNAL: kernel not initialized";
     r.result_json = impl_ ? impl_->error_json(r.error, r.error_message, "null", {}) : "null";
@@ -1914,6 +2097,7 @@ RpcResponse StudioKernel::handle(const std::string& req_json) {
                                                  options:0
                                                    error:&jerr];
   if (!parsed || ![parsed isKindOfClass:[NSDictionary class]]) {
+    r.ok = false;
     r.error = RpcError::InvalidParam;
     r.error_message = "INVALID_PARAM: request is not a JSON object";
     r.result_json = impl_->error_json(r.error, r.error_message, "null",

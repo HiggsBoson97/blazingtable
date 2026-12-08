@@ -19,6 +19,7 @@
 #include "studio/xmp_boundary.h"
 
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,11 @@
 #include <limits>
 #include <sstream>
 #include <string>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 using namespace bt;
@@ -638,6 +644,161 @@ int main(int argc, char** argv) {
     std::string berr;
     check(!lower_graph_to_pipestate(normalize_graph(bad), "", std::nullopt, bad_state, berr),
           "unsupported op refused by lowering", berr);
+  }
+
+  std::cout << "\n[7] hardening: id sandbox, \\u decoder, fsync + cross-process lock\n";
+  {
+    // ---- F1: doc-id / branch-name sandboxing -----------------------------
+    std::vector<std::string> bad_ids = {"",
+                                       ".",
+                                       "..",
+                                       "../x",
+                                       "../../tmp/escaped",
+                                       "a/b",
+                                       "a\\b",
+                                       std::string("nul\0byte", 8),
+                                       "tab\there",
+                                       "new\nline",
+                                       "~root",
+                                       "with space",
+                                       "\xc3\xa9" "accents",
+                                       "dots..inside",
+                                       "$HOME",
+                                       "*.ndjson"};
+    bool all_rejected = true;
+    std::string first_bad;
+    for (const auto& id : bad_ids) {
+      if (valid_doc_id(id)) {
+        all_rejected = false;
+        if (first_bad.empty()) first_bad = id;
+      }
+    }
+    check(all_rejected, "every hostile document id is rejected", first_bad);
+    check(!valid_doc_id(std::string(200, 'a')), "over-long document id rejected");
+    check(valid_doc_id("default") && valid_doc_id("d1") && valid_doc_id("doc_2024-01-01:1"),
+          "legal document ids are accepted");
+    check(!valid_branch_name("../main") && !valid_branch_name("a/b") && !valid_branch_name("") &&
+              valid_branch_name("feature-x"),
+          "branch names obey the same allow-list");
+
+    // A hostile ID must fail init() AND leave nothing behind outside the root.
+    const fs::path esc_root = scratch / "store_escape";
+    const fs::path esc_target = scratch / "escaped";
+    {
+      StudioStore evil(esc_root.string(), "../../escaped");
+      std::string eerr;
+      check(!evil.init(eerr), "init() refuses a traversing document id", eerr);
+      check(eerr.find("INVALID_ARGUMENT") != std::string::npos, "traversal error is typed INVALID_ARGUMENT",
+            eerr);
+      std::error_code esc_ec;
+      check(!fs::exists(esc_target, esc_ec), "no directory escaped the store root");
+    }
+
+    // ---- F4: \uXXXX decoding (1/2/3-byte + surrogate pair) ---------------
+    auto decode_message = [&](const std::string& escaped, std::string& out) -> bool {
+      LedgerEntry e;
+      e.entry_hash = std::string(64, 'a');
+      std::string line = "{\"schema_version\":1,\"seq\":0,\"entry_hash\":\"" + e.entry_hash +
+                         "\",\"prev_entry_hash\":\"\",\"commit_hash\":\"c\",\"parent_commit_hash\":\"\","
+                         "\"branch\":\"main\",\"actor_kind\":\"human\",\"actor_id\":\"m\","
+                         "\"actor_model\":\"\",\"message\":\"" +
+                         escaped +
+                         "\",\"changed_ops\":[],\"render_key\":\"\",\"timestamp_utc\":\"t\","
+                         "\"has_prompt\":false}";
+      std::string perr;
+      if (!parse_entry_line(line, e, perr)) return false;
+      out = e.message;
+      return true;
+    };
+    std::string dec;
+    check(decode_message("A\\u0042C", dec) && dec == "ABC", "\\u 1-byte escape decodes", dec);
+    check(decode_message("caf\\u00e9", dec) && dec == "caf\xc3\xa9" "", "\\u 2-byte escape decodes to UTF-8",
+          dec);
+    check(decode_message("\\u20ac 5", dec) && dec == "\xe2\x82\xac 5",
+          "\\u 3-byte escape decodes to exactly 3 UTF-8 bytes", dec);
+    check(decode_message("hi \\ud83d\\ude00!", dec) && dec == "hi \xf0\x9f\x98\x80!",
+          "\\u surrogate pair decodes to one 4-byte emoji", dec);
+    check(decode_message("\\u4e16\\u754c", dec) && dec == "\xe4\xb8\x96\xe7\x95\x8c",
+          "CJK escapes decode to 3-byte sequences", dec);
+    check(!decode_message("\\ud83d", dec), "lone high surrogate is rejected");
+    check(!decode_message("\\ude00", dec), "lone low surrogate is rejected");
+    check(!decode_message("\\ud83dx", dec), "high surrogate without a low escape is rejected");
+    // Round-trip: the encoder emits these code points as raw UTF-8 bytes, and
+    // the parser must reproduce them byte for byte.
+    {
+      LedgerEntry e;
+      e.entry_hash = std::string(64, 'b');
+      e.commit_hash = "c";
+      e.branch = "main";
+      e.actor_kind = "human";
+      e.actor_id = "m";
+      e.message = "\xe2\x82\xac \xf0\x9f\x98\x80 \xc3\xa9";  // euro, emoji, e-acute
+      e.timestamp_utc = "t";
+      const std::string line = serialize_entry_line(e);
+      LedgerEntry back;
+      std::string perr;
+      check(parse_entry_line(line, back, perr) && back.message == e.message,
+            "UTF-8 message round-trips through the NDJSON line", perr + " [" + back.message + "]");
+    }
+
+    // ---- F5: fsync + cross-process advisory lock -------------------------
+    const fs::path hroot = scratch / "store_lock";
+    StudioStore store(hroot.string(), "doc1");
+    check(store.init(err), "lock-scenario store init", err);
+    GradeCommit c0;
+    c0.actor = ActorInfo{"human", "mattia", ""};
+    c0.message = "seed";
+    c0.timestamp_utc = "2024-01-01T00:00:00Z";
+    std::string seed_commit;
+    check(store.commit_graph("", g, c0, seed_commit, err), "lock-scenario seed commit", err);
+
+    const std::string lock_file = store.doc_dir() + "/.store.lock";
+    check(fs::exists(lock_file), "the per-document .store.lock exists after a mutation", lock_file);
+    // No temp files may survive an atomic write.
+    bool stray_tmp = false;
+    for (const auto& e : fs::recursive_directory_iterator(store.doc_dir())) {
+      if (e.path().filename().string().find(".tmp.") != std::string::npos) stray_tmp = true;
+    }
+    check(!stray_tmp, "atomic writes leave no .tmp.* file behind");
+
+    // A second PROCESS holding flock(LOCK_EX) must block our CAS mutation: the
+    // advisory lock is what stops two Blazingtable instances from both
+    // observing the same head and both publishing a commit.
+    int pipefd[2] = {-1, -1};
+    const bool have_pipe = ::pipe(pipefd) == 0;
+    pid_t child = -1;
+    if (!have_pipe) {
+      check(false, "pipe() for the lock-contention child");
+    } else {
+      child = ::fork();
+      if (child == 0) {
+        ::close(pipefd[0]);
+        const int fd = ::open(lock_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) ::_exit(3);
+        if (::flock(fd, LOCK_EX) != 0) ::_exit(4);
+        const char go = 'x';
+        if (::write(pipefd[1], &go, 1) != 1) ::_exit(5);
+        ::usleep(600 * 1000);  // hold the lock, as another process would
+        ::_exit(0);            // (kernel releases the flock on exit)
+      }
+      ::close(pipefd[1]);
+      char go = 0;
+      const ssize_t got = ::read(pipefd[0], &go, 1);
+      ::close(pipefd[0]);
+      check(got == 1 && go == 'x', "child signalled that it holds the store lock");
+
+      const auto t0 = std::chrono::steady_clock::now();
+      std::string branch_err;
+      const bool created = store.create_branch("contended", seed_commit, branch_err);
+      const double waited_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      check(created, "create_branch succeeds once the other process releases the lock", branch_err);
+      check(waited_ms > 200.0, "create_branch blocked on the cross-process lock",
+            std::to_string(waited_ms) + " ms (child held it 600 ms)");
+      int status = 0;
+      ::waitpid(child, &status, 0);
+      check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "lock-holding child exited cleanly");
+    }
   }
 
   std::cout << "\n" << (g_fail == 0 ? "ALL PASS" : "FAILURES") << ": " << g_pass << " passed, " << g_fail
