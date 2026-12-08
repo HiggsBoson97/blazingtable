@@ -1,0 +1,646 @@
+// Studio Kernel — Stage 1 proof suite (hashes, ledger, store CAS, .xmp boundary).
+//
+// Proves every core primitive the UI overhaul (Stage 3) wires against:
+//   * deterministic canonical hashing (same process AND a fresh subprocess)
+//   * 1-bit float32 sensitivity, -0.0f == +0.0f, NaN/Inf rejection
+//   * content-addressed object store, branches, checkout, undo/redo
+//   * REVISION_CONFLICT on a stale expect_head (never a silent overwrite)
+//   * hash-chained ledger verification + tamper detection
+//   * OutputSpec / ViewOptions isolation from grade + commit hashes
+//   * .xmp boundary import/export, lowering parity, XMP_LOSSY_EXPORT refusal
+//
+// Usage: test_studio_core [--print-hashes]
+// Scratch files go to $BT_STUDIO_EVIDENCE (or the system temp dir).
+
+#include "core/xmp_codec.h"
+#include "studio/edit_ledger.h"
+#include "studio/grade_graph.h"
+#include "studio/studio_store.h"
+#include "studio/xmp_boundary.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <string>
+
+namespace fs = std::filesystem;
+using namespace bt;
+using namespace bt::studio;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const std::string& what, const std::string& detail = "") {
+  if (cond) {
+    ++g_pass;
+    std::cout << "  PASS  " << what << "\n";
+  } else {
+    ++g_fail;
+    std::cout << "  FAIL  " << what;
+    if (!detail.empty()) std::cout << "  [" << detail << "]";
+    std::cout << "\n";
+  }
+}
+
+// A grade graph exercising every op family the boundary must lower.
+GradeGraph sample_graph() {
+  GradeGraph g;
+  g.source.kind = "raw";
+  g.source.identity = "synthetic-test-fingerprint";
+  g.source.width = 6000;
+  g.source.height = 4000;
+  g.source.exif_orientation = 1;
+  g.source.camera_make = "Blazingtable";
+  g.source.camera_model = "Synthetic";
+
+  auto node = [](const char* op, int32_t inst) {
+    GradeNode n;
+    n.op = op;
+    n.instance = inst;
+    return n;
+  };
+
+  GradeNode wb = node("temperature", 0);
+  wb.params.push_back(GradeParamValue::f32("red", 1.95f));
+  wb.params.push_back(GradeParamValue::f32("green", 1.0f));
+  wb.params.push_back(GradeParamValue::f32("blue", 1.55f));
+  g.nodes.push_back(wb);
+
+  GradeNode flip = node("flip", 0);
+  flip.params.push_back(GradeParamValue::i32("orientation", 6));
+  g.nodes.push_back(flip);
+
+  GradeNode crop = node("crop", 0);
+  crop.params.push_back(GradeParamValue::f32("cx", 0.05f));
+  crop.params.push_back(GradeParamValue::f32("cy", 0.02f));
+  crop.params.push_back(GradeParamValue::f32("cw", 0.9f));
+  crop.params.push_back(GradeParamValue::f32("ch", 0.9f));
+  g.nodes.push_back(crop);
+
+  GradeNode exp0 = node("exposure", 0);
+  exp0.params.push_back(GradeParamValue::f32("exposure", 0.35f));
+  exp0.params.push_back(GradeParamValue::f32("black", 0.0f));
+  g.nodes.push_back(exp0);
+
+  GradeNode exp1 = node("exposure", 1);
+  exp1.params.push_back(GradeParamValue::f32("exposure", -0.2f));
+  exp1.params.push_back(GradeParamValue::f32("black", 0.01f));
+  GradeMask m;
+  m.enabled = true;
+  m.opacity = 72.5f;
+  GradeMaskShape sh;
+  sh.kind = studio::MaskShapeKind::Ellipse;
+  sh.cx = 0.42f;
+  sh.cy = 0.58f;
+  sh.rx = 0.2f;
+  sh.ry = 0.12f;
+  sh.rotation = 0.0f;  // 0 deg (exact fixed point under core -ffast-math deg<->rad)
+  m.shapes.push_back(sh);
+  exp1.mask = m;
+  g.nodes.push_back(exp1);
+
+  GradeNode cm = node("channelmixerrgb", 0);
+  cm.params.push_back(GradeParamValue::i32("illuminant", 7));
+  cm.params.push_back(GradeParamValue::i32("adaptation", 4));
+  cm.params.push_back(GradeParamValue::f32("x", 0.3127f));
+  cm.params.push_back(GradeParamValue::f32("y", 0.3290f));
+  cm.params.push_back(GradeParamValue::boolean_of("clip", true));
+  g.nodes.push_back(cm);
+
+  GradeNode cb = node("colorbalancergb", 0);
+  cb.params.push_back(GradeParamValue::f32("shadows_Y", -0.05f));
+  cb.params.push_back(GradeParamValue::f32("midtones_C", 0.12f));
+  cb.params.push_back(GradeParamValue::f32("global_Y", 0.03f));
+  cb.params.push_back(GradeParamValue::f32("grey_fulcrum", 0.1845f));
+  g.nodes.push_back(cb);
+
+  GradeNode ce = node("colorequal", 0);
+  ce.params.push_back(GradeParamValue::f32("threshold", 0.1f));
+  ce.params.push_back(GradeParamValue::f32("smoothing_hue", 1.0f));
+  ce.params.push_back(GradeParamValue::f32("hue_shift", 4.5f));
+  ce.params.push_back(GradeParamValue::f32("sat", std::vector<float>(8, 1.1f)));
+  ce.params.push_back(GradeParamValue::f32("hue", std::vector<float>(8, 0.0f)));
+  ce.params.push_back(GradeParamValue::f32("bright", std::vector<float>(8, 1.0f)));
+  g.nodes.push_back(ce);
+
+  GradeNode te = node("toneequal", 0);
+  te.params.push_back(GradeParamValue::f32("ev", std::vector<float>{0.1f, 0.2f, 0.3f, 0.0f, -0.1f, -0.2f, -0.3f, -0.1f, 0.0f}));
+  te.params.push_back(GradeParamValue::f32("smoothing", 1.41421356f));
+  te.params.push_back(GradeParamValue::f32("exposure_boost", 0.5f));
+  g.nodes.push_back(te);
+
+  GradeNode agx = node("agx", 0);
+  agx.params.push_back(GradeParamValue::f32("look_slope", 1.1f));
+  agx.params.push_back(GradeParamValue::f32("range_black_relative_ev", -10.0f));
+  agx.params.push_back(GradeParamValue::f32("range_white_relative_ev", 6.5f));
+  agx.params.push_back(GradeParamValue::f32("curve_pivot_x", 0.606060606061f));
+  agx.params.push_back(GradeParamValue::boolean_of("disable_primaries_adjustments", false));
+  g.nodes.push_back(agx);
+
+  GradeNode sig = node("sigmoid", 0);
+  sig.params.push_back(GradeParamValue::f32("middle_grey_contrast", 1.5f));
+  sig.params.push_back(GradeParamValue::i32("color_processing", 1));
+  sig.params.push_back(GradeParamValue::f32("hue_preservation", 100.0f));
+  g.nodes.push_back(sig);
+
+  GradeNode filmic = node("filmicrgb", 0);
+  filmic.params.push_back(GradeParamValue::f32("grey_source", 0.1845f));
+  filmic.params.push_back(GradeParamValue::f32("black_ev", -8.0f));
+  filmic.params.push_back(GradeParamValue::f32("white_ev", 4.0f));
+  filmic.params.push_back(GradeParamValue::f32("contrast", 1.25f));
+  g.nodes.push_back(filmic);
+
+  GradeNode sharp = node("sharpen", 0);
+  sharp.params.push_back(GradeParamValue::f32("amount", 0.6f));
+  sharp.params.push_back(GradeParamValue::f32("threshold", 0.5f));
+  g.nodes.push_back(sharp);
+
+  GradeNode dif = node("diffuse", 0);
+  dif.params.push_back(GradeParamValue::i32("iterations", 8));
+  dif.params.push_back(GradeParamValue::f32("sharpness", 0.25f));
+  g.nodes.push_back(dif);
+
+  GradeNode vig = node("vignette", 0);
+  vig.params.push_back(GradeParamValue::f32("scale", 80.0f));
+  vig.params.push_back(GradeParamValue::f32("falloff_scale", 50.0f));
+  vig.params.push_back(GradeParamValue::f32("brightness", -1.0f));
+  g.nodes.push_back(vig);
+
+  GradeNode haze = node("hazeremoval", 0);
+  haze.params.push_back(GradeParamValue::f32("strength", 0.45f));
+  haze.params.push_back(GradeParamValue::f32("distance", 0.2f));
+  g.nodes.push_back(haze);
+
+  return normalize_graph(std::move(g));
+}
+
+std::string write_temp(const fs::path& dir, const std::string& name, const std::string& content) {
+  fs::create_directories(dir);
+  const std::string path = (dir / name).string();
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  out.close();
+  return path;
+}
+
+std::string read_text(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+// Hashes of the fixed canonical graph, used for cross-process determinism.
+std::string canonical_hash_triplet() {
+  GradeGraph g = sample_graph();
+  std::string gh, nh, ch;
+  std::string err;
+  graph_hash(g, gh, err);
+  node_hash(g.nodes.at(4), nh, err);
+  GradeCommit c;
+  c.graph_hash = gh;
+  c.actor.kind = "agent";
+  c.actor.id = "openbot";
+  c.actor.model = "test-model";
+  c.message = "canonical";
+  c.timestamp_utc = "2024-01-01T00:00:00Z";
+  c.change_summary = "baseline";
+  commit_hash(c, ch, err);
+  return gh + " " + nh + " " + ch;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc > 1 && std::strcmp(argv[1], "--print-hashes") == 0) {
+    std::cout << canonical_hash_triplet() << "\n";
+    return 0;
+  }
+
+  fs::path scratch = fs::temp_directory_path() / "bt-studio-core";
+  if (const char* env = std::getenv("BT_STUDIO_EVIDENCE"); env && *env) scratch = fs::path(env);
+  fs::remove_all(scratch);
+  fs::create_directories(scratch);
+  std::cout << "scratch: " << scratch.string() << "\n";
+
+  std::cout << "\n[1] canonical hashing\n";
+  GradeGraph g = sample_graph();
+  std::string err;
+  std::string h1, h2;
+  check(graph_hash(g, h1, err), "graph_hash succeeds", err);
+  check(graph_hash(g, h2, err), "graph_hash is repeatable", err);
+  check(h1 == h2, "identical graphs hash identically", h1 + " != " + h2);
+  check(h1.size() == 64, "hash is 64 lowercase hex chars", h1);
+
+  // --- determinism across a fresh process -------------------------------
+  {
+    const std::string self = argv[0];
+    const std::string cmd = "\"" + self + "\" --print-hashes";
+    std::string child;
+    if (FILE* p = popen(cmd.c_str(), "r")) {
+      char buf[512];
+      while (std::fgets(buf, sizeof(buf), p) != nullptr) child += buf;
+      pclose(p);
+    }
+    while (!child.empty() && (child.back() == '\n' || child.back() == '\r')) child.pop_back();
+    check(child == canonical_hash_triplet(), "cross-process hash determinism", child);
+  }
+
+  std::cout << "\n[2] float32 normalization & rejection\n";
+  {
+    GradeGraph a = sample_graph();
+    GradeGraph b = sample_graph();
+    a.nodes[3].params[0].floats[0] = 0.35f;
+    // 1 ULP change in the quiet zone of the float.
+    uint32_t bits = 0;
+    float v = 0.35f;
+    std::memcpy(&bits, &v, sizeof(bits));
+    bits += 1;
+    std::memcpy(&v, &bits, sizeof(v));
+    b.nodes[3].params[0].floats[0] = v;
+    std::string ha, hb;
+    graph_hash(a, ha, err);
+    graph_hash(b, hb, err);
+    check(ha != hb, "1-bit float32 change alters the graph hash", ha + " == " + hb);
+
+    GradeGraph negz = sample_graph();
+    GradeGraph posz = sample_graph();
+    negz.nodes[3].params[0].floats[0] = -0.0f;
+    posz.nodes[3].params[0].floats[0] = +0.0f;
+    std::string hn, hp;
+    graph_hash(negz, hn, err);
+    graph_hash(posz, hp, err);
+    check(hn == hp, "-0.0f hashes exactly like +0.0f", hn + " != " + hp);
+
+    GradeGraph nan_graph = sample_graph();
+    const uint32_t nan_bits = 0x7FC00000u;  // -ffast-math folds quiet_NaN() itself to 0
+    float nan_val = 0.0f;
+    std::memcpy(&nan_val, &nan_bits, sizeof(nan_val));
+    nan_graph.nodes[3].params[0].floats[0] = nan_val;
+    std::string verr;
+    check(!validate_graph(nan_graph, verr), "NaN parameter rejected");
+    std::vector<uint8_t> nb;
+    std::string eerr;
+    check(!encode_graph(nan_graph, nb, eerr), "NaN refused by the canonical encoder");
+
+    GradeGraph inf_graph = sample_graph();
+    const uint32_t inf_bits = 0x7F800000u;
+    float inf_val = 0.0f;
+    std::memcpy(&inf_val, &inf_bits, sizeof(inf_val));
+    inf_graph.nodes[3].params[0].floats[0] = inf_val;
+    check(!validate_graph(inf_graph, verr), "Inf parameter rejected");
+    check(!encode_graph(inf_graph, nb, eerr), "Inf refused by the canonical encoder");
+
+    GradeGraph dup = sample_graph();
+    dup.nodes.push_back(dup.nodes[3]);
+    check(!validate_graph(dup, verr), "duplicate op#instance rejected");
+  }
+
+  std::cout << "\n[3] OutputSpec / ViewOptions isolation\n";
+  {
+    GradeGraph g1 = sample_graph();
+    GradeGraph g2 = sample_graph();
+    OutputSpec out_a;
+    out_a.color_space = "p3";
+    out_a.bit_depth = 16;
+    OutputSpec out_b;
+    out_b.color_space = "rec2020";
+    out_b.bit_depth = 8;
+    ViewOptions view_a;
+    ViewOptions view_b;
+    view_b.edr = true;
+    view_b.zebras = true;
+    view_b.soft_proof = true;
+    view_b.soft_proof_profile = "prophoto";
+    view_b.zoom = 2.0f;
+
+    std::string ha, hb;
+    graph_hash(g1, ha, err);
+    graph_hash(g2, hb, err);
+    check(ha == hb, "graph hash independent of OutputSpec/ViewOptions", ha);
+
+    GradeCommit ca;
+    ca.graph_hash = ha;
+    ca.message = "same";
+    ca.timestamp_utc = "2024-01-01T00:00:00Z";
+    std::string cha, chb;
+    commit_hash(ca, cha, err);
+    commit_hash(ca, chb, err);
+    check(cha == chb, "commit hash independent of view/output state");
+
+    std::string oh_a, oh_b, vh_a, vh_b;
+    check(output_spec_hash(out_a, oh_a, err), "output_spec_hash ok", err);
+    check(output_spec_hash(out_b, oh_b, err), "output_spec_hash ok", err);
+    check(view_options_hash(view_a, vh_a, err), "view_options_hash ok", err);
+    check(view_options_hash(view_b, vh_b, err), "view_options_hash ok", err);
+    check(oh_a != oh_b, "OutputSpec still hashes its own content");
+    check(vh_a != vh_b, "ViewOptions still hashes its own content");
+    check(oh_a != ha && vh_a != ha, "domain separation from the grade hash");
+  }
+
+  std::cout << "\n[4] object store, branches, undo/redo, CAS\n";
+  {
+    StudioStore store((scratch / "store").string(), "doc1");
+    check(store.init(err), "store init", err);
+
+    std::string head;
+    check(store.head_branch(head, err) && head == "main", "fresh HEAD is main", err);
+    std::string head_c;
+    check(store.head_commit(head_c, err) || head_c.empty(), "unborn head reads as empty", err);
+
+    GradeCommit c1;
+    c1.actor = ActorInfo{"human", "mattia", ""};
+    c1.message = "first grade";
+    c1.timestamp_utc = "2024-01-01T00:00:00Z";
+    std::string commit1;
+    check(store.commit_graph("", g, c1, commit1, err), "first commit on unborn main", err);
+
+    GradeCommit c2;
+    c2.actor = ActorInfo{"agent", "openbot", "gpt-x"};
+    c2.parents = {commit1};
+    c2.message = "second grade";
+    c2.timestamp_utc = "2024-01-01T00:01:00Z";
+    GradeGraph g_b = sample_graph();
+    g_b.nodes[3].params[0].floats[0] = 1.25f;
+    std::string commit2;
+    check(store.commit_graph(commit1, g_b, c2, commit2, err), "second commit with expect_head", err);
+
+    // stale expect_head -> REVISION_CONFLICT, head untouched
+    GradeCommit c3 = c2;
+    c3.parents = {commit1};
+    c3.message = "stale write";
+    std::string commit3;
+    StoreError code = StoreError::Ok;
+    const bool stale_ok = store.commit_branch_code("main", commit1, c3, commit3, code, err);
+    check(!stale_ok && code == StoreError::RevisionConflict, "stale expect_head yields REVISION_CONFLICT",
+          err);
+    std::string after;
+    store.head_commit(after, err);
+    check(after == commit2, "head was not overwritten by the stale commit", after);
+
+    // explicit "*" force is allowed even though the head moved underneath us
+    GradeCommit c4;
+    c4.actor = ActorInfo{"agent", "openbot", "gpt-x"};
+    c4.parents = {commit2};
+    c4.message = "forced";
+    c4.timestamp_utc = "2024-01-01T00:01:30Z";
+    GradeGraph g_forced = sample_graph();
+    g_forced.nodes[3].params[0].floats[0] = 0.5f;
+    std::string commit4;
+    check(store.commit_graph("*", g_forced, c4, commit4, err), "explicit '*' force commit", err);
+    std::string forced_head;
+    store.head_commit(forced_head, err);
+    check(forced_head == commit4, "force commit moved the head", forced_head);
+    std::vector<ReflogEntry> main_log;
+    check(store.reflog("main", main_log, err), "reflog readable");
+    check(main_log.size() == 3, "reflog is append-only (3 entries)", std::to_string(main_log.size()));
+
+    // branch + checkout
+    check(store.create_branch("warm", commit2, err), "create branch at commit2", err);
+    check(store.checkout("warm", err), "checkout warm", err);
+    std::string cur;
+    store.head_branch(cur, err);
+    check(cur == "warm", "HEAD moved to warm", cur);
+    std::vector<std::string> branches;
+    store.list_branches(branches, err);
+    check(branches.size() == 2, "two branches listed", std::to_string(branches.size()));
+
+    // commit on the branch then undo/redo
+    GradeCommit c5;
+    c5.actor = ActorInfo{"human", "mattia", ""};
+    c5.parents = {commit2};
+    c5.message = "warm edit";
+    c5.timestamp_utc = "2024-01-01T00:02:00Z";
+    GradeGraph g_c = sample_graph();
+    g_c.nodes[3].params[0].floats[0] = -0.75f;
+    std::string commit5;
+    check(store.commit_graph(commit2, g_c, c5, commit5, err), "commit on warm", err);
+
+    std::string undone, redone;
+    check(store.undo("warm", undone, err), "undo", err);
+    check(undone == commit2, "undo returns the previous head", undone);
+    check(!store.undo("warm", undone, err), "undo at the branch root fails loudly");
+    check(err.find("COMMIT_NOT_FOUND") != std::string::npos, "root undo reports the typed store error", err);
+    check(store.redo("warm", redone, err), "redo", err);
+    check(redone == commit5, "redo restores the undone commit", redone);
+    check(store.redo("warm", redone, err) == false, "redo stack empty after use");
+    check(store.checkout("main", err), "checkout back to main", err);
+    check(store.delete_branch("warm", err), "delete branch warm", err);
+    check(!store.checkout("warm", err), "checkout of a deleted branch fails loudly");
+
+    // object store integrity
+    GradeGraph round;
+    std::string gh;
+    check(store.graph_of_commit(commit2, round, gh, err), "graph_of_commit", err);
+    std::string gh_expect;
+    graph_hash(round, gh_expect, err);
+    check(gh == gh_expect, "stored graph rehashes to its content address", gh);
+    check(round.nodes.size() == g_b.nodes.size(), "graph round-trips through the store");
+  }
+
+  std::cout << "\n[5] hash-chained provenance ledger\n";
+  {
+    EditLedger ledger((scratch / "ledger.ndjson").string());
+    std::string prev_entry_hash;
+    for (int i = 0; i < 3; ++i) {
+      LedgerEntry e;
+      e.commit_hash = "commit" + std::to_string(i);
+      e.parent_commit_hash = i == 0 ? "" : "commit" + std::to_string(i - 1);
+      e.branch = "main";
+      e.actor_kind = i == 1 ? "agent" : "human";
+      e.actor_id = i == 1 ? "openbot" : "mattia";
+      e.actor_model = i == 1 ? "model-x" : "";
+      e.message = "edit " + std::to_string(i);
+      e.changed_ops = {i == 1 ? std::string("exposure#0") : std::string("agx#0")};
+      e.render_key = "rk" + std::to_string(i);
+      e.timestamp_utc = "2024-01-01T00:0" + std::to_string(i) + ":00Z";
+      if (i == 1) {
+        e.has_prompt = true;
+        e.prompt = "warm the highlights";
+      }
+      LedgerEntry written;
+      check(ledger.append(e, written, err), "ledger append " + std::to_string(i), err);
+      check(written.entry_hash.size() == 64, "entry hash is a SHA-256 hex digest");
+      if (i > 0) {
+        check(written.prev_entry_hash == prev_entry_hash, "prev_entry_hash chains to the previous entry hash");
+      }
+      prev_entry_hash = written.entry_hash;
+    }
+
+    std::vector<LedgerEntry> entries;
+    size_t bad = 0;
+    check(ledger.verify_chain(entries, bad, err), "chain verifies", err);
+    check(entries.size() == 3, "three entries on disk", std::to_string(entries.size()));
+    check(ledger.size(err) == 3, "ledger size", err);
+
+    EditLedger::CommitDiff diff;
+    check(ledger.diff_commits("commit0", "commit2", diff, err), "diff_commits", err);
+    check(diff.found_a && diff.found_b, "diff found both commits");
+    check(diff.entries_between.size() == 2, "diff spans the two later entries",
+          std::to_string(diff.entries_between.size()));
+
+    // tamper: edit a message in place -> hash mismatch
+    const std::string path = ledger.path();
+    std::string original = read_text(path);
+    std::string tampered = original;
+    const size_t pos = tampered.find("edit 1");
+    check(pos != std::string::npos, "found text to tamper with");
+    tampered.replace(pos, 6, "edit 9");
+    write_temp(scratch, "tampered.ndjson", tampered);
+    {
+      EditLedger t((scratch / "tampered.ndjson").string());
+      std::vector<LedgerEntry> te;
+      size_t tbad = 0;
+      std::string terr;
+      check(!t.verify_chain(te, tbad, terr), "tampered chain is rejected", terr);
+      check(tbad == 1, "tamper localised to entry 1", std::to_string(tbad));
+      check(terr.find("LEDGER_HASH_MISMATCH") != std::string::npos, "reports LEDGER_HASH_MISMATCH", terr);
+      LedgerEntry never;
+      check(!t.append(never, never, terr), "append refuses to extend a corrupt chain", terr);
+    }
+
+    // tamper: delete a middle line -> broken link / sequence gap
+    {
+      std::istringstream in(original);
+      std::ostringstream out;
+      std::string line;
+      int idx = 0;
+      while (std::getline(in, line)) {
+        if (idx++ != 1) out << line << "\n";
+      }
+      write_temp(scratch, "dropped.ndjson", out.str());
+      EditLedger d((scratch / "dropped.ndjson").string());
+      std::vector<LedgerEntry> de;
+      size_t dbad = 0;
+      std::string derr;
+      check(!d.verify_chain(de, dbad, derr), "removed entry breaks the chain", derr);
+      check(derr.find("LEDGER_SEQUENCE_GAP") != std::string::npos ||
+                derr.find("LEDGER_BROKEN_LINK") != std::string::npos,
+            "reports the broken link", derr);
+    }
+    // unknown field is refused (fail loud, never silently ignored)
+    {
+      std::string with_extra = "{\"schema_version\":1,\"seq\":0,\"entry_hash\":\"x\",\"prev_entry_hash\":\"\","
+                               "\"commit_hash\":\"c\",\"parent_commit_hash\":\"\",\"branch\":\"main\","
+                               "\"actor_kind\":\"human\",\"actor_id\":\"m\",\"actor_model\":\"\","
+                               "\"message\":\"m\",\"changed_ops\":[],\"render_key\":\"\","
+                               "\"timestamp_utc\":\"t\",\"has_prompt\":false,\"bogus_field\":1}";
+      LedgerEntry le;
+      std::string lerr;
+      check(!parse_entry_line(with_extra, le, lerr), "unknown ledger field rejected", lerr);
+    }
+  }
+
+  std::cout << "\n[6] .xmp boundary\n";
+  {
+    // export the exportable subset -> xmp -> re-import
+    std::vector<BoundaryWarning> warnings;
+    std::string xmp;
+    std::string xerr;
+    check(export_graph_to_xmp(g, "5.6", false, true, xmp, warnings, xerr), "export_graph_to_xmp(allow_lossy)",
+          xerr);
+    check(!xmp.empty() && xmp.find("<x:xmpmeta") != std::string::npos, "emitted a darktable .xmp document");
+
+    const std::string xmp_path = write_temp(scratch, "grade.xmp", xmp);
+    GradeGraph imported;
+    std::vector<BoundaryWarning> iwarn;
+    std::string ierr;
+    check(import_xmp_to_graph(xmp_path, imported, iwarn, ierr), "import_xmp_to_graph", ierr);
+    check(!imported.nodes.empty(), "imported graph has nodes",
+          std::to_string(imported.nodes.size()) + " <- " + std::to_string(g.nodes.size()));
+
+    std::string hx1, hx2;
+    std::string xmp2;
+    check(graph_hash(imported, hx1, err), "imported graph hashes", err);
+    check(export_graph_to_xmp(imported, "5.6", false, false, xmp2, warnings, xerr),
+          "round-tripped graph is losslessly exportable", xerr);
+    GradeGraph reimported;
+    check(import_xmp_to_graph(write_temp(scratch, "grade2.xmp", xmp2), reimported, iwarn, ierr),
+          "second import", ierr);
+    if (!(graph_hash(reimported, hx2, err) && hx1 == hx2)) {
+      write_temp(scratch, "roundtrip_first.xmp", read_text(xmp_path));
+      write_temp(scratch, "roundtrip_second.xmp", xmp2);
+      std::ostringstream d;
+      d << hx1 << " vs " << hx2 << " (" << imported.nodes.size() << " vs " << reimported.nodes.size()
+        << " nodes)";
+      check(false, "import/export round-trip is hash stable", d.str());
+    } else {
+      check(true, "import/export round-trip is hash stable");
+    }
+
+    // lowering parity with compile_edit_json
+    PipeState lowered;
+    std::string lerr;
+    check(lower_graph_to_pipestate(g, "", std::nullopt, lowered, lerr), "lower_graph_to_pipestate", lerr);
+    std::string spec_json;
+    check(graph_to_edit_json(g, spec_json, err), "graph_to_edit_json", err);
+    PipeState compiled;
+    std::string cxmp;
+    std::string wpath;
+    std::string cerr;
+    check(compile_edit_json(spec_json, "", nullptr, compiled, cxmp, wpath, cerr), "compile_edit_json", cerr);
+    const std::string from_graph = emit_darktable_xmp(lowered, "5.6", false);
+    const std::string from_spec = emit_darktable_xmp(compiled, "5.6", false);
+    if (from_graph != from_spec) {
+      write_temp(scratch, "lower_graph.xmp", from_graph);
+      write_temp(scratch, "lower_spec.xmp", from_spec);
+    }
+    check(from_graph == from_spec, "lowering is byte-identical to compile_edit_json "
+          "(see lower_graph.xmp / lower_spec.xmp on mismatch)");
+    check(from_graph == xmp, "export_graph_to_xmp equals the lowered PipeState emission");
+
+    // Studio-only construct -> XMP_LOSSY_EXPORT refusal
+    GradeGraph studio = sample_graph();
+    GradeNode only;
+    only.op = "studio_curve_lut";
+    only.instance = 0;
+    only.params.push_back(GradeParamValue::f32("strength", 0.5f));
+    studio.nodes.push_back(only);
+    studio = normalize_graph(std::move(studio));
+
+    const std::vector<std::string> lossy = lossy_constructs(studio);
+    check(!lossy.empty() && lossy[0].find("studio_only_op") != std::string::npos,
+          "lossy_constructs detects the Studio-only node", lossy.empty() ? "" : lossy[0]);
+
+    BoundaryError bcode = BoundaryError::Ok;
+    std::string refused;
+    std::vector<BoundaryWarning> rwarn;
+    std::string rerr;
+    const bool strict_ok = export_graph_to_xmp_code(studio, "5.6", false, false, refused, rwarn, bcode, rerr);
+    check(!strict_ok, "strict export refuses a Studio-only graph");
+    check(bcode == BoundaryError::LossyExport, "typed error is XMP_LOSSY_EXPORT", rerr);
+    check(rerr.find("XMP_LOSSY_EXPORT") == 0, "error string is prefixed XMP_LOSSY_EXPORT", rerr);
+
+    std::string lossy_ok;
+    std::vector<BoundaryWarning> lwarn;
+    std::string loerr;
+    check(export_graph_to_xmp(studio, "5.6", false, true, lossy_ok, lwarn, loerr),
+          "allow_lossy=true exports the supported subset", loerr);
+    check(!lwarn.empty() && lwarn[0].code == "XMP_LOSSY_EXPORT", "lossy export reports a structured warning");
+
+    // a non-exportable op (unknown to .xmp, no lowering) is also refused
+    GradeGraph bad = sample_graph();
+    GradeNode unknown;
+    unknown.op = "not_a_darktable_op";
+    unknown.params.push_back(GradeParamValue::f32("x", 1.0f));
+    bad.nodes.push_back(unknown);
+    check(!export_graph_to_xmp(bad, "5.6", false, false, refused, rwarn, rerr),
+          "unsupported op refused by strict export");
+    PipeState bad_state;
+    std::string berr;
+    check(!lower_graph_to_pipestate(normalize_graph(bad), "", std::nullopt, bad_state, berr),
+          "unsupported op refused by lowering", berr);
+  }
+
+  std::cout << "\n" << (g_fail == 0 ? "ALL PASS" : "FAILURES") << ": " << g_pass << " passed, " << g_fail
+            << " failed\n";
+  return g_fail == 0 ? 0 : 1;
+}

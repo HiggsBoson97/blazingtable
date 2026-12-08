@@ -116,6 +116,10 @@ add_library(blazingtable_core STATIC
   src/core/lut_style_loader.cpp
   src/core/daemon.mm
   src/core/scene_intel.mm
+  src/studio/grade_graph.cpp
+  src/studio/edit_ledger.cpp
+  src/studio/studio_store.cpp
+  src/studio/xmp_boundary.cpp
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
   src/silicon/ane_engine.mm
@@ -187,6 +191,11 @@ target_link_libraries(parity_check PRIVATE png z)
 add_executable(p1_bridge_probe bench/p1_bridge_probe.mm)
 target_compile_options(p1_bridge_probe PRIVATE ${COMMON_FLAGS})
 target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
+
+# Studio Kernel Stage 1 core proofs (hashes, ledger, store CAS, .xmp boundary)
+add_executable(test_studio_core bench/test_studio_core.cpp)
+target_compile_options(test_studio_core PRIVATE ${COMMON_FLAGS})
+target_link_libraries(test_studio_core PRIVATE blazingtable_core)
 
 # Native Swift + MetalKit GUI + macOS .app bundle
 set(APP_BIN    ${CMAKE_BINARY_DIR}/blazingtable-app)
