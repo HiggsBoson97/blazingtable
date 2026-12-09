@@ -1,57 +1,65 @@
 ---
 name: blazingtable-studio
-description: "Use when driving the Blazingtable Studio Kernel headlessly — persistent MCP sessions (blazingtable-studio --mcp) or scripted JSON-RPC (--rpc/--rpc-file) for non-destructive grading, branch/commit history, expect_head CAS commits, render comparison, the AI Edit Ledger, and .xmp import/export."
+description: "Use when driving the Blazingtable Studio Kernel headlessly — persistent MCP sessions (blazingtable-studio --mcp) or scripted JSON-RPC (--rpc/--rpc-file) for full-engine non-destructive grading (all 48 ops + masks), incremental patching, shoot culling, optical inspection, styles, batch apply, branch/commit history, expect_head CAS commits, render comparison, the AI Edit Ledger, and .xmp import/export."
 ---
 
 # Blazingtable Studio Kernel (`blazingtable-studio` v0.7.1)
 
-One binary, three surfaces, one kernel: a Metal 4 FP32 render engine with a content-addressed, file-backed document store (commits, branches, reflog, hash-chained AI Edit Ledger). Every RPC method is also an MCP tool with an identical name.
+One binary, three surfaces, one kernel: a Metal 4 FP32 render engine with 100% full-engine op & mask coverage (all 48 canonical engine ops derived directly from `blazingtable-cli --print-schema` plus `studio_note`) and a content-addressed, file-backed document store (commits, branches, reflog, hash-chained AI Edit Ledger). All **26** RPC methods are also MCP tools with identical names and schemas.
 
 ## When to Use
 
-- An agent needs a **long-lived, in-process session** holding decoded RAWs and branches open → `blazingtable-studio --mcp` (stdio MCP).
+- An agent needs a **long-lived, in-process session** driving an entire shoot end-to-end (culling, inspecting, grading, patching, styles, batch export, `.xmp` round-trips) with bounded memory → `blazingtable-studio --mcp` (stdio MCP).
 - A script needs **one-shot or newline-batched JSON-RPC** → `--rpc '<json>'` / `--rpc-file <path|->`.
-- Bulk export, `.xmp` replay, styles, AI masking/denoise/upscale of files on disk → use `blazingtable-cli` (drop-in `darktable-cli`), not the Studio Kernel.
+- Standalone CLI drop-in for `darktable-cli` → use `blazingtable-cli` (shares the exact same 48-op engine and `.xmp` codec).
 
 ## Quickstart
 
 ```bash
 blazingtable-studio --version                     # blazingtable-studio 0.7.1
-blazingtable-studio --describe                    # kernel descriptor + full MCP tool catalogue (JSON)
+blazingtable-studio --describe                    # kernel descriptor + all 26 MCP tools & 48 engine ops (JSON)
 blazingtable-studio --store ./studio-store --rpc '{"jsonrpc":"2.0","id":1,"method":"studio.status"}'
-blazingtable-studio --store ./studio-store --mcp   # MCP server on stdio, newline-delimited JSON-RPC 2.0
+blazingtable-studio --store ./studio-store --max-cached-sources 4 --mcp
 ```
 
-MCP client config: command `blazingtable-studio`, args `["--mcp","--store","<dir>"]` (default store `./studio-store`; add `--metallib <path>` only to override the Metal library).
+MCP client config: command `blazingtable-studio`, args `["--mcp","--store","<dir>","--max-cached-sources","4"]` (default store `./studio-store`; `--max-cached-sources <N>` caps resident decoded RAWs in the LRU cache, `--cache-mb <MB>` sets a byte cap; add `--metallib <path>` only to override the Metal library).
 
 `--rpc-file -` reads the request stream from stdin; each request line carrying an `id` gets exactly one response line, all in one kernel session.
 
-**Done when**: `studio.status` returns `{"initialized":true,...}` and `decode_count` is stable across repeated work on the same source (one decode per source per session).
+**Done when**: `studio.status` returns `{"initialized":true,...}` with bounded `cached_sources` / `cache_bytes` / `metal_allocated_bytes`.
 
-## Core Workflow
+## Critical Rule: `grade.apply` vs `grade.patch`
+
+- **`grade.apply` REPLACES the entire grade graph** with the `ops` array you pass. Any op not listed in `ops` is removed! Use `grade.apply` only for initial grading or intentional full-graph replacement.
+- **`grade.patch` EDITS the existing graph incrementally** (`set`, `add_instance`, `enable`, `disable`, `remove`, `replace_all`), preserving all untouched ops, masks, multi-instance rows, and opaque `.xmp` pass-through modules. **Always use `grade.patch` when tweaking one or a few sliders on an existing grade or imported `.xmp`.**
+
+## Core Workflow (26 Tools)
 
 | Goal | Methods | Notes |
 |---|---|---|
-| Open & inspect | `doc.open` → `doc.get`, `studio.status` | `doc.open` decodes once into a shared zero-copy cache; reopen the same `path` to resume a session |
-| Branch & commit | `branch.create` / `branch.list` / `branch.checkout` / `branch.delete`, `grade.apply` | `grade.apply` requires `expect_head` (CAS); pass `"*"` to force |
-| Validate before commit | `grade.validate` | Reports `lowers_to_pipeline`, `xmp_lossless`, `lossy_constructs` |
-| History | `doc.log`, `doc.diff`, `grade.undo`, `grade.redo` | Reflog-backed; diff reports `identical`, `changed_ops` |
-| Render & compare | `render`, `render.compare` | Compare is bit-exact on `pixels_sha256`; never writes files |
+| Triage a shoot | `shoot.cull` | Read-only folder burst grouping + focus/exposure scoring; never mutates RAW folders |
+| Open, inspect & close | `doc.open`, `doc.inspect`, `doc.get`, `doc.close`, `studio.status` | `doc.open` shares a bounded LRU cache; `doc.inspect` returns histogram percentiles, clip %, focus/noise metrics, EXIF/ICC; `doc.close` frees resident buffers while keeping store commits intact |
+| Edit & patch | `grade.patch`, `grade.apply`, `grade.validate`, `style.apply` | Prefer `grade.patch` for incremental edits; `grade.apply` replaces the full graph; `style.apply` applies a `.dtstyle` (merge or `overwrite:true`). All mutating calls require `expect_head` CAS (`"*"` to force) |
+| Batch propagate | `batch.apply` | Applies `style` and/or `ops` across multiple RAW paths into `out_dir` (never the source dir) under the bounded LRU cache |
+| Branch & history | `branch.create` / `list` / `checkout` / `delete`, `doc.log`, `doc.diff`, `grade.undo`, `grade.redo` | Zero-copy branches; reflog-backed undo/redo |
+| Render & compare | `render`, `render.compare` | Embeds source EXIF + target ICC profile; supports `output.roi: [x0,y0,x1,y1]` crop and `include_metrics:true`; `render.compare` is bit-exact on `pixels_sha256` |
 | AI Edit Ledger | `ledger.list`, `ledger.verify` | Hash-chained provenance: `actor`, `prompt`, `changed_ops`, `render_key` |
-| `.xmp` boundary | `xmp.import`, `xmp.export` | Export refuses lossy graphs with `XMP_LOSSY_EXPORT` unless `allow_lossy:true` |
+| `.xmp` boundary | `xmp.import`, `xmp.export` | Full darktable 5.6/5.7 bidirectional round-trip; preserves opaque modules (e.g. `spots`, `highlights`) losslessly with warnings; refuses `studio_note` / lossy graphs with `XMP_LOSSY_EXPORT` unless `allow_lossy:true` |
 
-Typical agent loop: `doc.open` → `grade.validate` → `grade.apply {expect_head}` → `render {cache_only:true}` → `render.compare` against the parent → `xmp.export`.
+Typical agent loop: `shoot.cull` → `doc.open` → `doc.inspect` → `grade.patch {expect_head}` (or `style.apply`) → `render {include_metrics:true}` → `xmp.export` → `doc.close`.
 
 ## Invariants & Failure Handling
 
-- **`doc` is a store directory name.** Keep it to `[A-Za-z0-9._:-]` — never `/`, `\`, `..`, or an absolute path. Default is `default`; every method except `studio.describe`/`studio.status`/`doc.open` fails with `DOC_NOT_FOUND` until `doc.open` ran in this session.
-- **`REVISION_CONFLICT` = stale head.** Re-read with `doc.get`, inspect with `doc.log` / `doc.diff`, then retry `grade.apply` with the fresh head. Nothing is written on conflict.
-- **AI provenance is mandatory.** `actor: {kind: human|agent|system, id, model}`; `kind:"agent"` without `model` is `INVALID_PARAM`. Unknown fields are `UNKNOWN_FIELD` (never silently dropped); unknown ops are `UNKNOWN_METHOD`.
-- **`ViewOptions` never leak.** `view` (`edr`, `zebras`, `soft_proof`, `soft_proof_profile`) affects only the drawable/display render — `render_key`, `pixels_sha256`, `graph_hash` and written files are unchanged.
-- **RAW sources are read-only.** The kernel only ever reads `path`; grades live in the store, never in the source file.
+- **`doc` is a store directory name.** Keep it to `[A-Za-z0-9._:-]` (max 128 chars) — never `/`, `\`, `..`, or an absolute path. Default is `default`; per-doc methods fail with `DOC_NOT_FOUND` until `doc.open` runs in this session.
+- **Bounded Unified Memory.** Use `--max-cached-sources` (and/or `--cache-mb`) and call `doc.close` when finished with a frame in large shoots; `studio.status` reports `cached_sources`, `cache_bytes`, `cache_evictions`, and `metal_allocated_bytes`.
+- **`REVISION_CONFLICT` = stale head.** Re-read with `doc.get`, inspect with `doc.log` / `doc.diff`, then retry with the fresh head. Nothing is written on conflict.
+- **AI provenance is mandatory.** `actor: {kind: human|agent|system, id, model}`; `kind:"agent"` without `model` is `INVALID_PARAM`. Unknown fields are `UNKNOWN_FIELD`; unknown ops are `UNKNOWN_METHOD`.
+- **Opaque `.xmp` modules.** Unimplemented darktable modules (e.g. `spots`, `highlights`) imported from `.xmp` are preserved byte-for-byte on re-export; `render` skips them safely and reports them in `opaque_ops` and `warnings` (`OPAQUE_PASSTHROUGH`) rather than failing.
+- **`ViewOptions` never leak.** `view` (`edr`, `zebras`, `soft_proof`, `soft_proof_profile`) affects only the display render — `render_key`, `pixels_sha256`, `graph_hash`, and written files are unchanged.
+- **RAW sources are read-only.** The kernel only ever reads source RAWs; `batch.apply` refuses `out_dir` equal to a source directory.
 - **`XMP_LOSSY_EXPORT` is a refusal, not a warning.** Narrow the graph (see `grade.validate.lossy_constructs`) or opt in with `allow_lossy:true`; nothing is written on refusal.
 - Exit codes: `0` = request(s) answered (RPC-level errors are still `0` — read `error`), `2` = bad usage / no request found, `1` = kernel or file init failure.
 
 ## References
 
-- `references/rpc-and-mcp.md` — load when you need exact parameter names, required fields, request/response payloads for all 20 methods, MCP `tools/list`/`tools/call` framing, op and output schemas, or the structured error-code table.
+- `references/rpc-and-mcp.md` — load when you need exact parameter names, required fields, request/response payloads for all 26 methods, MCP `tools/list`/`tools/call` framing, full 48-op + mask schema notes, or the structured error-code table.

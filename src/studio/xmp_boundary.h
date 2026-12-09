@@ -53,6 +53,13 @@ struct ImportResult {
 bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
                          std::vector<BoundaryWarning>& out_warnings, std::string& err);
 
+// Canonical mask JSON (the compiler's mask contract) -> GradeMask and back.
+// Both directions delegate to the codec, so drawn / parametric / raster / AI
+// mask semantics have exactly one author across CLI, MCP and the desktop GUI.
+bool mask_from_json_object(const std::string& mask_json, int32_t exif_orientation, GradeMask& out_mask,
+                           std::string& err);
+std::string mask_to_json_object(const GradeMask& mask);
+
 // GradeGraph -> darktable .xmp XML (returned as a string; the caller writes it).
 // Returns BoundaryError::LossyExport (err prefixed "XMP_LOSSY_EXPORT") describing
 // every unrepresentable construct when allow_lossy == false.
@@ -71,8 +78,13 @@ bool lower_graph_to_pipestate(const GradeGraph& graph, const std::string& base_d
                               const std::optional<RawImageInfo>& raw_info_opt, PipeState& out_state,
                               std::string& err);
 
-// Lists the Studio-only constructs that .xmp cannot represent (empty == lossless).
+// Lists Studio-only constructs that .xmp cannot represent (empty == lossless).
 std::vector<std::string> lossy_constructs(const GradeGraph& graph);
+
+// `op#instance` ids of the opaque pass-through nodes of a graph. They are
+// preserved verbatim in the .xmp but no engine IOP executes them, so `render`
+// reports them instead of pretending they were applied.
+std::vector<std::string> opaque_nodes(const GradeGraph& graph);
 
 // Exposes the declarative JSON edit spec generated from a graph (debug / parity).
 bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::string& err);

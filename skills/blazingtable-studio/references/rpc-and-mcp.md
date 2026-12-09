@@ -1,8 +1,17 @@
 # `blazingtable-studio` RPC & MCP Reference (v0.7.1)
 
-Authoritative contract for the Studio Kernel surface. Every one of the 20 methods below is both a JSON-RPC method (`--rpc`/`--rpc-file`) and an MCP tool with the same name (`--mcp`); field names, required-ness and error codes are identical on both surfaces. `blazingtable-studio --describe` prints this catalogue live from the running binary.
+Authoritative contract for the Studio Kernel surface. Every one of the **26** methods below is both a JSON-RPC method (`--rpc`/`--rpc-file`) and an MCP tool with the same name (`--mcp`); field names, required-ness, and error codes are identical on both surfaces. `blazingtable-studio --describe` prints this catalogue and the full 48-op canonical engine schema live from the running binary.
 
-## 1. Transport Framing
+## 1. CLI Flags & Transport Framing
+
+### Launch Flags
+- `--store <dir>` — persistent document store directory (default `./studio-store`)
+- `--metallib <path>` — override compiled Metal library path
+- `--max-cached-sources <N>` — LRU cap on resident decoded RAW sources (`0` = unbounded; recommended `4` for multi-RAW shoots)
+- `--cache-mb <MB>` — hard byte cap on resident decoded RAW cache in MiB (`0` = unbounded)
+- `--mcp` — run stdio MCP server (newline-delimited JSON-RPC 2.0)
+- `--rpc '<json>'` / `--rpc-file <path|->` — one-shot or streaming JSON-RPC 2.0
+- `--describe` / `--version` / `--help`
 
 ### JSON-RPC over `--rpc` / `--rpc-file`
 One request object per line; one response line per request, in one kernel session (state persists across lines).
@@ -24,207 +33,165 @@ One request object per line; one response line per request, in one kernel sessio
 | `tools/list` | `{"tools":[{"name":…,"title":…,"description":…,"inputSchema":{"type":"object","properties":{…},"additionalProperties":false,"required":[…]}}]}` |
 | `tools/call` | `{"content":[{"type":"text","text":"<result JSON>"}],"isError":false}` |
 
-`tools/call` requires `params.name` (else `-32602 tools/call requires params.name`) and takes `params.arguments` (default `{}`). The tool reply unwraps the kernel's `result`; on a kernel error, `isError` is `true` and `content[0].text` is the **full JSON-RPC error envelope** (`{"jsonrpc":"2.0","id":…,"error":{…}}`) — parse `error.data.type`, not the top level.
+`tools/call` requires `params.name` (else `-32602 tools/call requires params.name`) and takes `params.arguments` (default `{}`). On a kernel error, `isError` is `true` and `content[0].text` is the **full JSON-RPC error envelope** (`{"jsonrpc":"2.0","id":…,"error":{…}}`) — parse `error.data.type`.
 
-```json
-{"jsonrpc":"2.0","id":3,"method":"tools/call",
- "params":{"name":"grade.apply","arguments":{"doc":"d1","expect_head":"*","ops":[{"op":"exposure","params":{"exposure":0.5}}],"actor":{"kind":"human","id":"me"}}}}
-```
+## 2. Method Catalogue (all 26)
 
-## 2. Method Catalogue (all 20)
-
-`R` = required. Field types are the ones declared in `studio.describe`.
+`R` = required. Field types match `studio.describe`.
 
 ### `studio.describe` / `studio.status`
 Fields: `doc` (string, optional, ignored). No `doc.open` needed.
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"studio.status"}
-```
-→ `result`: `{"version":"0.7.1","initialized":true,"store":"…","metallib":"…","gpu":"Apple M…","decode_count":1,"open_docs":1,"methods":20,"docs":[<doc_json>]}`
+`studio.status` → `{"version":"0.7.1","initialized":true,"store":"…","metallib":"…","gpu":"Apple M…","decode_count":N,"open_docs":N,"cached_sources":N,"cache_bytes":N,"cache_evictions":N,"max_cached_sources":N,"cache_mb":N,"metal_allocated_bytes":N,"methods":26,"docs":[<doc_json>]}`
 
-`studio.describe` returns `kernel`, `version`, `store`, `metallib`, `gpu`, `methods` (each `{method, fields{field:type}}`), `tools` (full MCP tool catalogue).
+`studio.describe` → `kernel`, `version`, `schema_source`, `store`, `metallib`, `gpu`, `ops` (all 48 canonical engine ops with params & mask support), `studio_ops` (`["studio_note"]`), `methods` (array of `{method, fields}`), `tools` (all 26 MCP tool definitions).
 
 ### `doc.open`
 | Field | R | Type |
 |---|---|---|
-| `doc` | – | string (store directory name) |
+| `doc` | – | string (store directory name, `[A-Za-z0-9._:-]{1,128}`) |
 | `path` | ✔ | string (RAW or RGB file) |
-| `branch` | – | string (accepted; the branch is chosen by the store's HEAD) |
+| `branch` | – | string |
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"doc.open","params":{"doc":"d1","path":"/data/shoot/frame.dng"}}
-```
-→ `result` (`doc_json`): `{"doc","source_hash","source_identity","cfa_ptr","decode_count","width","height","is_rgb_input","head_branch","head_commit","branches":[…]}`
-Missing file ⇒ `DECODE_FAILED`. Re-opening the same path in the same session does **not** re-decode (`decode_count` unchanged, identical `cfa_ptr`).
+→ `{"doc","source_hash","source_identity","cfa_ptr","decode_count","width","height","is_rgb_input","head_branch","head_commit","branches":[…]}`. Missing file ⇒ `DECODE_FAILED`. Re-opening an already-cached path does not re-decode.
+
+### `doc.close`
+| Field | R | Type |
+|---|---|---|
+| `doc` | – | string |
+
+→ `{"doc","closed":true,"released_source":bool,"cached_sources":N,"cache_bytes":N,"metal_allocated_bytes":N}`. Frees in-memory document state and releases unreferenced RAW buffers; commits/ledger on disk remain intact and can be re-opened later.
 
 ### `doc.get`
 | Field | R | Type |
 |---|---|---|
 | `doc` | – | string |
-| `branch` / `commit` | – | string (branch name, 64-hex commit, `HEAD` or `@`; default = current branch head) |
+| `branch` / `commit` | – | string ref (default = current branch head) |
 
-→ `{"doc","commit","graph":{"graph_hash","source":{"kind","identity","width","height","exif_orientation","camera_make","camera_model"},"op_count","ops":[<edit-spec ops>]},"actor":{"kind","id","model"},"message","timestamp","parents":[...],"source_hash","cfa_ptr","decode_count"}`
-Unborn branch ⇒ `COMMIT_NOT_FOUND`; unknown name ⇒ `BRANCH_NOT_FOUND`.
+→ `{"doc","commit","graph":{"graph_hash","source":{…},"op_count","ops":[…]},"actor":{…},"message","timestamp","parents":[…],"source_hash","cfa_ptr","decode_count"}`.
 
-### `doc.log`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `branch` | – | string (default = checked-out branch) |
-| `limit` | – | integer (default `100`, newest first) |
-
-→ `{"doc","branch","entries":[{"seq","action","from","to","message","timestamp"}]}`; `action ∈ commit|checkout|branch.create|branch.delete|undo|redo`.
-
-### `doc.diff`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `from` | ✔ | string (ref) |
-| `to` | ✔ | string (ref) |
-
-→ `{"from","to","from_graph","to_graph","identical":bool,"changed_ops":["temperature","exposure"]}`
-
-### `branch.create`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `name` | ✔ | string, `[A-Za-z0-9._-]`, no `/` |
-| `from` | – | string ref (default = current head) |
-
-→ `{"branch":"experiment","head":"<commit>"}`. No pixel work, no re-decode.
-
-### `branch.list`
-Fields: `doc`. → `{"doc","head":"main","branches":[{"name","head","current":bool}]}`
-
-### `branch.checkout`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `name` | ✔ | string |
-
-→ `{"doc","branch","head"}`; missing branch ⇒ `BRANCH_NOT_FOUND`.
-
-### `branch.delete`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `name` | ✔ | string |
-
-→ `{"branch","deleted":true}`. Deleting the **checked-out** branch is refused with `INVALID_PARAM` (`hint: check out another branch first`).
-
-### `grade.apply` (commit with CAS + ledger provenance)
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `branch` | – | string (default = checked-out branch) |
-| `expect_head` | ✔ | string: current head commit, or `"*"` to force (dangerous) |
-| `ops` | ✔ | array of `{op, enabled?, instance?, multi_name?, params?, …}` |
-| `actor` | – | object `{kind: human\|agent\|system, id, model}` (default `{kind:"human", id:"", model:""}`) |
-| `message` | – | string (default `"grade.apply"`) |
-| `timestamp` | – | string (default = now, ISO-8601 UTC) |
-| `prompt` | – | string (stored on the ledger entry) |
-| `request_id` | – | string (accepted) |
-
-```json
-{"jsonrpc":"2.0","id":4,"method":"grade.apply","params":{"doc":"d1","branch":"main",
- "expect_head":"*","ops":[{"op":"temperature","params":{"red":1.35,"green":1.0,"blue":0.8}},
- {"op":"exposure","params":{"exposure":-0.4}}],
- "actor":{"kind":"agent","id":"session-1","model":"claude-opus-4"},
- "message":"cooler look","prompt":"make it cooler"}}
-```
-→ `{"doc","branch","commit","graph_hash","prev_commit","actor{…},"changed_ops":[…],"ledger_seq","ledger_entry_hash","op_count"}`
-
-Rejections: stale head ⇒ `REVISION_CONFLICT` (nothing written); `actor` not an object ⇒ `INVALID_PARAM`; `kind:"agent"` without `model` ⇒ `INVALID_PARAM`; unknown op ⇒ `UNKNOWN_METHOD`; unknown op/params field ⇒ `UNKNOWN_FIELD`.
-
-### `grade.validate`
+### `doc.inspect`
 | Field | R | Type |
 |---|---|---|
 | `doc` | – | string |
 | `branch` / `commit` | – | string ref (default = head) |
-| `ops` | – | array (validates `base ∪ ops` without committing) |
+| `output` | – | object `{color_space, bit_depth, width, height, format, quality, roi?, icc_path?}` |
 
-→ `{"valid","operable","lowers_to_pipeline","lowering_error","xmp_lossless","lossy_constructs":["studio_note"],"op_count","graph_hash"}`
+→ Optical & metadata inspection without writing a file: `width`, `height`, `bit_depth`, `exif` (`make`, `model`, `iso`, `shutter`, `aperture`, `focal_length`, `orientation`, …), `metrics` (`p01`, `p05`, `p50`, `p95`, `p99`, `mean_luma`, `highlight_clip_pct`, `shadow_clip_pct`, `sharpness`, `noise_sigma`), `audit` (`nan_count`, `inf_count`), `pixels_sha256`, `graph_hash`, `op_count`.
 
-`xmp_lossless:false` plus the offending ops in `lossy_constructs` is the pre-flight check for `xmp.export`. `lowering_error` explains any `lowers_to_pipeline:false`.
+### `doc.log`
+Fields: `doc`, `branch`, `limit` (default `100`, newest first).
+→ `{"doc","branch","entries":[{"seq","action","from","to","message","timestamp"}]}`.
+
+### `doc.diff`
+Fields: `doc`, `from` (R), `to` (R).
+→ `{"from","to","from_graph","to_graph","identical":bool,"changed_ops":[…]}`.
+
+### `branch.create` / `branch.list` / `branch.checkout` / `branch.delete`
+- `branch.create`: `doc`, `name` (R, `[A-Za-z0-9._:-]{1,128}`, no `/`), `from` (default = current head) → `{"branch","head"}`
+- `branch.list`: `doc` → `{"doc","head","branches":[{"name","head","current":bool}]}`
+- `branch.checkout`: `doc`, `name` (R) → `{"doc","branch","head"}`
+- `branch.delete`: `doc`, `name` (R) → `{"branch","deleted":true}` (refuses deleting checked-out branch with `INVALID_PARAM`)
+
+### `grade.patch` (incremental edit — **preferred for slider tweaks**)
+| Field | R | Type |
+|---|---|---|
+| `doc` | – | string |
+| `branch` | – | string (default = checked-out branch) |
+| `expect_head` | ✔ | string: current head commit, or `"*"` to force |
+| `patches` | ✔ | array of `{action, op?, instance?, multi_name?, enabled?, params?, mask?, ops?}` |
+| `actor` | – | object `{kind: human\|agent\|system, id, model}` |
+| `message` / `timestamp` / `prompt` / `request_id` | – | string |
+
+Supported `action` values:
+- `set` — upsert/merge `params` (and optional `mask`/`enabled`/`multi_name`) onto `op` (and optional `instance`, default `0`), preserving all other ops and untouched parameters on that op
+- `add_instance` — append a new multi-instance row for `op` (auto-assigning the next `instance` if omitted)
+- `enable` / `disable` — toggle `enabled` on `op#instance` without dropping parameters
+- `remove` — remove `op#instance` from the graph
+- `replace_all` — replace the entire op list with `ops`
+
+→ `{"doc","branch","commit","graph_hash","prev_commit","actor":{…},"changed_ops":[…],"ledger_seq","ledger_entry_hash","op_count"}`.
+
+### `grade.apply` (**full-graph replacement** — overwrites all ops)
+| Field | R | Type |
+|---|---|---|
+| `doc` | – | string |
+| `branch` | – | string (default = checked-out branch) |
+| `expect_head` | ✔ | string: current head commit, or `"*"` to force |
+| `ops` | ✔ | array of `{op, enabled?, instance?, multi_name?, params?, mask?}` |
+| `actor` | – | object `{kind: human\|agent\|system, id, model}` |
+| `message` / `timestamp` / `prompt` / `request_id` | – | string |
+
+**Warning:** `grade.apply` replaces the entire grade graph with `ops`. Use `grade.patch` when modifying an existing grade or imported `.xmp`.
+
+→ `{"doc","branch","commit","graph_hash","prev_commit","actor":{…},"changed_ops":[…],"ledger_seq","ledger_entry_hash","op_count"}`.
+
+### `grade.validate`
+Fields: `doc`, `branch` / `commit`, `ops` (optional preview ops).
+→ `{"valid","operable","lowers_to_pipeline","lowering_error","errors":[…],"xmp_lossless","lossy_constructs":[…],"op_count","graph_hash"}`.
 
 ### `grade.undo` / `grade.redo`
-Fields: `doc`, `branch`. → `{"doc","branch","commit","action":"undo"|"redo"}`; empty history ⇒ `INVALID_PARAM` (`nothing to undo/redo on this branch`).
+Fields: `doc`, `branch`. → `{"doc","branch","commit","action":"undo"|"redo"}`; empty history ⇒ `INVALID_PARAM`.
+
+### `style.apply`
+| Field | R | Type |
+|---|---|---|
+| `doc` | – | string |
+| `branch` | – | string |
+| `expect_head` | ✔ | string (head commit or `"*"`) |
+| `style` / `style_path` | ✔ | string (darktable style name or `.dtstyle` path) |
+| `overwrite` | – | boolean (default `false` = merge over existing graph; `true` = replace graph) |
+| `actor` / `message` / `timestamp` / `prompt` / `request_id` | – | provenance metadata |
+
+→ Same commit/ledger shape as `grade.apply`. Missing style ⇒ `INVALID_PARAM`; stale head ⇒ `REVISION_CONFLICT`.
+
+### `batch.apply`
+| Field | R | Type |
+|---|---|---|
+| `path` | – | string (directory of RAWs) |
+| `paths` | – | array of file paths (provide `path` or `paths`) |
+| `out_dir` | ✔ | string (output directory; **refused if equal to any source RAW directory**) |
+| `style` / `style_path` | – | string (`.dtstyle` name or path) |
+| `ops` | – | array of ops to apply |
+| `output` | – | `OutputSpec` object |
+| `actor` / `message` / `timestamp` / `prompt` / `request_id` | – | provenance metadata |
+
+→ `{"count","ok_count","fail_count","read_only_sources":true,"decode_count","cache_evictions","results":[{"path","ok","commit","graph_hash","output_path","error?"}]}`. Runs safely under the active LRU cache budget.
+
+### `shoot.cull`
+| Field | R | Type |
+|---|---|---|
+| `path` | ✔ | string (folder of RAW/image files) |
+| `limit` | – | integer (`0` = all images) |
+
+→ Read-only triage: `{"items":[{"path","burst_id","sharpness","exposure_score","decision",…}],"summary":{…},"total_ms":…,"ms_per_image":…,"read_only":true}`. Never writes sidecars or modifies source folders.
 
 ### `render`
 | Field | R | Type |
 |---|---|---|
 | `doc` | – | string |
 | `branch` / `commit` | – | string ref (default = head) |
-| `output` | – | object (see below) |
-| `out_path` | – | string (default: derived from `output.format`) |
-| `view` | – | object `{edr,zebras,soft_proof,soft_proof_profile}` — display-only, never persisted (`zoom` accepted and ignored) |
+| `output` | – | object `{color_space, bit_depth, width, height, roi?, format, quality, icc_path?}` |
+| `out_path` | – | string (default: `<store>/renders/<render_key[0:32]>.<ext>`) |
+| `view` | – | object `{edr, zebras, soft_proof, soft_proof_profile, zoom}` — display-only, never persisted |
 | `cache_only` | – | boolean (default `false`; forces `format:"none"`, no file written) |
+| `include_metrics` | – | boolean (default `false`; attaches optical `metrics` matching `doc.inspect`) |
 
-`output` object (defaults from `OutputSpec`): `color_space` (`srgb`|`display-p3`|`adobe-rgb`|`rec2020`, default `srgb`), `bit_depth` (8|16, default `16`), `width`/`height` (`0` = full resolution), `roi` = `[x0,y0,x1,y1]`, `format` (`png`|`tiff`|`jpeg`|`heic`|`none`, default `png`), `quality` (1–100, default `95`), `icc_path`. With `out_path` omitted the file lands in `<store>/renders/<render_key[0:32]>.<ext>`; the on-disk extension is authoritative for the encoder.
+`output` defaults: `color_space` (`srgb`|`display-p3`|`adobe-rgb`|`rec2020`, default `srgb`), `bit_depth` (8|16, default `16`), `width`/`height` (`0` = full), `roi` = `[x0,y0,x1,y1]` normalized crop rectangle, `format` (`png`|`tiff`|`jpeg`|`heic`|`none`, default `png`), `quality` (1–100, default `95`), `icc_path`. Output files embed source EXIF metadata and the target ICC profile.
 
-```json
-{"jsonrpc":"2.0","id":5,"method":"render","params":{"doc":"d1","branch":"main",
- "out_path":"/data/out/look.png","output":{"format":"png","bit_depth":16,"width":1600}}}
-```
-→ `{"doc","branch","commit","graph_hash","render_key","pixels_sha256","file_sha256","source_hash","output_path","width","height","bit_depth","timing_ms","gpu_ms","export_ms","dispatches","fused_ops","decode_count","cfa_ptr","view_display_only","audit":{"nan_count","inf_count"}}`
-
-**Done when**: `pixels_sha256` is non-empty and `audit.nan_count`/`inf_count` are `0`. Bad `output` ⇒ `INVALID_PARAM`; GPU failure ⇒ `RENDER_FAILED`; unwritable path ⇒ `EXPORT_FAILED`.
+→ `{"doc","branch","commit","graph_hash","render_key","pixels_sha256","file_sha256","source_hash","output_path","width","height","bit_depth","roi":{…},"icc":{…},"timing_ms","gpu_ms","export_ms","dispatches","fused_ops","decode_count","cfa_ptr","view_display_only","opaque_ops":[…],"warnings":[…],"metrics":{…},"audit":{"nan_count","inf_count"}}`.
 
 ### `render.compare`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `a` | ✔ | string ref (branch, `HEAD`, or commit hash) |
-| `b` | ✔ | string ref |
-| `output` | – | object (no file is ever written) |
+Fields: `doc`, `a` (R), `b` (R), `output`.
+→ `{"a":{"ref","commit","render_key","pixels_sha256"},"b":{…},"identical":bool,"same_render_key":bool,"decode_count"}`. Never writes files.
 
-→ `{"a":{"ref","commit","render_key","pixels_sha256"},"b":{…},"identical":bool,"same_render_key":bool,"decode_count"}`
-`identical` is a strict `pixels_sha256` equality; `decode_count` stays `1` for one source.
+### `ledger.list` / `ledger.verify`
+- `ledger.list`: `doc`, `limit` (default `200`, newest first) → `{"doc","count","entries":[…]}`
+- `ledger.verify`: `doc` → `{"doc","verified":bool,"entries":N,"tampered":bool,"first_bad_seq":-1,"error":""}`
 
-### `ledger.list`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `limit` | – | integer (default `200`, newest first) |
-
-→ `{"doc","count","entries":[{"seq","entry_hash","prev_entry_hash","commit","parent_commit","branch","actor":{…},"message","changed_ops":[…],"render_key","timestamp","prompt"}]}` (`prompt` is `null` when absent). Each entry's `prev_entry_hash` must equal the previous entry's `entry_hash`.
-
-### `ledger.verify`
-Fields: `doc`. → `{"doc","verified":bool,"entries":N,"tampered":bool,"first_bad_seq":-1,"error":""}`
-`verified:false` ⇒ `tampered:true`, `first_bad_seq` = first broken link, `error` explains it.
-
-### `xmp.import`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `path` | ✔ | string (`.xmp` sidecar) |
-| `branch` | – | string (default = checked-out branch; **a new name is created from HEAD**) |
-| `actor` | – | object (default `{system,"xmp.import",""}`) |
-| `message` | – | string (default `"xmp.import"`) |
-| `timestamp` | – | string |
-
-→ `{"doc","branch","commit","graph_hash","op_count","warnings":[{"code","operation","message"}]}`
-Missing file or unparsable sidecar ⇒ `INVALID_PARAM`. Re-exporting an imported commit is byte-idempotent.
-
-### `xmp.export`
-| Field | R | Type |
-|---|---|---|
-| `doc` | – | string |
-| `branch` / `commit` | – | string ref (default = head) |
-| `path` | – | string (write the `.xmp`; omit for the XML hash only) |
-| `allow_lossy` | – | boolean (default `false`) |
-| `dt_target` | – | string (default `"5.6"`) |
-
-→ `{"doc","commit","graph_hash","path","xmp_sha256","lossless":bool,"warnings":[{"code","operation","message"}]}`
-
-Refusal shape when the graph cannot be expressed losslessly and `allow_lossy` is not set (nothing is written):
-
-```json
-{"jsonrpc":"2.0","id":9,"error":{"code":42201,"message":"…",
- "data":{"type":"XMP_LOSSY_EXPORT","lossy_constructs":["studio_note"],
- "hints":["export with allow_lossy:true, or drop the studio-only nodes or pass allow_lossy:true to drop them"]}}}
-```
+### `xmp.import` / `xmp.export`
+- `xmp.import`: `doc`, `path` (R), `branch` (new name created from HEAD), `actor`, `message`, `timestamp` → `{"doc","branch","commit","graph_hash","op_count","warnings":[{"code","operation","message"}]}`. Preserves multi-instance ops, full `toneequal` (72-byte v2), `diffuse` (60-byte), `agx` (144/152-byte), parametric-only masks (`blendif == 0`), and opaque modules (e.g. `spots`, `highlights`) with `XMP_OPAQUE_PASSTHROUGH` / `XMP_PARAMS_UNDECODABLE` warnings.
+- `xmp.export`: `doc`, `branch`/`commit`, `path`, `allow_lossy` (default `false`), `dt_target` (default `"5.6"`) → `{"doc","commit","graph_hash","path","xmp_sha256","lossless":bool,"warnings":[…]}`. Refuses lossy graphs with `XMP_LOSSY_EXPORT` unless `allow_lossy:true`.
 
 ## 3. Error Surface
 
@@ -232,32 +199,36 @@ Every kernel error is `{"jsonrpc":"2.0","id":…,"error":{"code":<int>,"message"
 
 | `data.type` | `code` | Raised by |
 |---|---|---|
-| `UNKNOWN_METHOD` | -32601 | unknown RPC method, unknown op in `ops`, `tools/call` tool name unknown |
-| `UNKNOWN_FIELD` | -32602 | a field the method does not accept, or an unknown op param |
-| `INVALID_PARAM` | -32602 | missing/mistyped arg, bad `output`, illegal actor, empty undo/redo, deleting checked-out branch, unparsable `.xmp`, bad request body |
-| `REVISION_CONFLICT` | 40900 | `grade.apply`/`xmp.import` with a stale `expect_head` |
-| `DOC_NOT_FOUND` | 40401 | any method before `doc.open` in this session |
+| `UNKNOWN_METHOD` | -32601 | unknown RPC method, unknown op in `ops`/`patches`, unknown MCP tool |
+| `UNKNOWN_FIELD` | -32602 | unknown method field or unknown op parameter |
+| `INVALID_PARAM` | -32602 | missing/mistyped arg, bad `output`/`roi`, illegal actor, empty undo/redo, deleting checked-out branch, missing `.dtstyle`, `batch.apply` `out_dir == source_dir`, unparsable `.xmp` |
+| `REVISION_CONFLICT` | 40900 | `grade.apply`/`grade.patch`/`style.apply`/`xmp.import` with stale `expect_head` |
+| `DOC_NOT_FOUND` | 40401 | per-doc method before `doc.open` in this session |
 | `BRANCH_NOT_FOUND` | 40402 | unknown branch name in a ref, `branch.checkout`, `branch.delete` |
 | `COMMIT_NOT_FOUND` | 40403 | unknown commit hash, unborn branch head, missing object |
-| `XMP_LOSSY_EXPORT` | 42201 | `xmp.export` on a graph `.xmp` cannot represent |
+| `XMP_LOSSY_EXPORT` | 42201 | `xmp.export` on a graph `.xmp` cannot represent losslessly |
 | `DECODE_FAILED` | 42202 | `doc.open` on a missing/unsupported file |
-| `EXPORT_FAILED` | 42203 | `render`/`xmp.export` cannot write the output |
+| `EXPORT_FAILED` | 42203 | `render`/`xmp.export` cannot write output |
 | `RENDER_FAILED` | 42204 | Metal pipeline / lowering failure at render time |
 | `STORE_FAILURE` | 50001 | store I/O, `fsync`/rename failure, ledger append failure |
 | `INTERNAL` | -32603 | kernel not initialized, unwired method |
 
-`--mcp` also emits transport-level `-32700 Parse error` for non-JSON lines and `-32602 tools/call requires params.name`.
+## 4. Full Engine Op & Mask Vocabulary
 
-## 4. Op Vocabulary (`grade.apply.ops`)
-
-Accepted `op` values: `flip`, `crop`, `temperature`, `channelmixerrgb`, `colorequal`, `toneequal`, `agx`, `sigmoid`, `filmicrgb`, `sharpen`, `diffuse`, `vignette`, `hazeremoval`, `lut3d`, `colorbalancergb`, `exposure`, `studio_note`. Multi-instance ops: `exposure`, `colorbalancergb`, `rasterfile`. `studio_note` carries `text` and is the canonical studio-only (non-`.xmp`) op. Unlisted ops ⇒ `UNKNOWN_METHOD`; per-op param names come from `studio.describe` (`methods[].fields`).
+The Studio Kernel derives its entire op and parameter schema directly from the central Blazingtable engine (`blazingtable-cli --print-schema` / `x-blazingtable-ops`) — **zero duplicate whitelists**:
+- **48 canonical engine ops** covering RAW prep, geometry (`flip`, `crop`, `ashift`, `lens`, `cacorrectrgb`), tone & color (`exposure`, `temperature`, `channelmixerrgb`, `colorbalancergb`, `colorequal`, `toneequal`, `agx`, `sigmoid`, `filmicrgb`, `rgbcurve`, `rgblevels`, `basecurve`, `primaries`, `velvia`, `vibrance`, `monochrome`, `lut3d`, …), denoise & detail (`denoiseprofile`, `nlmeans`, `rawdenoise`, `hotpixels`, `diffuse`, `sharpen`, `hazeremoval`, `vignette`, `grain`, …), `rasterfile`, and Apple Silicon AI ops (`ai_raw_denoise`, `ai_denoise`, `ai_mask`, `ai_upscale`).
+- **Studio-only op:** `studio_note` (carries `text`; triggers `XMP_LOSSY_EXPORT` unless `allow_lossy:true`).
+- **Masks & multi-instance:** Drawn, parametric (including parametric-only `blendif == 0`), raster, and AI masks are supported on all mask-capable ops; multi-instance ops (`exposure`, `colorbalancergb`, `toneequal`, `rasterfile`, etc.) preserve distinct `instance` indices and `multi_name`s across `grade.patch`, `render`, and `.xmp` round-trips.
+- **Opaque pass-through:** Imported darktable modules not implemented on GPU (e.g. `spots`, `highlights`) are stored as opaque pass-through nodes, reported in `render` (`opaque_ops` + `OPAQUE_PASSTHROUGH` warning), and re-exported byte-for-byte in `.xmp`.
+- Inspect the live schema anytime with `blazingtable-studio --describe` (or `studio.describe`).
 
 ## 5. Failure Recovery Recipes
 
 | Symptom | Recovery |
 |---|---|
-| `REVISION_CONFLICT` | `doc.get` (fresh head) → `doc.log`/`doc.diff` to see who moved it → `grade.apply` with the new `expect_head` |
-| `DOC_NOT_FOUND` | `doc.open` the source in **this** session first (sessions do not share in-memory docs, only the store) |
-| `XMP_LOSSY_EXPORT` | `grade.validate` → remove/exclude the listed `lossy_constructs`, or retry with `allow_lossy:true` |
+| `REVISION_CONFLICT` | `doc.get` (fresh head) → `doc.log`/`doc.diff` → retry `grade.patch`/`grade.apply`/`style.apply` with the new `expect_head` |
+| `DOC_NOT_FOUND` | `doc.open` the source in **this** session first |
+| `XMP_LOSSY_EXPORT` | `grade.validate` → remove listed `lossy_constructs`, or retry with `allow_lossy:true` |
+| Memory growth on multi-RAW shoot | Launch with `--max-cached-sources 4` (or `--cache-mb <N>`), call `doc.close` when done with a frame, monitor `studio.status` |
 | Pixels differ on `render.compare` | `doc.diff` the two refs; `graph_hash` equality is the ground truth |
-| `ledger.verify` `verified:false` | Treat the store as untrusted; `first_bad_seq` + `error` locate the tampered entry |
+| `ledger.verify` `verified:false` | Treat store as untrusted; `first_bad_seq` + `error` locate the tampered entry |

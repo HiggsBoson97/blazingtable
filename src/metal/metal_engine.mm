@@ -1098,10 +1098,18 @@ bool MetalEngine::execute(const PipeState& state,
   sh = fnv_val(sh, state.censorize.enabled); sh = fnv_val(sh, state.censorize.pixelate);
   sh = fnv_val(sh, hash_mask(state.censorize.mask, work_w, work_h, flip_mode, state.crop));
   sh = fnv_val(sh, state.lut3d.enabled);
+  // Multi-instance stacks participate in the spatial fingerprint through every
+  // instance, not just the first one: otherwise two grade stacks that differ only
+  // in their second instance would share a cached spatial snapshot.
+  for (const auto& te : state.toneequal_instances) {
+    sh = fnv_val(sh, te.enabled); sh = fnv_val(sh, te.smoothing); sh = fnv_val(sh, te.exposure_boost);
+    for (int i = 0; i < 9; ++i) sh = fnv_val(sh, te.ev[i]);
+  }
 
   // Check if we can take the ULTRA-FAST 1-DISPATCH FUSED FP32 PATH!
   const bool has_multi_exp = state.exposure_instances.size() > 1;
   const bool has_multi_cb = state.colorbalancergb_instances.size() > 1;
+  const bool has_multi_te = state.toneequal_instances.size() > 1;
   const ExposureParams& exp0 = state.exposure_instances.empty() ? state.exposure : state.exposure_instances.front();
   const ColorBalanceRGBParams& cb0 = state.colorbalancergb_instances.empty() ? state.colorbalancergb : state.colorbalancergb_instances.front();
   const bool has_ai_ops = state.ane.mask.enabled || state.ane.ai_subject_mask ||
@@ -1137,6 +1145,7 @@ bool MetalEngine::execute(const PipeState& state,
   // only ever incremented when a stage really was fused.
   const bool fusion_allowed = state.enable_fusion;
   const bool single_pass_eligible = !cold_trivial_skip && !has_multi_exp && !has_multi_cb &&
+                                    !has_multi_te &&
                                     !has_ai_ops && !has_post_spatial && !has_hdr_or_edr &&
                                     !masked_pointwise_needs_reference_path;
 
@@ -1686,37 +1695,46 @@ bool MetalEngine::execute(const PipeState& state,
         swap_io(); stats.dispatch_count += 1;
       }
 
-      // ToneEqualizer
-      if (state.toneequal.enabled) {
+      // ToneEqualizer — every instance of the stack, in multi_priority order. A
+      // darktable .xmp routinely carries several masked toneequal rows; executing
+      // only the first one silently dropped the rest of the grade.
+      const auto apply_toneequal = [&](const ToneEqualParams& te, int32_t inst) {
         // The general path always rebuilds tex_te_q4_ with a different filter
         // (no exposure/black pre-boost), so it must never be reused by the fused
         // path afterwards. Reported through the commit so a failed render can
         // drop it instead of leaving a stale-map fingerprint behind.
         commit.te = true;
         commit.te_hash = 0;
-        SpatialF32UniformsGPU tu{work_w, work_h, te_map_w_, te_map_h_, state.toneequal.exposure_boost, 0, 0, 0};
+        SpatialF32UniformsGPU tu{work_w, work_h, te_map_w_, te_map_h_, te.exposure_boost, 0, 0, 0};
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:1]; [enc setBytes:&tu length:sizeof(tu) atIndex:2];
         dispatch_2d(enc, pso_te_ext_f4_, te_map_w_, te_map_h_);
-        ToneEqBlurUniformsGPU tbu{work_w, work_h, te_map_w_, te_map_h_, state.toneequal.exposure_boost, std::max(0.25f, state.toneequal.smoothing), 0, 0};
+        ToneEqBlurUniformsGPU tbu{work_w, work_h, te_map_w_, te_map_h_, te.exposure_boost, std::max(0.25f, te.smoothing), 0, 0};
         [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:0]; [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:1]; [enc setBytes:&tbu length:sizeof(tbu) atIndex:2];
         dispatch_2d(enc, pso_te_q4_h_, te_map_w_, te_map_h_);
         [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:0]; [enc setTexture:tex_te_q4_ atIndex:0]; [enc setBytes:&tbu length:sizeof(tbu) atIndex:1];
         dispatch_2d(enc, pso_te_q4_v_, te_map_w_, te_map_h_);
-        const bool te_needs_mask = state.toneequal.mask.enabled &&
-            ((state.toneequal.mask.has_blend && (state.toneequal.mask.blend.mask_mode & 0x0Eu)) || !state.toneequal.mask.shapes.empty());
+        const bool te_needs_mask = te.mask.enabled &&
+            ((te.mask.has_blend && (te.mask.blend.mask_mode & 0x0Eu)) || !te.mask.shapes.empty());
         if (te_needs_mask) {
-          encode_mask_f4(enc, cur, buf_mask_f32_, state.toneequal.mask, work_w, work_h, flip_mode, state.crop, stats.dispatch_count, stats.mask_passes);
-          maybe_export_mask("toneequal", 0);
+          encode_mask_f4(enc, cur, buf_mask_f32_, te.mask, work_w, work_h, flip_mode, state.crop, stats.dispatch_count, stats.mask_passes);
+          maybe_export_mask("toneequal", inst);
         }
-        ToneEqApplyF32UniformsGPU tau{}; tau.width = work_w; tau.height = work_h; tau.exposure_boost = state.toneequal.exposure_boost;
+        ToneEqApplyF32UniformsGPU tau{}; tau.width = work_w; tau.height = work_h; tau.exposure_boost = te.exposure_boost;
         tau.has_mask = te_needs_mask ? 1u : 0u;
-        tau.opacity = state.toneequal.mask.has_blend ? std::clamp(state.toneequal.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-        for (int i = 0; i < 9; ++i) tau.ev[i] = state.toneequal.ev[i];
+        tau.opacity = te.mask.has_blend ? std::clamp(te.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+        for (int i = 0; i < 9; ++i) tau.ev[i] = te.ev[i];
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setTexture:tex_te_q4_ atIndex:0]; [enc setBytes:&tau length:sizeof(tau) atIndex:2];
         [enc setBuffer:(te_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
         dispatch_2d(enc, pso_te_apply_f4_, work_w, work_h);
         swap_io(); stats.dispatch_count += 4; stats.spatial_passes += 1;
+      };
+      if (state.toneequal_instances.empty()) {
+        if (state.toneequal.enabled) apply_toneequal(state.toneequal, 0);
+      } else {
+        for (const auto& te : state.toneequal_instances) {
+          if (te.enabled) apply_toneequal(te, te.multi_priority);
+        }
       }
 
       // ChannelMixerRGB

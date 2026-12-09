@@ -96,55 +96,8 @@ bool apply_dtstyle_file(const std::string& style_name_or_path,
                         PipeState& state,
                         std::string& err,
                         const XmpParseOptions& opts) {
-  std::string path = resolve_style_path(style_name_or_path);
-  if (path.empty()) {
-    err = "Darktable style (.dtstyle) not found: '" + style_name_or_path +
-          "' (pass explicit path or place in ~/.local/share/blazingtable/styles/)";
-    return false;
-  }
-
-  pugi::xml_document doc;
-  pugi::xml_parse_result res = doc.load_file(path.c_str());
-  if (!res) {
-    err = std::string("Failed to parse .dtstyle XML '") + path + "': " + res.description();
-    return false;
-  }
-
-  pugi::xml_node style_node = doc.child("darktable_style").child("style");
-  if (!style_node) {
-    err = "Invalid .dtstyle XML (missing <darktable_style><style>): " + path;
-    return false;
-  }
-
-  // Convert <plugin> entries into a canonical darktable XMP history XML and replay!
-  std::ostringstream hist;
-  int num = 0;
-  for (pugi::xml_node pl : style_node.children("plugin")) {
-    const std::string op = pl.child_value("operation");
-    const int enabled = std::atoi(pl.child_value("enabled"));
-    const int modver = std::atoi(pl.child_value("module"));
-    const std::string params = pl.child_value("op_params");
-    const std::string mname = pl.child_value("multi_name");
-    const int mprio = std::atoi(pl.child_value("multi_priority"));
-    const std::string blend = pl.child_value("blendop_params");
-    const int bver = pl.child("blendop_version") ? std::atoi(pl.child_value("blendop_version")) : 14;
-    hist << "     <rdf:li darktable:num=\"" << num++ << "\""
-         << " darktable:operation=\"" << op << "\""
-         << " darktable:enabled=\"" << enabled << "\""
-         << " darktable:modversion=\"" << modver << "\""
-         << " darktable:params=\"" << params << "\""
-         << " darktable:multi_name=\"" << mname << "\""
-         << " darktable:multi_priority=\"" << mprio << "\""
-         << " darktable:blendop_version=\"" << bver << "\""
-         << " darktable:blendop_params=\"" << blend << "\"/>\n";
-  }
-
-  std::ostringstream xmp;
-  xmp << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
-      << "<rdf:Description rdf:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\" darktable:history_end=\"" << num << "\">"
-      << "<darktable:history><rdf:Seq>\n" << hist.str() << "</rdf:Seq></darktable:history>"
-      << "</rdf:Description></rdf:RDF></x:xmpmeta>";
+  std::string xmp_xml;
+  if (!dtstyle_to_xmp_string(style_name_or_path, xmp_xml, err)) return false;
 
   if (overwrite) {
     PipeState fresh;
@@ -152,14 +105,14 @@ bool apply_dtstyle_file(const std::string& style_name_or_path,
     fresh.upscale = state.upscale;
     fresh.export_masks = state.export_masks;
     fresh.export_masks_prefix = state.export_masks_prefix;
-    if (!parse_darktable_xmp_string(xmp.str(), fresh, err, opts)) return false;
+    if (!parse_darktable_xmp_string(xmp_xml, fresh, err, opts)) return false;
     state = std::move(fresh);
     return true;
   }
 
   // Merge style onto existing state cleanly
   PipeState style_st;
-  if (!parse_darktable_xmp_string(xmp.str(), style_st, err, opts)) return false;
+  if (!parse_darktable_xmp_string(xmp_xml, style_st, err, opts)) return false;
   if (!style_st.exposure_instances.empty()) {
     for (auto ep : style_st.exposure_instances) {
       ep.multi_priority = int32_t(state.exposure_instances.size());
@@ -188,6 +141,65 @@ bool apply_dtstyle_file(const std::string& style_name_or_path,
   if (style_st.graduatednd.enabled) state.graduatednd = style_st.graduatednd;
   if (style_st.hazeremoval.enabled) state.hazeremoval = style_st.hazeremoval;
   if (style_st.borders.enabled) state.borders = style_st.borders;
+  return true;
+}
+
+bool dtstyle_to_xmp_string(const std::string& style_name_or_path,
+                           std::string& out_xmp_xml,
+                           std::string& err) {
+  out_xmp_xml.clear();
+  err.clear();
+  std::string path = resolve_style_path(style_name_or_path);
+  if (path.empty()) {
+    err = "Darktable style (.dtstyle) not found: '" + style_name_or_path +
+          "' (pass explicit path or place in ~/.local/share/blazingtable/styles/)";
+    return false;
+  }
+
+  pugi::xml_document doc;
+  pugi::xml_parse_result res = doc.load_file(path.c_str());
+  if (!res) {
+    err = std::string("Failed to parse .dtstyle XML '") + path + "': " + res.description();
+    return false;
+  }
+
+  pugi::xml_node style_node = doc.child("darktable_style").child("style");
+  if (!style_node) {
+    err = "Invalid .dtstyle XML (missing <darktable_style><style>): " + path;
+    return false;
+  }
+
+  // Convert <plugin> entries into a canonical darktable XMP history XML so the
+  // ONE .xmp reader (CLI --style, Studio style.apply) replays the same ops.
+  std::ostringstream hist;
+  int num = 0;
+  for (pugi::xml_node pl : style_node.children("plugin")) {
+    const std::string op = pl.child_value("operation");
+    const int enabled = std::atoi(pl.child_value("enabled"));
+    const int modver = std::atoi(pl.child_value("module"));
+    const std::string params = pl.child_value("op_params");
+    const std::string mname = pl.child_value("multi_name");
+    const int mprio = std::atoi(pl.child_value("multi_priority"));
+    const std::string blend = pl.child_value("blendop_params");
+    const int bver = pl.child("blendop_version") ? std::atoi(pl.child_value("blendop_version")) : 14;
+    hist << "     <rdf:li darktable:num=\"" << num++ << "\""
+         << " darktable:operation=\"" << op << "\""
+         << " darktable:enabled=\"" << enabled << "\""
+         << " darktable:modversion=\"" << modver << "\""
+         << " darktable:params=\"" << params << "\""
+         << " darktable:multi_name=\"" << mname << "\""
+         << " darktable:multi_priority=\"" << mprio << "\""
+         << " darktable:blendop_version=\"" << bver << "\""
+         << " darktable:blendop_params=\"" << blend << "\"/>\n";
+  }
+
+  std::ostringstream xmp;
+  xmp << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+      << "<rdf:Description rdf:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\" darktable:history_end=\"" << num << "\">"
+      << "<darktable:history><rdf:Seq>\n" << hist.str() << "</rdf:Seq></darktable:history>"
+      << "</rdf:Description></rdf:RDF></x:xmpmeta>";
+  out_xmp_xml = xmp.str();
   return true;
 }
 

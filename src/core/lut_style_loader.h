@@ -27,4 +27,11 @@ bool apply_dtstyle_file(const std::string& style_name_or_path,
                         std::string& err,
                         const XmpParseOptions& opts = {});
 
+// Converts a darktable .dtstyle file into a canonical darktable XMP history
+// document WITHOUT touching a PipeState. The Studio Kernel reuses this so
+// `style.apply` and `blazingtable-cli --style` replay the exact same ops.
+bool dtstyle_to_xmp_string(const std::string& style_name_or_path,
+                           std::string& out_xmp_xml,
+                           std::string& err);
+
 }  // namespace bt

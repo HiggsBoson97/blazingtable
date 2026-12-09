@@ -57,16 +57,20 @@ struct MaskShape {
 
 // Matches darktable dt_develop_blend_params_t (v14, 420 bytes)
 struct BlendOpParams {
+  // darktable v14 defaults, byte-verified against src/develop/blend.c
+  // `_default_blendop_params` (upstream 5.7). Getting these wrong is not cosmetic:
+  // blend_mode 3 is DEVELOP_BLEND_DARKEN upstream, so a wrong default makes every
+  // re-imported module composite with the wrong operator.
   uint32_t mask_mode = 0;          // 0=off, 1=uniform, 2=drawn, 4=parametric, 8=raster
   int32_t blend_cst = 4;           // 4 = DEVELOP_BLEND_CS_RGB_SCENE
-  uint32_t blend_mode = 3;         // 3 = DEVELOP_BLEND_NORMAL2
+  uint32_t blend_mode = 0x18;      // 0x18 = DEVELOP_BLEND_NORMAL2
   float blend_parameter = 0.0f;
   float opacity = 100.0f;          // 0..100 (darktable percent scale)
-  uint32_t mask_combine = 0;       // bit0=invert_output, bit1=inclusive(OR), bit2=invert_drawn
+  uint32_t mask_combine = 4;       // DEVELOP_COMBINE_NORM_EXCL (0x00 | 0x04)
   int32_t mask_id = 0;
   uint32_t blendif = 0;            // bitmask of active channels (bit31 = active)
   float feathering_radius = 0.0f;
-  uint32_t feathering_guide = 1;
+  uint32_t feathering_guide = 5;   // DEVELOP_MASK_GUIDE_IN_AFTER_BLUR
   float blur_radius = 0.0f;
   float contrast = 0.0f;
   float brightness = 0.0f;
@@ -211,6 +215,8 @@ struct ToneEqualParams {
   float feathering = 1.0f;
   float exposure_boost = 0.0f;
   float contrast_boost = 0.0f;
+  int32_t multi_priority = 0;
+  std::string multi_name;
   ModuleMask mask;
 };
 
@@ -880,12 +886,18 @@ struct PipeState {
   std::vector<RasterFileInstance> rasterfiles;
   std::vector<ExposureParams> exposure_instances;
   std::vector<ColorBalanceRGBParams> colorbalancergb_instances;
+  std::vector<ToneEqualParams> toneequal_instances;
 
   // XMP history & iop_order metadata (for strict validation + bidirectional JSON<->XMP)
   int32_t history_end = -1;
   int32_t iop_order_version = 4;  // 4=v50 RAW, 5=v50 JPEG, 0=custom
   std::vector<IopOrderEntry> iop_order_list;
   std::vector<OpaqueHistoryEntry> opaque_entries;
+  // Every darktable:history row exactly as it was read (params + blendop blobs).
+  // Import uses it to verify that the declarative encoder really reproduces each
+  // module byte-for-byte; rows it cannot reproduce are preserved verbatim instead
+  // of being silently rewritten into a truncated parameter block.
+  std::vector<OpaqueHistoryEntry> history_rows;
   std::vector<DiagnosticIssue> diagnostics;
 
   bool enable_fusion = true;

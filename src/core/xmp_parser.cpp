@@ -1,4 +1,5 @@
 #include "core/xmp_parser.h"
+#include "core/xmp_codec.h"
 #include "core/raw_loader.h"
 #include <pugixml.hpp>
 #include <zlib.h>
@@ -119,6 +120,16 @@ static void add_diag(PipeState& state,
   d.modversion = modver;
   d.message = msg;
   state.diagnostics.push_back(std::move(d));
+}
+
+// Baseline modules that the engine applies natively but that the declarative op
+// contract cannot parameterize (raw geometry, demosaic algorithm, ICC in/out
+// profiles, display gamma, highlight reconstruction). Their history rows are
+// preserved verbatim as pass-through entries (see the parse loop) so a
+// graph/.xmp round-trip never silently drops them.
+static bool baseline_passthrough_op(const std::string& op) {
+  return op == "rawprepare" || op == "demosaic" || op == "colorin" || op == "colorout" ||
+         op == "gamma" || op == "highlights";
 }
 
 static void decode_blendop_full(const std::string& blob_str,
@@ -544,7 +555,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       read_at(pts, 12, s.ry);
       float deg = 0.0f;
       read_at(pts, 16, deg);
-      s.rotation = deg * 3.14159265f / 180.0f;
+      s.rotation = xmp_deg_to_rad(deg);
       read_at(pts, 20, s.feather);
       s.rx = std::max(0.002f, s.rx);
       s.ry = std::max(0.002f, s.ry);
@@ -571,7 +582,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       read_at(pts, 4, s.cy);
       float deg = 0.0f;
       read_at(pts, 8, deg);
-      s.rotation = deg * 3.14159265f / 180.0f;
+      s.rotation = xmp_deg_to_rad(deg);
       read_at(pts, 12, s.feather);
       s.feather = std::clamp(s.feather, 0.005f, 1.0f);
       me.shapes.push_back(s);
@@ -634,11 +645,29 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     effective[{r.op, r.multi_priority}] = r;
   }
 
+  // Keep the raw source of every effective row so import can verify that the
+  // declarative encoder reproduces the module byte-for-byte (see
+  // dump_xmp_to_edit_ops). Never used as a write source itself.
+  for (const auto& [key, r] : effective) {
+    OpaqueHistoryEntry sr;
+    sr.num = r.num;
+    sr.operation = r.op;
+    sr.enabled = r.enabled;
+    sr.modversion = r.modversion;
+    sr.params_blob = r.params_str;
+    sr.multi_name = r.multi_name;
+    sr.multi_priority = r.multi_priority;
+    sr.blendop_params_blob = r.blend_str;
+    sr.blendop_version = r.blend_ver;
+    state.history_rows.push_back(std::move(sr));
+  }
+
   // Track enabled (op, instance) pairs to verify custom iop_order_list (Trap #4)
   std::set<std::pair<std::string, int32_t>> enabled_instances;
   std::map<int32_t, ExposureParams> exp_map;
   std::map<int32_t, ColorBalanceRGBParams> cb_map;
   std::map<int32_t, RasterFileInstance> rf_map;
+  std::map<int32_t, ToneEqualParams> te_map;
 
   for (const auto& [key, r] : effective) {
     const std::string& op = r.op;
@@ -675,7 +704,41 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       enabled_instances.insert({op, r.multi_priority});
     }
 
+    // Baseline modules own raw-pipeline geometry, the demosaic algorithm, the
+    // ICC colour in/out profiles and the display transfer curve. Their blobs
+    // carry opaque payloads (embedded ICC profiles, raw crops) that no
+    // declarative parameter table can express, so the row is ALSO preserved
+    // verbatim as a pass-through entry: the native decode below still drives the
+    // pipe, and a graph/.xmp round-trip re-emits the exact bytes darktable wrote
+    // instead of silently dropping the module.
+    if (baseline_passthrough_op(op)) {
+      OpaqueHistoryEntry oe;
+      oe.num = r.num;
+      oe.operation = op;
+      oe.enabled = enabled;
+      oe.modversion = r.modversion;
+      oe.params_blob = r.params_str;
+      oe.multi_name = r.multi_name;
+      oe.multi_priority = r.multi_priority;
+      oe.blendop_params_blob = r.blend_str;
+      oe.blendop_version = r.blend_ver;
+      state.opaque_entries.push_back(std::move(oe));
+      add_diag(state, "info", "XMP_BASELINE_PASSTHROUGH", op, r.multi_priority, r.multi_name, r.modversion,
+               "Baseline module '" + op + "' (modversion=" + std::to_string(r.modversion) +
+                   ") is applied natively and preserved verbatim in the graph");
+    }
+
     auto b = decode_dt_blob(r.params_str);
+    // A non-empty params blob that does not decode (truncated hex, corrupt gz
+    // stream, foreign container) used to fall back to darktable's defaults with
+    // no trace at all. Baseline rows are exempt: their blobs are re-emitted
+    // verbatim, so nothing is lost there. Everything else reports the downgrade.
+    if (!r.params_str.empty() && b.empty() && !baseline_passthrough_op(op)) {
+      add_diag(state, "warning", "XMP_PARAMS_UNDECODABLE", op, r.multi_priority, r.multi_name,
+               r.modversion,
+               "Operation '" + op + "' (instance=" + std::to_string(r.multi_priority) +
+                   ") has a params blob that does not decode; darktable defaults are used for it");
+    }
 
     if (op == "rawprepare") {
       state.rawprepare.enabled = enabled;
@@ -792,19 +855,25 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
         state.denoiseprofile.scales = 4;
       }
     } else if (op == "toneequal") {
-      state.toneequal.enabled = enabled;
+      ToneEqualParams tep;
+      tep.enabled = enabled;
+      tep.multi_priority = r.multi_priority;
+      tep.multi_name = r.multi_name;
       if (b.size() >= 36) {
-        for (int i = 0; i < 9; ++i) read_at(b, size_t(i) * 4, state.toneequal.ev[i]);
+        for (int i = 0; i < 9; ++i) read_at(b, size_t(i) * 4, tep.ev[i]);
       }
-      if (b.size() >= 48) {
-        read_at(b, 36, state.toneequal.smoothing);
-        read_at(b, 40, state.toneequal.feathering);
-        read_at(b, 44, state.toneequal.exposure_boost);
+      if (b.size() >= 72) {
+        read_at(b, 40, tep.smoothing);
+        read_at(b, 44, tep.feathering);
+        read_at(b, 52, tep.contrast_boost);
+        read_at(b, 56, tep.exposure_boost);
       }
       if (enabled) {
         decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
-                            r.modversion, state.toneequal.mask, state);
+                            r.modversion, tep.mask, state);
       }
+      te_map[r.multi_priority] = tep;
+      state.toneequal = tep;
     } else if (op == "exposure") {
       ExposureParams ep;
       ep.enabled = enabled;
@@ -872,10 +941,10 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       state.diffuse.enabled = enabled;
       state.diffuse.multi_priority = r.multi_priority;
       state.diffuse.multi_name = r.multi_name;
-      if (b.size() >= 48) {
+      if (b.size() >= 60) {
         read_at(b, 0, state.diffuse.iterations);
-        read_at(b, 4, state.diffuse.radius);
-        read_at(b, 12, state.diffuse.sharpness);
+        read_at(b, 4, state.diffuse.sharpness);
+        read_at(b, 8, state.diffuse.radius);
         state.diffuse.iterations = std::clamp(state.diffuse.iterations, 1, 32);
         state.diffuse.radius = std::clamp(state.diffuse.radius, 1, 16);
       }
@@ -1256,6 +1325,15 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
 
   for (auto& [prio, rf] : rf_map) {
     if (rf.enabled) state.rasterfiles.push_back(rf);
+  }
+
+  for (auto& [prio, te] : te_map) {
+    if (te.enabled) state.toneequal_instances.push_back(te);
+  }
+  if (!state.toneequal_instances.empty()) {
+    state.toneequal = state.toneequal_instances.front();
+  } else if (te_map.count(0)) {
+    state.toneequal = te_map[0];
   }
 
   // Trap #4: Custom iop_order_version="0" -> EVERY enabled multi-instance (or custom op)

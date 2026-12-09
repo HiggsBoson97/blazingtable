@@ -1,5 +1,16 @@
 // Studio Kernel — .xmp import/export boundary adapter (the only .xmp-aware file).
 // grade_graph / edit_ledger / studio_store never include xmp_parser.h/xmp_codec.h.
+//
+// SINGLE IR (Stage 1): this file owns no op table, no parameter table and no
+// lowering table. Everything about "which operations exist", "which parameters
+// they take", "which of them accept masks" and "which of them are multi-instance"
+// comes from the engine catalog in core/xmp_codec.{h,cpp} (`engine_op_catalog()`),
+// i.e. from the exact same table that powers `blazingtable-cli --print-schema`
+// and compile_edit_json(). Import goes .xmp -> canonical declarative ops ->
+// GradeGraph, export goes GradeGraph -> canonical edit JSON -> compile_edit_json
+// -> emit_darktable_xmp, and render lowering goes GradeGraph -> canonical edit
+// JSON -> compile_edit_json -> PipeState. There is exactly one author for every
+// one of those transformations: the codec.
 
 #include "studio/xmp_boundary.h"
 
@@ -37,19 +48,11 @@ const char* const kBlendopBlob = "blendop_params_blob";
 const char* const kModVersion = "modversion";
 
 // .xmp stores drawn-shape angles in DEGREES (float32) while the grade graph keeps
-// radians. The codec converts with `deg * PI / 180` resp. `rad * 180 / PI`, and
-// this build uses -ffast-math, which happily reassociates such a chain straight
-// back to its input. The `volatile` hop forces a real, rounded float conversion
-// in both directions so the direct lowering and the JSON route agree bit for bit.
-__attribute__((noinline)) float xmp_deg_to_rad(float deg) {
-  volatile float d = deg;
-  volatile float r = d * 3.14159265f / 180.0f;
-  return r;
-}
-
-__attribute__((noinline)) float xmp_rad_to_deg(float rad) {
-  return static_cast<float>(static_cast<double>(rad) * 180.0 / 3.14159265);
-}
+// radians. Both conversions come from the codec (xmp_deg_to_rad /
+// xmp_rad_to_deg) so the graph, mask JSON and .xmp blobs share one rounding
+// rule and a graph -> .xmp -> graph cycle is an exact fixed point.
+float xmp_rad_to_deg(float rad) { return bt::xmp_rad_to_deg(rad); }
+float xmp_deg_to_rad(float deg) { return bt::xmp_deg_to_rad(deg); }
 
 std::string q(const std::string& s) { return "\"" + json_escape(s) + "\""; }
 
@@ -63,179 +66,11 @@ std::string fnum(float v) {
   return os.str();
 }
 
-// ---------------------------------------------------------------------------
-// Op lowering table: one declaration drives both directions
-// (GradeGraph <-> PipeState), so import and export can never drift apart.
-// ---------------------------------------------------------------------------
-#define BT_AT(expr) [](PipeState& s) -> void* { return &(s.expr); }
-#define BT_STR(expr) [](PipeState& s) -> std::string* { return &(s.expr); }
-#define BT_EN(expr) [](PipeState& s) -> bool* { return &(s.expr); }
-#define BT_MASK(expr) [](PipeState& s) -> ModuleMask* { return &(s.expr); }
-
-struct LowerField {
-  const char* key;
-  bool is_int = false;
-  bool is_bool = false;
-  int count = 1;
-  void* (*at)(PipeState&) = nullptr;
-  std::string* (*at_str)(PipeState&) = nullptr;
-};
-
-struct OpLowerSpec {
-  const char* op;
-  bool* (*enabled)(PipeState&) = nullptr;
-  ModuleMask* (*mask)(PipeState&) = nullptr;
-  std::vector<LowerField> fields;
-};
-
-const std::vector<OpLowerSpec>& op_lower_specs() {
-  static const std::vector<OpLowerSpec> specs = {
-      {"flip", BT_EN(flip.enabled), nullptr, {{"orientation", true, false, 1, BT_AT(flip.orientation)}}},
-      {"crop", BT_EN(crop.enabled), nullptr,
-       {{"cx", false, false, 1, BT_AT(crop.cx)},
-        {"cy", false, false, 1, BT_AT(crop.cy)},
-        {"cw", false, false, 1, BT_AT(crop.cw)},
-        {"ch", false, false, 1, BT_AT(crop.ch)}}},
-      {"temperature", BT_EN(temperature.enabled), nullptr, {}},
-      {"channelmixerrgb", BT_EN(channelmixerrgb.enabled), BT_MASK(channelmixerrgb.mask),
-       {{"illuminant", true, false, 1, BT_AT(channelmixerrgb.illuminant)},
-        {"adaptation", true, false, 1, BT_AT(channelmixerrgb.adaptation)},
-        {"x", false, false, 1, BT_AT(channelmixerrgb.x)},
-        {"y", false, false, 1, BT_AT(channelmixerrgb.y)},
-        {"clip", false, true, 1, BT_AT(channelmixerrgb.clip)}}},
-      {"colorequal", BT_EN(colorequal.enabled), BT_MASK(colorequal.mask),
-       {{"threshold", false, false, 1, BT_AT(colorequal.threshold)},
-        {"smoothing_hue", false, false, 1, BT_AT(colorequal.smoothing_hue)},
-        {"hue_shift", false, false, 1, BT_AT(colorequal.hue_shift)},
-        {"sat", false, false, 8, BT_AT(colorequal.sat)},
-        {"hue", false, false, 8, BT_AT(colorequal.hue)},
-        {"bright", false, false, 8, BT_AT(colorequal.bright)}}},
-      {"toneequal", BT_EN(toneequal.enabled), BT_MASK(toneequal.mask),
-       {{"ev", false, false, 9, BT_AT(toneequal.ev)},
-        {"smoothing", false, false, 1, BT_AT(toneequal.smoothing)},
-        {"exposure_boost", false, false, 1, BT_AT(toneequal.exposure_boost)}}},
-      {"agx", BT_EN(agx.enabled), nullptr,
-       {{"look_lift", false, false, 1, BT_AT(agx.look_lift)},
-        {"look_slope", false, false, 1, BT_AT(agx.look_slope)},
-        {"look_brightness", false, false, 1, BT_AT(agx.look_brightness)},
-        {"look_saturation", false, false, 1, BT_AT(agx.look_saturation)},
-        {"range_black_relative_ev", false, false, 1, BT_AT(agx.range_black_relative_ev)},
-        {"range_white_relative_ev", false, false, 1, BT_AT(agx.range_white_relative_ev)},
-        {"curve_pivot_x", false, false, 1, BT_AT(agx.curve_pivot_x)},
-        {"curve_pivot_y_linear_output", false, false, 1, BT_AT(agx.curve_pivot_y_linear_output)},
-        {"curve_contrast_around_pivot", false, false, 1, BT_AT(agx.curve_contrast_around_pivot)},
-        {"curve_toe_power", false, false, 1, BT_AT(agx.curve_toe_power)},
-        {"curve_shoulder_power", false, false, 1, BT_AT(agx.curve_shoulder_power)},
-        {"curve_gamma", false, false, 1, BT_AT(agx.curve_gamma)},
-        {"curve_target_display_black_ratio", false, false, 1, BT_AT(agx.curve_target_display_black_ratio)},
-        {"curve_target_display_white_ratio", false, false, 1, BT_AT(agx.curve_target_display_white_ratio)},
-        {"red_inset", false, false, 1, BT_AT(agx.red_inset)},
-        {"green_inset", false, false, 1, BT_AT(agx.green_inset)},
-        {"blue_inset", false, false, 1, BT_AT(agx.blue_inset)},
-        {"disable_primaries_adjustments", false, true, 1, BT_AT(agx.disable_primaries_adjustments)}}},
-      {"sigmoid", BT_EN(sigmoid.enabled), nullptr,
-       {{"middle_grey_contrast", false, false, 1, BT_AT(sigmoid.middle_grey_contrast)},
-        {"contrast_skewness", false, false, 1, BT_AT(sigmoid.contrast_skewness)},
-        {"display_white_target", false, false, 1, BT_AT(sigmoid.display_white_target)},
-        {"display_black_target", false, false, 1, BT_AT(sigmoid.display_black_target)},
-        {"color_processing", true, false, 1, BT_AT(sigmoid.color_processing)},
-        {"hue_preservation", false, false, 1, BT_AT(sigmoid.hue_preservation)},
-        {"red_inset", false, false, 1, BT_AT(sigmoid.red_inset)},
-        {"green_inset", false, false, 1, BT_AT(sigmoid.green_inset)},
-        {"blue_inset", false, false, 1, BT_AT(sigmoid.blue_inset)}}},
-      {"filmicrgb", BT_EN(filmicrgb.enabled), nullptr,
-       {{"grey_source", false, false, 1, BT_AT(filmicrgb.grey_source)},
-        {"black_ev", false, false, 1, BT_AT(filmicrgb.black_ev)},
-        {"white_ev", false, false, 1, BT_AT(filmicrgb.white_ev)},
-        {"contrast", false, false, 1, BT_AT(filmicrgb.contrast)},
-        {"saturation", false, false, 1, BT_AT(filmicrgb.saturation)}}},
-      {"sharpen", BT_EN(sharpen.enabled), BT_MASK(sharpen.mask),
-       {{"amount", false, false, 1, BT_AT(sharpen.amount)},
-        {"threshold", false, false, 1, BT_AT(sharpen.threshold)}}},
-      {"diffuse", BT_EN(diffuse.enabled), BT_MASK(diffuse.mask),
-       {{"iterations", true, false, 1, BT_AT(diffuse.iterations)},
-        {"sharpness", false, false, 1, BT_AT(diffuse.sharpness)}}},
-      {"vignette", BT_EN(vignette.enabled), BT_MASK(vignette.mask),
-       {{"scale", false, false, 1, BT_AT(vignette.scale)},
-        {"falloff_scale", false, false, 1, BT_AT(vignette.falloff_scale)},
-        {"brightness", false, false, 1, BT_AT(vignette.brightness)},
-        {"cx", false, false, 1, BT_AT(vignette.cx)},
-        {"cy", false, false, 1, BT_AT(vignette.cy)},
-        {"ratio", false, false, 1, BT_AT(vignette.ratio)}}},
-      {"hazeremoval", BT_EN(hazeremoval.enabled), nullptr,
-       {{"strength", false, false, 1, BT_AT(hazeremoval.strength)},
-        {"distance", false, false, 1, BT_AT(hazeremoval.distance)}}},
-      {"lut3d", BT_EN(lut3d.enabled), BT_MASK(lut3d.mask),
-       {{"colorspace", true, false, 1, BT_AT(lut3d.colorspace)},
-        {"filepath", false, false, 1, nullptr, BT_STR(lut3d.filepath)}}},
-  };
-  return specs;
-}
-
-const OpLowerSpec* find_lower_spec(const std::string& op) {
-  for (const auto& s : op_lower_specs()) {
-    if (op == s.op) return &s;
-  }
-  return nullptr;
-}
-
 const GradeParamValue* find_param(const GradeNode& n, const std::string& key) {
   for (const auto& p : n.params) {
     if (p.key == key) return &p;
   }
   return nullptr;
-}
-
-// colorbalancergb is hand wired (30 params + instances) in both directions.
-struct CbField {
-  const char* key;
-  float ColorBalanceRGBParams::*member;
-};
-
-const std::vector<CbField>& cb_fields() {
-  static const std::vector<CbField> fields = {
-      {"shadows_Y", &ColorBalanceRGBParams::shadows_Y},
-      {"shadows_C", &ColorBalanceRGBParams::shadows_C},
-      {"shadows_H", &ColorBalanceRGBParams::shadows_H},
-      {"midtones_Y", &ColorBalanceRGBParams::midtones_Y},
-      {"midtones_C", &ColorBalanceRGBParams::midtones_C},
-      {"midtones_H", &ColorBalanceRGBParams::midtones_H},
-      {"highlights_Y", &ColorBalanceRGBParams::highlights_Y},
-      {"highlights_C", &ColorBalanceRGBParams::highlights_C},
-      {"highlights_H", &ColorBalanceRGBParams::highlights_H},
-      {"global_Y", &ColorBalanceRGBParams::global_Y},
-      {"global_C", &ColorBalanceRGBParams::global_C},
-      {"global_H", &ColorBalanceRGBParams::global_H},
-      {"shadows_weight", &ColorBalanceRGBParams::shadows_weight},
-      {"highlights_weight", &ColorBalanceRGBParams::highlights_weight},
-      {"chroma_shadows", &ColorBalanceRGBParams::chroma_shadows},
-      {"chroma_midtones", &ColorBalanceRGBParams::chroma_midtones},
-      {"chroma_highlights", &ColorBalanceRGBParams::chroma_highlights},
-      {"chroma_global", &ColorBalanceRGBParams::chroma_global},
-      {"saturation_shadows", &ColorBalanceRGBParams::saturation_shadows},
-      {"saturation_midtones", &ColorBalanceRGBParams::saturation_midtones},
-      {"saturation_highlights", &ColorBalanceRGBParams::saturation_highlights},
-      {"saturation_global", &ColorBalanceRGBParams::saturation_global},
-      {"brilliance_shadows", &ColorBalanceRGBParams::brilliance_shadows},
-      {"brilliance_midtones", &ColorBalanceRGBParams::brilliance_midtones},
-      {"brilliance_highlights", &ColorBalanceRGBParams::brilliance_highlights},
-      {"brilliance_global", &ColorBalanceRGBParams::brilliance_global},
-      {"mask_grey_fulcrum", &ColorBalanceRGBParams::mask_grey_fulcrum},
-      {"vibrance", &ColorBalanceRGBParams::vibrance},
-      {"contrast", &ColorBalanceRGBParams::contrast},
-      {"grey_fulcrum", &ColorBalanceRGBParams::grey_fulcrum},
-  };
-  return fields;
-}
-
-// exposure is instance aware: params are {black, exposure}.
-const char* const kExposureBlack = "black";
-const char* const kExposureEv = "exposure";
-
-float node_f(const GradeNode& n, const char* key, float def) {
-  const GradeParamValue* p = find_param(n, key);
-  if (!p || p->kind != ParamKind::Float32 || p->floats.empty()) return def;
-  return p->floats[0];
 }
 
 int32_t node_i(const GradeNode& n, const char* key, int32_t def) {
@@ -258,22 +93,15 @@ std::string node_s(const GradeNode& n, const char* key, const std::string& def) 
 
 bool node_is_opaque(const GradeNode& n) { return node_b(n, kOpaqueFlag, false); }
 
+bool is_opaque_param_key(const std::string& key) {
+  return key == kOpaqueFlag || key == kParamsBlob || key == kBlendopBlob || key == kModVersion;
+}
+
 // ---------------------------------------------------------------------------
 // Mask lowering (GradeMask <-> ModuleMask). Shapes are sensor space in both.
 // ---------------------------------------------------------------------------
 // The two enums are ordered differently on purpose (the studio one is part of
 // the hashed schema), so kind conversion must be explicit, never a static_cast.
-bt::MaskShapeKind to_pipe_kind(MaskShapeKind k) {
-  switch (k) {
-    case MaskShapeKind::Circle: return bt::MaskShapeKind::Circle;
-    case MaskShapeKind::Ellipse: return bt::MaskShapeKind::Ellipse;
-    case MaskShapeKind::Gradient: return bt::MaskShapeKind::Gradient;
-    case MaskShapeKind::Brush: return bt::MaskShapeKind::Brush;
-    case MaskShapeKind::Path: return bt::MaskShapeKind::Path;
-  }
-  return bt::MaskShapeKind::Ellipse;
-}
-
 MaskShapeKind to_studio_kind(bt::MaskShapeKind k) {
   switch (k) {
     case bt::MaskShapeKind::Circle: return MaskShapeKind::Circle;
@@ -283,82 +111,6 @@ MaskShapeKind to_studio_kind(bt::MaskShapeKind k) {
     case bt::MaskShapeKind::Path: return MaskShapeKind::Path;
   }
   return MaskShapeKind::Ellipse;
-}
-
-void lower_mask(const GradeMask& src, ModuleMask& dst) {
-  dst.enabled = src.enabled;
-  dst.invert = src.invert;
-  dst.has_blend = true;
-  BlendOpParams& bp = dst.blend;
-  bp.opacity = src.opacity;
-  dst.opacity = std::clamp(src.opacity / 100.0f, 0.0f, 1.0f);
-  bp.mask_combine = src.invert ? 1u : 0u;
-  if (src.combine == "inclusive") bp.mask_combine |= 2u;
-  if (src.blend_mode == "multiply") bp.blend_mode = 9;
-  else if (src.blend_mode == "luminance" || src.blend_mode == "lightness") bp.blend_mode = 19;
-  else if (src.blend_mode == "chroma") bp.blend_mode = 20;
-  else bp.blend_mode = 24;
-
-  // Canonicalise exactly like parse_json_mask(): the .xmp blob stores angles in
-  // degrees, radii are floored and feather/opacity are clamped. Doing the same
-  // here keeps lower_graph_to_pipestate() byte-identical to compile_edit_json().
-  for (const auto& s : src.shapes) {
-    MaskShape sh;
-    sh.kind = to_pipe_kind(s.kind);
-    sh.form_id = s.form_id;
-    sh.cx = s.cx;
-    sh.cy = s.cy;
-    sh.rx = std::max(0.002f, s.rx);
-    sh.ry = std::max(0.002f, s.ry);
-    // Round-trip through the on-disk degree representation so the render path
-    // and the exported .xmp agree bit for bit.
-    sh.rotation = xmp_deg_to_rad(xmp_rad_to_deg(s.rotation));
-    sh.feather = std::clamp(s.feather, 0.0f, 1.0f);
-    sh.opacity = std::clamp(s.opacity, 0.0f, 1.0f);
-    sh.state = s.state | MASK_STATE_USE | MASK_STATE_SHOW;
-    if ((sh.state & (MASK_STATE_UNION | MASK_STATE_INTERSECTION | MASK_STATE_DIFFERENCE)) == 0u) {
-      sh.state |= MASK_STATE_UNION;  // darktable always carries exactly one combine bit
-    }
-    sh.invert = s.invert;
-    sh.points = s.points;
-    dst.shapes.push_back(std::move(sh));
-  }
-  if (!dst.shapes.empty()) bp.mask_mode |= 3u;
-
-  if (src.parametric.enabled) {
-    bp.mask_mode |= 5u;
-    dst.parametric.enabled = true;
-    bp.blendif = src.parametric.blendif;
-    for (size_t c = 0; c < src.parametric.channels.size(); ++c) bp.blendif_parameters[c] = src.parametric.channels[c];
-    for (size_t c = 0; c < src.parametric.boost.size(); ++c) bp.blendif_boost_factors[c] = src.parametric.boost[c];
-  }
-  if (src.raster.enabled) {
-    bp.mask_mode |= 8u;
-    bp.raster_mask_source = src.raster.source;
-    bp.raster_mask_instance = src.raster.instance;
-    bp.raster_mask_id = src.raster.id;
-    bp.raster_mask_invert = src.raster.invert;
-  }
-  if (src.ai.enabled) {
-    dst.ai.enabled = true;
-    dst.ai.mode = src.ai.mode;
-    dst.ai.feather = std::clamp(src.ai.feather, 0.002f, 0.5f);
-    dst.ai.invert = src.ai.invert;
-    for (size_t i = 0; i < src.ai.points.size(); ++i) {
-      AiMaskPoint p;
-      p.x = src.ai.points[i][0];
-      p.y = src.ai.points[i][1];
-      p.label = i < src.ai.point_labels.size() ? src.ai.point_labels[i] : 1;
-      dst.ai.points.push_back(p);
-    }
-    dst.ai.has_box = src.ai.has_box;
-    for (int i = 0; i < 4; ++i) dst.ai.box[i] = src.ai.box[i];
-  }
-  if (bp.mask_mode == 0 && bp.opacity < 99.99f) bp.mask_mode = 1u;
-}
-
-bool mask_is_meaningful(const ModuleMask& m) {
-  return m.enabled || !m.shapes.empty() || m.parametric.enabled || (m.blend.mask_mode & 8u) || m.ai.enabled;
 }
 
 GradeMask capture_mask(const ModuleMask& m) {
@@ -379,7 +131,9 @@ GradeMask capture_mask(const ModuleMask& m) {
     sh.cy = s.cy;
     sh.rx = s.rx;
     sh.ry = s.ry;
-    sh.rotation = s.rotation;
+    // Re-project the angle onto the .xmp-representable lattice (deg -> rad) so a
+    // graph built from mask JSON and a graph imported from .xmp hash identically.
+    sh.rotation = xmp_deg_to_rad(xmp_rad_to_deg(s.rotation));
     sh.feather = s.feather;
     sh.opacity = s.opacity > 0.0f ? s.opacity : 1.0f;
     sh.state = s.state;
@@ -415,47 +169,19 @@ GradeMask capture_mask(const ModuleMask& m) {
   return out;
 }
 
-}  // namespace
-}  // namespace studio
-}  // namespace bt
-namespace bt {
-namespace studio {
-namespace {
-
 // ---------------------------------------------------------------------------
-// GradeGraph -> declarative edit JSON (the exact spec compile_edit_json eats).
+// Catalog-driven op classification (no per-op whitelists anywhere in Studio).
 // ---------------------------------------------------------------------------
-bool is_representable_op(const std::string& op) {
-  if (op == "exposure" || op == "colorbalancergb" || op == "temperature" || op == "rasterfile") return true;
-  return find_lower_spec(op) != nullptr;
-}
+bool is_representable_op(const std::string& op) { return find_engine_op(op) != nullptr; }
 
-// Ops darktable can hold several instances of; everything else is single
-// instance, so instance != 0 cannot be represented in .xmp.
 bool is_multi_instance_op(const std::string& op) {
-  return op == "exposure" || op == "colorbalancergb" || op == "rasterfile";
-}
-
-const LowerField* find_field(const std::string& op, const std::string& key) {
-  const OpLowerSpec* spec = find_lower_spec(op);
-  if (!spec) return nullptr;
-  for (const auto& f : spec->fields) {
-    if (key == f.key) return &f;
-  }
-  return nullptr;
+  const EngineOpMeta* meta = find_engine_op(op);
+  return meta != nullptr && meta->multi_instance;
 }
 
 bool is_known_param_key(const std::string& op, const std::string& key) {
-  if (op == "exposure") return key == kExposureBlack || key == kExposureEv;
-  if (op == "temperature") return key == "red" || key == "green" || key == "blue";
-  if (op == "rasterfile") return key == "mode" || key == "path" || key == "file";
-  if (op == "colorbalancergb") {
-    for (const auto& f : cb_fields()) {
-      if (key == f.key) return true;
-    }
-    return false;
-  }
-  return find_field(op, key) != nullptr;
+  const EngineOpMeta* meta = find_engine_op(op);
+  return meta != nullptr && find_engine_op_param(*meta, key) != nullptr;
 }
 
 std::string param_value_json(const GradeParamValue& p) {
@@ -492,6 +218,25 @@ std::string param_value_json(const GradeParamValue& p) {
       os << q(p.str);
       break;
   }
+  return os.str();
+}
+
+// "points" parameters (AI promptable masks) are stored as flattened x,y,label
+// float32 triples in the canonical graph; the codec's contract is a list of
+// {x, y, label} objects, so this is the one place that re-nests them.
+std::string points_value_json(const std::vector<float>& flat) {
+  std::ostringstream os;
+  os << "[";
+  bool first = true;
+  for (size_t i = 0; i + 2 < flat.size() || (i + 2 == flat.size()); i += 3) {
+    if (!first) os << ",";
+    first = false;
+    const float label = (i + 2 < flat.size()) ? flat[i + 2] : 1.0f;
+    os << "{\"x\":" << fnum(flat[i]) << ",\"y\":" << fnum(flat[i + 1])
+       << ",\"label\":" << static_cast<int32_t>(std::lround(label)) << "}";
+    if (i + 3 > flat.size()) break;
+  }
+  os << "]";
   return os.str();
 }
 
@@ -537,7 +282,12 @@ std::string mask_to_json(const GradeMask& m) {
     static const char* const kChan[15] = {"gray", "red", "green", "blue", "gray", "red", "green",
                                          "blue", "Jz", "Cz", "hz", "Jz", "Cz", "hz", nullptr};
     os << ",\"parametric\":{";
-    bool first = true;
+    // Always publish darktable's raw channel bitfield: a condition-less
+    // parametric mask (blendif == 0) is fully open and gated only by the blend
+    // opacity, so the compiler must be able to tell it apart from "no parametric
+    // block at all" instead of rejecting the exported mask.
+    os << "\"blendif\":" << m.parametric.blendif;
+    bool first = false;
     std::vector<std::string> emitted;
     for (int c = 0; c < 15; ++c) {
       if (!(m.parametric.blendif & (1u << c)) || kChan[c] == nullptr) continue;
@@ -586,6 +336,26 @@ std::string mask_to_json(const GradeMask& m) {
 
 }  // namespace
 
+std::string mask_to_json_object(const GradeMask& mask) { return mask_to_json(mask); }
+
+bool mask_from_json_object(const std::string& mask_json, int32_t exif_orientation, GradeMask& out_mask,
+                           std::string& err) {
+  ModuleMask pm;
+  std::vector<DiagnosticIssue> diags;
+  if (!parse_mask_json_text(mask_json, exif_orientation, pm, diags)) {
+    err = std::string(boundary_error_name(BoundaryError::InvalidGraph)) + ": mask must be a JSON object";
+    return false;
+  }
+  for (const auto& d : diags) {
+    if (d.severity == "error") {
+      err = std::string(boundary_error_name(BoundaryError::InvalidGraph)) + ": [" + d.code + "] " + d.message;
+      return false;
+    }
+  }
+  out_mask = capture_mask(pm);
+  return true;
+}
+
 std::vector<std::string> lossy_constructs(const GradeGraph& graph) {
   std::vector<std::string> lossy;
   for (const auto& n : graph.nodes) {
@@ -603,11 +373,23 @@ std::vector<std::string> lossy_constructs(const GradeGraph& graph) {
       continue;
     }
     for (const auto& p : n.params) {
-      if (p.key == kOpaqueFlag || p.key == kParamsBlob || p.key == kBlendopBlob || p.key == kModVersion) continue;
-      if (!is_known_param_key(n.op, p.key)) lossy.push_back("param:" + id + "/" + p.key);
+      if (is_opaque_param_key(p.key)) continue;
+      if (!node_is_opaque(n) && !is_known_param_key(n.op, p.key)) lossy.push_back("param:" + id + "/" + p.key);
     }
+    // A per-operation AI mask has no darktable blendop field (blendop_params v14
+    // only carries drawn shapes / parametric / raster mask references), so it
+    // cannot survive a .xmp round-trip. Flag it rather than lose it silently.
+    if (n.mask && n.mask->ai.enabled) lossy.push_back("mask_ai:" + id);
   }
   return lossy;
+}
+
+std::vector<std::string> opaque_nodes(const GradeGraph& graph) {
+  std::vector<std::string> out;
+  for (const auto& n : graph.nodes) {
+    if (node_is_opaque(n)) out.push_back(n.op + "#" + std::to_string(n.instance));
+  }
+  return out;
 }
 
 bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::string& err) {
@@ -621,7 +403,12 @@ bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::str
   os << ",\"ops\":[";
   bool first = true;
   for (const auto& n : graph.nodes) {
-    if (n.is_studio_only() || !is_representable_op(n.op)) continue;
+    if (n.is_studio_only()) continue;
+    // Opaque pass-through rows (darktable modules the op catalog does not
+    // parameterize, e.g. `spots`, plus the baseline modules such as `demosaic`)
+    // keep travelling verbatim: filtering them on catalog membership would
+    // silently drop them from the lowered pipe and from the re-emitted .xmp.
+    if (!node_is_opaque(n) && !is_representable_op(n.op)) continue;
     if (!first) os << ",";
     first = false;
     os << "{\"op\":" << q(n.op) << ",\"enabled\":" << (n.enabled ? "true" : "false");
@@ -633,13 +420,20 @@ bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::str
       os << "}";
       continue;
     }
+    const EngineOpMeta* meta = find_engine_op(n.op);
     os << ",\"params\":{";
     bool pfirst = true;
     for (const auto& p : n.params) {
-      if (p.key == kOpaqueFlag || p.key == kParamsBlob || p.key == kBlendopBlob || p.key == kModVersion) continue;
+      if (is_opaque_param_key(p.key)) continue;
       if (!pfirst) os << ",";
       pfirst = false;
-      os << q(p.key) << ":" << param_value_json(p);
+      os << q(p.key) << ":";
+      const EngineParamMeta* pm = meta ? find_engine_op_param(*meta, p.key) : nullptr;
+      if (pm != nullptr && pm->type == "points" && p.kind == ParamKind::Float32) {
+        os << points_value_json(p.floats);
+      } else {
+        os << param_value_json(p);
+      }
     }
     os << "}";
     if (n.mask) os << ",\"mask\":" << mask_to_json(*n.mask);
@@ -650,214 +444,43 @@ bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::str
   return true;
 }
 
-}  // namespace studio
-}  // namespace bt
-namespace bt {
-namespace studio {
-namespace {
-
-// ---------------------------------------------------------------------------
-// Lowering: GradeGraph -> PipeState (one author, shared by render + export)
-// ---------------------------------------------------------------------------
-bool copy_field_into_state(const GradeNode& n, const LowerField& f, PipeState& st, std::string& err) {
-  const std::string id = n.op + "#" + std::to_string(n.instance);
-  if (f.at_str != nullptr) {
-    const GradeParamValue* p = find_param(n, f.key);
-    std::string* dst = f.at_str(st);
-    *dst = (p && p->kind == ParamKind::String) ? p->str : std::string();
-    return true;
-  }
-  if (f.is_bool) {
-    const GradeParamValue* p = find_param(n, f.key);
-    bool* dst = static_cast<bool*>(f.at(st));
-    if (!p) return true;  // leave the PipeState default
-    if (p->kind != ParamKind::Bool) {
-      err = "INVALID_PARAM: " + id + "." + f.key + " must be a boolean";
-      return false;
-    }
-    *dst = p->boolean;
-    return true;
-  }
-  if (f.is_int) {
-    const GradeParamValue* p = find_param(n, f.key);
-    if (!p) return true;
-    if (p->kind != ParamKind::Int32 || static_cast<int>(p->ints.size()) != f.count) {
-      err = "INVALID_PARAM: " + id + "." + f.key + " must be int32[" + std::to_string(f.count) + "]";
-      return false;
-    }
-    int32_t* dst = static_cast<int32_t*>(f.at(st));
-    for (int i = 0; i < f.count; ++i) dst[i] = p->ints[i];
-    return true;
-  }
-  const GradeParamValue* p = find_param(n, f.key);
-  if (!p) return true;
-  if (p->kind != ParamKind::Float32 || static_cast<int>(p->floats.size()) != f.count) {
-    err = "INVALID_PARAM: " + id + "." + f.key + " must be float32[" + std::to_string(f.count) + "]";
-    return false;
-  }
-  float* dst = static_cast<float*>(f.at(st));
-  for (int i = 0; i < f.count; ++i) dst[i] = p->floats[i];
-  return true;
-}
-
-bool lower_exposure(const GradeNode& n, PipeState& st, std::string& err) {
-  ExposureParams ep;
-  ep.enabled = n.enabled;
-  ep.multi_priority = n.instance;
-  ep.multi_name = n.multi_name;
-  const GradeParamValue* ev = find_param(n, kExposureEv);
-  if (ev) {
-    if (ev->kind != ParamKind::Float32 || ev->floats.empty()) {
-      err = "INVALID_PARAM: exposure#" + std::to_string(n.instance) + ".exposure must be a number";
-      return false;
-    }
-    ep.ev = ev->floats[0];
-  }
-  ep.black = node_f(n, kExposureBlack, 0.0f);
-  if (n.mask) lower_mask(*n.mask, ep.mask);
-  bool replaced = false;
-  for (auto& existing : st.exposure_instances) {
-    if (existing.multi_priority == ep.multi_priority) {
-      existing = ep;
-      replaced = true;
-      break;
-    }
-  }
-  if (!replaced) st.exposure_instances.push_back(ep);
-  if (ep.multi_priority == 0) st.exposure = ep;
-  return true;
-}
-
-bool lower_temperature(const GradeNode& n, PipeState& st, std::string& err) {
-  st.temperature.enabled = n.enabled;
-  st.temperature.override_wb = n.enabled;
-  const bool has_rgb = find_param(n, "red") || find_param(n, "green") || find_param(n, "blue");
-  if (!has_rgb) return true;
-  const float green = node_f(n, "green", 1.0f);
-  const float red = node_f(n, "red", green);
-  const float blue = node_f(n, "blue", green);
-  if (green > 1e-4f) {
-    st.temperature.mul[0] = red / green;
-    st.temperature.mul[1] = 1.0f;
-    st.temperature.mul[2] = blue / green;
-    st.temperature.mul[3] = 1.0f;
-  }
-  (void)err;
-  return true;
-}
-
-bool lower_colorbalancergb(const GradeNode& n, PipeState& st, std::string& err) {
-  ColorBalanceRGBParams cb;
-  cb.enabled = n.enabled;
-  cb.multi_priority = n.instance;
-  cb.multi_name = n.multi_name;
-  for (const auto& p : n.params) {
-    if (p.kind != ParamKind::Float32 || p.floats.empty()) continue;
-    for (const auto& f : cb_fields()) {
-      if (p.key == f.key) cb.*(f.member) = p.floats[0];
-    }
-  }
-  (void)err;
-  if (n.mask) lower_mask(*n.mask, cb.mask);
-  bool replaced = false;
-  for (auto& existing : st.colorbalancergb_instances) {
-    if (existing.multi_priority == cb.multi_priority) {
-      existing = cb;
-      replaced = true;
-      break;
-    }
-  }
-  if (!replaced) st.colorbalancergb_instances.push_back(cb);
-  if (cb.multi_priority == 0) st.colorbalancergb = cb;
-  return true;
-}
-
-bool lower_rasterfile(const GradeNode& n, PipeState& st, std::string& err) {
-  RasterFileInstance rf;
-  rf.enabled = n.enabled;
-  rf.multi_priority = n.instance;
-  rf.multi_name = n.multi_name;
-  rf.mode = node_i(n, "mode", 0);
-  rf.path = node_s(n, "path", "");
-  rf.file = node_s(n, "file", "");
-  (void)err;
-  st.rasterfiles.push_back(std::move(rf));
-  return true;
-}
-
-}  // namespace
-
 bool lower_graph_to_pipestate(const GradeGraph& graph, const std::string& base_dir,
                               const std::optional<RawImageInfo>& raw_info_opt, PipeState& out_state,
                               std::string& err) {
-  (void)base_dir;
-  (void)raw_info_opt;
   err.clear();
-  if (!validate_graph(graph, err)) {
-    err = std::string(boundary_error_name(BoundaryError::InvalidGraph)) + ": " + err;
+  // Studio-only constructs have no darktable pipe equivalent (never silently
+  // dropped on the render path; xmp.export reports them as XMP_LOSSY_EXPORT).
+  for (const auto& n : graph.nodes) {
+    if (n.op.rfind("studio_", 0) == 0) {
+      err = std::string(boundary_error_name(BoundaryError::UnsupportedOp)) + ": '" + n.op + "#" +
+            std::to_string(n.instance) + "' is a Studio-only construct with no darktable pipe equivalent";
+      return false;
+    }
+    if (!node_is_opaque(n) && !is_representable_op(n.op)) {
+      err = std::string(boundary_error_name(BoundaryError::UnsupportedOp)) + ": operation '" + n.op + "#" +
+            std::to_string(n.instance) + "' has no engine lowering";
+      return false;
+    }
+  }
+  std::string spec_json;
+  if (!graph_to_edit_json(graph, spec_json, err)) return false;
+
+  // The engine compiler is the only author of "canonical ops -> PipeState".
+  XmpParseOptions opts;
+  opts.unsupported_policy = UnsupportedPolicy::Error;
+  opts.base_dir = base_dir;
+  PipeState state;
+  std::string xmp_xml;
+  std::string write_path;
+  std::string cerr;
+  if (!compile_edit_json(spec_json, base_dir, raw_info_opt ? &*raw_info_opt : nullptr, state, xmp_xml,
+                         write_path, cerr, opts)) {
+    err = std::string(boundary_error_name(BoundaryError::CompileFailed)) + ": " + cerr;
     return false;
   }
-  PipeState st;
-  for (const auto& n : graph.nodes) {
-    const std::string id = n.op + "#" + std::to_string(n.instance);
-    if (n.op.rfind("studio_", 0) == 0) {
-      err = std::string(boundary_error_name(BoundaryError::UnsupportedOp)) + ": '" + id +
-            "' is a Studio-only construct with no darktable pipe equivalent";
-      return false;
-    }
-    if (n.op == "exposure") {
-      if (!lower_exposure(n, st, err)) return false;
-      continue;
-    }
-    if (n.op == "temperature") {
-      if (!lower_temperature(n, st, err)) return false;
-      continue;
-    }
-    if (n.op == "colorbalancergb") {
-      if (!lower_colorbalancergb(n, st, err)) return false;
-      continue;
-    }
-    if (n.op == "rasterfile") {
-      if (!lower_rasterfile(n, st, err)) return false;
-      continue;
-    }
-    const OpLowerSpec* spec = find_lower_spec(n.op);
-    if (spec == nullptr) {
-      err = std::string(boundary_error_name(BoundaryError::UnsupportedOp)) + ": operation '" + id +
-            "' has no Studio pipe lowering";
-      return false;
-    }
-    *spec->enabled(st) = n.enabled;
-    // Clear declared fields first so an explicit nil never inherits defaults.
-    for (const auto& f : spec->fields) {
-      if (find_param(n, f.key) == nullptr) continue;
-      if (!copy_field_into_state(n, f, st, err)) return false;
-    }
-    if (n.mask && spec->mask) lower_mask(*n.mask, *spec->mask(st));
-  }
-  out_state = std::move(st);
+  out_state = std::move(state);
   return true;
 }
-
-}  // namespace studio
-}  // namespace bt
-namespace bt {
-namespace studio {
-namespace {
-
-// ---------------------------------------------------------------------------
-// Import: declarative edit spec (from .xmp) -> immutable GradeGraph
-// ---------------------------------------------------------------------------
-GradeNode node_from_param_spec(const std::string& op, bool enabled, int32_t inst, const std::string& multi_name) {
-  GradeNode n;
-  n.op = op;
-  n.enabled = enabled;
-  n.instance = inst;
-  n.multi_name = multi_name;
-  return n;
-}
-
-}  // namespace
 
 bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
                          std::vector<BoundaryWarning>& out_warnings, std::string& err) {
@@ -868,12 +491,16 @@ bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
     err = std::string(boundary_error_name(BoundaryError::IoError)) + ": no such file: " + xmp_path;
     return false;
   }
-  PipeState st;
+
+  // The codec owns the whole .xmp -> typed-ops decode (including opaque
+  // pass-through entries and coercion warnings); Studio only re-bases the
+  // resulting ops onto its immutable GradeNode representation.
+  std::vector<DeclarativeOp> ops;
+  std::vector<DiagnosticIssue> diags;
   XmpParseOptions opts;
-  opts.unsupported_policy = UnsupportedPolicy::Warn;  // unknown ops are preserved opaquely
   opts.base_dir = std::filesystem::path(xmp_path).parent_path().string();
   std::string perr;
-  if (!parse_darktable_xmp(xmp_path, st, perr, opts)) {
+  if (!dump_xmp_to_edit_ops(xmp_path, ops, diags, perr, opts)) {
     err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": " + perr;
     return false;
   }
@@ -881,119 +508,60 @@ bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
   GradeGraph graph;
   graph.source.kind = "raw";
   graph.source.exif_orientation = 1;
-  for (const auto& d : st.diagnostics) {
-    if (d.severity == "warning" || d.severity == "info") {
-      BoundaryWarning w;
-      w.code = d.code == "UNSUPPORTED_OP" ? "XMP_OPAQUE_PASSTHROUGH" : "XMP_COERCED";
-      w.operation = d.operation;
-      w.message = d.message;
-      out_warnings.push_back(std::move(w));
+  for (const auto& d : diags) {
+    if (d.severity != "warning" && d.severity != "info") continue;
+    BoundaryWarning w;
+    if (d.code == "UNSUPPORTED_OP") w.code = "XMP_OPAQUE_PASSTHROUGH";
+    // Keep the codec's own diagnostic codes (XMP_PARAMS_UNDECODABLE,
+    // XMP_BASELINE_PASSTHROUGH, ...) so callers can act on the exact downgrade
+    // instead of seeing every warning collapsed into a generic "coerced".
+    else if (!d.code.empty() && d.code.rfind("XMP_", 0) == 0) w.code = d.code;
+    else w.code = "XMP_COERCED";
+    w.operation = d.operation;
+    w.message = d.message;
+    out_warnings.push_back(std::move(w));
+  }
+
+  for (const auto& dop : ops) {
+    GradeNode n;
+    n.op = dop.op;
+    n.enabled = dop.enabled;
+    n.instance = dop.instance;
+    n.multi_name = dop.multi_name;
+    if (dop.opaque) {
+      n.params.push_back(GradeParamValue::boolean_of(kOpaqueFlag, true));
+      n.params.push_back(GradeParamValue::i32(kModVersion, dop.modversion));
+      n.params.push_back(GradeParamValue::string_of(kParamsBlob, dop.params_blob));
+      n.params.push_back(GradeParamValue::string_of(kBlendopBlob, dop.blendop_params_blob));
+      graph.nodes.push_back(std::move(n));
+      continue;
     }
-  }
-
-  auto push = [&](GradeNode n) { graph.nodes.push_back(std::move(n)); };
-
-  // Opaque history entries first: they preserve exact darktable blobs.
-  for (const auto& oe : st.opaque_entries) {
-    GradeNode n = node_from_param_spec(oe.operation, oe.enabled, oe.multi_priority, oe.multi_name);
-    n.params.push_back(GradeParamValue::boolean_of(kOpaqueFlag, true));
-    n.params.push_back(GradeParamValue::i32(kModVersion, oe.modversion));
-    n.params.push_back(GradeParamValue::string_of(kParamsBlob, oe.params_blob));
-    n.params.push_back(GradeParamValue::string_of(kBlendopBlob, oe.blendop_params_blob));
-    push(std::move(n));
-  }
-
-  if (st.temperature.enabled && st.temperature.override_wb) {
-    GradeNode n = node_from_param_spec("temperature", true, 0, "");
-    const float green = st.temperature.mul[1];
-    n.params.push_back(GradeParamValue::f32("red", st.temperature.mul[0] * green));
-    n.params.push_back(GradeParamValue::f32("green", green));
-    n.params.push_back(GradeParamValue::f32("blue", st.temperature.mul[2] * green));
-    push(std::move(n));
-  }
-
-  // Typed ops, in the same order the codec emits them.
-  const char* const kSpecOrder[] = {"flip", "crop", "toneequal", "diffuse", "hazeremoval", "channelmixerrgb",
-                                    "colorequal", "agx", "sigmoid", "filmicrgb", "sharpen", "vignette",
-                                    "lut3d"};
-
-  auto emit_spec_op = [&](const char* op) {
-    const OpLowerSpec* spec = find_lower_spec(op);
-    if (spec == nullptr) return;
-    PipeState& ps = st;
-    if (!*spec->enabled(ps)) return;
-    GradeNode n = node_from_param_spec(op, true, 0, "");
-    for (const auto& f : spec->fields) {
-      if (f.at_str != nullptr) {
-        n.params.push_back(GradeParamValue::string_of(f.key, *f.at_str(ps)));
-        continue;
-      }
-      if (f.is_bool) {
-        n.params.push_back(GradeParamValue::boolean_of(f.key, *static_cast<bool*>(f.at(ps))));
-        continue;
-      }
-      if (f.is_int) {
-        const int32_t* src = static_cast<const int32_t*>(f.at(ps));
-        if (f.count == 1) {
-          n.params.push_back(GradeParamValue::i32(f.key, src[0]));
-        } else {
-          std::vector<int32_t> v(src, src + f.count);
-          n.params.push_back(GradeParamValue::i32(f.key, std::move(v)));
-        }
-        continue;
-      }
-      const float* src = static_cast<const float*>(f.at(ps));
-      if (f.count == 1) {
-        n.params.push_back(GradeParamValue::f32(f.key, src[0]));
-      } else {
-        std::vector<float> v(src, src + f.count);
-        n.params.push_back(GradeParamValue::f32(f.key, std::move(v)));
+    for (const auto& [key, p] : dop.params) {
+      switch (p.kind) {
+        case DeclarativeParam::Kind::Number:
+          if (p.nums.size() == 1) {
+            n.params.push_back(GradeParamValue::f32(key, p.nums[0]));
+          } else if (!p.nums.empty()) {
+            n.params.push_back(GradeParamValue::f32(key, p.nums));
+          }
+          break;
+        case DeclarativeParam::Kind::Integer:
+          if (p.ints.size() == 1) {
+            n.params.push_back(GradeParamValue::i32(key, p.ints[0]));
+          } else if (!p.ints.empty()) {
+            n.params.push_back(GradeParamValue::i32(key, p.ints));
+          }
+          break;
+        case DeclarativeParam::Kind::Boolean:
+          n.params.push_back(GradeParamValue::boolean_of(key, p.boolean));
+          break;
+        case DeclarativeParam::Kind::String:
+          n.params.push_back(GradeParamValue::string_of(key, p.str));
+          break;
       }
     }
-    if (spec->mask) {
-      ModuleMask& m = *spec->mask(ps);
-      if (mask_is_meaningful(m)) n.mask = capture_mask(m);
-    }
-    push(std::move(n));
-  };
-
-  for (const char* op : kSpecOrder) emit_spec_op(op);
-
-  // Instanced ops.
-  if (!st.exposure_instances.empty()) {
-    for (const auto& ep : st.exposure_instances) {
-      GradeNode n = node_from_param_spec("exposure", ep.enabled, ep.multi_priority, ep.multi_name);
-      n.params.push_back(GradeParamValue::f32(kExposureEv, ep.ev));
-      n.params.push_back(GradeParamValue::f32(kExposureBlack, ep.black));
-      if (mask_is_meaningful(ep.mask)) n.mask = capture_mask(ep.mask);
-      push(std::move(n));
-    }
-  } else if (st.exposure.enabled) {
-    GradeNode n = node_from_param_spec("exposure", true, 0, "");
-    n.params.push_back(GradeParamValue::f32(kExposureEv, st.exposure.ev));
-    n.params.push_back(GradeParamValue::f32(kExposureBlack, st.exposure.black));
-    if (mask_is_meaningful(st.exposure.mask)) n.mask = capture_mask(st.exposure.mask);
-    push(std::move(n));
-  }
-  if (!st.colorbalancergb_instances.empty()) {
-    for (const auto& cb : st.colorbalancergb_instances) {
-      GradeNode n = node_from_param_spec("colorbalancergb", cb.enabled, cb.multi_priority, cb.multi_name);
-      for (const auto& f : cb_fields()) n.params.push_back(GradeParamValue::f32(f.key, cb.*(f.member)));
-      if (mask_is_meaningful(cb.mask)) n.mask = capture_mask(cb.mask);
-      push(std::move(n));
-    }
-  } else if (st.colorbalancergb.enabled) {
-    GradeNode n = node_from_param_spec("colorbalancergb", true, 0, "");
-    for (const auto& f : cb_fields()) n.params.push_back(GradeParamValue::f32(f.key, st.colorbalancergb.*(f.member)));
-    if (mask_is_meaningful(st.colorbalancergb.mask)) n.mask = capture_mask(st.colorbalancergb.mask);
-    push(std::move(n));
-  }
-  for (const auto& rf : st.rasterfiles) {
-    GradeNode n = node_from_param_spec("rasterfile", rf.enabled, rf.multi_priority, rf.multi_name);
-    n.params.push_back(GradeParamValue::i32("mode", rf.mode));
-    n.params.push_back(GradeParamValue::string_of("path", rf.path));
-    n.params.push_back(GradeParamValue::string_of("file", rf.file));
-    push(std::move(n));
+    if (dop.has_mask) n.mask = capture_mask(dop.mask);
+    graph.nodes.push_back(std::move(n));
   }
 
   out_graph = normalize_graph(std::move(graph));
@@ -1004,11 +572,6 @@ bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
   }
   return true;
 }
-
-}  // namespace studio
-}  // namespace bt
-namespace bt {
-namespace studio {
 
 bool export_graph_to_xmp_code(const GradeGraph& graph, const std::string& dt_target, bool is_rgb_input,
                               bool allow_lossy, std::string& out_xmp_xml,
@@ -1059,7 +622,8 @@ bool export_graph_to_xmp_code(const GradeGraph& graph, const std::string& dt_tar
   GradeGraph exportable = graph;
   exportable.nodes.clear();
   for (const auto& n : graph.nodes) {
-    if (n.is_studio_only() || !is_representable_op(n.op)) continue;
+    if (n.is_studio_only()) continue;
+    if (!node_is_opaque(n) && !is_representable_op(n.op)) continue;
     if (!is_multi_instance_op(n.op) && n.instance != 0) continue;
     exportable.nodes.push_back(n);
   }
