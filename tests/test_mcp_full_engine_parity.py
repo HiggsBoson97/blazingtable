@@ -32,12 +32,16 @@ never written to; otherwise a synthetic torture DNG is generated in the
 temporary directory. Nothing is ever written inside `bench/corpus/`.
 """
 import hashlib
+import base64
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import struct
+import zlib
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -525,6 +529,48 @@ def section_studio_note(td):
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
+def section_blob_and_close(td, raw):
+    xmp = td / "layout.xmp"
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "layout", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply", "params": {
+            "doc": "layout", "expect_head": "*", "actor": {"kind": "agent", "id": "test", "model": "test"},
+            "ops": [{"op": "toneequal", "params": {"smoothing": 2.0, "exposure_boost": 0.75}},
+                    {"op": "diffuse", "params": {"iterations": 3, "sharpness": 0.4}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "xmp.export", "params": {"doc": "layout", "path": str(xmp)}},
+        {"jsonrpc": "2.0", "id": 4, "method": "doc.close", "params": {"doc": "layout"}},
+        {"jsonrpc": "2.0", "id": 5, "method": "studio.status", "params": {}},
+        {"jsonrpc": "2.0", "id": 6, "method": "doc.open", "params": {"doc": "layout", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 7, "method": "ledger.verify", "params": {"doc": "layout"}},
+    ]
+    out, err = studio_rpc(td / "layout_store", reqs)
+    check("S4_export_layout", xmp.exists(), "" if xmp.exists() else err or str(out))
+    if xmp.exists():
+        ns = "{http://darktable.sf.net/}"
+        blobs = {}
+        for node in ET.parse(xmp).iter():
+            op = node.get(ns + "operation")
+            value = node.get(ns + "params", "")
+            if op and value:
+                blobs[op] = zlib.decompress(base64.b64decode(value[4:])) if value.startswith("gz") else bytes.fromhex(value)
+        tone = blobs.get("toneequal", b"")
+        diffuse = blobs.get("diffuse", b"")
+        check("S4_toneequal_layout", len(tone) == 72 and
+              struct.unpack_from("<f", tone, 36)[0] == 5.0 and
+              struct.unpack_from("<f", tone, 40)[0] == 2.0 and
+              struct.unpack_from("<f", tone, 48)[0] == 0.0 and
+              struct.unpack_from("<f", tone, 52)[0] == 0.0 and
+              struct.unpack_from("<f", tone, 56)[0] == 0.75 and
+              struct.unpack_from("<iii", tone, 60) == (4, 5, 1), str(len(tone)))
+        check("S4_diffuse_layout", len(diffuse) == 60 and
+              struct.unpack_from("<i", diffuse, 0)[0] == 3 and
+              abs(struct.unpack_from("<f", diffuse, 4)[0] - 0.4) < 1e-6, str(len(diffuse)))
+    check("S4_close_releases_cache", len(out) == 7 and res(out[3]).get("closed") is True and
+          res(out[4]).get("cached_sources") == 0 and res(out[4]).get("cache_bytes") == 0, str(out[3:5]))
+    check("S4_reopen_redecodes", len(out) == 7 and res(out[5]).get("decode_count") == 2 and
+          not out[6].get("error"), str(out[5:]))
+
+
 def pick_raw(td):
     """Real corpus RAWs when available (read-only), else a synthetic DNG."""
     found = []
@@ -558,6 +604,7 @@ def main():
 
         RAWS, source_kind = pick_raw(td)
         RAW_IN_USE.extend(RAWS)
+        section_blob_and_close(td, RAWS[0])
         section_op_coverage(td / "store_cov", RAWS[0], cli_ops)
         section_render_matrix(td)
         section_raster_ai_masks(td)

@@ -797,10 +797,11 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       if (b.size() >= 36) {
         for (int i = 0; i < 9; ++i) read_at(b, size_t(i) * 4, state.toneequal.ev[i]);
       }
-      if (b.size() >= 48) {
-        read_at(b, 36, state.toneequal.smoothing);
-        read_at(b, 40, state.toneequal.feathering);
-        read_at(b, 44, state.toneequal.exposure_boost);
+      if (b.size() >= 72) {
+        read_at(b, 40, state.toneequal.smoothing);
+        read_at(b, 44, state.toneequal.feathering);
+        read_at(b, 52, state.toneequal.contrast_boost);
+        read_at(b, 56, state.toneequal.exposure_boost);
       }
       if (enabled) {
         decode_blendop_full(r.blend_str, mask_map, op, r.multi_priority, r.multi_name,
@@ -873,10 +874,10 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       state.diffuse.enabled = enabled;
       state.diffuse.multi_priority = r.multi_priority;
       state.diffuse.multi_name = r.multi_name;
-      if (b.size() >= 48) {
+      if (b.size() >= 60) {
         read_at(b, 0, state.diffuse.iterations);
-        read_at(b, 4, state.diffuse.radius);
-        read_at(b, 12, state.diffuse.sharpness);
+        read_at(b, 4, state.diffuse.sharpness);
+        read_at(b, 8, state.diffuse.radius);
         state.diffuse.iterations = std::clamp(state.diffuse.iterations, 1, 32);
         state.diffuse.radius = std::clamp(state.diffuse.radius, 1, 16);
       }

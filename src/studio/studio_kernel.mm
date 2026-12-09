@@ -1028,6 +1028,7 @@ namespace {
 std::vector<const char*> method_fields(const std::string& m) {
   if (m == "studio.describe" || m == "studio.status") return {"doc"};
   if (m == "doc.open") return {"doc", "path", "branch"};
+  if (m == "doc.close") return {"doc"};
   if (m == "doc.get") return {"doc", "branch", "commit"};
   if (m == "doc.log") return {"doc", "branch", "limit"};
   if (m == "doc.diff") return {"doc", "from", "to"};
@@ -1075,7 +1076,7 @@ std::string arg_type_name(const std::string& method, const char* field) {
 }  // namespace
 
 std::vector<std::string> StudioKernel::Impl::methods() const {
-  return {"studio.describe",   "studio.status",   "doc.open",       "doc.get",
+  return {"studio.describe",   "studio.status",   "doc.open",       "doc.close", "doc.get",
           "doc.log",          "doc.diff",        "branch.create",  "branch.list",
           "branch.checkout",  "branch.delete",   "grade.apply",    "grade.validate",
           "grade.undo",       "grade.redo",      "render",         "render.compare",
@@ -1229,12 +1230,17 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   if (method == "studio.status") {
     std::ostringstream os;
+    uint64_t cache_bytes = 0;
+    for (const auto& entry : sources) cache_bytes += [entry.second.raw.raw_buffer length];
     os << "{\"version\":" << q(kKernelVersion)
        << ",\"initialized\":true"
        << ",\"store\":" << q(store_dir)
        << ",\"metallib\":" << q(metallib)
        << ",\"gpu\":" << q(device ? [[device name] UTF8String] : "none")
        << ",\"decode_count\":" << decode_count
+       << ",\"cached_sources\":" << sources.size()
+       << ",\"cache_bytes\":" << cache_bytes
+       << ",\"metal_allocated_bytes\":" << (device ? [device currentAllocatedSize] : 0)
        << ",\"open_docs\":" << docs.size()
        << ",\"methods\":" << methods().size()
        << ",\"docs\":[";
@@ -1282,6 +1288,18 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     d->source_identity = cs->source_identity;
     if (!attach_source(*d, code, err)) return fail(code, err);
     return ok_json(doc_json(*d));
+  }
+
+  if (method == "doc.close") {
+    auto it = docs.find(doc_id);
+    if (it == docs.end()) return fail(RpcError::DocNotFound, "DOC_NOT_FOUND: " + doc_id);
+    const std::string path = it->second->raw_path;
+    docs.erase(it);
+    bool referenced = false;
+    for (const auto& entry : docs) if (entry.second->raw_path == path) referenced = true;
+    if (!referenced) sources.erase(path);
+    if (last_rendered_doc == doc_id) last_rendered_doc.clear();
+    return ok_json("{\"doc\":" + q(doc_id) + ",\"closed\":true}");
   }
 
   // ---- doc.get -----------------------------------------------------------
@@ -2318,6 +2336,7 @@ std::string studio_tools_json() {
       {"studio.describe", "Describe the kernel", "Lists every Studio Kernel method, its accepted fields and the GPU/store identity."},
       {"studio.status", "Kernel status", "Reports version, GPU, store, decode_count and every open document."},
       {"doc.open", "Open a document", "Attaches a RAW/RGB source to a document and decodes it once into the shared zero-copy cache."},
+      {"doc.close", "Close a document", "Releases the document and its unreferenced decoded source."},
       {"doc.get", "Get a document revision", "Returns the graph, actor and provenance of a branch head or commit."},
       {"doc.log", "Read the reflog", "Lists the undo/redo/branch reflog entries for a branch, newest first."},
       {"doc.diff", "Diff two revisions", "Reports the changed operations and graph hashes between two commits."},

@@ -432,11 +432,16 @@ static std::vector<uint8_t> pack_agx(const AgXParams& p, bool v8) {
 }
 
 static std::vector<uint8_t> pack_toneequal_v2(const ToneEqualParams& p) {
-  std::vector<uint8_t> b(48, 0);
+  std::vector<uint8_t> b(72, 0);
   for (int i = 0; i < 9; ++i) write_at(b, size_t(i) * 4, p.ev[i]);
-  write_at(b, 36, p.smoothing);
-  write_at(b, 40, p.feathering);
-  write_at(b, 44, p.exposure_boost);
+  write_at(b, 36, 5.0f);
+  write_at(b, 40, p.smoothing);
+  write_at(b, 44, p.feathering);
+  write_at(b, 52, p.contrast_boost);
+  write_at(b, 56, p.exposure_boost);
+  write_at(b, 60, int32_t{4});
+  write_at(b, 64, int32_t{5});
+  write_at(b, 68, int32_t{1});
   return b;
 }
 
@@ -1675,8 +1680,8 @@ std::string emit_darktable_xmp(const PipeState& state,
     emit_hist("denoiseprofile", true, 12, hexz(b), 0, "", "");
   }
   if (state.diffuse.enabled) {
-    auto b = blob(48);
-    write_at(b, 0, state.diffuse.iterations); write_at(b, 4, state.diffuse.radius); write_at(b, 12, state.diffuse.sharpness);
+    auto b = blob(60);
+    write_at(b, 0, state.diffuse.iterations); write_at(b, 4, state.diffuse.sharpness); write_at(b, 8, state.diffuse.radius);
     emit_hist("diffuse", true, 2, hexz(b), state.diffuse.multi_priority, state.diffuse.multi_name,
               emit_mask_and_blend(state.diffuse.mask));
   }
