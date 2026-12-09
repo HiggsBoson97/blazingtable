@@ -15,6 +15,27 @@ enum class ExportFormat {
   JPEG_HW,   // Apple Media Engine / NEON libjpeg-turbo JPEG
 };
 
+// Source metadata embedded into an exported file (JPEG / PNG / TIFF / HEIC).
+// Every field is optional: an empty `ExportMetadata` embeds nothing and keeps the
+// byte-exact legacy output. Orientation is always written as 1 because the
+// pipeline bakes the rotation into the pixels before export.
+struct ExportMetadata {
+  std::string make;
+  std::string model;
+  std::string lens;
+  float iso = 0.0f;
+  float aperture = 0.0f;
+  float shutter = 0.0f;      // exposure time in seconds
+  int32_t orientation = 1;   // EXIF orientation of the *written* pixels
+  std::string timestamp;     // ISO-8601 or EXIF "YYYY:MM:DD HH:MM:SS"
+  std::string software;
+
+  bool empty() const {
+    return make.empty() && model.empty() && lens.empty() && iso <= 0.0f &&
+           aperture <= 0.0f && shutter <= 0.0f && timestamp.empty() && software.empty();
+  }
+};
+
 // Exports directly from a zero-copy MTLStorageModeShared buffer using Apple ImageIO
 // (hardware Media Engine for HEIF, NEON libjpeg-turbo for JPEG, ImageIO for 8/16-bit PNG/TIFF).
 // Supports custom .icc/.icm profiles natively via Apple ColorSync (zero lcms2!).
@@ -28,7 +49,8 @@ bool export_image_media_engine(const std::string& out_path,
                                double& out_ms,
                                std::string& err,
                                const std::string& icc_file_path = "",
-                               int32_t rendering_intent = 0);
+                               int32_t rendering_intent = 0,
+                               const ExportMetadata* metadata = nullptr);
 
 // v0.7.1 ISO 21496-1 Adaptive HDR Gain Map export (JPEG / HEIC):
 // Embeds exact SDR base image (matching exact rendered OutputColorSpace!) + GPU-computed 8-bit log2

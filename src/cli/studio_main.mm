@@ -19,6 +19,7 @@
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#include <cstdint>
 
 #include <Foundation/Foundation.h>
 
@@ -41,6 +42,8 @@ void usage(FILE* out = stderr) {
                "Options:\n"
                "  --store DIR        content-addressed store root (default ./studio-store)\n"
                "  --metallib PATH    override the Metal library path (auto-resolved by default)\n"
+               "  --max-cached-sources N  bound the decoded-source LRU (default 12, 0 = unlimited)\n"
+               "  --cache-mb N       additional decoded-source byte budget in MiB (default 0 = off)\n"
                "  --rpc JSON         execute one JSON-RPC 2.0 request and print the response\n"
                "                     (newline-delimited requests are run in one kernel session)\n"
                "  --rpc-file PATH    read the JSON-RPC request from PATH ('-' for stdin; stdin\n"
@@ -275,6 +278,8 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     std::string store = "./studio-store";
     std::string metallib;
+    uint32_t max_cached_sources = 12;  // 0 == unlimited
+    uint64_t cache_mb = 0;             // 0 == no extra byte budget
     std::string rpc;
     std::string rpc_file;
     bool have_rpc = false;
@@ -297,6 +302,28 @@ int main(int argc, char** argv) {
       if (a == "--help" || a == "-h") { usage(stdout); return 0; }
       if (a == "--store") { store = next("--store"); continue; }
       if (a == "--metallib") { metallib = next("--metallib"); continue; }
+      if (a == "--max-cached-sources") {
+        const std::string v = next("--max-cached-sources");
+        char* endp = nullptr;
+        const long n = std::strtol(v.c_str(), &endp, 10);
+        if (v.empty() || (endp && *endp) || n < 0) {
+          std::fprintf(stderr, "blazingtable-studio: --max-cached-sources needs a non-negative integer\n");
+          return 2;
+        }
+        max_cached_sources = static_cast<uint32_t>(n);
+        continue;
+      }
+      if (a == "--cache-mb") {
+        const std::string v = next("--cache-mb");
+        char* endp = nullptr;
+        const long long n = std::strtoll(v.c_str(), &endp, 10);
+        if (v.empty() || (endp && *endp) || n < 0) {
+          std::fprintf(stderr, "blazingtable-studio: --cache-mb needs a non-negative integer\n");
+          return 2;
+        }
+        cache_mb = static_cast<uint64_t>(n);
+        continue;
+      }
       if (a == "--rpc") { rpc = next("--rpc"); have_rpc = true; continue; }
       if (a == "--rpc-file") { rpc_file = next("--rpc-file"); continue; }
       if (a == "--mcp") { mcp = true; continue; }
@@ -317,6 +344,9 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "blazingtable-studio: %s\n", err.c_str());
       return 1;
     }
+    // The bounded LRU defaults are sane for an interactive GUI; a batch agent can
+    // widen them (0 = unlimited) or add a byte budget to survive huge shoots.
+    kernel.set_cache_limits(max_cached_sources, cache_mb);
 
     if (describe) {
       std::printf("%s\n", kernel.describe_json().c_str());

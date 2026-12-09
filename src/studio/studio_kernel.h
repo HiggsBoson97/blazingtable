@@ -72,6 +72,25 @@ struct RpcResponse {
 // ---------------------------------------------------------------------------
 // Render products
 // ---------------------------------------------------------------------------
+// Quantitative optical telemetry of one rendered output buffer (doc.inspect and
+// `render` with include_metrics). Everything is measured on the same pixels the
+// caller can hash/export, so an agent can reason about clipping, focus and
+// noise without downloading an image.
+struct RenderMetrics {
+  float p01 = 0.0f;              // luma percentiles, normalized [0..1]
+  float p05 = 0.0f;
+  float p50 = 0.0f;
+  float p95 = 0.0f;
+  float p99 = 0.0f;
+  float highlight_clip_pct = 0.0f;  // % of sampled pixels at/above 0.995 luma
+  float shadow_clip_pct = 0.0f;     // % of sampled pixels at/below 0.005 luma
+  float sharpness = 0.0f;           // normalized Laplacian focus score [0..1]
+  float noise_estimate = 0.0f;      // robust white-noise sigma estimate [0..1]
+  uint32_t nan_count = 0;
+  uint32_t inf_count = 0;
+  uint32_t samples = 0;  // pixels actually sampled (bounded-memory readback)
+};
+
 struct RenderResult {
   bool ok = false;
   std::string doc_id;
@@ -88,6 +107,10 @@ struct RenderResult {
   uint32_t bit_depth = 0;
   bool pack16 = false;
   bool view_display_only = false;  // a view was supplied but is display-only
+  bool has_roi = false;            // output.roi cropped this render
+  std::array<float, 4> roi{{0.0f, 0.0f, 1.0f, 1.0f}};
+  bool has_metrics = false;        // `metrics` below was computed
+  RenderMetrics metrics;
   double timing_ms = 0.0;
   double gpu_ms = 0.0;
   double export_ms = 0.0;
@@ -119,6 +142,17 @@ class StudioKernel {
   // Total load_raw_zero_copy() calls performed by this kernel. Proves the
   // decoded-RAW cache is shared (1 per unique source).
   uint64_t decode_count() const;
+
+  // Bounded LRU decoded-source cache (Stage 2b). `max_cached_sources` is a hard
+  // cap on resident decoded sources (0 = unlimited); `cache_mb` adds an optional
+  // byte budget on top of it (0 = no extra byte cap). Eviction is
+  // least-recently-used and always keeps the currently active source resident,
+  // so Unified-Memory allocations (MTLBuffer/MTLTexture) stay bounded while a
+  // re-opened/re-rendered doc transparently re-decodes and re-attaches.
+  void set_cache_limits(uint32_t max_cached_sources, uint64_t cache_mb);
+  uint32_t max_cached_sources() const;
+  uint64_t cache_mb() const;
+  uint64_t cache_evictions() const;
 
   // Typed dispatch: parses `req_json` (JSON-RPC 2.0 single request) and returns
   // the structured response. Fully self-correcting: every failure carries a

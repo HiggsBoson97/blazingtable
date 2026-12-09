@@ -20,6 +20,52 @@ static double now_ms() {
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
 
+// EXIF wants "YYYY:MM:DD HH:MM:SS"; the kernel speaks ISO-8601. Convert when the
+// input is ISO-8601, otherwise pass the caller's string through untouched.
+static NSString* exif_datetime(const std::string& ts) {
+  if (ts.empty()) return nil;
+  std::string s = ts;
+  if (s.size() >= 19 && s[4] == '-' && s[7] == '-') {
+    s[4] = ':';
+    s[7] = ':';
+    s[10] = ' ';
+    const auto dot = s.find('.');
+    if (dot != std::string::npos) s = s.substr(0, dot);
+    if (s.back() == 'Z') s.pop_back();
+  }
+  return [NSString stringWithUTF8String:s.c_str()];
+}
+
+// Builds the ImageIO property dictionary carrying source EXIF + the target
+// orientation. Returns nil when there is nothing to embed (byte-exact legacy
+// output for metadata-free exports).
+static NSDictionary* build_export_property_dict(const bt::ExportMetadata* meta,
+                                                float quality) {
+  NSMutableDictionary* props = [NSMutableDictionary dictionary];
+  props[(id)kCGImageDestinationLossyCompressionQuality] = @(quality);
+  if (meta == nullptr || meta->empty()) return props;
+
+  props[(id)kCGImagePropertyOrientation] = @(int(meta->orientation > 0 ? meta->orientation : 1));
+
+  NSMutableDictionary* tiff = [NSMutableDictionary dictionary];
+  if (!meta->make.empty()) tiff[(id)kCGImagePropertyTIFFMake] = [NSString stringWithUTF8String:meta->make.c_str()];
+  if (!meta->model.empty()) tiff[(id)kCGImagePropertyTIFFModel] = [NSString stringWithUTF8String:meta->model.c_str()];
+  if (!meta->software.empty()) tiff[(id)kCGImagePropertyTIFFSoftware] = [NSString stringWithUTF8String:meta->software.c_str()];
+  tiff[(id)kCGImagePropertyTIFFOrientation] = @(int(meta->orientation > 0 ? meta->orientation : 1));
+  if (tiff.count > 0) props[(id)kCGImagePropertyTIFFDictionary] = tiff;
+
+  NSMutableDictionary* exif = [NSMutableDictionary dictionary];
+  if (!meta->lens.empty()) exif[(id)kCGImagePropertyExifLensModel] = [NSString stringWithUTF8String:meta->lens.c_str()];
+  if (meta->iso > 0.0f) exif[(id)kCGImagePropertyExifISOSpeedRatings] = @[@(int(meta->iso + 0.5f))];
+  if (meta->aperture > 0.0f) exif[(id)kCGImagePropertyExifFNumber] = @(double(meta->aperture));
+  if (meta->shutter > 0.0f) exif[(id)kCGImagePropertyExifExposureTime] = @(double(meta->shutter));
+  NSString* dt = exif_datetime(meta->timestamp);
+  if (dt) exif[(id)kCGImagePropertyExifDateTimeOriginal] = dt;
+  if (dt) exif[(id)kCGImagePropertyExifDateTimeDigitized] = dt;
+  if (exif.count > 0) props[(id)kCGImagePropertyExifDictionary] = exif;
+  return props;
+}
+
 static CGColorSpaceRef create_cg_colorspace(OutputColorSpace cs,
                                             const std::string& icc_file_path,
                                             std::string& err) {
@@ -80,11 +126,14 @@ bool export_image_media_engine(const std::string& out_path,
                                double& out_ms,
                                std::string& err,
                                const std::string& icc_file_path,
-                               int32_t rendering_intent) {
+                               int32_t rendering_intent,
+                               const ExportMetadata* metadata) {
   const double t0 = now_ms();
+  const bool has_metadata = (metadata != nullptr && !metadata->empty());
 
-  // ARM64 NEON SIMD libjpeg-turbo fast path for sRGB JPEG; use ImageIO when non-sRGB / custom ICC must be embedded
-  if (fmt == ExportFormat::JPEG_HW && color_space == OutputColorSpace::SRGB && icc_file_path.empty()) {
+  // ARM64 NEON SIMD libjpeg-turbo fast path for sRGB JPEG; use ImageIO when non-sRGB / custom ICC / metadata must be embedded
+  if (fmt == ExportFormat::JPEG_HW && color_space == OutputColorSpace::SRGB && icc_file_path.empty() &&
+      !has_metadata) {
     thread_local tjhandle tj = tjInitCompress();
     if (tj) {
       unsigned char* jpegBuf = nullptr;
@@ -150,9 +199,7 @@ bool export_image_media_engine(const std::string& out_path,
       return false;
     }
 
-    NSDictionary* props = @{
-      (id)kCGImageDestinationLossyCompressionQuality : @(quality),
-    };
+    NSDictionary* props = build_export_property_dict(metadata, quality);
     CGImageDestinationAddImage(dest, cgImg, (__bridge CFDictionaryRef)props);
     BOOL ok = CGImageDestinationFinalize(dest);
     CFRelease(dest);

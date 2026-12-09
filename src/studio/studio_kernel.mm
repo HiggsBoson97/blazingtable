@@ -7,6 +7,8 @@
 
 #include "studio/studio_kernel.h"
 
+#include "core/lut_style_loader.h"
+#include "core/scene_intel.h"
 #include "core/xmp_codec.h"
 #include "metal/metal_engine.h"
 #include "silicon/media_export.h"
@@ -15,6 +17,7 @@
 #include "studio/xmp_boundary.h"
 
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
 
 #include <CommonCrypto/CommonDigest.h>
@@ -25,6 +28,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -289,6 +293,202 @@ bool parse_color_space(const std::string& s, OutputColorSpace& out, bool& displa
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Output telemetry (doc.inspect / render include_metrics)
+//
+// The readback is stride-sampled so a 60+ MP export costs ~8 MB of scratch, not
+// a full-resolution float copy: percentiles, clipping, focus and a robust noise
+// estimate need statistics, not every pixel.
+// ---------------------------------------------------------------------------
+constexpr size_t kMetricMaxSamples = size_t(1) << 21;  // 2 M sampled pixels
+
+float output_luma_at(const void* pixels, bool pack16, size_t index) {
+  if (pack16) {
+    const uint16_t* p = static_cast<const uint16_t*>(pixels) + index * 4;
+    return (0.2126f * float(p[0]) + 0.7152f * float(p[1]) + 0.0722f * float(p[2])) / 65535.0f;
+  }
+  const uint8_t* p = static_cast<const uint8_t*>(pixels) + index * 4;
+  return (0.2126f * float(p[0]) + 0.7152f * float(p[1]) + 0.0722f * float(p[2])) / 255.0f;
+}
+
+float median_of(std::vector<float> v) {
+  if (v.empty()) return 0.0f;
+  const size_t mid = v.size() / 2;
+  std::nth_element(v.begin(), v.begin() + mid, v.end());
+  return v[mid];
+}
+
+void compute_render_metrics(const void* pixels, uint32_t w, uint32_t h, bool pack16,
+                            RenderMetrics& out) {
+  out = RenderMetrics();
+  if (!pixels || w == 0 || h == 0) return;
+  const size_t npix = size_t(w) * size_t(h);
+  const uint32_t stride = std::max<uint32_t>(
+      1u, static_cast<uint32_t>(std::ceil(std::sqrt(double(npix) / double(kMetricMaxSamples)))));
+  const uint32_t sw = std::max<uint32_t>(1u, w / stride);
+  const uint32_t sh = std::max<uint32_t>(1u, h / stride);
+
+  std::vector<float> luma(size_t(sw) * sh);
+  uint64_t hist[256] = {0};
+  uint64_t hi = 0, lo = 0;
+  for (uint32_t y = 0; y < sh; ++y) {
+    for (uint32_t x = 0; x < sw; ++x) {
+      const float yv = output_luma_at(pixels, pack16, size_t(y) * stride * w + size_t(x) * stride);
+      luma[size_t(y) * sw + x] = yv;
+      hist[uint32_t(std::clamp(int(yv * 255.0f + 0.5f), 0, 255))]++;
+      if (yv >= 0.995f) ++hi;
+      if (yv <= 0.005f) ++lo;
+    }
+  }
+  const uint64_t total = uint64_t(sw) * uint64_t(sh);
+  out.samples = uint32_t(std::min<uint64_t>(total, 0xFFFFFFFFull));
+  out.highlight_clip_pct = total ? float(100.0 * double(hi) / double(total)) : 0.0f;
+  out.shadow_clip_pct = total ? float(100.0 * double(lo) / double(total)) : 0.0f;
+
+  auto quantile = [&](double qv) -> float {
+    const uint64_t target = std::max<uint64_t>(1, uint64_t(qv * double(total)));
+    uint64_t acc = 0;
+    for (int i = 0; i < 256; ++i) {
+      acc += hist[i];
+      if (acc >= target) return float(i) / 255.0f;
+    }
+    return 1.0f;
+  };
+  out.p01 = quantile(0.01);
+  out.p05 = quantile(0.05);
+  out.p50 = quantile(0.50);
+  out.p95 = quantile(0.95);
+  out.p99 = quantile(0.99);
+
+  // 4-neighbor Laplacian on the sampled luma grid: RMS gives a normalized focus
+  // score, the median of |response| gives a robust white-noise sigma estimate
+  // (median(|L|) = 0.6745 * sigma * sqrt(20) for Gaussian noise).
+  if (sw > 2 && sh > 2) {
+    std::vector<float> abs_lap;
+    abs_lap.reserve(size_t(sw - 2) * size_t(sh - 2));
+    double sum_sq = 0.0;
+    for (uint32_t y = 1; y + 1 < sh; ++y) {
+      for (uint32_t x = 1; x + 1 < sw; ++x) {
+        const size_t i = size_t(y) * sw + x;
+        const float lap = 4.0f * luma[i] - luma[i - 1] - luma[i + 1] - luma[i - sw] - luma[i + sw];
+        sum_sq += double(lap) * double(lap);
+        abs_lap.push_back(std::fabs(lap));
+      }
+    }
+    if (!abs_lap.empty()) {
+      const double rms = std::sqrt(sum_sq / double(abs_lap.size()));
+      out.sharpness = float(std::clamp(rms / 0.10, 0.0, 1.0));
+      const float med = median_of(abs_lap);
+      out.noise_estimate = float(std::clamp(double(med) / (0.6745 * std::sqrt(20.0)), 0.0, 1.0));
+    }
+  }
+}
+
+std::string metrics_json(const RenderMetrics& m) {
+  std::ostringstream os;
+  os << "{\"p01\":" << fnum(m.p01) << ",\"p05\":" << fnum(m.p05)
+     << ",\"p50\":" << fnum(m.p50) << ",\"p95\":" << fnum(m.p95)
+     << ",\"p99\":" << fnum(m.p99)
+     << ",\"highlight_clip_pct\":" << fnum(m.highlight_clip_pct)
+     << ",\"shadow_clip_pct\":" << fnum(m.shadow_clip_pct)
+     << ",\"sharpness\":" << fnum(m.sharpness)
+     << ",\"noise_estimate\":" << fnum(m.noise_estimate)
+     << ",\"nan_count\":" << m.nan_count
+     << ",\"inf_count\":" << m.inf_count
+     << ",\"samples\":" << m.samples << "}";
+  return os.str();
+}
+
+// ---------------------------------------------------------------------------
+// Cheap metadata probes / path guards
+// ---------------------------------------------------------------------------
+struct SourceExif {
+  std::string make, model, lens, timestamp;
+  float iso = 0.0f, aperture = 0.0f, shutter = 0.0f;
+  int32_t orientation = 1;
+  bool ok = false;
+};
+
+// Metadata-only ImageIO read (never decodes pixels), so probing 100 RAWs costs
+// a few milliseconds per file and no sensor-sized allocations.
+SourceExif probe_source_exif(const std::string& path) {
+  SourceExif out;
+  @autoreleasepool {
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+    if (!src) return out;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+    if (props) {
+      NSDictionary* ns = (__bridge NSDictionary*)props;
+      NSDictionary* tiff = ns[(id)kCGImagePropertyTIFFDictionary];
+      if ([tiff isKindOfClass:[NSDictionary class]]) {
+        if ([tiff[(id)kCGImagePropertyTIFFMake] isKindOfClass:[NSString class]])
+          out.make = [tiff[(id)kCGImagePropertyTIFFMake] UTF8String];
+        if ([tiff[(id)kCGImagePropertyTIFFModel] isKindOfClass:[NSString class]])
+          out.model = [tiff[(id)kCGImagePropertyTIFFModel] UTF8String];
+        if ([tiff[(id)kCGImagePropertyTIFFDateTime] isKindOfClass:[NSString class]])
+          out.timestamp = [tiff[(id)kCGImagePropertyTIFFDateTime] UTF8String];
+      }
+      NSNumber* orient = ns[(id)kCGImagePropertyOrientation];
+      if ([orient isKindOfClass:[NSNumber class]]) out.orientation = int32_t([orient intValue]);
+      NSDictionary* exif = ns[(id)kCGImagePropertyExifDictionary];
+      if ([exif isKindOfClass:[NSDictionary class]]) {
+        if ([exif[(id)kCGImagePropertyExifLensModel] isKindOfClass:[NSString class]])
+          out.lens = [exif[(id)kCGImagePropertyExifLensModel] UTF8String];
+        if ([exif[(id)kCGImagePropertyExifFNumber] isKindOfClass:[NSNumber class]])
+          out.aperture = [exif[(id)kCGImagePropertyExifFNumber] floatValue];
+        if ([exif[(id)kCGImagePropertyExifExposureTime] isKindOfClass:[NSNumber class]])
+          out.shutter = [exif[(id)kCGImagePropertyExifExposureTime] floatValue];
+        NSArray* isos = exif[(id)kCGImagePropertyExifISOSpeedRatings];
+        if ([isos isKindOfClass:[NSArray class]] && isos.count > 0 &&
+            [isos[0] isKindOfClass:[NSNumber class]])
+          out.iso = [isos[0] floatValue];
+        if ([exif[(id)kCGImagePropertyExifDateTimeOriginal] isKindOfClass:[NSString class]])
+          out.timestamp = [exif[(id)kCGImagePropertyExifDateTimeOriginal] UTF8String];
+      }
+      CFRelease(props);
+    }
+    CFRelease(src);
+    out.ok = true;
+  }
+  return out;
+}
+
+bool supported_image_ext(const fs::path& p) {
+  std::string e = p.extension().string();
+  std::transform(e.begin(), e.end(), e.begin(), ::tolower);
+  static const std::set<std::string> kExts = {
+      ".arw", ".dng", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2", ".pef", ".srw",
+      ".3fr", ".ari", ".bay", ".dcr", ".erf", ".fff", ".iiq", ".k25", ".kdc", ".mef",
+      ".mos", ".mrw", ".nef", ".nrw", ".pxn", ".r3d", ".raw", ".rwl", ".sr2", ".srf",
+      ".x3f", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".heic", ".heif", ".webp"};
+  return kExts.count(e) > 0;
+}
+
+// `child` is `parent` itself or lives inside it (both resolved).
+bool path_within(const fs::path& child, const fs::path& parent) {
+  std::error_code ec;
+  const fs::path c = fs::weakly_canonical(fs::absolute(child, ec), ec);
+  if (ec) return false;
+  const fs::path p = fs::weakly_canonical(fs::absolute(parent, ec), ec);
+  if (ec) return false;
+  auto ci = c.begin();
+  for (auto pi = p.begin(); pi != p.end(); ++pi, ++ci) {
+    if (ci == c.end() || *ci != *pi) return false;
+  }
+  return true;
+}
+
+std::string temp_xmp_path() {
+  std::error_code ec;
+  fs::path dir = fs::temp_directory_path(ec);
+  if (ec) dir = fs::path("/tmp");
+  static uint64_t counter = 0;
+  std::ostringstream os;
+  os << "bt-style-" << ::getpid() << "-" << ++counter << ".xmp";
+  return (dir / os.str()).string();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -302,6 +502,7 @@ struct StudioKernel::Impl {
     std::string cfa_ptr;       // zero-copy MTLBuffer address (identity proof)
     std::string source_identity;  // sensor fingerprint actually rendered
     FileStamp stamp;              // (dev, ino, size, mtime_ns) of the cached bytes
+    uint64_t last_used_tick = 0;  // monotonic LRU stamp (0 == never touched)
     uint64_t hashed_bytes = 0;    // bytes streamed through CC_SHA256_Update
   };
 
@@ -328,12 +529,26 @@ struct StudioKernel::Impl {
   // histogram is read back from it (the GPU writes the bins during the render).
   std::string last_rendered_doc;
   uint64_t decode_count = 0;
+  // Bounded LRU cache configuration + telemetry (Stage 2b).
+  uint32_t max_cached_sources = 12;  // 0 == unlimited
+  uint64_t cache_mb = 0;             // 0 == no extra byte cap
+  uint64_t eviction_tick = 0;        // monotonic LRU clock
+  uint64_t evictions = 0;            // decoded sources released by the LRU
   std::mutex mu;
 
   DocState* doc(const std::string& id, RpcError& code, std::string& err);
   CachedSource* ensure_source(const std::string& path, RpcError& code, std::string& err);
   bool make_engine(DocState& d, std::string& err);
   bool attach_source(DocState& d, RpcError& code, std::string& err);
+  // Bounded LRU decoded-source cache.
+  uint64_t cache_bytes() const;
+  void release_source(const std::string& key, bool count_eviction = true);
+  void enforce_cache_limits(const std::string& active_key);
+  // Opens (or attaches) a document without going through the RPC surface; used
+  // by batch.apply for transient targets and by doc.open.
+  std::shared_ptr<DocState> open_doc(const std::string& doc_id, const std::string& path, RpcError& code,
+                                     std::string& err);
+  void close_doc(const std::string& doc_id);
   // Completes graph.source from the decoded sensor info. Used by every commit
   // creator and renderer, so the stored graph hash and the rendered graph hash
   // are the same value (commit graph_hash == render.graph_hash).
@@ -342,13 +557,36 @@ struct StudioKernel::Impl {
   int lower_op(NSString* op_name, NSDictionary* spec, int32_t exif_orientation, GradeNode& out,
                std::string& err);
   bool graph_from_ops(NSArray* ops, const GradeGraph& base, GradeGraph& out, std::string& err);
+  // Applies an ordered patch list (grade.patch / batch.apply) to `graph` in
+  // place. Returns 0 on success, otherwise the RpcError cast to int.
+  int apply_patches(NSArray* patches, GradeGraph& graph, std::string& err, uint32_t& out_applied);
+
+  struct CommitOutcome {
+    std::string branch;
+    std::string commit;
+    std::string graph_hash;
+    std::string prev_commit;
+    ActorInfo actor;
+    std::vector<std::string> changed;
+    uint64_t ledger_seq = 0;
+    std::string ledger_entry_hash;
+    size_t op_count = 0;
+  };
+  // Commits `next` on `branch` with expect_head CAS + a mandatory AI Edit Ledger
+  // entry. ONE author for grade.apply / grade.patch / style.apply / batch.apply.
+  bool commit_graph(DocState& d, const std::string& branch, const std::string& expect_head,
+                    const GradeGraph& base, GradeGraph next, NSDictionary* p,
+                    const ActorInfo& default_actor, const std::string& default_message,
+                    CommitOutcome& out, RpcError& code, std::string& err);
+  std::string commit_outcome_json(DocState& d, const CommitOutcome& co) const;
 
   bool resolve_ref(DocState& d, const std::string& ref, const std::string& branch_fallback,
                    std::string& out_commit, std::string& out_graph_hash, RpcError& code, std::string& err);
   bool parse_output_spec(NSDictionary* spec_json, OutputSpec& out, std::string& err);
   bool render_commit(DocState& d, const std::string& commit, const GradeGraph& graph,
                      const OutputSpec& spec, const std::string& out_path, const ViewOptions* view,
-                     RenderResult& out, RpcError& code, std::string& err);
+                     RenderResult& out, RpcError& code, std::string& err,
+                     bool want_metrics = false);
   std::string graph_json(DocState& d, const GradeGraph& g, const std::string& graph_hash);
   std::string doc_json(DocState& d);
 
@@ -383,8 +621,11 @@ StudioKernel::Impl::CachedSource* StudioKernel::Impl::ensure_source(const std::s
     // Cache invalidation: the file on disk is authoritative. If any identity
     // field moved (dev/ino/size/mtime) the decoded buffer is stale, so drop it
     // and re-hash + re-decode below instead of rendering yesterday's pixels.
-    if (same_stamp(it->second.stamp, stamp)) return &it->second;
-    sources.erase(it);
+    if (same_stamp(it->second.stamp, stamp)) {
+      it->second.last_used_tick = ++eviction_tick;  // LRU touch
+      return &it->second;
+    }
+    release_source(key, /*count_eviction=*/false);
   }
 
   // Stream the hash (64 KiB chunks): constant memory for a 60+ MP RAW.
@@ -410,9 +651,59 @@ StudioKernel::Impl::CachedSource* StudioKernel::Impl::ensure_source(const std::s
   cs.stamp = stamp;
   cs.hashed_bytes = hashed_bytes;
   cs.valid = true;
+  cs.last_used_tick = ++eviction_tick;
   ++decode_count;
   auto ins = sources.emplace(key, std::move(cs));
-  return &ins.first->second;
+  CachedSource* out = &ins.first->second;
+  // Bounded LRU: a decode that pushes the cache over its configured budget drops
+  // the least-recently-used OTHER sources right now, so Unified-Memory pressure
+  // never accumulates between requests.
+  enforce_cache_limits(key);
+  return out;
+}
+
+uint64_t StudioKernel::Impl::cache_bytes() const {
+  uint64_t total = 0;
+  for (const auto& entry : sources) total += [entry.second.raw.raw_buffer length];
+  return total;
+}
+
+// Evicts one decoded source: every document still holding it has its MetalEngine
+// detached first, so the zero-copy MTLBuffer and every MTLTexture derived from it
+// are actually released (not just dropped from the cache map). A later
+// render/open of that document transparently re-decodes via attach_source().
+void StudioKernel::Impl::release_source(const std::string& key, bool count_eviction) {
+  for (auto& kv : docs) {
+    if (kv.second->raw_path != key) continue;
+    kv.second->engine.reset();
+    kv.second->attached_hash.clear();
+    if (last_rendered_doc == kv.first) last_rendered_doc.clear();
+  }
+  sources.erase(key);
+  if (count_eviction) ++evictions;
+}
+
+void StudioKernel::Impl::enforce_cache_limits(const std::string& active_key) {
+  const uint64_t cap_bytes = cache_mb * 1024ull * 1024ull;
+  for (;;) {
+    bool over = false;
+    if (max_cached_sources > 0 && sources.size() > max_cached_sources) over = true;
+    // A byte budget may never evict the last resident source: at least one active
+    // source always stays resident so a render can proceed.
+    if (!over && cap_bytes > 0 && sources.size() > 1 && cache_bytes() > cap_bytes) over = true;
+    if (!over) return;
+    std::string victim;
+    uint64_t oldest = std::numeric_limits<uint64_t>::max();
+    for (const auto& entry : sources) {
+      if (entry.first == active_key) continue;
+      if (entry.second.last_used_tick < oldest) {
+        oldest = entry.second.last_used_tick;
+        victim = entry.first;
+      }
+    }
+    if (victim.empty()) return;  // only the active source is resident
+    release_source(victim);
+  }
 }
 
 bool StudioKernel::Impl::make_engine(DocState& d, std::string& err) {
@@ -460,6 +751,57 @@ void StudioKernel::Impl::fill_source(DocState& d, GradeGraph& g) const {
   g.source.camera_make = d.info.make;
   g.source.camera_model = d.info.model;
   for (int i = 0; i < 9; ++i) g.source.cam_to_rec2020[i] = d.info.cam_to_rec2020[i];
+}
+
+// Opens (or re-attaches) a document. This is the ONE open path: doc.open, the
+// transient targets of batch.apply and any internal caller share it, so cache
+// limits, store init and source attach behave identically everywhere.
+std::shared_ptr<StudioKernel::Impl::DocState> StudioKernel::Impl::open_doc(
+    const std::string& doc_id, const std::string& path, RpcError& code, std::string& err) {
+  code = RpcError::Ok;
+  std::error_code ec;
+  if (!fs::exists(path, ec)) {
+    code = RpcError::DecodeFailed;
+    err = "DECODE_FAILED: no such file: " + path;
+    return nullptr;
+  }
+  CachedSource* cs = ensure_source(path, code, err);
+  if (!cs) return nullptr;
+
+  auto it = docs.find(doc_id);
+  std::shared_ptr<DocState> d;
+  if (it != docs.end()) {
+    d = it->second;
+  } else {
+    d = std::make_shared<DocState>();
+    d->doc_id = doc_id;
+    d->store = std::make_unique<StudioStore>(store_dir, doc_id);
+    if (!d->store->init(err)) {
+      code = RpcError::StoreFailure;
+      return nullptr;
+    }
+    d->ledger = std::make_unique<EditLedger>(d->store->ledger_path());
+    docs.emplace(doc_id, d);
+  }
+  d->raw_path = fs::absolute(path, ec).lexically_normal().string();
+  d->source_hash = cs->content_hash;
+  d->cfa_ptr = cs->cfa_ptr;
+  d->source_identity = cs->source_identity;
+  if (!attach_source(*d, code, err)) return nullptr;
+  return d;
+}
+
+void StudioKernel::Impl::close_doc(const std::string& doc_id) {
+  auto it = docs.find(doc_id);
+  if (it == docs.end()) return;
+  const std::string path = it->second->raw_path;
+  docs.erase(it);
+  if (last_rendered_doc == doc_id) last_rendered_doc.clear();
+  bool referenced = false;
+  for (const auto& entry : docs) {
+    if (entry.second->raw_path == path) referenced = true;
+  }
+  if (!referenced) sources.erase(path);
 }
 
 StudioKernel::Impl::DocState* StudioKernel::Impl::doc(const std::string& id, RpcError& code, std::string& err) {
@@ -764,6 +1106,274 @@ bool StudioKernel::Impl::graph_from_ops(NSArray* ops, const GradeGraph& base, Gr
 }
 
 // ---------------------------------------------------------------------------
+// ONE commit author (grade.apply / grade.patch / style.apply / batch.apply)
+// ---------------------------------------------------------------------------
+// Fills the source block, normalizes, validates, publishes the graph object,
+// then lands exactly one commit with a `expect_head` compare-and-swap and one
+// hash-chained AI Edit Ledger entry. Every grade-writing verb goes through this
+// function so provenance can never be forgotten on a new code path.
+bool StudioKernel::Impl::commit_graph(DocState& d, const std::string& branch,
+                                      const std::string& expect_head, const GradeGraph& base,
+                                      GradeGraph next, NSDictionary* p,
+                                      const ActorInfo& default_actor,
+                                      const std::string& default_message, CommitOutcome& out,
+                                      RpcError& code, std::string& err) {
+  code = RpcError::Ok;
+  out = CommitOutcome();
+  out.branch = branch;
+  fill_source(d, next);
+  next = normalize_graph(std::move(next));
+  std::string verr;
+  if (!validate_graph(next, verr)) {
+    code = RpcError::InvalidParam;
+    err = "INVALID_PARAM: " + verr;
+    return false;
+  }
+  std::string ghash, gerr;
+  if (!graph_hash(next, ghash, gerr)) {
+    code = RpcError::InvalidParam;
+    err = gerr;
+    return false;
+  }
+  out.graph_hash = ghash;
+  out.op_count = next.nodes.size();
+  if (!d.store->put_graph(next, ghash, err)) {
+    code = RpcError::StoreFailure;
+    return false;
+  }
+
+  ActorInfo actor = default_actor;
+  NSDictionary* aj = jv_dict(p, "actor");
+  if (aj) {
+    std::string s;
+    if (jv_str(aj, "kind", s)) actor.kind = s;
+    if (jv_str(aj, "id", s)) actor.id = s;
+    if (jv_str(aj, "model", s)) actor.model = s;
+  } else if (jv(p, "actor")) {
+    code = RpcError::InvalidParam;
+    err = "INVALID_PARAM: actor must be an object {kind,id,model}";
+    return false;
+  }
+  if (actor.kind != "human" && actor.kind != "agent" && actor.kind != "system") {
+    code = RpcError::InvalidParam;
+    err = "INVALID_PARAM: actor.kind must be human|agent|system";
+    return false;
+  }
+  if (actor.kind == "agent" && actor.model.empty()) {
+    code = RpcError::InvalidParam;
+    err = "INVALID_PARAM: actor.model is required when actor.kind is 'agent'";
+    return false;
+  }
+
+  std::string head_commit;
+  std::string herr;
+  d.store->branch_head(branch, head_commit, herr);
+  out.prev_commit = head_commit;
+
+  GradeCommit commit;
+  commit.graph_hash = ghash;
+  if (!head_commit.empty()) commit.parents = {head_commit};
+  commit.actor = actor;
+  jv_str(p, "message", commit.message);
+  if (commit.message.empty()) commit.message = default_message;
+  if (!jv_str(p, "timestamp", commit.timestamp_utc) || commit.timestamp_utc.empty()) {
+    commit.timestamp_utc = utc_now_iso8601();
+  }
+  const auto changed = changed_ops(base, next);
+  std::string summary;
+  for (size_t i = 0; i < changed.size(); ++i) {
+    if (i) summary += ", ";
+    summary += changed[i];
+  }
+  commit.change_summary = summary;
+
+  std::string new_commit;
+  StoreError scode = StoreError::Ok;
+  // An empty expect_head means "the head I just read" — an in-process CAS, so a
+  // concurrent writer still loses cleanly instead of clobbering a branch.
+  const std::string cas = expect_head.empty() ? head_commit : expect_head;
+  if (!d.store->commit_branch_code(branch, cas, commit, new_commit, scode, err)) {
+    RpcError c = RpcError::StoreFailure;
+    if (scode == StoreError::RevisionConflict) c = RpcError::RevisionConflict;
+    else if (scode == StoreError::BranchNotFound) c = RpcError::BranchNotFound;
+    else if (scode == StoreError::CommitNotFound) c = RpcError::CommitNotFound;
+    else if (scode == StoreError::InvalidArgument) c = RpcError::InvalidParam;
+    code = c;
+    return false;
+  }
+
+  LedgerEntry entry;
+  entry.commit_hash = new_commit;
+  entry.parent_commit_hash = head_commit;
+  entry.branch = branch;
+  entry.actor_kind = actor.kind;
+  entry.actor_id = actor.id;
+  entry.actor_model = actor.model;
+  entry.message = commit.message;
+  entry.changed_ops = changed;
+  entry.timestamp_utc = commit.timestamp_utc;
+  std::string prompt;
+  if (jv_str(p, "prompt", prompt)) {
+    entry.prompt = prompt;
+    entry.has_prompt = true;
+  }
+  std::string request_id;
+  if (jv_str(p, "request_id", request_id) && !request_id.empty()) {
+    if (!entry.has_prompt) {
+      entry.prompt = "request_id: " + request_id;
+      entry.has_prompt = true;
+    } else {
+      entry.prompt = "request_id: " + request_id + "\n" + entry.prompt;
+    }
+  }
+  LedgerEntry written;
+  std::string lerr;
+  if (!d.ledger->append(entry, written, lerr)) {
+    // The commit already landed; surface the audit failure loudly (never drop it).
+    code = RpcError::StoreFailure;
+    err = "STORE_FAILURE: committed " + new_commit + " on branch " + branch +
+          " but the ledger append failed: " + lerr;
+    return false;
+  }
+
+  out.commit = new_commit;
+  out.actor = actor;
+  out.changed = changed;
+  out.ledger_seq = written.seq;
+  out.ledger_entry_hash = written.entry_hash;
+  return true;
+}
+
+std::string StudioKernel::Impl::commit_outcome_json(DocState& d, const CommitOutcome& co) const {
+  std::ostringstream os;
+  os << "{\"doc\":" << q(d.doc_id) << ",\"branch\":" << q(co.branch)
+     << ",\"commit\":" << q(co.commit)
+     << ",\"graph_hash\":" << q(co.graph_hash)
+     << ",\"prev_commit\":" << q(co.prev_commit)
+     << ",\"actor\":{\"kind\":" << q(co.actor.kind) << ",\"id\":" << q(co.actor.id)
+     << ",\"model\":" << q(co.actor.model) << "}"
+     << ",\"changed_ops\":[";
+  for (size_t i = 0; i < co.changed.size(); ++i) {
+    if (i) os << ",";
+    os << q(co.changed[i]);
+  }
+  os << "],\"ledger_seq\":" << co.ledger_seq
+     << ",\"ledger_entry_hash\":" << q(co.ledger_entry_hash)
+     << ",\"op_count\":" << co.op_count << "}";
+  return os.str();
+}
+
+// ---------------------------------------------------------------------------
+// Ordered patch list (grade.patch / batch.apply)
+// ---------------------------------------------------------------------------
+// Each patch is one of
+//   {"action":"set",         "ops":[{op,...},...]}   replace the whole op list
+//   {"action":"add_instance","op":..., "params":{...}, "multi_name":..., "enabled":...}
+//   {"action":"remove",      "op":..., "instance"?}
+//   {"action":"enable"|"disable", "op":..., "instance"?}
+// Patches apply in array order, so an agent can express "add diffuse, disable
+// exposure, drop denoiseprofile" in one CAS commit.
+int StudioKernel::Impl::apply_patches(NSArray* patches, GradeGraph& graph, std::string& err,
+                                      uint32_t& out_applied) {
+  out_applied = 0;
+  if (!patches) return 0;
+  for (id item in patches) {
+    if (![item isKindOfClass:[NSDictionary class]]) {
+      err = "INVALID_PARAM: every element of 'patches' must be an object";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    NSDictionary* pj = (NSDictionary*)item;
+    std::string action;
+    if (!jv_str(pj, "action", action) || action.empty()) {
+      err = "INVALID_PARAM: every patch needs an 'action' "
+            "(set|add_instance|remove|enable|disable)";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    if (action == "set") {
+      NSArray* ops = jv_array(pj, "ops");
+      if (!ops) {
+        err = "INVALID_PARAM: patch action 'set' needs an 'ops' array";
+        return static_cast<int>(RpcError::InvalidParam);
+      }
+      GradeGraph replaced;
+      if (!graph_from_ops(ops, graph, replaced, err)) {
+        return static_cast<int>(err.rfind("UNKNOWN_FIELD", 0) == 0 ? RpcError::UnknownField
+                                                                  : (err.rfind("UNKNOWN_METHOD", 0) == 0
+                                                                         ? RpcError::UnknownMethod
+                                                                         : RpcError::InvalidParam));
+      }
+      graph = std::move(replaced);
+      ++out_applied;
+      continue;
+    }
+    std::string op;
+    if (!jv_str(pj, "op", op) || op.empty()) {
+      err = "INVALID_PARAM: patch action '" + action + "' needs an 'op' name";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    double inst = 0;
+    const bool has_instance = jv_num(pj, "instance", inst);
+    const int32_t want_instance = static_cast<int32_t>(inst);
+
+    if (action == "add_instance") {
+      GradeNode n;
+      NSMutableDictionary* shim = [pj mutableCopy];
+      // lower_op reads the op name from the same dict shape the RPC surface uses.
+      const int rc = lower_op([NSString stringWithUTF8String:op.c_str()], shim,
+                               graph.source.exif_orientation, n, err);
+      if (rc != 0) return rc;
+      if (has_instance) {
+        n.instance = want_instance;
+      } else {
+        int32_t next_instance = 0;
+        for (const auto& e : graph.nodes) {
+          if (e.op == n.op) next_instance = std::max(next_instance, e.instance + 1);
+        }
+        n.instance = next_instance;
+      }
+      graph.nodes.push_back(std::move(n));
+      graph = normalize_graph(std::move(graph));
+      ++out_applied;
+      continue;
+    }
+    if (action != "remove" && action != "enable" && action != "disable") {
+      err = "INVALID_PARAM: unknown patch action '" + action +
+            "' (accepted: set, add_instance, remove, enable, disable)";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+
+    std::vector<GradeNode> kept;
+    bool touched = false;
+    for (auto& n : graph.nodes) {
+      const bool match = (n.op == op) && (!has_instance || n.instance == want_instance);
+      if (!match) {
+        kept.push_back(std::move(n));
+        continue;
+      }
+      touched = true;
+      if (action == "remove") continue;
+      n.enabled = (action == "enable");
+      kept.push_back(std::move(n));
+    }
+    if (!touched) {
+      err = "INVALID_PARAM: patch targets '" + op +
+            (has_instance ? "#" + std::to_string(want_instance) : std::string()) +
+            "' but the graph has no such operation";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    graph.nodes = std::move(kept);
+    graph = normalize_graph(std::move(graph));
+    ++out_applied;
+  }
+  std::string verr;
+  if (!validate_graph(graph, verr)) {
+    err = "INVALID_PARAM: " + verr;
+    return static_cast<int>(RpcError::InvalidParam);
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // OutputSpec (render target) — NEVER part of a grade or commit hash
 // ---------------------------------------------------------------------------
 bool StudioKernel::Impl::parse_output_spec(NSDictionary* j, OutputSpec& out, std::string& err) {
@@ -829,7 +1439,7 @@ std::string default_ext(OutputFormat f) {
 bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, const GradeGraph& graph,
                                        const OutputSpec& spec, const std::string& out_path,
                                        const ViewOptions* view, RenderResult& out, RpcError& code,
-                                       std::string& err) {
+                                       std::string& err, bool want_metrics) {
   code = RpcError::Ok;
   out = RenderResult();
   out.doc_id = d.doc_id;
@@ -921,19 +1531,85 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
     err = "RENDER_FAILED: engine produced no output buffer";
     return false;
   }
-  const size_t nbytes = size_t(ow) * oh * (pack16 ? 8u : 4u);
-  out.pixels_sha256 = sha256_hex(pixels, nbytes);
-  out.width = ow;
-  out.height = oh;
+  const uint32_t bpp = pack16 ? 8u : 4u;
+
+  // ------------------------------------------------------------------------
+  // output.roi (B5): a requested ROI is honoured, never silently ignored.
+  // Values <= 1.0 are normalized; larger values are pixel coordinates in the
+  // rendered output. The crop is applied to the pre-encode buffer, so the
+  // exported file, width/height and pixels_sha256 all describe the ROI.
+  // ------------------------------------------------------------------------
+  std::vector<uint8_t> crop_buf;
+  const void* out_pixels = pixels;
+  uint32_t cw = ow, ch = oh;
+  if (spec.has_roi) {
+    bool normalized = true;
+    for (float v : spec.roi) {
+      if (!std::isfinite(v) || v < 0.0f || v > 1.0f) normalized = false;
+    }
+    auto to_px = [&](float v, uint32_t dim) -> uint32_t {
+      const double dv = normalized ? double(v) * double(dim) : double(v);
+      return uint32_t(std::clamp(dv, 0.0, double(dim)));
+    };
+    const uint32_t x0 = to_px(spec.roi[0], ow);
+    const uint32_t y0 = to_px(spec.roi[1], oh);
+    const uint32_t x1 = to_px(spec.roi[2], ow);
+    const uint32_t y1 = to_px(spec.roi[3], oh);
+    if (x1 <= x0 || y1 <= y0) {
+      code = RpcError::InvalidParam;
+      err = "INVALID_PARAM: output.roi selects an empty region (";
+      err += normalized ? "normalized" : "pixel";
+      err += " coordinates collapse to zero width or height)";
+      return false;
+    }
+    cw = x1 - x0;
+    ch = y1 - y0;
+    if (cw != ow || ch != oh) {
+      crop_buf.resize(size_t(cw) * size_t(ch) * size_t(bpp));
+      const size_t row_bytes = size_t(cw) * size_t(bpp);
+      const uint8_t* src = static_cast<const uint8_t*>(pixels);
+      for (uint32_t row = 0; row < ch; ++row) {
+        std::memcpy(crop_buf.data() + size_t(row) * row_bytes,
+                    src + (size_t(y0 + row) * size_t(ow) + size_t(x0)) * size_t(bpp), row_bytes);
+      }
+      out_pixels = crop_buf.data();
+    }
+    out.has_roi = true;
+    out.roi = spec.roi;
+  }
+
+  const size_t nbytes = size_t(cw) * size_t(ch) * size_t(bpp);
+  out.pixels_sha256 = sha256_hex(out_pixels, nbytes);
+  out.width = cw;
+  out.height = ch;
   out.bit_depth = pack16 ? 16 : 8;
   out.pack16 = pack16;
   out.output_path = path;
 
+  if (want_metrics) {
+    compute_render_metrics(out_pixels, cw, ch, pack16, out.metrics);
+    out.metrics.nan_count = stats.nan_count;
+    out.metrics.inf_count = stats.inf_count;
+    out.has_metrics = true;
+  }
+
   if (write_file) {
     double exp_ms = 0.0;
     const float quality = float(std::clamp(spec.quality, 1, 100)) / 100.0f;
-    if (!bt::export_image_media_engine(path, efmt, pixels, ow, oh, spec_cs, quality, exp_ms, err,
-                                       spec.icc_path, 0)) {
+    // Source EXIF + the target ICC profile are embedded through the same Media
+    // Engine exporter `blazingtable-cli` uses. Orientation is 1 because the
+    // pipeline bakes the EXIF rotation into the pixels before export.
+    bt::ExportMetadata meta;
+    meta.make = d.info.make;
+    meta.model = d.info.model;
+    meta.lens = d.info.lens_name;
+    meta.iso = d.info.iso;
+    meta.aperture = d.info.aperture;
+    meta.shutter = d.info.shutter;
+    meta.orientation = 1;
+    meta.software = std::string("Blazingtable ") + kKernelVersion;
+    if (!bt::export_image_media_engine(path, efmt, out_pixels, cw, ch, spec_cs, quality, exp_ms, err,
+                                       spec.icc_path, 0, &meta)) {
       code = RpcError::ExportFailed;
       return false;
     }
@@ -1032,16 +1708,27 @@ std::vector<const char*> method_fields(const std::string& m) {
   if (m == "doc.get") return {"doc", "branch", "commit"};
   if (m == "doc.log") return {"doc", "branch", "limit"};
   if (m == "doc.diff") return {"doc", "from", "to"};
+  if (m == "doc.inspect") return {"doc", "branch", "commit", "output"};
   if (m == "branch.create") return {"doc", "name", "from"};
   if (m == "branch.list") return {"doc"};
   if (m == "branch.checkout") return {"doc", "name"};
   if (m == "branch.delete") return {"doc", "name"};
   if (m == "grade.apply")
     return {"doc", "branch", "expect_head", "ops", "actor", "message", "timestamp", "prompt", "request_id"};
+  if (m == "grade.patch")
+    return {"doc", "branch", "expect_head", "patches", "actor", "message", "timestamp", "prompt",
+            "request_id"};
+  if (m == "style.apply")
+    return {"doc", "branch", "expect_head", "style", "style_path", "overwrite", "actor", "message",
+            "timestamp", "prompt", "request_id"};
+  if (m == "batch.apply")
+    return {"path", "paths", "out_dir", "style", "style_path", "ops", "output", "actor", "message",
+            "timestamp", "prompt", "request_id"};
+  if (m == "shoot.cull") return {"path", "limit"};
   if (m == "grade.validate") return {"doc", "branch", "commit", "ops"};
   if (m == "grade.undo" || m == "grade.redo") return {"doc", "branch"};
   if (m == "render")
-    return {"doc", "branch", "commit", "output", "out_path", "view", "cache_only"};
+    return {"doc", "branch", "commit", "output", "out_path", "view", "cache_only", "include_metrics"};
   if (m == "render.compare") return {"doc", "a", "b", "output"};
   if (m == "ledger.list") return {"doc", "limit"};
   if (m == "ledger.verify") return {"doc"};
@@ -1062,12 +1749,19 @@ std::string arg_type_name(const std::string& method, const char* field) {
   const std::string f = field;
   if (f == "ops") return "array of {op, enabled?, instance?, multi_name?, params?}";
   if (f == "actor") return "object {kind, id, model}";
-  if (f == "output") return "object {color_space, bit_depth, width, height, format, quality, roi?}";
+  if (f == "output")
+    return "object {color_space, bit_depth, width, height, format, quality, roi?, icc_path?}";
+  if (f == "patches") return "array of {action, op?, instance?, params?, ops?}";
+  if (f == "paths") return "array of file paths";
+  if (f == "out_dir") return "string (output directory, never a source RAW dir)";
+  if (f == "style" || f == "style_path") return "string (darktable style name or .dtstyle path)";
+  if (f == "overwrite") return "boolean";
   if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
   if (f == "limit") return "integer";
   if (f == "allow_lossy") return "boolean";
   if (f == "cache_only") return "boolean";
+  if (f == "include_metrics") return "boolean";
   if (f == "a" || f == "b") return "string (branch, HEAD, or commit hash)";
   (void)method;
   return "string";
@@ -1076,11 +1770,12 @@ std::string arg_type_name(const std::string& method, const char* field) {
 }  // namespace
 
 std::vector<std::string> StudioKernel::Impl::methods() const {
-  return {"studio.describe",   "studio.status",   "doc.open",       "doc.close", "doc.get",
-          "doc.log",          "doc.diff",        "branch.create",  "branch.list",
-          "branch.checkout",  "branch.delete",   "grade.apply",    "grade.validate",
-          "grade.undo",       "grade.redo",      "render",         "render.compare",
-          "ledger.list",      "ledger.verify",   "xmp.import",     "xmp.export"};
+  return {"studio.describe", "studio.status",  "doc.open",       "doc.close",      "doc.get",
+          "doc.log",        "doc.diff",       "doc.inspect",    "branch.create",  "branch.list",
+          "branch.checkout", "branch.delete",  "grade.apply",    "grade.patch",    "grade.validate",
+          "grade.undo",     "grade.redo",     "style.apply",    "batch.apply",    "shoot.cull",
+          "render",         "render.compare", "ledger.list",    "ledger.verify",  "xmp.import",
+          "xmp.export"};
 }
 
 std::string StudioKernel::Impl::describe_methods_json() const {
@@ -1230,8 +1925,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   if (method == "studio.status") {
     std::ostringstream os;
-    uint64_t cache_bytes = 0;
-    for (const auto& entry : sources) cache_bytes += [entry.second.raw.raw_buffer length];
+    const uint64_t cache_bytes = this->cache_bytes();
     os << "{\"version\":" << q(kKernelVersion)
        << ",\"initialized\":true"
        << ",\"store\":" << q(store_dir)
@@ -1240,6 +1934,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"decode_count\":" << decode_count
        << ",\"cached_sources\":" << sources.size()
        << ",\"cache_bytes\":" << cache_bytes
+       << ",\"max_cached_sources\":" << max_cached_sources
+       << ",\"cache_mb\":" << cache_mb
+       << ",\"cache_evictions\":" << evictions
        << ",\"metal_allocated_bytes\":" << (device ? [device currentAllocatedSize] : 0)
        << ",\"open_docs\":" << docs.size()
        << ",\"methods\":" << methods().size()
@@ -1261,44 +1958,16 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       return fail(RpcError::InvalidParam, "INVALID_PARAM: doc.open needs a 'path' string",
                   {"pass the RAW/RGB file to attach to the document"});
     }
-    std::error_code ec;
-    if (!fs::exists(path, ec)) {
-      return fail(RpcError::DecodeFailed, "DECODE_FAILED: no such file: " + path);
-    }
     RpcError code = RpcError::Ok;
     std::string err;
-    CachedSource* cs = ensure_source(path, code, err);
-    if (!cs) return fail(code, err);
-
-    auto it = docs.find(doc_id);
-    std::shared_ptr<DocState> d;
-    if (it != docs.end()) {
-      d = it->second;
-    } else {
-      d = std::make_shared<DocState>();
-      d->doc_id = doc_id;
-      d->store = std::make_unique<StudioStore>(store_dir, doc_id);
-      if (!d->store->init(err)) return fail(RpcError::StoreFailure, err);
-      d->ledger = std::make_unique<EditLedger>(d->store->ledger_path());
-      docs.emplace(doc_id, d);
-    }
-    d->raw_path = fs::absolute(path, ec).lexically_normal().string();
-    d->source_hash = cs->content_hash;
-    d->cfa_ptr = cs->cfa_ptr;
-    d->source_identity = cs->source_identity;
-    if (!attach_source(*d, code, err)) return fail(code, err);
+    std::shared_ptr<DocState> d = open_doc(doc_id, path, code, err);
+    if (!d) return fail(code, err);
     return ok_json(doc_json(*d));
   }
 
   if (method == "doc.close") {
-    auto it = docs.find(doc_id);
-    if (it == docs.end()) return fail(RpcError::DocNotFound, "DOC_NOT_FOUND: " + doc_id);
-    const std::string path = it->second->raw_path;
-    docs.erase(it);
-    bool referenced = false;
-    for (const auto& entry : docs) if (entry.second->raw_path == path) referenced = true;
-    if (!referenced) sources.erase(path);
-    if (last_rendered_doc == doc_id) last_rendered_doc.clear();
+    if (docs.find(doc_id) == docs.end()) return fail(RpcError::DocNotFound, "DOC_NOT_FOUND: " + doc_id);
+    close_doc(doc_id);
     return ok_json("{\"doc\":" + q(doc_id) + ",\"closed\":true}");
   }
 
@@ -1511,8 +2180,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(os.str());
   }
 
-  // ---- grade.apply (CAS + AI Edit Ledger provenance) ---------------------
-  if (method == "grade.apply") {
+  // ---- grade.apply / grade.patch (CAS + AI Edit Ledger provenance) -------
+  if (method == "grade.apply" || method == "grade.patch") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -1523,11 +2192,18 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     }
     std::string expect_head;
     if (!jv_str(p, "expect_head", expect_head)) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.apply requires 'expect_head'",
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: " + method + " requires 'expect_head'",
                   {"pass the current head commit, or \"*\" to force (dangerous)"});
     }
+    const bool is_patch = (method == "grade.patch");
     NSArray* ops = jv_array(p, "ops");
-    if (!ops) {
+    NSArray* patches = jv_array(p, "patches");
+    if (is_patch) {
+      if (!patches) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.patch requires a 'patches' array",
+                    {"[{action:\"add_instance\",op:\"diffuse\",params:{...}}, {action:\"disable\",op:\"exposure\"}]"});
+      }
+    } else if (!ops) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.apply requires an 'ops' array");
     }
 
@@ -1545,105 +2221,454 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     fill_source(*d, base);
 
     GradeGraph next;
-    if (!graph_from_ops(ops, base, next, err)) {
+    uint32_t applied = 0;
+    if (is_patch) {
+      next = base;
+      const int rc = apply_patches(patches, next, err, applied);
+      if (rc != 0) return fail(static_cast<RpcError>(rc), err);
+    } else if (!graph_from_ops(ops, base, next, err)) {
       const bool unknown_method = err.rfind("UNKNOWN_METHOD", 0) == 0;
       const bool unknown_field = err.rfind("UNKNOWN_FIELD", 0) == 0;
       RpcError c = unknown_method ? RpcError::UnknownMethod
-                                   : (unknown_field ? RpcError::UnknownField : RpcError::InvalidParam);
+                                  : (unknown_field ? RpcError::UnknownField : RpcError::InvalidParam);
       return fail(c, err);
     }
 
-    std::string ghash, gerr;
-    if (!graph_hash(next, ghash, gerr)) return fail(RpcError::InvalidParam, gerr);
-    // The committed graph hash must be the hash of the graph that renders.
-    const std::string commit_graph_hash = ghash;
-    (void)commit_graph_hash;
-    if (!d->store->put_graph(next, ghash, err)) return fail(RpcError::StoreFailure, err);
+    ActorInfo default_actor;
+    default_actor.kind = "human";
+    Impl::CommitOutcome co;
+    if (!commit_graph(*d, branch, expect_head, base, std::move(next), p, default_actor, method, co, code,
+                      err)) {
+      return fail(code, err, code == RpcError::RevisionConflict
+                                  ? std::vector<std::string>{"re-read the branch head and retry with the new expect_head"}
+                                  : std::vector<std::string>{});
+    }
+    std::string payload = commit_outcome_json(*d, co);
+    if (is_patch) {
+      payload.erase(payload.size() - 1);  // drop closing brace, append patch telemetry
+      payload += ",\"patches_applied\":" + std::to_string(applied) + "}";
+    }
+    return ok_json(payload);
+  }
 
-    ActorInfo actor;
+  // ---- style.apply (darktable .dtstyle -> one CAS commit) -----------------
+  if (method == "style.apply") {
+    RpcError code = RpcError::Ok;
+    std::string err;
+    DocState* d = doc(doc_id, code, err);
+    if (!d) return fail(code, err);
+    std::string style, style_path;
+    if (!jv_str(p, "style", style)) jv_str(p, "style_path", style);
+    if (style.empty()) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: style.apply needs 'style' (name or .dtstyle path)",
+                  {"pass a darktable .dtstyle file path, a name resolved from "
+                   "$BLAZINGTABLE_STYLES or ~/.local/share/blazingtable/styles/"});
+    }
+    std::string branch;
+    if (!jv_str(p, "branch", branch) || branch.empty()) {
+      if (!d->store->head_branch(branch, err)) return fail(RpcError::StoreFailure, err);
+    }
+    std::string expect_head;
+    if (!jv_str(p, "expect_head", expect_head)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: style.apply requires 'expect_head'",
+                  {"pass the current head commit, or \"*\" to force (dangerous)"});
+    }
+    bool overwrite = false;
+    jv_bool(p, "overwrite", overwrite);
+
+    // One author for ".dtstyle -> ops": the loader converts the style into a
+    // canonical darktable XMP history document, and the SAME .xmp reader the CLI
+    // uses replays it, so `style.apply` and `blazingtable-cli --style` agree.
+    std::string xmp_xml, serr;
+    if (!bt::dtstyle_to_xmp_string(style, xmp_xml, serr)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: " + serr);
+    }
+    const std::string tmp = temp_xmp_path();
+    {
+      std::ofstream ofs(tmp, std::ios::binary);
+      if (!ofs) return fail(RpcError::ExportFailed, "EXPORT_FAILED: cannot write " + tmp);
+      ofs << xmp_xml;
+      if (!ofs.good()) return fail(RpcError::ExportFailed, "EXPORT_FAILED: write failed " + tmp);
+    }
+    GradeGraph styled;
+    std::vector<BoundaryWarning> warnings;
+    std::string ierr;
+    const bool imported = import_xmp_to_graph(tmp, styled, warnings, ierr);
+    std::error_code rmec;
+    fs::remove(tmp, rmec);
+    if (!imported) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: .dtstyle replay failed: " + ierr);
+    }
+
+    GradeGraph base;
+    std::string head_commit, herr;
+    d->store->branch_head(branch, head_commit, herr);
+    std::string base_graph_hash;
+    if (!head_commit.empty()) {
+      if (!d->store->graph_of_commit(head_commit, base, base_graph_hash, err)) {
+        return fail(RpcError::CommitNotFound, err);
+      }
+    }
+    fill_source(*d, base);
+
+    GradeGraph next;
+    if (overwrite) {
+      next = std::move(styled);
+    } else {
+      // Merge semantics identical to `blazingtable-cli --style`: the style's ops
+      // replace same-named ops and are appended otherwise.
+      next = base;
+      for (const auto& sn : styled.nodes) {
+        int32_t next_instance = 0;
+        for (const auto& e : next.nodes) {
+          if (e.op == sn.op) next_instance = std::max(next_instance, e.instance + 1);
+        }
+        GradeNode n = sn;
+        n.instance = next_instance;
+        next.nodes.push_back(std::move(n));
+      }
+    }
+
+    ActorInfo default_actor;
+    default_actor.kind = "system";
+    default_actor.id = "style.apply";
+    Impl::CommitOutcome co;
+    if (!commit_graph(*d, branch, expect_head, base, std::move(next), p, default_actor, "style.apply",
+                      co, code, err)) {
+      return fail(code, err);
+    }
+    std::string payload = commit_outcome_json(*d, co);
+    payload.erase(payload.size() - 1);
+    payload += ",\"style\":" + q(style) + ",\"overwrite\":" + (overwrite ? "true" : "false") +
+               ",\"warnings\":[";
+    for (size_t i = 0; i < warnings.size(); ++i) {
+      if (i) payload += ",";
+      payload += "{\"code\":" + q(warnings[i].code) + ",\"operation\":" + q(warnings[i].operation) +
+                 ",\"message\":" + q(warnings[i].message) + "}";
+    }
+    payload += "]}";
+    return ok_json(payload);
+  }
+
+  // ---- doc.inspect (EXIF + graph + optical telemetry) ---------------------
+  if (method == "doc.inspect") {
+    RpcError code = RpcError::Ok;
+    std::string err;
+    DocState* d = doc(doc_id, code, err);
+    if (!d) return fail(code, err);
+    std::string ref;
+    if (!jv_str(p, "commit", ref)) jv_str(p, "branch", ref);
+    std::string commit, ghash;
+    if (!resolve_ref(*d, ref, std::string(), commit, ghash, code, err)) return fail(code, err);
+    GradeGraph g;
+    if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
+
+    OutputSpec spec;
+    std::string spec_err;
+    if (!parse_output_spec(jv_dict(p, "output"), spec, spec_err)) {
+      return fail(RpcError::InvalidParam, spec_err);
+    }
+    spec.format = OutputFormat::None;  // inspect never writes a file
+
+    // The metrics come from a real render of this commit, so they describe the
+    // exact pixels an export would contain (no proxy, no thumbnail).
+    RenderResult rr;
+    if (!render_commit(*d, commit, g, spec, std::string(), nullptr, rr, code, err,
+                        /*want_metrics=*/true)) {
+      return fail(code, err);
+    }
+    // `branch` echoes the branch NAME (never an empty string when the caller
+    // omitted it and the head branch was used).
+    rr.branch = ref;
+    if (rr.branch.size() == 64 && rr.branch.find_first_not_of("0123456789abcdef") == std::string::npos) {
+      rr.branch.clear();  // a raw commit hash is not a branch name
+    }
+    if (rr.branch.empty()) d->store->head_branch(rr.branch, err);
+    if (rr.branch.empty()) rr.branch = "HEAD";
+    const SourceExif probe = probe_source_exif(d->raw_path);
+    std::ostringstream os;
+    os << "{\"doc\":" << q(d->doc_id) << ",\"branch\":" << q(rr.branch)
+       << ",\"commit\":" << q(commit)
+       << ",\"graph_hash\":" << q(rr.graph_hash)
+       << ",\"render_key\":" << q(rr.render_key)
+       << ",\"pixels_sha256\":" << q(rr.pixels_sha256)
+       << ",\"source_hash\":" << q(d->source_hash)
+       << ",\"path\":" << q(d->raw_path)
+       << ",\"width\":" << rr.width << ",\"height\":" << rr.height
+       << ",\"bit_depth\":" << rr.bit_depth
+       << ",\"op_count\":" << g.nodes.size()
+       << ",\"exif\":{\"make\":" << q(probe.ok ? probe.make : d->info.make)
+       << ",\"model\":" << q(probe.ok && !probe.model.empty() ? probe.model : d->info.model)
+       << ",\"lens\":" << q(probe.ok && !probe.lens.empty() ? probe.lens : d->info.lens_name)
+       << ",\"focal_mm\":" << fnum(d->info.focal_mm)
+       << ",\"iso\":" << fnum(probe.iso > 0.0f ? probe.iso : d->info.iso)
+       << ",\"aperture\":" << fnum(probe.aperture > 0.0f ? probe.aperture : d->info.aperture)
+       << ",\"shutter\":" << fnum(probe.shutter > 0.0f ? probe.shutter : d->info.shutter)
+       << ",\"orientation\":" << d->info.exif_orientation
+       << ",\"timestamp\":" << q(probe.timestamp)
+       << ",\"is_rgb_input\":" << (d->info.is_rgb_input ? "true" : "false")
+       << ",\"sensor\":[" << d->info.raw_width << "," << d->info.raw_height << "]}"
+       << ",\"metrics\":" << metrics_json(rr.metrics)
+       << ",\"audit\":{\"nan_count\":" << rr.nan_count << ",\"inf_count\":" << rr.inf_count << "}"
+       << ",\"timing_ms\":" << rr.timing_ms
+       << ",\"gpu_ms\":" << rr.gpu_ms
+       << ",\"decode_count\":" << rr.decode_count
+       << ",\"cfa_ptr\":" << q(rr.cfa_ptr) << "}";
+    return ok_json(os.str());
+  }
+
+  // ---- shoot.cull (READ-ONLY directory scan + parallel ANE culling) ------
+  if (method == "shoot.cull") {
+    std::string path;
+    if (!jv_str(p, "path", path) || path.empty()) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: shoot.cull needs a 'path' (dir or file)");
+    }
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: no such path: " + path);
+    }
+    double limit = 0;
+    jv_num(p, "limit", limit);
+    const size_t cap = size_t(std::max(0.0, limit));
+    std::vector<std::string> targets;
+    std::error_code dir_ec;
+    if (fs::is_directory(path, dir_ec)) {
+      std::vector<std::string> listing;
+      for (const auto& entry : fs::directory_iterator(path, dir_ec)) {
+        if (entry.is_regular_file(dir_ec) && supported_image_ext(entry.path())) {
+          listing.push_back(entry.path().string());
+        }
+      }
+      std::sort(listing.begin(), listing.end());
+      targets = std::move(listing);
+    } else if (supported_image_ext(fs::path(path))) {
+      targets.push_back(path);
+    }
+    if (targets.empty()) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: no supported images under " + path,
+                  {"shoot.cull accepts .dng/.arw/.cr2/.cr3/.nef/.raf/.orf/.rw2 and RGB files"});
+    }
+    if (cap > 0 && targets.size() > cap) targets.resize(cap);
+    double cull_ms = 0.0;
+    const auto results = bt::cull_images(targets, cull_ms);
+    std::string payload = bt::format_cull_json(results, cull_ms);
+    // Read-only by construction: culling never writes a sidecar, a rating or a
+    // pixel file next to the source, and the reply says so explicitly.
+    while (!payload.empty() && (payload.back() == '\n' || payload.back() == ' ' || payload.back() == '\t')) {
+      payload.pop_back();
+    }
+    if (!payload.empty() && payload.back() == '}') {
+      payload.pop_back();
+      payload += ",\n  \"read_only\": true\n}\n";
+    }
+    return std::string("{\"jsonrpc\":\"2.0\",\"id\":") + id + ",\"result\":" + payload + "}";
+  }
+
+  // ---- batch.apply (one style/ops list over many sources) ----------------
+  if (method == "batch.apply") {
+    std::string style, style_path, out_dir, path;
+    if (!jv_str(p, "style", style)) jv_str(p, "style_path", style);
+    NSArray* ops = jv_array(p, "ops");
+    NSArray* paths = jv_array(p, "paths");
+    jv_str(p, "path", path);
+    jv_str(p, "out_dir", out_dir);
+    if (style.empty() && !ops) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: batch.apply needs 'style' or 'ops'");
+    }
+    // Collect the targets: explicit 'paths', or a single 'path' directory.
+    std::vector<std::string> targets;
+    if (paths) {
+      for (NSObject* e in paths) {
+        if ([e isKindOfClass:[NSString class]]) targets.push_back(jstr((NSString*)e));
+      }
+    } else if (!path.empty()) {
+      std::error_code ec;
+      if (!fs::exists(path, ec)) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: no such path: " + path);
+      }
+      std::error_code dir_ec;
+      if (fs::is_directory(path, dir_ec)) {
+        std::vector<std::string> listing;
+        for (const auto& entry : fs::directory_iterator(path, dir_ec)) {
+          if (entry.is_regular_file(dir_ec) && supported_image_ext(entry.path())) {
+            listing.push_back(entry.path().string());
+          }
+        }
+        std::sort(listing.begin(), listing.end());
+        targets = std::move(listing);
+      } else {
+        targets.push_back(path);
+      }
+    }
+    if (targets.empty()) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: batch.apply found no supported images");
+    }
+
+    // A style is parsed ONCE and replayed into every target, so a 100-image batch
+    // pays one .dtstyle XML parse.
+    GradeGraph styled;
+    std::vector<BoundaryWarning> warnings;
+    bool have_style = false;
+    if (!style.empty()) {
+      std::string xmp_xml, serr;
+      if (!bt::dtstyle_to_xmp_string(style, xmp_xml, serr)) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: " + serr);
+      }
+      const std::string tmp = temp_xmp_path();
+      {
+        std::ofstream ofs(tmp, std::ios::binary);
+        if (!ofs) return fail(RpcError::ExportFailed, "EXPORT_FAILED: cannot write " + tmp);
+        ofs << xmp_xml;
+        if (!ofs.good()) return fail(RpcError::ExportFailed, "EXPORT_FAILED: write failed " + tmp);
+      }
+      std::string ierr;
+      have_style = import_xmp_to_graph(tmp, styled, warnings, ierr);
+      std::error_code rmec;
+      fs::remove(tmp, rmec);
+      if (!have_style) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: .dtstyle replay failed: " + ierr);
+      }
+    }
+
+    ActorInfo merged_actor;
+    merged_actor.kind = "system";
+    merged_actor.id = "batch.apply";
     NSDictionary* aj = jv_dict(p, "actor");
     if (aj) {
       std::string s;
-      if (jv_str(aj, "kind", s)) actor.kind = s;
-      if (jv_str(aj, "id", s)) actor.id = s;
-      if (jv_str(aj, "model", s)) actor.model = s;
-    } else if (!aj && jv(p, "actor")) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: actor must be an object {kind,id,model}");
+      if (jv_str(aj, "kind", s)) merged_actor.kind = s;
+      if (jv_str(aj, "id", s)) merged_actor.id = s;
+      if (jv_str(aj, "model", s)) merged_actor.model = s;
     }
-    if (actor.kind != "human" && actor.kind != "agent" && actor.kind != "system") {
+    if (merged_actor.kind != "human" && merged_actor.kind != "agent" && merged_actor.kind != "system") {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: actor.kind must be human|agent|system");
     }
-    if (actor.kind == "agent" && actor.model.empty()) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: actor.model is required when actor.kind is 'agent'",
-                  {"AI provenance must name the model that produced the edit"});
+    if (merged_actor.kind == "agent" && merged_actor.model.empty()) {
+      return fail(RpcError::InvalidParam,
+                  "INVALID_PARAM: actor.model is required when actor.kind is 'agent'");
     }
 
-    GradeCommit commit;
-    commit.graph_hash = ghash;
-    if (!head_commit.empty()) commit.parents = {head_commit};
-    commit.actor = actor;
-    jv_str(p, "message", commit.message);
-    if (commit.message.empty()) commit.message = "grade.apply";
-    if (!jv_str(p, "timestamp", commit.timestamp_utc) || commit.timestamp_utc.empty()) {
-      commit.timestamp_utc = utc_now_iso8601();
-    }
-    const auto changed = changed_ops(base, next);
-    std::string summary;
-    for (size_t i = 0; i < changed.size(); ++i) {
-      if (i) summary += ", ";
-      summary += changed[i];
-    }
-    commit.change_summary = summary;
+    OutputSpec spec;
+    std::string spec_err;
+    NSDictionary* oj = jv_dict(p, "output");
+    if (oj && !parse_output_spec(oj, spec, spec_err)) return fail(RpcError::InvalidParam, spec_err);
+    if (spec.format == OutputFormat::None) spec.format = OutputFormat::Png;
 
-    std::string new_commit;
-    StoreError scode = StoreError::Ok;
-    if (!d->store->commit_branch_code(branch, expect_head, commit, new_commit, scode, err)) {
-      RpcError c = RpcError::StoreFailure;
-      if (scode == StoreError::RevisionConflict) c = RpcError::RevisionConflict;
-      else if (scode == StoreError::BranchNotFound) c = RpcError::BranchNotFound;
-      else if (scode == StoreError::CommitNotFound) c = RpcError::CommitNotFound;
-      else if (scode == StoreError::InvalidArgument) c = RpcError::InvalidParam;
-      return fail(c, err);
-    }
+    // Destination guard: a batch may NEVER write into the directory that holds
+    // its own source RAWs (that is the photographer's originals directory).
+    std::vector<std::string> items;
+    size_t ok_count = 0, fail_count = 0;
+    for (size_t i = 0; i < targets.size(); ++i) {
+      const std::string& target = targets[i];
+      std::ostringstream item;
+      item << "{\"path\":" << q(target);
+      auto emit_fail = [&](const std::string& msg) {
+        ++fail_count;
+        item << ",\"ok\":false,\"error\":" << q(msg) << "}";
+        items.push_back(item.str());
+      };
 
-    // AI Edit Ledger entry (hash chained). The render key is recorded later by
-    // the first render of this commit; the ledger keeps the commit provenance.
-    LedgerEntry entry;
-    entry.commit_hash = new_commit;
-    entry.parent_commit_hash = head_commit;
-    entry.branch = branch;
-    entry.actor_kind = actor.kind;
-    entry.actor_id = actor.id;
-    entry.actor_model = actor.model;
-    entry.message = commit.message;
-    entry.changed_ops = changed;
-    entry.timestamp_utc = commit.timestamp_utc;
-    std::string prompt;
-    if (jv_str(p, "prompt", prompt)) {
-      entry.prompt = prompt;
-      entry.has_prompt = true;
-    }
-    LedgerEntry written;
-    std::string lerr2;
-    if (!d->ledger->append(entry, written, lerr2)) {
-      return fail(RpcError::StoreFailure, "STORE_FAILURE: ledger append failed: " + lerr2);
+      std::string out_path;
+      if (!out_dir.empty()) {
+        std::error_code cec;
+        fs::create_directories(out_dir, cec);
+        const fs::path dst_dir(out_dir);
+        const fs::path src_dir = fs::path(target).parent_path();
+        std::error_code cec2;
+        const bool same_dir = fs::weakly_canonical(fs::absolute(dst_dir, cec2), cec2) ==
+                              fs::weakly_canonical(fs::absolute(src_dir, cec2), cec2);
+        // Never write next to (or above) the photographer's originals: an
+        // agent batch must not pollute a source RAW directory.
+        if (!cec2 && same_dir) {
+          emit_fail("INVALID_PARAM: out_dir must not be the directory holding the source RAW(s)");
+          continue;
+        }
+        if (!cec2 && path_within(src_dir, dst_dir)) {
+          emit_fail("INVALID_PARAM: out_dir must not contain the source RAW directory");
+          continue;
+        }
+        std::string base = fs::path(target).stem().string();
+        out_path = (dst_dir / (base + "." + default_ext(spec.format))).string();
+      }
+
+      // Transient document id per target: store-relative, unique, and closed at
+      // the end of the iteration so the LRU can evict its decoded source unless
+      // another (real) document still references it.
+      std::string safe;
+      for (char c : fs::path(target).stem().string()) {
+        safe += (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') ? c : '_';
+      }
+      const std::string transient = "batch-" + std::to_string(i) + "-" + safe;
+      RpcError code = RpcError::Ok;
+      std::string err;
+      auto td = open_doc(transient, target, code, err);
+      if (!td) {
+        emit_fail(err);
+        continue;
+      }
+
+      GradeGraph next;
+      if (have_style) {
+        next = styled;
+      } else {
+        GradeGraph empty;
+        if (!graph_from_ops(ops, empty, next, err)) {
+          close_doc(transient);
+          emit_fail(err);
+          continue;
+        }
+      }
+      Impl::CommitOutcome co;
+      if (!commit_graph(*td, "main", "*", GradeGraph(), std::move(next), p, merged_actor,
+                        "batch.apply", co, code, err)) {
+        close_doc(transient);
+        emit_fail(err);
+        continue;
+      }
+      GradeGraph committed_graph;
+      std::string cgh, cerr2;
+      if (!td->store->graph_of_commit(co.commit, committed_graph, cgh, cerr2)) {
+        close_doc(transient);
+        emit_fail(cerr2);
+        continue;
+      }
+      RenderResult rr;
+      RpcError rcode = RpcError::Ok;
+      std::string rerr;
+      if (!render_commit(*td, co.commit, committed_graph, spec, out_path, nullptr, rr, rcode, rerr)) {
+        close_doc(transient);
+        emit_fail(rerr);
+        continue;
+      }
+      ++ok_count;
+      item << ",\"ok\":true,\"commit\":" << q(co.commit)
+           << ",\"graph_hash\":" << q(co.graph_hash)
+           << ",\"render_key\":" << q(rr.render_key)
+           << ",\"pixels_sha256\":" << q(rr.pixels_sha256)
+           << ",\"file_sha256\":" << q(rr.file_sha256)
+           << ",\"output_path\":" << q(rr.output_path) << "}";
+      items.push_back(item.str());
+      close_doc(transient);
     }
 
     std::ostringstream os;
-    os << "{\"doc\":" << q(d->doc_id) << ",\"branch\":" << q(branch)
-       << ",\"commit\":" << q(new_commit)
-       << ",\"graph_hash\":" << q(ghash)
-       << ",\"prev_commit\":" << q(head_commit)
-       << ",\"actor\":{\"kind\":" << q(actor.kind) << ",\"id\":" << q(actor.id)
-       << ",\"model\":" << q(actor.model) << "}"
-       << ",\"changed_ops\":[";
-    for (size_t i = 0; i < changed.size(); ++i) {
+    os << "{\"count\":" << targets.size() << ",\"style\":" << q(style)
+       << ",\"read_only_sources\":true"
+       << ",\"ok_count\":" << ok_count << ",\"fail_count\":" << fail_count
+       << ",\"decode_count\":" << decode_count
+       << ",\"cache_evictions\":" << evictions
+       << ",\"results\":[";
+    for (size_t i = 0; i < items.size(); ++i) {
       if (i) os << ",";
-      os << q(changed[i]);
+      os << items[i];
     }
-    os << "],\"ledger_seq\":" << written.seq
-       << ",\"ledger_entry_hash\":" << q(written.entry_hash)
-       << ",\"op_count\":" << next.nodes.size() << "}";
+    os << "],\"warnings\":[";
+    for (size_t i = 0; i < warnings.size(); ++i) {
+      if (i) os << ",";
+      os << "{\"code\":" << q(warnings[i].code) << ",\"operation\":" << q(warnings[i].operation)
+         << ",\"message\":" << q(warnings[i].message) << "}";
+    }
+    os << "]}";
     return ok_json(os.str());
   }
 
@@ -1774,8 +2799,12 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       jv_str(vj, "soft_proof_profile", view.soft_proof_profile);
     }
 
+    bool include_metrics = false;
+    jv_bool(p, "include_metrics", include_metrics);
+
     RenderResult rr;
-    if (!render_commit(*d, commit, g, spec, out_path, has_view ? &view : nullptr, rr, code, err)) {
+    if (!render_commit(*d, commit, g, spec, out_path, has_view ? &view : nullptr, rr, code, err,
+                        include_metrics)) {
       return fail(code, err);
     }
     rr.branch = ref;
@@ -1798,7 +2827,13 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"decode_count\":" << rr.decode_count
        << ",\"cfa_ptr\":" << q(rr.cfa_ptr)
        << ",\"view_display_only\":" << (rr.view_display_only ? "true" : "false")
-       << ",\"audit\":{\"nan_count\":" << rr.nan_count << ",\"inf_count\":" << rr.inf_count << "}}";
+       << ",\"roi\":{\"applied\":" << (rr.has_roi ? "true" : "false")
+       << ",\"x0\":" << fnum(rr.roi[0]) << ",\"y0\":" << fnum(rr.roi[1])
+       << ",\"x1\":" << fnum(rr.roi[2]) << ",\"y1\":" << fnum(rr.roi[3]) << "}"
+       << ",\"icc\":{\"embedded\":" << ((spec.color_space != "srgb" || !spec.icc_path.empty()) ? "true" : "false")
+       << ",\"path\":" << q(spec.icc_path) << ",\"color_space\":" << q(spec.color_space) << "}";
+    if (rr.has_metrics) os << ",\"metrics\":" << metrics_json(rr.metrics);
+    os << ",\"audit\":{\"nan_count\":" << rr.nan_count << ",\"inf_count\":" << rr.inf_count << "}}";
     return ok_json(os.str());
   }
 
@@ -2129,6 +3164,18 @@ const std::string& StudioKernel::store_dir() const {
 }
 std::string StudioKernel::metallib_path() const { return impl_ ? impl_->metallib : std::string(); }
 uint64_t StudioKernel::decode_count() const { return impl_ ? impl_->decode_count : 0; }
+
+void StudioKernel::set_cache_limits(uint32_t max_cached_sources, uint64_t cache_mb) {
+  if (!impl_) return;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->max_cached_sources = max_cached_sources;
+  impl_->cache_mb = cache_mb;
+  impl_->enforce_cache_limits(std::string());
+}
+
+uint32_t StudioKernel::max_cached_sources() const { return impl_ ? impl_->max_cached_sources : 0; }
+uint64_t StudioKernel::cache_mb() const { return impl_ ? impl_->cache_mb : 0; }
+uint64_t StudioKernel::cache_evictions() const { return impl_ ? impl_->evictions : 0; }
 void* StudioKernel::mtl_device() const {
   return (impl_ && impl_->device) ? (__bridge void*)impl_->device : nullptr;
 }
@@ -2354,6 +3401,11 @@ std::string studio_tools_json() {
       {"ledger.verify", "Verify the ledger", "Recomputes the ledger hash chain and reports tampering."},
       {"xmp.import", "Import an .xmp sidecar", "Imports a darktable .xmp as a commit on the branch."},
       {"xmp.export", "Export an .xmp sidecar", "Exports a commit to darktable .xmp, refusing lossy exports unless allow_lossy is set."},
+      {"doc.inspect", "Inspect a revision", "Returns source EXIF, the committed graph and quantitative render telemetry (p01-p99 luma, clip %, sharpness, noise, NaN/Inf audit) without writing a file."},
+      {"grade.patch", "Patch a grade", "Applies an ordered add_instance/remove/enable/disable/set patch list in one expect_head compare-and-swap commit with AI Edit Ledger provenance."},
+      {"style.apply", "Apply a darktable style", "Replays a .dtstyle file as one commit on the branch (same reader as `blazingtable-cli --style`)."},
+      {"batch.apply", "Batch apply a style", "Applies a style or an ops list to many sources, rendering each to out_dir with transient documents; never writes into the source RAW directory."},
+      {"shoot.cull", "Cull a shoot", "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON."},
   };
   std::ostringstream os;
   os << "[";
@@ -2385,9 +3437,12 @@ std::string studio_tools_json() {
     os << "},\"additionalProperties\":false,\"required\":[";
     const std::string n = t.name;
     std::string req;
-    if (n == "doc.open") req = "\"path\"";
+    if (n == "doc.open" || n == "shoot.cull") req = "\"path\"";
     else if (n == "branch.create" || n == "branch.checkout" || n == "branch.delete") req = "\"name\"";
     else if (n == "grade.apply") req = "\"ops\",\"expect_head\"";
+    else if (n == "grade.patch") req = "\"patches\",\"expect_head\"";
+    else if (n == "style.apply") req = "\"style\",\"expect_head\"";
+    else if (n == "batch.apply") req = "\"paths\"";
     else if (n == "doc.diff") req = "\"from\",\"to\"";
     else if (n == "render.compare") req = "\"a\",\"b\"";
     else if (n == "xmp.import") req = "\"path\"";
