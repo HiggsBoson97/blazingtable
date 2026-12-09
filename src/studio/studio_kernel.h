@@ -138,6 +138,17 @@ class StudioKernel {
                          void* mtl_texture, const ViewOptions& view, PipeStats& out_stats,
                          std::string& err);
 
+  // Live drawable rendering of the unedited camera-normal baseline, used by
+  // hold-to-compare and the split wipe. Geometry (EXIF/flip) is taken from the
+  // checked-out branch head so the two halves of a wipe always align; the grade
+  // is replaced by a neutral 0 EV exposure + AgX base curve. Display-only: it
+  // mutates neither the store, the ledger, an .xmp nor an export.
+  bool render_original_to_texture(const std::string& doc_id, void* mtl_texture,
+                                  const ViewOptions& view, PipeStats& out_stats, std::string& err);
+
+  // 1024-bin RGB/luma histogram of the most recent drawable render.
+  bool copy_scopes_histogram(uint32_t out_hist1024[1024]);
+
   // Raw MTLDevice handle (bridged void*) for the SwiftUI MTKView integration.
   void* mtl_device() const;
   void* mtl_queue() const;

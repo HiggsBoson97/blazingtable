@@ -68,6 +68,25 @@ bool bt_studio_render_to_texture(bt_studio_t* studio,
                                 char* err_buf,
                                 int err_len);
 
+// Same zero-copy drawable render, but of the unedited camera-normal baseline:
+// identical source, geometry and display options, neutral 0 EV + AgX instead of
+// the graded stack. This is what hold-to-compare and the split wipe draw, and
+// it can never mutate the grade, the ledger, an .xmp or an export.
+bool bt_studio_render_original_to_texture(bt_studio_t* studio,
+                                         const char* doc_id,
+                                         void* mtl_texture,
+                                         const bt_studio_view_opts_c* view_opts,
+                                         bt_studio_stats_c* out_stats,
+                                         char* err_buf,
+                                         int err_len);
+
+// 1024-bin RGB/luma histogram of the most recent drawable render (live scopes).
+bool bt_studio_get_scopes_histogram(bt_studio_t* studio, uint32_t out_hist1024[1024]);
+
+// The kernel's single shared MTLDevice (bridged void*), so the SwiftUI MTKView is
+// created on the exact same device the kernel renders with (no cross-device copy).
+void* bt_studio_get_mtl_device(bt_studio_t* studio);
+
 // Shared decoded-RAW cache probe: 1 per unique source across all branches.
 uint64_t bt_studio_decode_count(bt_studio_t* studio);
 

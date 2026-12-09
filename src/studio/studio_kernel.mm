@@ -324,6 +324,9 @@ struct StudioKernel::Impl {
   id<MTLCommandQueue> queue = nil;
   std::map<std::string, CachedSource> sources;  // keyed by normalized absolute path
   std::map<std::string, std::shared_ptr<DocState>> docs;
+  // Doc whose engine produced the most recent drawable render; the live scopes
+  // histogram is read back from it (the GPU writes the bins during the render).
+  std::string last_rendered_doc;
   uint64_t decode_count = 0;
   std::mutex mu;
 
@@ -418,22 +421,19 @@ bool StudioKernel::Impl::make_engine(DocState& d, std::string& err) {
 
 bool StudioKernel::Impl::attach_source(DocState& d, RpcError& code, std::string& err) {
   code = RpcError::Ok;
-  auto it = sources.find(d.raw_path);
-  if (it == sources.end() || !it->second.valid) {
-    code = RpcError::DecodeFailed;
-    err = "source not decoded: " + d.raw_path;
-    return false;
-  }
-  // Re-validate the cached decode against the file on disk before rendering:
-  // if the source was rewritten between two requests, we must never render the
-  // stale buffer nor claim a source hash that no longer matches the bytes.
-  FileStamp stamp;
-  if (!stat_file(d.raw_path, stamp) || !same_stamp(stamp, it->second.stamp)) {
-    CachedSource* fresh = ensure_source(d.raw_path, code, err);
-    if (!fresh) return false;
-    d.source_hash = fresh->content_hash;
-    d.cfa_ptr = fresh->cfa_ptr;
-    d.source_identity = fresh->source_identity;
+  // The file on disk is authoritative. ensure_source() re-validates the cached
+  // decode (dev/ino/size/mtime) and, when the source was rewritten between two
+  // requests, erases the stale entry and re-inserts it. That erase invalidates
+  // any iterator into `sources`, so this function must work from the pointer
+  // ensure_source() returns — never from a cached iterator — or a re-decode
+  // would leave `d` pointing at freed memory.
+  CachedSource* cs = ensure_source(d.raw_path, code, err);
+  if (!cs) return false;
+  if (d.source_hash != cs->content_hash || d.cfa_ptr != cs->cfa_ptr ||
+      d.source_identity != cs->source_identity) {
+    d.source_hash = cs->content_hash;
+    d.cfa_ptr = cs->cfa_ptr;
+    d.source_identity = cs->source_identity;
     d.attached_hash.clear();  // force set_preloaded_raw() with the new buffer
   }
   if (d.attached_hash == d.source_hash && d.engine && d.engine->has_raw()) return true;
@@ -443,7 +443,7 @@ bool StudioKernel::Impl::attach_source(DocState& d, RpcError& code, std::string&
     err = eerr;
     return false;
   }
-  LoadedRaw copy = it->second.raw;  // retains the shared zero-copy MTLBuffer
+  LoadedRaw copy = cs->raw;  // retains the shared zero-copy MTLBuffer
   d.engine->set_preloaded_raw(std::move(copy));
   d.attached_hash = d.source_hash;
   d.info = d.engine->raw_info();
@@ -2170,7 +2170,78 @@ bool StudioKernel::render_to_texture(const std::string& doc_id, const std::strin
     state.colorout.display_p3 = p3;
   }
   id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
+  impl_->last_rendered_doc = d->doc_id;
   return d->engine->render_to_drawable(state, tex, out_stats, err);
+}
+
+bool StudioKernel::render_original_to_texture(const std::string& doc_id, void* mtl_texture,
+                                             const ViewOptions& view, PipeStats& out_stats,
+                                             std::string& err) {
+  if (!impl_ || !impl_->device || !mtl_texture) {
+    err = "RENDER_FAILED: kernel not initialized or no drawable texture";
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  RpcError code = RpcError::Ok;
+  Impl::DocState* d = impl_->doc(doc_id, code, err);
+  if (!d) return false;
+  // The baseline is always derived from the checked-out branch head, so a
+  // hold-to-compare / split wipe can never show a different geometry than the
+  // graded view it is being compared against.
+  std::string commit, ghash;
+  if (!impl_->resolve_ref(*d, std::string(), std::string(), commit, ghash, code, err)) return false;
+  GradeGraph head;
+  if (!d->store->graph_of_commit(commit, head, ghash, err)) return false;
+  if (!impl_->attach_source(*d, code, err)) return false;
+
+  // Camera-normal baseline: keep the shot geometry (an explicit flip node if the
+  // photographer rotated the frame; otherwise the default AUTO flip applies the
+  // EXIF orientation), replace the grade with a neutral 0 EV exposure + AgX.
+  GradeGraph neutral;
+  neutral.source = head.source;
+  impl_->fill_source(*d, neutral);
+  for (const auto& n : head.nodes) {
+    if (n.op == "flip") neutral.nodes.push_back(n);
+  }
+  GradeNode ev;
+  ev.op = "exposure";
+  ev.params.push_back(GradeParamValue::f32("exposure", 0.0f));
+  ev.params.push_back(GradeParamValue::f32("black", 0.0f));
+  neutral.nodes.push_back(std::move(ev));
+  GradeNode tone;
+  tone.op = "agx";
+  neutral.nodes.push_back(std::move(tone));
+  neutral = normalize_graph(std::move(neutral));
+
+  bt::PipeState state;
+  std::string lerr;
+  if (!lower_graph_to_pipestate(neutral, fs::path(d->raw_path).parent_path().string(), d->info, state,
+                               lerr)) {
+    err = lerr;
+    return false;
+  }
+  state.enable_fusion = true;
+  // Display-only options: identical treatment to the graded drawable render.
+  state.colorout.edr_linear = view.edr;
+  state.colorout.clipping_zebras = view.zebras;
+  if (view.soft_proof) {
+    OutputColorSpace cs = OutputColorSpace::SRGB;
+    bool p3 = false;
+    if (!view.soft_proof_profile.empty()) parse_color_space(view.soft_proof_profile, cs, p3);
+    state.colorout.color_space = cs;
+    state.colorout.display_p3 = p3;
+  }
+  id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
+  impl_->last_rendered_doc = d->doc_id;
+  return d->engine->render_to_drawable(state, tex, out_stats, err);
+}
+
+bool StudioKernel::copy_scopes_histogram(uint32_t out_hist1024[1024]) {
+  if (!impl_ || !out_hist1024) return false;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  auto it = impl_->docs.find(impl_->last_rendered_doc);
+  if (it == impl_->docs.end() || !it->second->engine) return false;
+  return it->second->engine->copy_scopes_histogram(out_hist1024);
 }
 
 std::string StudioKernel::describe_json() const {

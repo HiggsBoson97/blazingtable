@@ -34,6 +34,42 @@ static char* dup_str(const std::string& s) {
   return p;
 }
 
+// Display options (EDR, HDR headroom, zebras, soft-proof colour space, auto
+// optics) are VIEWPORT state: every code path that rebuilds a PipeState from a
+// file or a JSON spec must carry them over explicitly, otherwise toggling a
+// slider would silently drop the on-screen EDR/soft-proof setup.
+static void preserve_display_options(const bt::PipeState& prev,
+                                    bt::PipeState& next,
+                                    bool preserve_auto_lens = true) {
+  next.colorout.edr_linear = prev.colorout.edr_linear;
+  next.colorout.hdr_headroom_ev = prev.colorout.hdr_headroom_ev;
+  next.colorout.clipping_zebras = prev.colorout.clipping_zebras;
+  next.colorout.color_space = prev.colorout.color_space;
+  next.colorout.display_p3 = prev.colorout.display_p3;
+  if (preserve_auto_lens) {
+    next.lens.auto_lens = prev.lens.auto_lens;
+  }
+}
+
+static void fill_stats(bt_stats_c* out_stats, const bt::PipeStats& stats) {
+  if (!out_stats) return;
+  out_stats->gpu_ms = stats.gpu_ms;
+  out_stats->wall_ms = stats.wall_ms;
+  out_stats->ane_ms = stats.ane_ms;
+  out_stats->dispatches = stats.dispatch_count;
+  out_stats->fused_ops = stats.fused_ops_count;
+  out_stats->spatial_passes = stats.spatial_passes;
+  out_stats->mask_passes = stats.mask_passes;
+  out_stats->cpu_islands = stats.cpu_islands;
+  out_stats->out_width = stats.out_width;
+  out_stats->out_height = stats.out_height;
+  out_stats->nan_count = stats.nan_count;
+  out_stats->inf_count = stats.inf_count;
+  out_stats->used_ane = stats.used_ane;
+  out_stats->used_fusion = stats.used_fusion;
+  out_stats->peak_rss_mb = stats.peak_rss_mb;
+}
+
 extern "C" {
 
 bt_engine_t* bt_create(const char* metallib_path) {
@@ -186,23 +222,33 @@ bool bt_render_to_texture(bt_engine_t* eng,
   bt::PipeStats stats;
   std::string err;
   if (!eng->engine.render_to_drawable(eng->state, tex, stats, err)) return false;
-  if (out_stats) {
-    out_stats->gpu_ms = stats.gpu_ms;
-    out_stats->wall_ms = stats.wall_ms;
-    out_stats->ane_ms = stats.ane_ms;
-    out_stats->dispatches = stats.dispatch_count;
-    out_stats->fused_ops = stats.fused_ops_count;
-    out_stats->spatial_passes = stats.spatial_passes;
-    out_stats->mask_passes = stats.mask_passes;
-    out_stats->cpu_islands = stats.cpu_islands;
-    out_stats->out_width = stats.out_width;
-    out_stats->out_height = stats.out_height;
-    out_stats->nan_count = stats.nan_count;
-    out_stats->inf_count = stats.inf_count;
-    out_stats->used_ane = stats.used_ane;
-    out_stats->used_fusion = stats.used_fusion;
-    out_stats->peak_rss_mb = stats.peak_rss_mb;
-  }
+  fill_stats(out_stats, stats);
+  return true;
+}
+
+bool bt_render_original_to_texture(bt_engine_t* eng,
+                                   void* mtl_texture,
+                                   bt_stats_c* out_stats) {
+  if (!eng || !mtl_texture) return false;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  if (!eng->engine.has_raw()) return false;
+  // Camera-normal baseline: identical geometry + identical display options,
+  // zero grade. Built on the stack so the graded PipeState is never touched.
+  bt::PipeState orig;
+  orig.flip.enabled = eng->state.flip.enabled;
+  orig.flip.orientation = eng->state.flip.orientation;
+  orig.agx.enabled = true;
+  orig.exposure.enabled = true;
+  orig.exposure.ev = 0.0f;
+  orig.exposure.black = 0.0f;
+  orig.colorout.color_space = bt::OutputColorSpace::DisplayP3;
+  orig.colorout.display_p3 = true;
+  preserve_display_options(eng->state, orig, true);
+  id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
+  bt::PipeStats stats;
+  std::string err;
+  if (!eng->engine.render_to_drawable(orig, tex, stats, err)) return false;
+  fill_stats(out_stats, stats);
   return true;
 }
 

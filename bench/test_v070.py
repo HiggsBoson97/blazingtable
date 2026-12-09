@@ -114,12 +114,13 @@ def main():
     assert CLI.exists() and GEN.exists(), "Build blazingtable first"
 
     # 1. Desktop EDR & Scopes verification
-    app_src = (ROOT / "src/app/BlazingtableApp.swift").read_text()
+    canvas_src = (ROOT / "src/app/Canvas/DarkroomMetalCanvas.swift").read_text()
+    tokens_src = (ROOT / "src/app/Theme/DesignTokens.swift").read_text()
     check("V070_1_desktop_16bit_edr_and_scopes",
-          ".rgba16Float" in app_src and "extendedLinearDisplayP3" in app_src
-          and "wantsExtendedDynamicRangeContent = true" in app_src
-          and "ScopeHistogramView" in app_src,
-          "MTKView=.rgba16Float, extendedLinearDisplayP3, EDR=true, GPU ScopeHistogramView wired")
+          ".rgba16Float" in canvas_src and "extendedLinearDisplayP3" in canvas_src
+          and "wantsExtendedDynamicRangeContent = true" in canvas_src
+          and "LiveScopeView" in tokens_src,
+          "MTKView=.rgba16Float, extendedLinearDisplayP3, EDR=true, GPU LiveScopeView wired")
 
     with tempfile.TemporaryDirectory(prefix="bt_v070_") as td:
         tmp = Path(td)
