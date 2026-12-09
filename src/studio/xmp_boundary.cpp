@@ -512,7 +512,10 @@ bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
     if (d.severity != "warning" && d.severity != "info") continue;
     BoundaryWarning w;
     if (d.code == "UNSUPPORTED_OP") w.code = "XMP_OPAQUE_PASSTHROUGH";
-    else if (d.code == "XMP_BASELINE_PASSTHROUGH") w.code = "XMP_BASELINE_PASSTHROUGH";
+    // Keep the codec's own diagnostic codes (XMP_PARAMS_UNDECODABLE,
+    // XMP_BASELINE_PASSTHROUGH, ...) so callers can act on the exact downgrade
+    // instead of seeing every warning collapsed into a generic "coerced".
+    else if (!d.code.empty() && d.code.rfind("XMP_", 0) == 0) w.code = d.code;
     else w.code = "XMP_COERCED";
     w.operation = d.operation;
     w.message = d.message;

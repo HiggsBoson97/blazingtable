@@ -835,8 +835,12 @@ struct OpSpec {
 static const std::vector<OpSpec>& op_specs() {
   static const std::vector<OpSpec> specs = {
       {"toneequal", BT_EN(toneequal.enabled), BT_MASK(toneequal.mask),
+       // feathering/contrast_boost live in the toneequal v2 blob (offsets 44 and
+       // 52) and drive the guided-filter mask; without them here an imported
+       // .xmp silently collapsed them to the struct defaults on re-export.
        {ParamSpec{"ev", ParamKind::Float, 9, 0.0, BT_AT(toneequal.ev)},
-        BT_F(toneequal, smoothing, 1.41421356), BT_F(toneequal, exposure_boost, 0.0)}},
+        BT_F(toneequal, smoothing, 1.41421356), BT_F(toneequal, exposure_boost, 0.0),
+        BT_F(toneequal, feathering, 1.0), BT_F(toneequal, contrast_boost, 0.0)}},
       {"denoiseprofile", BT_EN(denoiseprofile.enabled), nullptr, {BT_F(denoiseprofile, strength, 1.0)}},
       {"diffuse", BT_EN(diffuse.enabled), BT_MASK(diffuse.mask),
        {BT_I(diffuse, iterations, 8), BT_F(diffuse, sharpness, 0.25)}},

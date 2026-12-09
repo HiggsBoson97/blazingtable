@@ -729,6 +729,16 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
     }
 
     auto b = decode_dt_blob(r.params_str);
+    // A non-empty params blob that does not decode (truncated hex, corrupt gz
+    // stream, foreign container) used to fall back to darktable's defaults with
+    // no trace at all. Baseline rows are exempt: their blobs are re-emitted
+    // verbatim, so nothing is lost there. Everything else reports the downgrade.
+    if (!r.params_str.empty() && b.empty() && !baseline_passthrough_op(op)) {
+      add_diag(state, "warning", "XMP_PARAMS_UNDECODABLE", op, r.multi_priority, r.multi_name,
+               r.modversion,
+               "Operation '" + op + "' (instance=" + std::to_string(r.multi_priority) +
+                   ") has a params blob that does not decode; darktable defaults are used for it");
+    }
 
     if (op == "rawprepare") {
       state.rawprepare.enabled = enabled;

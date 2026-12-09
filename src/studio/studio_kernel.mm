@@ -384,6 +384,33 @@ void compute_render_metrics(const void* pixels, uint32_t w, uint32_t h, bool pac
   }
 }
 
+// The RPC transport frames exactly one response per line, so any payload handed to
+// it must be a single line of JSON. Whitespace outside string literals is dropped;
+// string contents (paths, names) are left byte-for-byte intact.
+std::string compact_json_ws(const std::string& json) {
+  std::string out;
+  out.reserve(json.size());
+  bool in_string = false;
+  bool escaped = false;
+  for (const char c : json) {
+    if (in_string) {
+      out.push_back(c);
+      if (escaped) escaped = false;
+      else if (c == '\\') escaped = true;
+      else if (c == '"') in_string = false;
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+      out.push_back(c);
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
+    out.push_back(c);
+  }
+  return out;
+}
+
 std::string metrics_json(const RenderMetrics& m) {
   std::ostringstream os;
   os << "{\"p01\":" << fnum(m.p01) << ",\"p05\":" << fnum(m.p05)
@@ -1291,18 +1318,56 @@ int StudioKernel::Impl::apply_patches(NSArray* patches, GradeGraph& graph, std::
     }
     if (action == "set") {
       NSArray* ops = jv_array(pj, "ops");
-      if (!ops) {
-        err = "INVALID_PARAM: patch action 'set' needs an 'ops' array";
+      if (ops) {
+        GradeGraph replaced;
+        if (!graph_from_ops(ops, graph, replaced, err)) {
+          return static_cast<int>(err.rfind("UNKNOWN_FIELD", 0) == 0 ? RpcError::UnknownField
+                                                                    : (err.rfind("UNKNOWN_METHOD", 0) == 0
+                                                                           ? RpcError::UnknownMethod
+                                                                           : RpcError::InvalidParam));
+        }
+        graph = std::move(replaced);
+        ++out_applied;
+        continue;
+      }
+      // Incremental upsert/merge on a single op#instance: {"action":"set","op":"...","params":{...}}
+      std::string set_op;
+      if (!jv_str(pj, "op", set_op) || set_op.empty()) {
+        err = "INVALID_PARAM: patch action 'set' needs either an 'ops' array or an 'op' name";
         return static_cast<int>(RpcError::InvalidParam);
       }
-      GradeGraph replaced;
-      if (!graph_from_ops(ops, graph, replaced, err)) {
-        return static_cast<int>(err.rfind("UNKNOWN_FIELD", 0) == 0 ? RpcError::UnknownField
-                                                                  : (err.rfind("UNKNOWN_METHOD", 0) == 0
-                                                                         ? RpcError::UnknownMethod
-                                                                         : RpcError::InvalidParam));
+      double set_inst = 0;
+      const bool set_has_inst = jv_num(pj, "instance", set_inst);
+      const int32_t set_want_inst = set_has_inst ? static_cast<int32_t>(set_inst) : 0;
+      GradeNode incoming;
+      NSMutableDictionary* shim = [pj mutableCopy];
+      const int rc = lower_op([NSString stringWithUTF8String:set_op.c_str()], shim,
+                              graph.source.exif_orientation, incoming, err);
+      if (rc != 0) return rc;
+      incoming.instance = set_want_inst;
+      bool merged = false;
+      for (auto& existing : graph.nodes) {
+        if (existing.op == incoming.op && existing.instance == incoming.instance) {
+          for (const auto& pv : incoming.params) {
+            bool updated = false;
+            for (auto& ep : existing.params) {
+              if (ep.key == pv.key) {
+                ep = pv;
+                updated = true;
+                break;
+              }
+            }
+            if (!updated) existing.params.push_back(pv);
+          }
+          if ([pj objectForKey:@"enabled"]) existing.enabled = incoming.enabled;
+          if ([pj objectForKey:@"multi_name"]) existing.multi_name = incoming.multi_name;
+          if ([pj objectForKey:@"mask"]) existing.mask = incoming.mask;
+          merged = true;
+          break;
+        }
       }
-      graph = std::move(replaced);
+      if (!merged) graph.nodes.push_back(std::move(incoming));
+      graph = normalize_graph(std::move(graph));
       ++out_applied;
       continue;
     }
@@ -2451,7 +2516,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     if (cap > 0 && targets.size() > cap) targets.resize(cap);
     double cull_ms = 0.0;
     const auto results = bt::cull_images(targets, cull_ms);
-    std::string payload = bt::format_cull_json(results, cull_ms);
+    // format_cull_json is the human-facing pretty printer used by
+    // `blazingtable-cli --cull`; the RPC reply must stay on one line.
+    std::string payload = compact_json_ws(bt::format_cull_json(results, cull_ms));
     // Read-only by construction: culling never writes a sidecar, a rating or a
     // pixel file next to the source, and the reply says so explicitly.
     while (!payload.empty() && (payload.back() == '\n' || payload.back() == ' ' || payload.back() == '\t')) {
@@ -2459,7 +2526,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     }
     if (!payload.empty() && payload.back() == '}') {
       payload.pop_back();
-      payload += ",\n  \"read_only\": true\n}\n";
+      payload += ",\"read_only\":true}";
     }
     return std::string("{\"jsonrpc\":\"2.0\",\"id\":") + id + ",\"result\":" + payload + "}";
   }
@@ -2851,7 +2918,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
         if (i) os << ",";
         os << q(opaque[i]);
       }
-      os << "]}";
+      os << "]}]";  // close "ops", the warning object, then the warnings array
     }
     os << ",\"opaque_ops\":[";
     for (size_t i = 0; i < opaque.size(); ++i) {

@@ -27,6 +27,40 @@ Section 3 — end-to-end render / .xmp round-trip matrix (GPU):
     `render` (audit.nan_count == 0, audit.inf_count == 0), `xmp.export`,
     `xmp.import`, `render.compare` and `ledger.verify`.
 
+Section 4 — packed layouts and the doc.close lifecycle:
+    toneequal v2 (72 B) / diffuse (60 B) offsets, `doc.close` releasing the
+    decoded source and a reopen re-decoding it.
+
+Section 5 — MCP tool surface and agent verbs (GPU):
+    * <= 30 tools, every advertised tool answers on the line-delimited RPC
+      transport, every `required` field is enforced.
+    * `grade.apply` (full graph replacement) vs `grade.patch` (incremental
+      add_instance/remove/enable/disable/set edits), `expect_head` CAS and AI
+      Edit Ledger provenance per commit.
+    * `doc.close` + decoded-source LRU under `--max-cached-sources` /
+      `--cache-mb`, with transparent re-decode after an eviction.
+    * `shoot.cull`, `doc.inspect` + `render(include_metrics)`, `style.apply`
+      (CAS + ledger) and `batch.apply` (including its out_dir write guard).
+
+Section 6 — pilot regressions B1-B7:
+    B1 toneequal v2 72-byte layout + guided-filter defaults (and a loud
+       diagnostic instead of a silent default when a params blob is undecodable)
+    B2 diffuse 60-byte layout + a full agx parameter round-trip
+    B3 parametric-only mask blobs (`blendif == 0`) never trip
+       EMPTY_PARAMETRIC_MASK
+    B4 multi-instance toneequal + denoiseprofile + opaque pass-through rows,
+       with a loud (never silent) lossy refusal for unsupported instances
+    B5 EXIF/ICC embedding across PNG/JPEG plus real ROI cropping
+    B6 bounded decoded-source cache / metal footprint under eviction pressure
+    B7 opaque `spots` rows render, warn, and survive the .xmp byte-for-byte
+
+Section 7 — 100-RAW bounded-memory stress (read-only corpus):
+    >= 20 real RAWs held open under `--max-cached-sources 4` (bounded
+    `cached_sources` / `cache_bytes` / `metal_allocated_bytes`, evictions > 0,
+    identical pixels after eviction), an unbounded A/B run, `--cache-mb`
+    byte-budget eviction, `shoot.cull` over the full 100-RAW directory, and a
+    zero-mutation (listing + mtime) assertion on the corpus.
+
 Sources are read from `bench/corpus/sony-a7ii-random-100` when present and are
 never written to; otherwise a synthetic torture DNG is generated in the
 temporary directory. Nothing is ever written inside `bench/corpus/`.
@@ -49,7 +83,14 @@ B = ROOT / "build"
 STUDIO = B / "blazingtable-studio"
 CLI = B / "blazingtable-cli"
 GEN = B / "gen_torture_dng"
-CORPUS = ROOT / "bench" / "corpus" / "sony-a7ii-random-100"
+# The corpus is often not inside the worktree (it is gitignored and large), so
+# only relative candidates are probed: the worktree, then its sibling checkout.
+CORPUS_CANDIDATES = (
+    ROOT / "bench" / "corpus" / "sony-a7ii-random-100",
+    ROOT.parent.parent / "blazingtable" / "bench" / "corpus" / "sony-a7ii-random-100",
+)
+CORPUS = next((p for p in CORPUS_CANDIDATES if p.is_dir()), CORPUS_CANDIDATES[0])
+DT_NS = "{http://darktable.sf.net/}"
 RAW_EXT = {".arw", ".dng", ".cr2", ".cr3", ".nef", ".raf", ".orf", ".rw2", ".pef", ".srw", ".tif", ".tiff"}
 
 AI_OPS = ["ai_raw_denoise", "ai_denoise", "ai_mask", "ai_upscale"]
@@ -74,9 +115,10 @@ def run(cmd, timeout=600, stdin=None):
                           timeout=timeout, input=stdin)
 
 
-def studio_rpc(store, reqs, timeout=900):
+def studio_rpc(store, reqs, timeout=900, extra=()):
     body = "\n".join(json.dumps(r) for r in reqs)
-    r = run([STUDIO, "--store", store, "--rpc-file", "-"], timeout=timeout, stdin=body)
+    r = run([STUDIO, "--store", store, *[str(x) for x in extra], "--rpc-file", "-"],
+            timeout=timeout, stdin=body)
     out = []
     for line in (r.stdout or "").splitlines():
         if line.strip():
@@ -102,16 +144,113 @@ def sha256_file(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
-def corpus_listing():
+def corpus_listing(directory=None):
     """Snapshot of bench/corpus so the run can prove it wrote nothing there."""
+    root = Path(directory or CORPUS)
     out = {}
-    if not CORPUS.is_dir():
+    if not root.is_dir():
         return out
-    for p in sorted(CORPUS.rglob("*")):
+    for p in sorted(root.rglob("*")):
         if p.is_file():
             st = p.stat()
             out[str(p)] = (st.st_size, st.st_mtime_ns)
     return out
+
+
+def framing_ok(name, out, reqs):
+    """Every request line must yield exactly one parsable response line."""
+    bad = [o for o in out if "raw" in o]
+    check(name, len(out) == len(reqs) and not bad,
+          f"{len(out)}/{len(reqs)} lines, unparsable={str(bad)[:160]}")
+
+
+# ---- darktable binary blob helpers (the layouts B1-B4 assert on) -----------
+def dt_blob(raw):
+    """Encode bytes the way darktable writes xmp/dtstyle params: gz<NN> + base64(zlib)."""
+    comp = zlib.compress(bytes(raw), 6)
+    factor = max(2, min(99, (len(raw) + len(comp) - 1) // max(1, len(comp)) + 1))
+    return "gz%02d" % factor + base64.b64encode(comp).decode()
+
+
+def dt_unblob(value):
+    if not value:
+        return b""
+    if value.startswith("gz"):
+        return zlib.decompress(base64.b64decode(value[4:]))
+    return bytes.fromhex(value)
+
+
+def gzip_wrapped(raw):
+    """A gzip stream, i.e. what darktable never writes: the reader must reject it
+    loudly instead of silently substituting defaults."""
+    c = zlib.compressobj(9, zlib.DEFLATED, 31)
+    return c.compress(bytes(raw)) + c.flush()
+
+
+def xmp_rows(path):
+    """{(operation, instance): decoded params/blendop bytes + metadata} of an .xmp."""
+    rows = {}
+    for node in ET.parse(path).iter():
+        op = node.get(DT_NS + "operation")
+        if not op:
+            continue
+        inst = int(node.get(DT_NS + "multi_priority") or 0)
+        blend = node.get(DT_NS + "blendop_params")
+        rows[(op, inst)] = {
+            "params": dt_unblob(node.get(DT_NS + "params") or ""),
+            "blendop": dt_unblob(blend) if blend else None,
+            "blendop_version": int(node.get(DT_NS + "blendop_version") or 0),
+            "modversion": int(node.get(DT_NS + "modversion") or 0),
+            "enabled": node.get(DT_NS + "enabled") == "1",
+            "multi_name": node.get(DT_NS + "multi_name") or "",
+        }
+    return rows
+
+
+def write_xmp(path, rows, history_end=None, iop_order_version=4):
+    """Write a minimal darktable 5.x sidecar from decoded rows (fixture builder)."""
+    hist = []
+    for num, r in enumerate(rows):
+        params = r["params"]
+        params = dt_blob(params) if isinstance(params, (bytes, bytearray)) else (params or "")
+        blend = r.get("blendop")
+        blend = dt_blob(blend) if isinstance(blend, (bytes, bytearray)) else (blend or "")
+        li = [f'<rdf:li darktable:num="{num}"',
+              f'darktable:operation="{r["op"]}"',
+              f'darktable:enabled="{1 if r.get("enabled", True) else 0}"',
+              f'darktable:modversion="{r.get("modversion", 1)}"',
+              f'darktable:params="{params}"',
+              f'darktable:multi_name="{r.get("multi_name", "")}"',
+              f'darktable:multi_priority="{r.get("inst", 0)}"']
+        if blend:
+            li.append(f'darktable:blendop_version="{r.get("blendop_version", 14)}"')
+            li.append(f'darktable:blendop_params="{blend}"')
+        hist.append("     " + " ".join(li) + "/>")
+    end = history_end if history_end is not None else len(rows)
+    Path(path).write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Blazingtable parity fixture">\n'
+        ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+        '  <rdf:Description rdf:about="" xmlns:darktable="http://darktable.sf.net/"\n'
+        '    darktable:xmp_version="5"\n'
+        f'    darktable:history_end="{end}" darktable:iop_order_version="{iop_order_version}">\n'
+        '   <darktable:history>\n    <rdf:Seq>\n' + "\n".join(hist) + "\n    </rdf:Seq>\n"
+        '   </darktable:history>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n')
+    return Path(path)
+
+
+def synthetic_set(td, count):
+    """`count` distinct synthetic DNGs (distinct sensor dims => distinct source hash)."""
+    src = td / "synth_src"
+    src.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for i in range(count):
+        p = src / f"synth_{i:02d}.dng"
+        if not p.exists():
+            r = run([GEN, p, 320 + 16 * i, 240 + 16 * i])
+            check(f"S5_0a_synth_{i:02d}", r.returncode == 0 and p.exists(), r.stderr[-200:])
+        paths.append(p)
+    return paths
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +358,40 @@ def section_schema():
 
     check("S1_8a_schema_source_declared",
           "print-schema" in str(desc.get("schema_source", "")), str(desc.get("schema_source")))
+
+    # ---- MCP tool surface: <= 30 tools, all reachable, `required` enforced ----
+    tools = desc.get("tools") or []
+    names = [t.get("name") for t in tools]
+    check("S1_9a_tool_count_in_budget", 0 < len(tools) <= 30, f"{len(tools)} tools")
+    check("S1_9b_tool_names_unique", len(names) == len(set(names)), str(names))
+    check("S1_9c_methods_matches_tools", len(desc.get("methods") or []) == len(tools),
+          f"methods={len(desc.get('methods') or [])} tools={len(tools)}")
+    schema_bad = [t.get("name") for t in tools
+                  if not isinstance(t.get("inputSchema"), dict)
+                  or (t["inputSchema"] or {}).get("additionalProperties") is not False]
+    check("S1_9d_tool_input_schemas_closed", not schema_bad, str(schema_bad[:8]))
+
+    # Every advertised tool must answer over the line-delimited transport, and
+    # every tool that declares `required` fields must reject `{}` — no tool may
+    # crash, hang or answer with an unparsable line.
+    with tempfile.TemporaryDirectory() as tdx:
+        out, err = studio_rpc(Path(tdx) / "store_tools",
+                              [{"jsonrpc": "2.0", "id": i, "method": n, "params": {}}
+                               for i, n in enumerate(names)])
+    framing_ok("S1_9e_all_tools_respond_on_one_line", out, names)
+    by_id = {o.get("id"): o for o in out}
+    silent = [n for i, n in enumerate(names)
+              if i not in by_id or ("result" not in by_id[i] and "error" not in by_id[i])]
+    check("S1_9f_all_tools_answer", not silent, str(silent[:8]))
+    tolerated = {"studio.describe", "studio.status"}
+    lax = [n for i, n in enumerate(names)
+           if n not in tolerated and (tools[i].get("inputSchema") or {}).get("required")
+           and "result" in (by_id.get(i) or {})]
+    check("S1_9g_required_fields_enforced", not lax, str(lax[:8]))
+    err_types_seen = {(by_id[i].get("error") or {}).get("data", {}).get("type")
+                      for i in range(len(names)) if "error" in (by_id.get(i) or {})}
+    check("S1_9h_errors_are_typed",
+          err_types_seen and None not in err_types_seen, str(sorted(t for t in err_types_seen if t)))
     return cli_ops, studio_ops
 
 
@@ -420,10 +593,12 @@ def section_render_matrix(td):
 def section_raster_ai_masks(td, rendered_masks_store=None):
     print("\n--- Section 3b: raster + AI masks (Studio-only constructs stay loud) ---")
     store = td / "store_mask_extra"
-    # A raster mask needs a raster image; use a render from the matrix as the source.
-    raster_src = td / "color_tone.png"
+    # A raster mask must match the sensor/rawprepare dimensions (no EXIF rotation).
+    raster_src = td / "raster_full_mask.png"
+    out_m, _ = apply_and_render(store, "d", [{"op": "flip", "params": {"orientation": 0}}],
+                                raster_src, ident=35)
     if not raster_src.exists():
-        skip("S3b_raster_mask", "no PNG available to use as a raster mask source")
+        skip("S3b_raster_mask", "failed to render full-res PNG for raster mask source")
     else:
         ops = [
             {"op": "rasterfile", "instance": 0,
@@ -527,6 +702,907 @@ def section_studio_note(td):
 
 
 # ---------------------------------------------------------------------------
+# Section 5 - MCP verbs: patch, close/LRU, cull, inspect, style, batch
+# ---------------------------------------------------------------------------
+AGENT_A = {"kind": "agent", "id": "parity-agent", "model": "claude-opus-4"}
+AGENT_B = {"kind": "agent", "id": "parity-agent-2", "model": "claude-sonnet-4"}
+
+
+def section_agent_verbs(td):
+    print("\n--- Section 5: agent verbs (patch / close+LRU / cull / inspect / style / batch) ---")
+    raw = RAW_IN_USE[0]
+    raw_label = raw.relative_to(CORPUS) if CORPUS.is_dir() and CORPUS in raw.parents else raw.name
+
+    # -- 5.1 grade.apply replaces the whole graph, grade.patch edits it ---------
+    base_ops = [{"op": "exposure", "instance": 0, "params": {"exposure": 0.1}},
+                {"op": "toneequal", "instance": 0, "params": {"smoothing": 1.0}}]
+    out, err = studio_rpc(td / "store_patch", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+         "params": {"doc": "p", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_A, "ops": base_ops}},
+        {"jsonrpc": "2.0", "id": 3, "method": "doc.get", "params": {"doc": "p"}},
+        # full-graph replacement: the toneequal node must disappear
+        {"jsonrpc": "2.0", "id": 4, "method": "grade.apply",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.2}}]}},
+        {"jsonrpc": "2.0", "id": 5, "method": "doc.get", "params": {"doc": "p"}},
+        # incremental, provenance-carrying edit
+        {"jsonrpc": "2.0", "id": 6, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "add_instance", "op": "toneequal",
+                               "instance": 0, "params": {"smoothing": 2.5}}]}},
+        {"jsonrpc": "2.0", "id": 7, "method": "doc.get", "params": {"doc": "p"}},
+        {"jsonrpc": "2.0", "id": 8, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "set", "op": "toneequal", "instance": 0,
+                               "params": {"smoothing": 3.0}}]}},
+        {"jsonrpc": "2.0", "id": 9, "method": "doc.get", "params": {"doc": "p"}},
+        {"jsonrpc": "2.0", "id": 10, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "disable", "op": "toneequal", "instance": 0}]}},
+        {"jsonrpc": "2.0", "id": 11, "method": "doc.get", "params": {"doc": "p"}},
+        {"jsonrpc": "2.0", "id": 12, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "enable", "op": "toneequal", "instance": 0},
+                              {"action": "add_instance", "op": "toneequal",
+                               "instance": 1, "params": {"smoothing": 1.5}}]}},
+        {"jsonrpc": "2.0", "id": 13, "method": "doc.get", "params": {"doc": "p"}},
+        {"jsonrpc": "2.0", "id": 14, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "remove", "op": "toneequal", "instance": 1}]}},
+        {"jsonrpc": "2.0", "id": 15, "method": "doc.get", "params": {"doc": "p"}},
+        # error paths: unknown action, unknown instance, stale head
+        {"jsonrpc": "2.0", "id": 16, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "explode", "op": "exposure"}]}},
+        {"jsonrpc": "2.0", "id": 17, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "remove", "op": "toneequal", "instance": 7}]}},
+        {"jsonrpc": "2.0", "id": 18, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "0" * 64, "actor": AGENT_B,
+                    "patches": [{"action": "set", "op": "exposure", "params": {"exposure": 0.5}}]}},
+    ])
+    framing_ok("S5_1a_patch_framing", out, [f"id={i}" for i in range(1, 19)])
+    applied = res(out[1])
+    replaced = res(out[3])
+    ops_after_apply = (res(out[4]).get("graph") or {}).get("ops", {}).get("ops") or []
+    check("S5_1b_apply_replaces_graph",
+          applied.get("commit") and [o["op"] for o in ops_after_apply] == ["exposure"],
+          str([o.get("op") for o in ops_after_apply]))
+    check("S5_1c_apply_moves_head", replaced.get("commit") != applied.get("commit"),
+          f"{str(applied.get('commit'))[:12]} -> {str(replaced.get('commit'))[:12]}")
+
+    def graph_ops(idx):
+        return (res(out[idx]).get("graph") or {}).get("ops", {}).get("ops") or []
+
+    def node(idx, op, inst=0):
+        for o in graph_ops(idx):
+            if o.get("op") == op and int(o.get("instance") or 0) == inst:
+                return o
+        return {}
+
+    patched = res(out[5])
+    check("S5_1d_patch_adds_instance", node(6, "toneequal", 0).get("params") and
+          len(graph_ops(6)) == 2, str([o.get("op") for o in graph_ops(6)]))
+    check("S5_1e_patch_set_changes_params",
+          abs(float((node(8, "toneequal").get("params") or {}).get("smoothing", -1)) - 3.0) < 1e-4,
+          str(node(8, "toneequal").get("params")))
+    check("S5_1f_patch_disable_and_enable",
+          node(10, "toneequal").get("enabled") is False
+          and node(12, "toneequal").get("enabled") is True,
+          f"disable={node(10, 'toneequal').get('enabled')} enable={node(12, 'toneequal').get('enabled')}")
+    check("S5_1g_patch_multiple_instances",
+          len([o for o in graph_ops(12) if o.get("op") == "toneequal"]) == 2,
+          str([(o.get("op"), o.get("instance")) for o in graph_ops(12)]))
+    check("S5_1h_patch_removes_instance",
+          len([o for o in graph_ops(14) if o.get("op") == "toneequal"]) == 1,
+          str([(o.get("op"), o.get("instance")) for o in graph_ops(14)]))
+    check("S5_1i_patch_reports_changed_ops",
+          bool(patched.get("changed_ops")) and "toneequal#0" in (patched.get("changed_ops") or []),
+          str(patched.get("changed_ops")))
+    check("S5_1j_patch_rejects_bad_action", err_type(out[15]) == "INVALID_PARAM", str(out[15])[:200])
+    check("S5_1k_patch_rejects_missing_instance",
+          err_type(out[16]) == "INVALID_PARAM", str(out[16])[:200])
+    stale = out[17].get("error") or {}
+    check("S5_1l_patch_expect_head_cas",
+          stale.get("code") == 40900 and err_type(out[17]) == "REVISION_CONFLICT",
+          str(stale)[:200])
+
+    # provenance: one ledger entry per applied/patch commit, actor preserved
+    outl, _ = studio_rpc(td / "store_patch", [
+        {"jsonrpc": "2.0", "id": 0, "method": "doc.open", "params": {"doc": "p", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 1, "method": "ledger.list", "params": {"doc": "p", "limit": 50}},
+        {"jsonrpc": "2.0", "id": 2, "method": "ledger.verify", "params": {"doc": "p"}},
+    ])
+    entries = res(outl[1]).get("entries") or []
+    actors = [((e.get("actor") or {}).get("id")) for e in entries]
+    check("S5_1m_ledger_records_every_commit", len(entries) >= 7, f"{len(entries)} entries")
+    check("S5_1n_ledger_preserves_actor", actors.count("parity-agent") == 2
+          and actors.count("parity-agent-2") >= 5, str(actors))
+    check("S5_1o_ledger_verifies", res(outl[2]).get("verified") is True, str(outl[2])[:200])
+
+    # -- 5.2 doc.close + decoded-source LRU ------------------------------------
+    verbs = {"single_source_cache_bytes": None, "lru": {}, "raw_label": str(raw_label)}
+    srcs = synthetic_set(td, 8)
+    out1, _ = studio_rpc(td / "store_lru_single", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "s0", "path": str(srcs[0])}},
+        {"jsonrpc": "2.0", "id": 2, "method": "render",
+         "params": {"doc": "s0", "out_path": str(td / "lru_s0.png"),
+                    "output": {"format": "png", "width": 64}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "studio.status", "params": {}},
+    ])
+    single = res(out1[2])
+    single_bytes = int(single.get("cache_bytes") or 0)
+    verbs["single_source_cache_bytes"] = single_bytes
+    check("S5_2a_single_source_cache_measured",
+          single_bytes > 0 and single.get("cached_sources") == 1, str(single)[:240])
+
+    reqs, req_ids, statuses = [], 0, []
+
+    def add(method, params):
+        nonlocal req_ids
+        req_ids += 1
+        reqs.append({"jsonrpc": "2.0", "id": req_ids, "method": method, "params": params})
+        return req_ids
+
+    first_render = None
+    for k, p in enumerate(srcs):
+        add("doc.open", {"doc": f"r{k}", "path": str(p)})
+        add("grade.apply", {"doc": f"r{k}", "expect_head": "*", "actor": AGENT_A,
+                            "ops": [{"op": "exposure", "params": {"exposure": 0.05 * k}}]})
+        rid = add("render", {"doc": f"r{k}", "out_path": str(td / f"lru_r{k}.png"),
+                             "output": {"format": "png", "width": 64}})
+        if k == 0:
+            first_render = rid
+        statuses.append(add("studio.status", {}))
+    # doc 0's pixels are long evicted by now: rendering it must transparently re-decode
+    rerender = add("render", {"doc": "r0", "out_path": str(td / "lru_r0_again.png"),
+                              "output": {"format": "png", "width": 64}})
+    statuses.append(add("studio.status", {}))
+    for k in range(len(srcs)):
+        add("doc.close", {"doc": f"r{k}"})
+    closed_status = add("studio.status", {})
+    ghost_close = add("doc.close", {"doc": "ghost"})
+    ghost_get = add("doc.get", {"doc": "ghost"})
+
+    out2, err2 = studio_rpc(td / "store_lru", reqs,
+                            extra=("--max-cached-sources", 4))
+    framing_ok("S5_2b_lru_framing", out2, reqs)
+    by_id = {o.get("id"): o for o in out2}
+    status_docs = [res(by_id[s]) for s in statuses]
+    cached = [int(s.get("cached_sources") or 0) for s in status_docs]
+    cache_bytes = [int(s.get("cache_bytes") or 0) for s in status_docs]
+    check("S5_2c_lru_bounded_sources", max(cached) <= 4, str(cached))
+    check("S5_2d_lru_evicts", int(status_docs[-1].get("cache_evictions") or 0) > 0,
+          str(status_docs[-1].get("cache_evictions")))
+    per_source_bytes = cache_bytes[0]   # first status: exactly one cached source
+    # synthetic_set grows dimensions up to 432x352 (2 bytes/px = 304,128 bytes)
+    max_synth_bytes = (320 + 16 * (len(srcs) - 1)) * (240 + 16 * (len(srcs) - 1)) * 2
+    check("S5_2e_lru_bounded_bytes",
+          per_source_bytes > 0 and max(cache_bytes) <= 4 * max_synth_bytes
+          and max(cache_bytes) >= per_source_bytes,
+          f"max={max(cache_bytes)} 1-src={per_source_bytes} max-4-synth={4 * max_synth_bytes}")
+    check("S5_2f_docs_stay_open_while_pixels_evict",
+          int(status_docs[-1].get("open_docs") or 0) == len(srcs),
+          str(status_docs[-1]))
+    check("S5_2g_render_after_eviction_transparent",
+          res(by_id[rerender]).get("pixels_sha256") == res(by_id[first_render]).get("pixels_sha256"),
+          f"{str(res(by_id[first_render]).get('pixels_sha256'))[:12]} vs "
+          f"{str(res(by_id[rerender]).get('pixels_sha256'))[:12]}")
+    check("S5_2h_render_after_eviction_redecodes",
+          int(res(by_id[rerender]).get("decode_count") or 0)
+          == int(res(by_id[first_render]).get("decode_count") or 0) + len(srcs),
+          f"{res(by_id[first_render]).get('decode_count')} -> {res(by_id[rerender]).get('decode_count')}")
+    closed = res(by_id[closed_status])
+    check("S5_2i_doc_close_releases_everything",
+          int(closed.get("cached_sources") or 0) == 0 and int(closed.get("cache_bytes") or 0) == 0
+          and int(closed.get("open_docs") or 0) == 0, str(closed))
+    check("S5_2j_close_unknown_doc_typed", err_type(by_id[ghost_close]) == "DOC_NOT_FOUND",
+          str(by_id[ghost_close])[:160])
+    check("S5_2k_closed_doc_unreachable", err_type(by_id[ghost_get]) == "DOC_NOT_FOUND",
+          str(by_id[ghost_get])[:160])
+    verbs["lru"] = {"cached_max": max(cached), "cache_bytes_max": max(cache_bytes),
+                    "single_bytes": single_bytes,
+                    "evictions": int(status_docs[-1].get("cache_evictions") or 0),
+                    "open_docs": int(status_docs[-1].get("open_docs") or 0),
+                    "metal_bytes_max": max(int(s.get("metal_allocated_bytes") or 0)
+                                           for s in status_docs),
+                    "elapsed_s": round(float(res(by_id[statuses[-1]]).get("elapsed_ms") or 0) / 1000.0, 2)}
+
+    # -- 5.3 shoot.cull -------------------------------------------------------
+    cull_dir = CORPUS if CORPUS.is_dir() else td / "synth_src"
+    empty_dir = td / "empty_dir"
+    empty_dir.mkdir(exist_ok=True)
+    before = corpus_listing(cull_dir)
+    cull_file = sorted(p for p in cull_dir.rglob("*") if p.is_file() and p.suffix.lower() in RAW_EXT)[0]
+    out3, _ = studio_rpc(td / "store_cull", [
+        {"jsonrpc": "2.0", "id": 1, "method": "shoot.cull",
+         "params": {"path": str(cull_dir), "limit": 6}},
+        {"jsonrpc": "2.0", "id": 2, "method": "shoot.cull",
+         "params": {"path": str(cull_file), "limit": 1}},
+        {"jsonrpc": "2.0", "id": 3, "method": "shoot.cull", "params": {}},
+        {"jsonrpc": "2.0", "id": 4, "method": "shoot.cull", "params": {"path": str(empty_dir)}},
+    ], timeout=1800)
+    framing_ok("S5_3a_cull_single_line_framing", out3, [1, 2, 3, 4])
+    cull = res(out3[0])
+    items = cull.get("items") or []
+    summary = cull.get("summary") or {}
+    check("S5_3b_cull_counts", cull.get("read_only") is True and len(items) == 6,
+          f"read_only={cull.get('read_only')} items={len(items)}")
+    check("S5_3c_cull_summary_consistent",
+          sum(int(v or 0) for k, v in summary.items() if isinstance(v, int)) == len(items),
+          str(summary))
+    fields = {"pick_flag", "focus_sharpness", "face_count", "eyes_open", "mean_luma",
+              "clip_hi_pct", "dynamic_range_stops", "suggested_ev", "ok", "path"}
+    missing = [sorted(fields - set(i)) for i in items if not fields.issubset(i)]
+    check("S5_3d_cull_item_fields", not missing, str(missing[:2]))
+    check("S5_3e_cull_single_file",
+          len(res(out3[1]).get("items") or []) == 1
+          and str(cull_file) in str(res(out3[1]).get("items")), str(out3[1])[:200])
+    check("S5_3f_cull_requires_path", err_type(out3[2]) == "INVALID_PARAM", str(out3[2])[:200])
+    check("S5_3g_cull_empty_dir_typed", err_type(out3[3]) == "INVALID_PARAM", str(out3[3])[:200])
+    check("S5_3h_cull_read_only", corpus_listing(cull_dir) == before,
+          "cull mutated the source directory")
+    check("S5_3i_cull_reports_timing", float(cull.get("total_ms") or 0) > 0,
+          str(cull.get("total_ms")))
+
+    # -- 5.4 doc.inspect + render(include_metrics) -----------------------------
+    out4, _ = studio_rpc(td / "store_inspect", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "i", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "i", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.3}},
+                            {"op": "toneequal", "params": {"smoothing": 2.0}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "render",
+         "params": {"doc": "i", "out_path": str(td / "plain.png"),
+                    "output": {"format": "png", "bit_depth": 8}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "render",
+         "params": {"doc": "i", "out_path": str(td / "metrics.png"),
+                    "output": {"format": "png", "bit_depth": 8}, "include_metrics": True}},
+        {"jsonrpc": "2.0", "id": 5, "method": "doc.inspect", "params": {"doc": "i"}},
+        {"jsonrpc": "2.0", "id": 6, "method": "doc.inspect", "params": {"doc": "i", "branch": "nope"}},
+    ])
+    plain, metered, inspected = res(out4[2]), res(out4[3]), res(out4[4])
+    check("S5_4a_render_metrics_opt_in", "metrics" not in plain and plain.get("width", 0) > 0,
+          str(sorted(plain))[:200])
+    check("S5_4b_render_metrics_shape",
+          plain.get("pixels_sha256") == metered.get("pixels_sha256")
+          and int((metered.get("metrics") or {}).get("samples") or 0) > 0, str(metered.get("metrics"))[:240])
+    met = metered.get("metrics") or {}
+    check("S5_4c_render_metrics_ordered",
+          met.get("p01", 1) <= met.get("p50", 0) <= met.get("p99", 0)
+          and met.get("nan_count") == 0 and met.get("inf_count") == 0
+          and 0.0 <= met.get("highlight_clip_pct", -1) <= 100.0,
+          str(met)[:240])
+    check("S5_4d_inspect_no_file_written",
+          inspected.get("output_path") is None and "file_sha256" not in inspected,
+          str(sorted(inspected))[:240])
+    check("S5_4e_inspect_reports_graph_and_exif",
+          int(inspected.get("op_count") or 0) == 2
+          and bool(inspected.get("exif")) and "audit" in inspected,
+          str(sorted(inspected))[:240])
+    check("S5_4f_inspect_metrics_match_render",
+          (inspected.get("metrics") or {}).get("samples") == met.get("samples"),
+          f"{str((inspected.get('metrics') or {}).get('samples'))} vs {str(met.get('samples'))}")
+    check("S5_4g_inspect_unknown_branch_typed", "error" in out4[5], str(out4[5])[:160])
+
+    # -- 5.5 style.apply (CAS + ledger) ---------------------------------------
+    style_path = td / "parity_style.dtstyle"
+    style_path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<darktable_style version="1.0">'
+        '<info><name>parity_style</name></info><style>\n'
+        '<plugin><num>0</num><module>7</module><operation>exposure</operation>'
+        '<op_params>%s</op_params><enabled>1</enabled>'
+        '<blendop_params></blendop_params><blendop_version>14</blendop_version>'
+        '<multi_priority>0</multi_priority><multi_name>style_exp</multi_name></plugin>\n'
+        '</style></darktable_style>\n'
+        % struct.pack("<iffffii", 0, 0.0, 0.9, 50.0, -4.0, 0, 0).hex())
+    out5, _ = studio_rpc(td / "store_style", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "s", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "s", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "diffuse", "params": {"iterations": 1}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "style.apply",
+         "params": {"doc": "s", "expect_head": "*", "style": str(style_path),
+                    "overwrite": True, "actor": AGENT_B}},
+        {"jsonrpc": "2.0", "id": 4, "method": "doc.get", "params": {"doc": "s"}},
+        {"jsonrpc": "2.0", "id": 5, "method": "style.apply",
+         "params": {"doc": "s", "expect_head": "0" * 64, "style": str(style_path),
+                    "actor": AGENT_B}},
+        {"jsonrpc": "2.0", "id": 6, "method": "style.apply",
+         "params": {"doc": "s", "expect_head": "*", "style": str(td / "missing.dtstyle"),
+                    "actor": AGENT_B}},
+        {"jsonrpc": "2.0", "id": 7, "method": "ledger.list", "params": {"doc": "s", "limit": 10}},
+    ])
+    styled = res(out5[2])
+    ops5 = (res(out5[3]).get("graph") or {}).get("ops", {}).get("ops") or []
+    exp5 = next((o for o in ops5 if o.get("op") == "exposure"), {})
+    check("S5_5a_style_apply_commit", bool(styled.get("commit")) and bool(styled.get("prev_commit")),
+          str(styled)[:200])
+    check("S5_5b_style_apply_changed_ops",
+          "exposure#0" in (styled.get("changed_ops") or []), str(styled.get("changed_ops")))
+    check("S5_5c_style_apply_params",
+          abs(float((exp5.get("params") or {}).get("exposure", 0)) - 0.9) < 1e-4,
+          str(exp5.get("params")))
+    check("S5_5d_style_overwrite_replaces_graph",
+          {o.get("op") for o in ops5} == {"flip", "exposure"},
+          str([o.get("op") for o in ops5]))
+    check("S5_5e_style_apply_expect_head_cas",
+          err_type(out5[4]) == "REVISION_CONFLICT", str(out5[4])[:160])
+    check("S5_5f_style_missing_typed", err_type(out5[5]) == "INVALID_PARAM", str(out5[5])[:200])
+    style_entries = res(out5[6]).get("entries") or []
+    check("S5_5g_style_apply_ledgered",
+          any(e.get("message") == "style.apply" and (e.get("actor") or {}).get("id") == "parity-agent-2"
+              for e in style_entries), str([e.get("message") for e in style_entries]))
+
+    # -- 5.6 batch.apply ------------------------------------------------------
+    batch_src = synthetic_set(td, 4)
+    out_dir = td / "batch_out"
+    out6, _ = studio_rpc(td / "store_batch", [
+        {"jsonrpc": "2.0", "id": 1, "method": "batch.apply",
+         "params": {"paths": [str(p) for p in batch_src], "out_dir": str(out_dir),
+                    "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.4}}],
+                    "output": {"format": "png", "width": 128}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "batch.apply",
+         "params": {"paths": [str(p) for p in batch_src], "out_dir": str(batch_src[0].parent),
+                    "actor": AGENT_A, "ops": [], "output": {"format": "png", "width": 64}}},
+    ], timeout=1800)
+    batch = res(out6[0])
+    batch_items = batch.get("results") or []
+    check("S5_6a_batch_applies_all",
+          int(batch.get("count") or 0) == len(batch_src)
+          and int(batch.get("ok_count") or 0) == len(batch_src)
+          and all(i.get("ok") for i in batch_items),
+          f"{len(batch_items)} results, {str(batch_items[:1])[:200]}")
+    check("S5_6b_batch_read_only_sources", batch.get("read_only_sources") is True, str(batch)[:200])
+    check("S5_6c_batch_writes_outputs",
+          all(Path(i["output_path"]).exists() for i in batch_items if i.get("output_path")),
+          str([i.get("output_path") for i in batch_items])[:240])
+    check("S5_6d_batch_distinct_inputs_valid_graphs",
+          all(len(i.get("graph_hash") or "") == 64 for i in batch_items)
+          and len({i.get("graph_hash") for i in batch_items}) == len(batch_src),
+          str({i.get("graph_hash") for i in batch_items}))
+    refused = res(out6[1])
+    check("S5_6e_batch_refuses_source_dir_out_dir",
+          refused.get("ok_count") == 0 and refused.get("fail_count") == len(batch_src)
+          and all("out_dir" in (i.get("error") or "") for i in (refused.get("results") or [])),
+          str(refused.get("results"))[:240])
+    left = [p.name for p in batch_src[0].parent.iterdir()
+            if p.suffix.lower() in {".png", ".xmp", ".jpg"}]
+    check("S5_6f_batch_wrote_nothing_next_to_sources", not left, str(left))
+    return verbs
+
+# ---------------------------------------------------------------------------
+# Section 6 - pilot regressions B1..B7
+# ---------------------------------------------------------------------------
+def rows_as_list(rows, extra=()):
+    out = []
+    for (op, inst), r in rows.items():
+        out.append({"op": op, "inst": inst, "params": r["params"], "blendop": r["blendop"],
+                    "blendop_version": r["blendop_version"], "modversion": r["modversion"],
+                    "enabled": r["enabled"], "multi_name": r["multi_name"]})
+    out.extend(extra)
+    return out
+
+
+def section_pilot_regressions(td, verbs):
+    print("\n--- Section 6: pilot regressions B1-B7 ---")
+    raw = RAW_IN_USE[0]
+    exposure_seed = {"op": "exposure", "modversion": 7, "inst": 0,
+                     "params": struct.pack("<iffffii", 0, 0.0, 0.0, 50.0, -4.0, 0, 0)}
+    no_mask = bytes(420)
+
+    # -- B1: toneequal v2 72-byte layout + guided-filter defaults -------------
+    te = bytearray(72)
+    for i, v in enumerate([-3.0, -2.0, -1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 2.0]):
+        struct.pack_into("<f", te, i * 4, v)
+    struct.pack_into("<f", te, 36, 5.0)    # exposure_inf, the guided-filter working LDR range
+    struct.pack_into("<f", te, 40, 3.0)    # smoothing (sigma of the guided blur)
+    struct.pack_into("<f", te, 44, 5.0)    # feathering
+    struct.pack_into("<f", te, 48, 0.0)
+    struct.pack_into("<f", te, 52, 2.0)    # contrast_boost
+    struct.pack_into("<f", te, 56, 0.75)   # exposure_boost
+    struct.pack_into("<iii", te, 60, 4, 5, 1)
+    b1_in = write_xmp(td / "B1_toneequal.xmp", [
+        exposure_seed,
+        {"op": "toneequal", "modversion": 2, "inst": 0, "params": bytes(te), "blendop": no_mask},
+    ])
+    corrupt = "gz03" + base64.b64encode(gzip_wrapped(bytes(te))).decode()
+    b1_bad = write_xmp(td / "B1_toneequal_corrupt.xmp", [
+        {"op": "toneequal", "modversion": 2, "inst": 0, "params": corrupt, "blendop": no_mask},
+    ])
+    out, _ = studio_rpc(td / "store_b1", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b1", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "b1", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.0}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "xmp.import",
+         "params": {"doc": "b1", "branch": "b1", "path": str(b1_in)}},
+        {"jsonrpc": "2.0", "id": 4, "method": "grade.validate", "params": {"doc": "b1", "branch": "b1"}},
+        {"jsonrpc": "2.0", "id": 5, "method": "xmp.export",
+         "params": {"doc": "b1", "branch": "b1", "path": str(td / "B1_out.xmp")}},
+        {"jsonrpc": "2.0", "id": 6, "method": "xmp.import",
+         "params": {"doc": "b1", "branch": "b1bad", "path": str(b1_bad)}},
+    ])
+    imported, valid = res(out[2]), res(out[3])
+    check("B1a_toneequal_import_clean",
+          imported.get("commit") and not (imported.get("warnings") or []),
+          str(imported.get("warnings"))[:240])
+    check("B1b_toneequal_validates_lossless", valid.get("xmp_lossless") is True, str(valid)[:240])
+    out_rows = xmp_rows(td / "B1_out.xmp") if (td / "B1_out.xmp").exists() else {}
+    te_out = (out_rows.get(("toneequal", 0)) or {})
+    te_bytes = te_out.get("params") or b""
+    evs = [struct.unpack_from("<f", te_bytes, i * 4)[0] for i in range(9)] if len(te_bytes) >= 36 else []
+    check("B1c_toneequal_72_byte_layout", len(te_bytes) == 72, str(len(te_bytes)))
+    check("B1d_toneequal_ev_ramp",
+          len(evs) == 9 and all(abs(a - b) < 1e-5 for a, b in
+                                zip(evs, [-3.0, -2.0, -1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 2.0])), str(evs))
+    check("B1e_toneequal_guided_defaults",
+          len(te_bytes) == 72
+          and abs(struct.unpack_from("<f", te_bytes, 36)[0] - 5.0) < 1e-6
+          and abs(struct.unpack_from("<f", te_bytes, 40)[0] - 3.0) < 1e-6
+          and abs(struct.unpack_from("<f", te_bytes, 44)[0] - 5.0) < 1e-6
+          and abs(struct.unpack_from("<f", te_bytes, 52)[0] - 2.0) < 1e-6
+          and abs(struct.unpack_from("<f", te_bytes, 56)[0] - 0.75) < 1e-6
+          and struct.unpack_from("<iii", te_bytes, 60) == (4, 5, 1),
+          str(te_bytes[36:72].hex()))
+    check("B1f_toneequal_modversion_and_blendop",
+          te_out.get("modversion") == 2 and len(te_out.get("blendop") or b"") == 420,
+          f"modversion={te_out.get('modversion')} blendop={len(te_out.get('blendop') or b'')}")
+    bad_warnings = [w.get("code") for w in (res(out[5]).get("warnings") or [])]
+    check("B1g_undecodable_params_warn_loudly", "XMP_PARAMS_UNDECODABLE" in bad_warnings,
+          str(bad_warnings))
+
+    # -- B2: diffuse 60-byte layout + full agx round-trip ---------------------
+    agx = {"op": "agx", "params": {
+        "look_lift": 0.05, "look_slope": 1.2, "look_brightness": 0.95, "look_saturation": 1.15,
+        "look_original_hue_mix_ratio": 0.45, "range_black_relative_ev": -9.5,
+        "range_white_relative_ev": 7.25, "dynamic_range_scaling": 0.15,
+        "curve_pivot_x": 0.55, "curve_pivot_y_linear_output": 0.2,
+        "curve_contrast_around_pivot": 2.6, "curve_linear_ratio_below_pivot": 0.05,
+        "curve_linear_ratio_above_pivot": 0.1, "curve_toe_power": 1.4,
+        "curve_shoulder_power": 3.0, "curve_gamma": 2.1, "auto_gamma": False,
+        "curve_target_display_black_ratio": 0.01, "curve_target_display_white_ratio": 0.98,
+        "base_primaries": 1, "red_inset": 0.02, "red_rotation": 0.5,
+        "master_outset_ratio": 1.02, "hdr_purity": 0.6}}
+    diffuse = {"op": "diffuse", "params": {"iterations": 3, "sharpness": 0.4}}
+    out, _ = studio_rpc(td / "store_b2", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b2", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "b2", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [diffuse, agx, {"op": "exposure", "params": {"exposure": 0.25}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "xmp.export",
+         "params": {"doc": "b2", "path": str(td / "B2_a.xmp")}},
+        {"jsonrpc": "2.0", "id": 4, "method": "xmp.import",
+         "params": {"doc": "b2", "branch": "rt", "path": str(td / "B2_a.xmp")}},
+        {"jsonrpc": "2.0", "id": 5, "method": "xmp.export",
+         "params": {"doc": "b2", "branch": "rt", "path": str(td / "B2_b.xmp")}},
+        {"jsonrpc": "2.0", "id": 6, "method": "grade.validate", "params": {"doc": "b2", "branch": "rt"}},
+    ])
+    a_rows = xmp_rows(td / "B2_a.xmp") if (td / "B2_a.xmp").exists() else {}
+    b_rows = xmp_rows(td / "B2_b.xmp") if (td / "B2_b.xmp").exists() else {}
+    d_a, d_b = a_rows.get(("diffuse", 0)) or {}, b_rows.get(("diffuse", 0)) or {}
+    g_a, g_b = a_rows.get(("agx", 0)) or {}, b_rows.get(("agx", 0)) or {}
+    check("B2a_diffuse_60_byte_layout",
+          len(d_a.get("params") or b"") == 60
+          and struct.unpack_from("<i", d_a["params"], 0)[0] == 3
+          and abs(struct.unpack_from("<f", d_a["params"], 4)[0] - 0.4) < 1e-6,
+          f"len={len(d_a.get('params') or b'')}")
+    check("B2b_agx_blob_present", len(g_a.get("params") or b"") >= 128,
+          f"len={len(g_a.get('params') or b'')}")
+    check("B2c_diffuse_round_trip_identical", d_a.get("params") == d_b.get("params"),
+          f"{len(d_a.get('params') or b'')} vs {len(d_b.get('params') or b'')}")
+    check("B2d_agx_round_trip_identical", g_a.get("params") == g_b.get("params"),
+          f"{len(g_a.get('params') or b'')} vs {len(g_b.get('params') or b'')}")
+    check("B2e_agx_validate_lossless",
+          bool(res(out[3]).get("commit")) and res(out[5]).get("xmp_lossless") is True,
+          f"import={str(out[3].get('error'))[:160]} validate={str(out[5])[:200]}")
+    # the agx values must survive at the documented offsets too, not just be copied
+    agx_bytes = g_a.get("params") or b""
+    check("B2f_agx_numeric_survives",
+          len(agx_bytes) >= 112
+          and abs(struct.unpack_from("<f", agx_bytes, 0)[0] - 0.05) < 1e-4
+          and abs(struct.unpack_from("<f", agx_bytes, 20)[0] - (-9.5)) < 1e-4
+          and abs(struct.unpack_from("<f", agx_bytes, 24)[0] - 7.25) < 1e-4
+          and abs(struct.unpack_from("<f", agx_bytes, 84)[0] - 0.02) < 1e-4
+          and abs(struct.unpack_from("<f", agx_bytes, 88)[0] - 0.5) < 1e-4,
+          agx_bytes[:32].hex())
+
+    # -- B3: parametric-only mask blobs (blendif == 0) ------------------------
+    out, _ = studio_rpc(td / "store_b3a", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b3", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "b3", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.2},
+                             "mask": {"parametric": {"Jz": {"min": 0.0, "low": 0.1,
+                                                            "high": 0.8, "max": 1.0}}}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "xmp.export",
+         "params": {"doc": "b3", "path": str(td / "B3_a.xmp")}},
+    ])
+    b3_rows = xmp_rows(td / "B3_a.xmp") if (td / "B3_a.xmp").exists() else {}
+    exp_row = b3_rows.get(("exposure", 0)) or {}
+    blend = bytearray(exp_row.get("blendop") or b"")
+    had_param = len(blend) == 420
+    if had_param:
+        struct.pack_into("<i", blend, 28, 0)   # darktable's "parametric channels only, no blendif"
+    b3_in = write_xmp(td / "B3_zero.xmp", [{"op": "exposure", "modversion": 7, "inst": 0,
+                                            "params": exp_row.get("params") or b"",
+                                            "blendop": bytes(blend)}])
+    out, _ = studio_rpc(td / "store_b3b", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b3", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "b3", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.0}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "xmp.import",
+         "params": {"doc": "b3", "branch": "z", "path": str(b3_in)}},
+        {"jsonrpc": "2.0", "id": 4, "method": "grade.validate", "params": {"doc": "b3", "branch": "z"}},
+        {"jsonrpc": "2.0", "id": 5, "method": "xmp.export",
+         "params": {"doc": "b3", "branch": "z", "path": str(td / "B3_out.xmp")}},
+        {"jsonrpc": "2.0", "id": 6, "method": "doc.get", "params": {"doc": "b3", "branch": "z"}},
+    ])
+    check("B3a_parametric_blendif_zero_accepted", had_param and not out[2].get("error"),
+          f"blob={len(exp_row.get('blendop') or b'')} err={str(out[2].get('error'))[:160]}")
+    v3 = res(out[3])
+    check("B3b_no_empty_parametric_mask_error",
+          "EMPTY_PARAMETRIC_MASK" not in json.dumps(v3), str(v3)[:240])
+    check("B3c_parametric_blendif_zero_round_trips",
+          (xmp_rows(td / "B3_out.xmp").get(("exposure", 0)) or {}).get("blendop")
+          and struct.unpack_from("<i",
+                                 (xmp_rows(td / "B3_out.xmp")[("exposure", 0)])["blendop"], 28)[0] == 0,
+          str(out[4].get("error"))[:160])
+    mask3 = ((res(out[5]).get("graph") or {}).get("ops", {}).get("ops") or [{}])[-1].get("mask") or {}
+    check("B3d_parametric_mask_reported", (mask3.get("parametric") or {}).get("blendif") == 0,
+          str(mask3)[:200])
+
+    # -- B4: multi-instance + opaque pass-through ----------------------------
+    out, _ = studio_rpc(td / "store_b4", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b4", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "b4", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "toneequal", "instance": 0, "params": {"smoothing": 1.5}},
+                            {"op": "toneequal", "instance": 1, "params": {"smoothing": 2.5}},
+                            {"op": "exposure", "params": {"exposure": 0.15}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "grade.validate", "params": {"doc": "b4"}},
+        {"jsonrpc": "2.0", "id": 4, "method": "xmp.export",
+         "params": {"doc": "b4", "path": str(td / "B4_a.xmp")}},
+    ])
+    a_rows = xmp_rows(td / "B4_a.xmp") if (td / "B4_a.xmp").exists() else {}
+    mi_ok = ([k for k in a_rows if k[0] == "toneequal"] == [("toneequal", 0), ("toneequal", 1)])
+    check("B4a_multi_instance_exported_twice", mi_ok,
+          str([k for k in a_rows if k[0] == "toneequal"]))
+    check("B4b_multi_instance_distinct_params",
+          mi_ok and a_rows[("toneequal", 0)]["params"] != a_rows[("toneequal", 1)]["params"],
+          "the two instances share a params blob")
+    check("B4c_multi_instance_validates_lossless", res(out[2]).get("xmp_lossless") is True,
+          str(res(out[2]).get("lossy_constructs")))
+    # opaque row: an unimplemented `highlights` instance must pass through and warn
+    opaque_blob = bytes(range(32))
+    b4_in = write_xmp(td / "B4_opaque.xmp", rows_as_list(a_rows, [
+        {"op": "highlights", "modversion": 4, "inst": 0, "params": opaque_blob}]))
+    out, _ = studio_rpc(td / "store_b4b", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b4", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 11, "method": "grade.apply",
+         "params": {"doc": "b4", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.0}}]}},
+        {"jsonrpc": "2.0", "id": 2, "method": "xmp.import",
+         "params": {"doc": "b4", "branch": "op", "path": str(b4_in)}},
+        {"jsonrpc": "2.0", "id": 3, "method": "xmp.export",
+         "params": {"doc": "b4", "branch": "op", "path": str(td / "B4_b.xmp")}},
+        {"jsonrpc": "2.0", "id": 4, "method": "render",
+         "params": {"doc": "b4", "branch": "op", "out_path": str(td / "B4.png"),
+                    "output": {"format": "png", "width": 256}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "grade.validate", "params": {"doc": "b4", "branch": "op"}},
+    ])
+    b_rows = xmp_rows(td / "B4_b.xmp") if (td / "B4_b.xmp").exists() else {}
+    warn_codes = [w.get("code") for w in (res(out[2]).get("warnings") or [])]
+    check("B4d_opaque_import_warns",
+          any(w in ("XMP_OPAQUE_PASSTHROUGH", "XMP_BASELINE_PASSTHROUGH") for w in warn_codes),
+          str(warn_codes))
+    check("B4e_opaque_row_preserved_bytewise",
+          (b_rows.get(("highlights", 0)) or {}).get("params") == opaque_blob,
+          str((b_rows.get(("highlights", 0)) or {}).get("params")))
+    check("B4f_opaque_render_continues",
+          bool(res(out[4]).get("pixels_sha256")) and "highlights#0" in (res(out[4]).get("opaque_ops") or []),
+          f"{str(out[4].get('error'))[:160]} opaque={res(out[4]).get('opaque_ops')}")
+    check("B4g_opaque_render_warns", any(w.get("code") == "OPAQUE_PASSTHROUGH"
+                                         for w in (res(out[4]).get("warnings") or [])),
+          str(res(out[4]).get("warnings"))[:240])
+    # a genuinely unsupported *instance* of a supported op must be refused loudly
+    lossy_in = write_xmp(td / "B4_lossy.xmp", [dict(exposure_seed),
+                                               {"op": "denoiseprofile", "modversion": 12, "inst": 1,
+                                                "params": (a_rows.get(("toneequal", 0)) or {})
+                                                .get("params") or bytes(20)}])
+    out, _ = studio_rpc(td / "store_b4c", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b4", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 11, "method": "grade.apply",
+         "params": {"doc": "b4", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.0}}]}},
+        {"jsonrpc": "2.0", "id": 2, "method": "xmp.import",
+         "params": {"doc": "b4", "branch": "lossy", "path": str(lossy_in)}},
+        {"jsonrpc": "2.0", "id": 3, "method": "grade.validate", "params": {"doc": "b4", "branch": "lossy"}},
+        {"jsonrpc": "2.0", "id": 4, "method": "xmp.export",
+         "params": {"doc": "b4", "branch": "lossy", "path": str(td / "B4_lossy_out.xmp")}},
+        {"jsonrpc": "2.0", "id": 5, "method": "xmp.export",
+         "params": {"doc": "b4", "branch": "lossy", "path": str(td / "B4_lossy_ok.xmp"),
+                    "allow_lossy": True}},
+    ])
+    lv = res(out[3])
+    check("B4h_unsupported_instance_reported",
+          lv.get("xmp_lossless") is False
+          and any("denoiseprofile#1" in c for c in (lv.get("lossy_constructs") or [])),
+          str(lv.get("lossy_constructs")))
+    check("B4i_unsupported_instance_export_refused",
+          err_type(out[4]) == "XMP_LOSSY_EXPORT" and not (td / "B4_lossy_out.xmp").exists(),
+          f"{err_type(out[4])} exists={(td / 'B4_lossy_out.xmp').exists()}")
+    check("B4j_allow_lossy_export_succeeds", (td / "B4_lossy_ok.xmp").exists(),
+          str(out[5].get("error"))[:200])
+
+    # -- B5: EXIF/ICC embedding + real ROI crop ------------------------------
+    out, _ = studio_rpc(td / "store_b5", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b5", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "b5", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.2}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "render",
+         "params": {"doc": "b5", "out_path": str(td / "B5_full.png"),
+                    "output": {"format": "png", "bit_depth": 16, "color_space": "display-p3"}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "render",
+         "params": {"doc": "b5", "out_path": str(td / "B5_roi.png"),
+                    "output": {"format": "png", "bit_depth": 8, "roi": [0.1, 0.2, 0.6, 0.8]}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "render",
+         "params": {"doc": "b5", "out_path": str(td / "B5.jpg"),
+                    "output": {"format": "jpeg", "quality": 90}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "render",
+         "params": {"doc": "b5", "out_path": str(td / "B5_plain.png"),
+                    "output": {"format": "png", "bit_depth": 8}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "doc.inspect", "params": {"doc": "b5"}},
+    ])
+    full, roi, jpg, plain = res(out[2]), res(out[3]), res(out[4]), res(out[5])
+    exif_model = str((res(out[6]).get("exif") or {}).get("model") or "")
+    full_bytes = (td / "B5_full.png").read_bytes() if (td / "B5_full.png").exists() else b""
+    roi_bytes = (td / "B5_roi.png").read_bytes() if (td / "B5_roi.png").exists() else b""
+    jpg_bytes = (td / "B5.jpg").read_bytes() if (td / "B5.jpg").exists() else b""
+    check("B5a_p3_icc_embedded",
+          full.get("icc", {}).get("embedded") is True
+          and full.get("icc", {}).get("color_space") == "display-p3" and b"iCCP" in full_bytes,
+          f"icc={full.get('icc')} iCCP={b'iCCP' in full_bytes}")
+    check("B5b_png_exif_embedded",
+          b"eXIf" in full_bytes and b"Blazingtable" in full_bytes, str(len(full_bytes)))
+    check("B5c_png_exif_carries_camera",
+          bool(exif_model) and exif_model.encode() in full_bytes,
+          f"model={exif_model!r}")
+    check("B5d_jpeg_exif_embedded", b"Exif" in jpg_bytes and not b"iCCP" in jpg_bytes,
+          str(len(jpg_bytes)))
+    check("B5e_roi_crops_geometry",
+          roi.get("roi", {}).get("applied") is True
+          and 0 < roi.get("width", 0) < full.get("width", 0)
+          and 0 < roi.get("height", 0) < full.get("height", 0)
+          and abs(roi.get("width", 0) / max(1, full.get("width", 1)) - 0.5) < 0.02,
+          f"{roi.get('width')}x{roi.get('height')} roi={roi.get('roi')} full={full.get('width')}x{full.get('height')}")
+    check("B5f_roi_changes_pixels", roi.get("pixels_sha256") != full.get("pixels_sha256"),
+          "ROI render returned full-frame pixels")
+    check("B5g_roi_png_valid", roi_bytes.startswith(b"\x89PNG") and len(roi_bytes) < len(full_bytes),
+          f"{len(roi_bytes)} vs {len(full_bytes)}")
+    check("B5h_container_only_changes_file",
+          jpg.get("pixels_sha256") == plain.get("pixels_sha256")
+          and jpg.get("file_sha256") != plain.get("file_sha256"),
+          f"px {str(jpg.get('pixels_sha256'))[:12]} vs {str(plain.get('pixels_sha256'))[:12]}")
+
+    # -- B6: bounded cache under pressure (metal + unified memory) ------------
+    lru = verbs.get("lru") or {}
+    srcs = synthetic_set(td, 8)
+    bounded, _ = studio_rpc(td / "store_b6a", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": f"d{i}", "path": str(p)}}
+        for i, p in enumerate(srcs)] + [
+        {"jsonrpc": "2.0", "id": 100, "method": "render",
+         "params": {"doc": f"d{i}", "out_path": str(td / f"b6_{i}.png"),
+                    "output": {"format": "png", "width": 96}}} for i in range(len(srcs))] + [
+        {"jsonrpc": "2.0", "id": 200, "method": "studio.status", "params": {}},
+    ], extra=("--max-cached-sources", 2))
+    unbounded, _ = studio_rpc(td / "store_b6b", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": f"d{i}", "path": str(p)}}
+        for i, p in enumerate(srcs)] + [
+        {"jsonrpc": "2.0", "id": 100, "method": "render",
+         "params": {"doc": f"d{i}", "out_path": str(td / f"b6u_{i}.png"),
+                    "output": {"format": "png", "width": 96}}} for i in range(len(srcs))] + [
+        {"jsonrpc": "2.0", "id": 200, "method": "studio.status", "params": {}},
+    ], extra=("--max-cached-sources", 0))
+    by_b = {o.get("id"): o for o in bounded}
+    by_u = {o.get("id"): o for o in unbounded}
+    st_b, st_u = res(by_b[200]), res(by_u[200])
+    check("B6a_bounded_cache_sources", int(st_b.get("cached_sources") or 0) <= 2
+          and int(st_u.get("cached_sources") or 0) == len(srcs),
+          f"bounded={st_b.get('cached_sources')} unbounded={st_u.get('cached_sources')}")
+    check("B6b_bounded_cache_bytes",
+          int(st_b.get("cache_bytes") or 0) < int(st_u.get("cache_bytes") or 0),
+          f"{st_b.get('cache_bytes')} vs {st_u.get('cache_bytes')}")
+    check("B6c_bounded_metal_footprint",
+          int(st_b.get("metal_allocated_bytes") or 0) <= int(st_u.get("metal_allocated_bytes") or 0),
+          f"{st_b.get('metal_allocated_bytes')} vs {st_u.get('metal_allocated_bytes')}")
+    check("B6d_eviction_pressure_counted", int(st_b.get("cache_evictions") or 0) >= len(srcs) - 2,
+          str(st_b.get("cache_evictions")))
+    check("B6e_lru_run_bounded", lru.get("cached_max", 99) <= 4 and lru.get("evictions", 0) > 0
+          and lru.get("open_docs") == 8,
+          str(lru))
+
+    # -- B7: opaque `spots` rows render, warn, round-trip --------------------
+    spots_blob = bytes(range(64)) * 2
+    b7_in = write_xmp(td / "B7_spots.xmp", [
+        exposure_seed,
+        {"op": "spots", "modversion": 2, "inst": 0, "params": spots_blob},
+    ])
+    out, _ = studio_rpc(td / "store_b7", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b7", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+         "params": {"doc": "b7", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "exposure", "params": {"exposure": 0.0}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "xmp.import",
+         "params": {"doc": "b7", "branch": "sp", "path": str(b7_in)}},
+        {"jsonrpc": "2.0", "id": 4, "method": "render",
+         "params": {"doc": "b7", "branch": "sp", "out_path": str(td / "B7.png"),
+                    "output": {"format": "png", "width": 256}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "xmp.export",
+         "params": {"doc": "b7", "branch": "sp", "path": str(td / "B7_out.xmp")}},
+        {"jsonrpc": "2.0", "id": 6, "method": "grade.validate", "params": {"doc": "b7", "branch": "sp"}},
+    ])
+    w7 = [w.get("code") for w in (res(out[2]).get("warnings") or [])]
+    check("B7a_spots_opaque_warning", "XMP_OPAQUE_PASSTHROUGH" in w7, str(w7))
+    check("B7b_spots_render_succeeds",
+          bool(res(out[3]).get("pixels_sha256")) and (td / "B7.png").exists(),
+          str(out[3].get("error"))[:200])
+    check("B7c_spots_reported_as_opaque", "spots#0" in (res(out[3]).get("opaque_ops") or []),
+          str(res(out[3]).get("opaque_ops")))
+    check("B7d_spots_export_lossless",
+          (xmp_rows(td / "B7_out.xmp").get(("spots", 0)) or {}).get("params") == spots_blob
+          if (td / "B7_out.xmp").exists() else False,
+          str(out[4].get("error"))[:200])
+    check("B7e_spots_validate_lossless", res(out[5]).get("xmp_lossless") is True, str(res(out[5]))[:240])
+
+# ---------------------------------------------------------------------------
+# Section 7 - 100-RAW bounded-memory stress over the read-only corpus
+# ---------------------------------------------------------------------------
+def section_stress_corpus(td):
+    print("\n--- Section 7: 100-RAW bounded-memory stress (read-only corpus) ---")
+    if not CORPUS.is_dir():
+        skip("S7_all", f"no corpus at bench/corpus/sony-a7ii-random-100 under {ROOT}")
+        return
+    raws = [p for p in sorted(CORPUS.rglob("*"))
+            if p.is_file() and p.suffix.lower() in RAW_EXT]
+    if len(raws) < 20:
+        skip("S7_all", f"only {len(raws)} RAW(s) in the corpus, need >= 20")
+        return
+    sample = raws[:20]
+    before = corpus_listing(CORPUS)
+    print(f"      corpus: {len(raws)} RAW(s), stress sample: {len(sample)}")
+
+    # one-source baseline for the byte budget
+    out, _ = studio_rpc(td / "store_s7_base", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "s", "path": str(sample[0])}},
+        {"jsonrpc": "2.0", "id": 2, "method": "render",
+         "params": {"doc": "s", "out_path": str(td / "s7_base.png"),
+                    "output": {"format": "png", "width": 256}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "studio.status", "params": {}},
+    ], timeout=1800)
+    single_bytes = int(res(out[2]).get("cache_bytes") or 0)
+    check("S7_0_single_source_baseline", single_bytes > 0, str(res(out[2]))[:200])
+
+    def stress(store, cap, prefix):
+        reqs, i, sids = [], 0, []
+
+        def add(method, params):
+            nonlocal i
+            i += 1
+            reqs.append({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+            return i
+
+        first = None
+        for k, p in enumerate(sample):
+            add("doc.open", {"doc": f"d{k}", "path": str(p)})
+            add("grade.apply", {"doc": f"d{k}", "expect_head": "*", "actor": AGENT_A,
+                                "ops": [{"op": "exposure", "params": {"exposure": 0.1}}]})
+            rid = add("render", {"doc": f"d{k}", "out_path": str(td / f"{prefix}{k}.png"),
+                                 "output": {"format": "png", "width": 128}})
+            if k == 0:
+                first = rid
+            sids.append(add("studio.status", {}))
+        again = add("render", {"doc": "d0", "out_path": str(td / f"{prefix}again.png"),
+                               "output": {"format": "png", "width": 128}})
+        sids.append(add("studio.status", {}))
+        out, _ = studio_rpc(td / store, reqs, timeout=5400,
+                            extra=("--max-cached-sources", cap))
+        framing_ok(f"S7_{prefix}_framing", out, reqs)
+        by = {o.get("id"): o for o in out}
+        statuses = [res(by[s]) for s in sids]
+        return {
+            "first_px": res(by[first]).get("pixels_sha256"),
+            "again_px": res(by[again]).get("pixels_sha256"),
+            "first_docs": res(by[first]).get("decode_count"),
+            "again_docs": res(by[again]).get("decode_count"),
+            "cached": [int(s.get("cached_sources") or 0) for s in statuses],
+            "bytes": [int(s.get("cache_bytes") or 0) for s in statuses],
+            "metal": [int(s.get("metal_allocated_bytes") or 0) for s in statuses],
+            "evictions": int(statuses[-1].get("cache_evictions") or 0),
+            "open_docs": int(statuses[-1].get("open_docs") or 0),
+            "elapsed_s": round(float(statuses[-1].get("elapsed_ms") or 0) / 1000.0, 2),
+            "decodes": int(statuses[-1].get("decode_count") or 0),
+        }
+
+    bounded = stress("store_s7_bounded", 4, "bounded_")
+    check("S7_1a_bounded_cached_sources", max(bounded["cached"]) <= 4, str(bounded["cached"]))
+    check("S7_1b_bounded_cache_bytes",
+          max(bounded["bytes"]) <= 4 * max(single_bytes, 60 * 1024 * 1024) and max(bounded["bytes"]) > 0,
+          f"max={max(bounded['bytes'])} 1-raw={single_bytes}")
+    check("S7_1c_evictions_occurred", bounded["evictions"] >= len(sample) - 4,
+          f"evictions={bounded['evictions']} docs={len(sample)}")
+    check("S7_1d_docs_retained_while_pixels_evict", bounded["open_docs"] == len(sample),
+          f"open_docs={bounded['open_docs']} cached={max(bounded['cached'])}")
+    check("S7_1e_render_identical_after_eviction",
+          bool(bounded["first_px"]) and bounded["first_px"] == bounded["again_px"],
+          f"{str(bounded['first_px'])[:12]} vs {str(bounded['again_px'])[:12]}")
+    check("S7_1f_redecode_after_eviction",
+          bounded["first_docs"] is not None and bounded["again_docs"] is not None
+          and bounded["again_docs"] > bounded["first_docs"],
+          f"{bounded['first_docs']} -> {bounded['again_docs']}")
+
+    unbounded = stress("store_s7_unbounded", 0, "unbounded_")
+    check("S7_2a_unbounded_keeps_every_source", max(unbounded["cached"]) == len(sample),
+          str(unbounded["cached"]))
+    check("S7_2b_unbounded_never_evicts", unbounded["evictions"] == 0, str(unbounded["evictions"]))
+    check("S7_2c_bounded_memory_wins",
+          max(bounded["bytes"]) * 3 < max(unbounded["bytes"])
+          and max(bounded["metal"]) < max(unbounded["metal"]),
+          f"cache {max(bounded['bytes'])} vs {max(unbounded['bytes'])}, "
+          f"metal {max(bounded['metal'])} vs {max(unbounded['metal'])}")
+    check("S7_2d_bounded_not_slower", bounded["elapsed_s"] <= unbounded["elapsed_s"] * 2.5 + 5,
+          f"bounded={bounded['elapsed_s']}s unbounded={unbounded['elapsed_s']}s")
+    print(f"      bounded: cached<=4, peak {max(bounded['bytes']) / 2**20:.1f} MiB, "
+          f"{bounded['evictions']} evictions, {bounded['elapsed_s']}s")
+    print(f"      unbounded: cached={max(unbounded['cached'])}, peak "
+          f"{max(unbounded['bytes']) / 2**20:.1f} MiB, {unbounded['elapsed_s']}s")
+
+    # --cache-mb: a hard byte budget must evict well below the doc count
+    budget, _ = studio_rpc(td / "store_s7_budget", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": f"c{i}", "path": str(p)}}
+        for i, p in enumerate(sample[:6])] + [
+        {"jsonrpc": "2.0", "id": 10 + i, "method": "render",
+         "params": {"doc": f"c{i}", "out_path": str(td / f"budget_{i}.png"),
+                    "output": {"format": "png", "width": 128}}} for i in range(6)] + [
+        {"jsonrpc": "2.0", "id": 30, "method": "studio.status", "params": {}},
+    ], timeout=1800, extra=("--max-cached-sources", 0, "--cache-mb", 8))
+    st = res({o.get("id"): o for o in budget}[30])
+    check("S7_2e_cache_mb_budget_enforced",
+          int(st.get("cache_mb") or 0) == 8 and int(st.get("cached_sources") or 0) <= 1
+          and int(st.get("cache_evictions") or 0) >= 5, str(st)[:240])
+
+    # full-directory cull: every image scored, nothing written
+    out, _ = studio_rpc(td / "store_s7_cull", [
+        {"jsonrpc": "2.0", "id": 1, "method": "shoot.cull",
+         "params": {"path": str(CORPUS), "limit": 0}},
+    ], timeout=5400)
+    cull = res(out[0])
+    items = cull.get("items") or []
+    check("S7_3a_cull_scores_whole_directory", len(items) == len(raws),
+          f"{len(items)} items for {len(raws)} RAW(s)")
+    check("S7_3b_cull_summary_consistent",
+          sum(int(v or 0) for v in (cull.get("summary") or {}).values() if isinstance(v, int)) == len(items),
+          str(cull.get("summary")))
+    check("S7_3c_cull_read_only", cull.get("read_only") is True, str(cull.get("read_only")))
+    check("S7_3d_cull_reports_per_image_timing",
+          float(cull.get("ms_per_image") or 0) > 0 and float(cull.get("total_ms") or 0) > 0,
+          f"total={cull.get('total_ms')} per_image={cull.get('ms_per_image')}")
+    check("S7_3e_cull_items_unique", len({i.get("path") for i in items}) == len(items),
+          f"{len({i.get('path') for i in items})} unique of {len(items)}")
+
+    check("S7_5_corpus_unmodified", corpus_listing(CORPUS) == before,
+          f"{len(before)} files snapshotted")
+    stray = [p for p in CORPUS.rglob("*")
+             if p.is_file() and p.suffix.lower() in {".xmp", ".png", ".jpg", ".jpeg"}]
+    check("S7_6_no_sidecar_artifacts", not stray, str(stray[:4]))
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 def section_blob_and_close(td, raw):
@@ -609,9 +1685,9 @@ def main():
         section_render_matrix(td)
         section_raster_ai_masks(td)
         section_studio_note(td)
-        if len(RAWS) > 1:
-            print(f"note: {len(RAWS) - 1} additional corpus RAW(s) available but unused "
-                  f"for runtime reasons")
+        verbs = section_agent_verbs(td)
+        section_pilot_regressions(td, verbs)
+        section_stress_corpus(td)
 
     after = corpus_listing()
     check("S9_0_corpus_untouched", before == after,
