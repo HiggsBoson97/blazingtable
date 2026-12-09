@@ -17,6 +17,10 @@
 
 namespace bt {
 
+// Defined after the internal OpSpec/custom-key tables below; the published
+// contract body is a pure function of those tables.
+std::string engine_op_catalog_json();
+
 namespace {
 
 // -----------------------------------------------------------------------------
@@ -502,7 +506,15 @@ static void parse_json_mask(const JsonVal& jmask,
       }
       s.rx = std::max(0.002f, rx);
       s.ry = std::max(0.002f, ry);
-      s.rotation = deg * 3.14159265f / 180.0f;
+      // darktable's gradient form has no radii: it is a line through (cx, cy)
+      // defined by rotation + feather. Pinning the radii to the value the .xmp
+      // reader reconstructs keeps graph -> .xmp -> graph an exact fixed point
+      // instead of letting a radius silently change on export.
+      if (s.kind == MaskShapeKind::Gradient) {
+        s.rx = 0.25f;
+        s.ry = 0.25f;
+      }
+      s.rotation = xmp_deg_to_rad(deg);
       // Path/brush shapes carry no feather slot in darktable's mask_points blob,
       // so the reader always reconstructs 0.04 for them. Defaulting to the same
       // value here keeps compile -> render and dump -> render byte-identical.
@@ -713,7 +725,7 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
       os << ",\"ry\":";
       emit_json_number(os, s.ry, "mask.shape.ry");
       os << ",\"rotation_deg\":";
-      emit_json_number(os, s.rotation * 180.0f / 3.14159265f, "mask.shape.rotation_deg");
+      emit_json_number(os, xmp_rad_to_deg(s.rotation), "mask.shape.rotation_deg");
       os << ",\"feather\":";
       emit_json_number(os, s.feather, "mask.shape.feather");
       os << ",\"opacity\":";
@@ -1161,47 +1173,154 @@ static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeSt
   os << "}";
 }
 
-static std::string edit_contract_json() {
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Public engine op/param catalog — one table for --print-schema,
+// compile_edit_json, Studio Kernel, MCP and the desktop GUI.
+// ---------------------------------------------------------------------------
+namespace {
+
+// Operations PipeState can instantiate more than once (dedicated instance
+// vectors in the pipeline state). One authority for Studio + .xmp boundary.
+bool multi_instance_op(const std::string& op) {
+  return op == "exposure" || op == "colorbalancergb" || op == "rasterfile";
+}
+
+const char* engine_param_type(ParamKind k) {
+  switch (k) {
+    case ParamKind::Float: return "number";
+    case ParamKind::Bool: return "boolean";
+    case ParamKind::String: return "string";
+    case ParamKind::Int:
+    case ParamKind::UInt: return "integer";
+  }
+  return "number";
+}
+
+}  // namespace
+
+const std::vector<EngineOpMeta>& engine_op_catalog() {
+  static const std::vector<EngineOpMeta> catalog = [] {
+    std::vector<EngineOpMeta> out;
+    out.reserve(op_specs().size() + custom_op_keys().size());
+    for (const auto& spec : op_specs()) {
+      EngineOpMeta m;
+      m.op = spec.op;
+      m.mask = spec.mask != nullptr;
+      m.multi_instance = multi_instance_op(m.op);
+      for (const auto& p : spec.params) {
+        EngineParamMeta pm;
+        pm.key = p.key;
+        pm.type = engine_param_type(p.kind);
+        pm.count = p.count;
+        for (int v : p.values) pm.values.push_back(v);
+        if (p.alias) pm.alias_of = p.alias;
+        m.params.push_back(std::move(pm));
+      }
+      out.push_back(std::move(m));
+    }
+    for (const auto& [op, keys] : custom_op_keys()) {
+      EngineOpMeta m;
+      m.op = op;
+      m.mask = (op == "exposure" || op == "colorbalancergb" || op == "colorequal");
+      m.multi_instance = multi_instance_op(op);
+      if (op == "temperature") m.normalized = "red and blue are stored as ratios to green";
+      for (const auto& k : keys) {
+        EngineParamMeta pm;
+        pm.key = k.key;
+        pm.type = k.type;
+        pm.count = k.count;
+        if (!k.alias.empty()) pm.alias_of = k.alias;
+        pm.optional = k.optional;
+        pm.effect = k.effect;
+        m.params.push_back(std::move(pm));
+      }
+      out.push_back(std::move(m));
+    }
+    return out;
+  }();
+  return catalog;
+}
+
+const EngineOpMeta* find_engine_op(const std::string& op) {
+  // 'cacorrect' is darktable's pre-5.6 name of the same module.
+  const std::string name = (op == "cacorrect") ? "cacorrectrgb" : op;
+  for (const auto& m : engine_op_catalog()) {
+    if (m.op == name) return &m;
+  }
+  return nullptr;
+}
+
+bool engine_op_known(const std::string& op) { return find_engine_op(op) != nullptr; }
+
+const EngineParamMeta* find_engine_op_param(const EngineOpMeta& op, const std::string& key,
+                                            int32_t* index) {
+  if (index) *index = -1;
+  for (const auto& p : op.params) {
+    if (p.key == key) return &p;
+  }
+  for (const auto& p : op.params) {
+    if (p.alias_of.empty() || p.alias_of != key) continue;
+    return &p;
+  }
+  // Array-slot aliases ("sat_red" -> "sat[0]"): the metadata lives on the
+  // canonical array parameter, the index names the slot the alias writes to.
+  for (const auto& p : op.params) {
+    for (size_t i = 0; i < p.alias_of.size(); ++i) {
+      if (p.alias_of[i] != '[') continue;
+      const std::string base = p.alias_of.substr(0, i);
+      if (base != key) continue;
+      const int32_t slot = std::atoi(p.alias_of.c_str() + i + 1);
+      const EngineParamMeta* arr = find_engine_op_param(op, base);
+      if (!arr) return nullptr;
+      if (index) *index = slot;
+      return arr;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<std::string> engine_multi_instance_ops() {
+  std::vector<std::string> out;
+  for (const auto& m : engine_op_catalog()) {
+    if (m.multi_instance) out.push_back(m.op);
+  }
+  return out;
+}
+
+std::string engine_op_catalog_json() {
   std::ostringstream os;
   os << std::setprecision(std::numeric_limits<float>::max_digits10);
   os << "{";
   bool first_op = true;
-  auto open_op = [&](const std::string& op) {
-    os << (first_op ? "" : ",") << "\n      \"" << op << "\": {";
+  for (const auto& m : engine_op_catalog()) {
+    os << (first_op ? "" : ",") << "\n      \"" << m.op << "\": {";
     first_op = false;
-  };
-  for (const auto& spec : op_specs()) {
-    open_op(spec.op);
-    os << "\"mask\":" << (spec.mask ? "true" : "false") << ",\"params\":{";
-    for (size_t i = 0; i < spec.params.size(); ++i) {
-      const auto& p = spec.params[i];
-      const char* type = p.kind == ParamKind::Float ? "number"
-                         : p.kind == ParamKind::Bool ? "boolean"
-                         : p.kind == ParamKind::String ? "string" : "integer";
-      os << (i ? "," : "") << "\"" << p.key << "\":{\"type\":\"" << type << "\"";
+    os << "\"mask\":" << (m.mask ? "true" : "false");
+    if (!m.normalized.empty()) os << ",\"normalized\":\"" << json_escape(m.normalized) << "\"";
+    if (m.multi_instance) os << ",\"multi_instance\":true";
+    os << ",\"params\":{";
+    // Aliases are published next to their canonical parameter, in declaration
+    // order, so an agent sees every accepted key exactly once.
+    bool first_param = true;
+    for (const auto& p : m.params) {
+      os << (first_param ? "" : ",") << "\"" << p.key << "\":{\"type\":\"" << p.type << "\"";
+      first_param = false;
       if (p.count > 1) os << ",\"count\":" << p.count;
       if (!p.values.empty()) {
         os << ",\"enum\":[";
         for (size_t k = 0; k < p.values.size(); ++k) os << (k ? "," : "") << p.values[k];
         os << "]";
       }
+      if (p.optional) os << ",\"optional\":true";
+      if (p.effect != "pixels") os << ",\"effect\":\"" << json_escape(p.effect) << "\"";
       os << "}";
-      if (p.alias) os << ",\"" << p.alias << "\":{\"type\":\"" << type << "\",\"alias_of\":\"" << p.key << "\"}";
     }
-    os << "}}";
-  }
-  for (const auto& [op, keys] : custom_op_keys()) {
-    open_op(op);
-    os << "\"mask\":" << ((op == "exposure" || op == "colorbalancergb" || op == "colorequal") ? "true" : "false");
-    if (op == "temperature") os << ",\"normalized\":\"red and blue are stored as ratios to green\"";
-    os << ",\"params\":{";
-    for (size_t i = 0; i < keys.size(); ++i) {
-      os << (i ? "," : "") << "\"" << keys[i].key << "\":{\"type\":\"" << keys[i].type << "\"";
-      if (keys[i].count > 1) os << ",\"count\":" << keys[i].count;
-      if (!keys[i].alias.empty()) os << ",\"alias_of\":\"" << keys[i].alias << "\"";
-      if (keys[i].optional) os << ",\"optional\":true";
-      if (std::string(keys[i].effect) != "pixels") os << ",\"effect\":\"" << keys[i].effect << "\"";
-      os << "}";
+    for (const auto& p : m.params) {
+      if (p.alias_of.empty()) continue;
+      os << ",\"" << p.key << "\":{\"type\":\"" << p.type << "\",\"alias_of\":\""
+         << json_escape(p.alias_of) << "\"}";
     }
     os << "}}";
   }
@@ -1209,7 +1328,23 @@ static std::string edit_contract_json() {
   return os.str();
 }
 
-}  // namespace
+std::string engine_mask_schema_json() {
+  std::ostringstream os;
+  os << "{\"space\":[\"upright\",\"sensor\"],\"default_space\":\"upright\""
+     << ",\"shapes\":[\"ellipse\",\"circle\",\"gradient\",\"brush\",\"path\"]"
+     << ",\"shape_ops\":[\"union\",\"intersect\",\"diff\"],"
+     << "\"shape_fields\":[\"type\",\"cx\",\"cy\",\"rx\",\"ry\",\"rotation_deg\",\"feather\","
+     << "\"opacity\",\"invert\",\"op\",\"points\"],"
+     << "\"parametric_channels\":[\"Jz\",\"Cz\",\"hz\",\"gray\",\"red\",\"green\",\"blue\"],"
+     << "\"parametric_fields\":[\"min\",\"low\",\"high\",\"max\",\"boost\"],"
+     << "\"raster\":{\"fields\":[\"source\",\"instance\",\"id\",\"invert\"],"
+     << "\"sources\":[\"rasterfile\"]},"
+     << "\"ai\":{\"modes\":[\"subject\",\"point\",\"box\"],"
+     << "\"fields\":[\"mode\",\"feather\",\"invert\",\"points\",\"box\"]},"
+     << "\"blend_modes\":[\"normal\",\"multiply\",\"luminance\",\"chroma\"],"
+     << "\"combine\":[\"exclusive\",\"inclusive\"]}";
+  return os.str();
+}
 
 std::string json_escape(const std::string& s) {
   std::string out;
@@ -1287,6 +1422,20 @@ float upright_to_sensor_angle_deg(float deg, int32_t exif_orient) {
   }
 }
 
+float xmp_deg_to_rad(float deg) {
+  // -ffast-math may reassociate `deg * pi / 180`; the volatile hops force the
+  // double-precision evaluation order so every caller rounds identically.
+  volatile float d = deg;
+  volatile double r = static_cast<double>(d) * 3.14159265358979323846 / 180.0;
+  return static_cast<float>(r);
+}
+
+float xmp_rad_to_deg(float rad) {
+  volatile float r = rad;
+  volatile double d = static_cast<double>(r) * 180.0 / 3.14159265358979323846;
+  return static_cast<float>(d);
+}
+
 std::string emit_darktable_xmp(const PipeState& state,
                                const std::string& dt_target,
                                bool is_rgb_input) {
@@ -1320,7 +1469,7 @@ std::string emit_darktable_xmp(const PipeState& state,
           pts.resize(24, 0);
           write_at(pts, 0, s.cx);
           write_at(pts, 4, s.cy);
-          float deg = s.rotation * 180.0f / 3.14159265f;
+          float deg = xmp_rad_to_deg(s.rotation);
           write_at(pts, 8, deg);
           write_at(pts, 12, s.feather);
         } else if (s.kind == MaskShapeKind::Path || s.kind == MaskShapeKind::Brush) {
@@ -1338,7 +1487,7 @@ std::string emit_darktable_xmp(const PipeState& state,
           write_at(pts, 4, s.cy);
           write_at(pts, 8, s.rx);
           write_at(pts, 12, s.ry);
-          float deg = s.rotation * 180.0f / 3.14159265f;
+          float deg = xmp_rad_to_deg(s.rotation);
           write_at(pts, 16, deg);
           write_at(pts, 20, s.feather);
         }
@@ -2109,6 +2258,161 @@ bool dump_xmp_to_json(const std::string& xmp_path,
   return true;
 }
 
+namespace {
+
+// Flattens one canonical point list ([{x,y,label},...] or [[x,y],...]) into the
+// engine's x,y,label triple encoding used by DeclarativeParam::nums.
+void flatten_points(const JsonVal& arr, std::vector<float>& out) {
+  for (const auto& pt : arr.arr) {
+    if (pt.is_obj()) {
+      out.push_back(pt.get_f("x", 0.5f));
+      out.push_back(pt.get_f("y", 0.5f));
+      out.push_back(float(pt.get_i("label", 1)));
+    } else if (pt.is_arr() && pt.arr.size() >= 2) {
+      out.push_back(pt.arr[0].is_num() ? float(pt.arr[0].num) : 0.5f);
+      out.push_back(pt.arr[1].is_num() ? float(pt.arr[1].num) : 0.5f);
+      out.push_back(pt.arr.size() >= 3 && pt.arr[2].is_num() ? float(pt.arr[2].num) : 1.0f);
+    }
+  }
+}
+
+DeclarativeParam declarative_param_from_json(const EngineOpMeta* meta, const std::string& key,
+                                             const JsonVal& v) {
+  DeclarativeParam out;
+  const EngineParamMeta* pm = meta ? find_engine_op_param(*meta, key) : nullptr;
+  const std::string type = pm ? pm->type : std::string();
+  if (type == "string") {
+    out.kind = DeclarativeParam::Kind::String;
+    out.str = v.is_str() ? v.str : std::string();
+    return out;
+  }
+  if (type == "boolean") {
+    out.kind = DeclarativeParam::Kind::Boolean;
+    out.boolean = v.is_bool() ? v.b : (v.is_num() && v.num != 0.0);
+    return out;
+  }
+  if (type == "points") {
+    out.kind = DeclarativeParam::Kind::Number;
+    if (v.is_arr()) flatten_points(v, out.nums);
+    return out;
+  }
+  const bool wants_int = (type == "integer");
+  auto push = [&](const JsonVal& e) {
+    if (wants_int) out.ints.push_back(int32_t(std::llround(e.num)));
+    else out.nums.push_back(float(e.num));
+  };
+  out.kind = wants_int ? DeclarativeParam::Kind::Integer : DeclarativeParam::Kind::Number;
+  if (v.is_arr()) {
+    for (const auto& e : v.arr) {
+      if (e.is_num()) push(e);
+    }
+  } else if (v.is_num()) {
+    push(v);
+  } else if (v.is_bool()) {
+    if (wants_int) out.ints.push_back(v.b ? 1 : 0);
+    else out.nums.push_back(v.b ? 1.0f : 0.0f);
+  }
+  return out;
+}
+
+}  // namespace
+
+bool dump_xmp_to_edit_ops(const std::string& xmp_path,
+                          std::vector<DeclarativeOp>& out_ops,
+                          std::vector<DiagnosticIssue>& out_diags,
+                          std::string& err,
+                          const XmpParseOptions& opts) {
+  out_ops.clear();
+  out_diags.clear();
+  PipeState st;
+  XmpParseOptions dump_opts = opts;
+  dump_opts.unsupported_policy = UnsupportedPolicy::Warn;
+  parse_darktable_xmp(xmp_path, st, err, dump_opts);
+  if (st.diagnostics.size() == 1 && st.diagnostics[0].code == "XMP_XML_PARSE") return false;
+  std::string json = serialize_pipestate_to_json(st, xmp_path);
+  if (g_emit_nonfinite_seen) {
+    DiagnosticIssue d;
+    d.severity = "warning";
+    d.code = "NONFINITE_COERCED";
+    d.message = "Canonical JSON cannot represent non-finite numbers; coerced " +
+                g_emit_nonfinite_detail + " to 0";
+    st.diagnostics.push_back(std::move(d));
+  }
+  out_diags = st.diagnostics;
+
+  JsonVal root;
+  JsonParser parser(json);
+  if (!parser.parse(root, err)) {
+    err = "canonical op dump is not valid JSON: " + err;
+    return false;
+  }
+  const JsonVal* ops = root.get("ops");
+  if (!ops || !ops->is_arr()) {
+    err = "canonical op dump has no ops array";
+    return false;
+  }
+  out_ops.reserve(ops->arr.size());
+  for (const auto& o : ops->arr) {
+    if (!o.is_obj()) continue;
+    DeclarativeOp op;
+    op.op = o.get_s("op", "");
+    if (op.op.empty()) continue;
+    op.enabled = o.get_b("enabled", true);
+    op.instance = o.get_i("instance", 0);
+    op.multi_name = o.get_s("multi_name", "");
+    const EngineOpMeta* meta = find_engine_op(op.op);
+    // Opaque pass-through entries carry their binary blobs at the operation
+    // level (the compiler's canonical dump shape).
+    op.opaque = o.get_b("opaque", false);
+    op.params_blob = o.get_s("params_blob", "");
+    op.blendop_params_blob = o.get_s("blendop_params_blob", "");
+    op.modversion = o.get_i("modversion", 1);
+    if (const JsonVal* params = o.get("params"); params && params->is_obj()) {
+      for (const auto& [key, v] : params->obj) {
+        if (key == "opaque") {
+          op.opaque = true;
+          op.params_blob = v.is_str() ? v.str : std::string();
+          continue;
+        }
+        if (key == "blendop_params_blob") {
+          op.blendop_params_blob = v.is_str() ? v.str : std::string();
+          continue;
+        }
+        if (key == "modversion") {
+          op.modversion = v.is_num() ? int32_t(std::llround(v.num)) : 1;
+          continue;
+        }
+        op.params.emplace_back(key, declarative_param_from_json(meta, key, v));
+      }
+    }
+    if (const JsonVal* m = o.get("mask"); m && m->is_obj()) {
+      std::vector<DiagnosticIssue> mdiags;
+      parse_json_mask(*m, 1, op.mask, mdiags, "/mask");
+      op.has_mask = mask_is_meaningful(op.mask);
+      for (auto& d : mdiags) {
+        d.operation = op.op;
+        d.instance = op.instance;
+        out_diags.push_back(std::move(d));
+      }
+    }
+    out_ops.push_back(std::move(op));
+  }
+  return true;
+}
+
+bool parse_mask_json_text(const std::string& mask_json,
+                          int32_t exif_orientation,
+                          ModuleMask& out_mask,
+                          std::vector<DiagnosticIssue>& diags) {
+  JsonVal root;
+  JsonParser parser(mask_json);
+  std::string err;
+  if (!parser.parse(root, err)) return false;
+  if (!root.is_obj()) return false;
+  parse_json_mask(root, exif_orientation, out_mask, diags, "/mask");
+  return true;
+}
+
 // -----------------------------------------------------------------------------
 // Custom-operation parameter validation.
 //
@@ -2614,11 +2918,10 @@ std::string get_edit_json_schema() {
 }
 )JSON";
   std::string ops = "[";
-  for (const auto& spec : op_specs()) ops += std::string(ops.size() > 1 ? "," : "") + "\"" + spec.op + "\"";
-  for (const auto& [op, keys] : custom_op_keys()) ops += ",\"" + op + "\"";
+  for (const auto& m : engine_op_catalog()) ops += std::string(ops.size() > 1 ? "," : "") + "\"" + m.op + "\"";
   ops += "]";
   schema.replace(schema.find("@OPS@"), 5, ops);
-  schema.replace(schema.find("@CONTRACT@"), 10, edit_contract_json());
+  schema.replace(schema.find("@CONTRACT@"), 10, engine_op_catalog_json());
   return schema;
 }
 

@@ -339,7 +339,8 @@ struct StudioKernel::Impl {
   // are the same value (commit graph_hash == render.graph_hash).
   void fill_source(DocState& d, GradeGraph& g) const;
 
-  int lower_op(NSString* op_name, NSDictionary* spec, GradeNode& out, std::string& err);
+  int lower_op(NSString* op_name, NSDictionary* spec, int32_t exif_orientation, GradeNode& out,
+               std::string& err);
   bool graph_from_ops(NSArray* ops, const GradeGraph& base, GradeGraph& out, std::string& err);
 
   bool resolve_ref(DocState& d, const std::string& ref, const std::string& branch_fallback,
@@ -522,99 +523,44 @@ bool StudioKernel::Impl::resolve_ref(DocState& d, const std::string& ref_in, con
 // ---------------------------------------------------------------------------
 // Grade ops JSON -> GradeGraph.
 //
-// The accepted op/param surface is discovered from the SAME table the .xmp
-// boundary uses (OpLowerSpec), so there is exactly one authority. The lowering
-// below writes the declarative edit-spec vocabulary that
-// xmp_boundary::graph_to_edit_json() emits and graph_from_ops() consumes.
+// The accepted op/param surface is NOT hardcoded here: it is the engine catalog
+// from core/xmp_codec.h (`engine_op_catalog()` / `find_engine_op()`), i.e. the
+// exact same table that powers `blazingtable-cli --print-schema`,
+// compile_edit_json() and the .xmp boundary. Adding a new IOP to the engine
+// makes it immediately usable from the MCP surface — there is nothing to keep
+// in sync by hand.
 // ---------------------------------------------------------------------------
 namespace {
 
-struct StudioOpField { const char* key; bool is_bool; bool is_int; };
+const char* const kStudioNoteOp = "studio_note";
 
-std::vector<StudioOpField> studio_fields(const std::string& op) {
-  if (op == "exposure") return {{"exposure", false, false}, {"black", false, false}};
-  if (op == "temperature") return {{"red", false, false}, {"green", false, false}, {"blue", false, false}};
-  if (op == "crop") return {{"cx", false, false}, {"cy", false, false}, {"cw", false, false}, {"ch", false, false}};
-  if (op == "flip") return {{"orientation", false, true}};
-  if (op == "channelmixerrgb") return {{"illuminant", false, true}, {"adaptation", false, true},
-                                      {"x", false, false}, {"y", false, false}, {"clip", true, false}};
-  if (op == "colorequal") {
-    // sat/hue/bright are fixed 8-band f32 arrays; the table only needs one key
-    // each because array_ok (see lower_op) accepts arrays for this op.
-    return {{"threshold", false, false}, {"smoothing_hue", false, false},
-            {"hue_shift", false, false},   {"sat", false, false},
-            {"hue", false, false},         {"bright", false, false}};
+std::string catalog_op_list() {
+  std::string list;
+  for (const auto& m : engine_op_catalog()) {
+    list += (list.empty() ? "" : ", ");
+    list += m.op;
   }
-  if (op == "toneequal") return {{"ev", false, false}, {"smoothing", false, false},
-                                {"exposure_boost", false, false}};
-  if (op == "agx") return {{"look_lift", false, false}, {"look_slope", false, false},
-                           {"look_brightness", false, false}, {"look_saturation", false, false},
-                           {"range_black_relative_ev", false, false},
-                           {"range_white_relative_ev", false, false},
-                           {"curve_pivot_x", false, false}, {"curve_pivot_y_linear_output", false, false},
-                           {"curve_contrast_around_pivot", false, false}, {"curve_toe_power", false, false},
-                           {"curve_shoulder_power", false, false}, {"curve_gamma", false, false},
-                           {"curve_target_display_black_ratio", false, false},
-                           {"curve_target_display_white_ratio", false, false},
-                           {"red_inset", false, false}, {"green_inset", false, false},
-                           {"blue_inset", false, false},
-                           {"disable_primaries_adjustments", true, false}};
-  if (op == "sigmoid") return {{"middle_grey_contrast", false, false}, {"contrast_skewness", false, false},
-                               {"display_white_target", false, false}, {"display_black_target", false, false},
-                               {"color_processing", false, true}, {"hue_preservation", false, false},
-                               {"red_inset", false, false}, {"green_inset", false, false},
-                               {"blue_inset", false, false}};
-  if (op == "filmicrgb") return {{"grey_source", false, false}, {"black_ev", false, false},
-                                 {"white_ev", false, false}, {"contrast", false, false},
-                                 {"saturation", false, false}};
-  if (op == "sharpen") return {{"amount", false, false}, {"threshold", false, false}};
-  if (op == "diffuse") return {{"iterations", false, true}, {"sharpness", false, false}};
-  if (op == "vignette") return {{"scale", false, false}, {"falloff_scale", false, false},
-                                {"brightness", false, false}, {"cx", false, false},
-                                {"cy", false, false}, {"ratio", false, false}};
-  if (op == "hazeremoval") return {{"strength", false, false}, {"distance", false, false}};
-  if (op == "lut3d") return {{"colorspace", false, true}, {"filepath", false, false}};
-  if (op == "colorbalancergb") {
-    static const char* const kCb[] = {
-        "shadows_Y", "shadows_C", "shadows_H", "midtones_Y", "midtones_C", "midtones_H",
-        "highlights_Y", "highlights_C", "highlights_H", "global_Y", "global_C", "global_H",
-        "shadows_weight", "highlights_weight", "chroma_shadows", "chroma_midtones",
-        "chroma_highlights", "chroma_global", "saturation_shadows", "saturation_midtones",
-        "saturation_highlights", "saturation_global", "brilliance_shadows", "brilliance_midtones",
-        "brilliance_highlights", "brilliance_global", "mask_grey_fulcrum", "vibrance",
-        "contrast", "grey_fulcrum"};
-    std::vector<StudioOpField> f;
-    for (const char* k : kCb) f.push_back({k, false, false});
-    return f;
-  }
-  return {};
+  list += ", ";
+  list += kStudioNoteOp;
+  return list;
 }
 
-bool is_multi_instance(const std::string& op) {
-  return op == "exposure" || op == "colorbalancergb" || op == "rasterfile";
-}
-
-std::vector<std::string> all_op_names() {
-  return {"flip", "crop", "temperature", "channelmixerrgb", "colorequal", "toneequal", "agx", "sigmoid",
-          "filmicrgb", "sharpen", "diffuse", "vignette", "hazeremoval", "lut3d", "colorbalancergb",
-          "exposure", "studio_note"};
+// True when the parameter can be addressed by `key` without an array-slot alias
+// ("sat_red" style). Slot aliases are rejected because the graph stores the
+// canonical fixed-size array, so an agent must send the array form instead.
+std::string json_text_of(id obj) {
+  if (obj == nil) return std::string();
+  NSError* jerr = nil;
+  NSData* data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&jerr];
+  if (data == nil) return std::string();
+  return std::string(static_cast<const char*>(data.bytes), data.length);
 }
 
 }  // namespace
 
-int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, GradeNode& out, std::string& err) {
+int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, int32_t exif_orientation,
+                                 GradeNode& out, std::string& err) {
   const std::string op = jstr(op_name);
-  bool known = false;
-  for (const auto& n : all_op_names()) {
-    if (n == op) { known = true; break; }
-  }
-  if (!known) {
-    std::string list;
-    for (const auto& n : all_op_names()) { list += (list.empty() ? "" : ", "); list += n; }
-    err = "UNKNOWN_METHOD: unknown operation '" + op + "' (accepted: " + list + ")";
-    return static_cast<int>(RpcError::UnknownMethod);
-  }
-
   out = GradeNode();
   out.op = op;
   if (!jv_bool(spec, "enabled", out.enabled)) out.enabled = true;
@@ -622,71 +568,158 @@ int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, GradeNod
   if (jv_num(spec, "instance", inst)) out.instance = static_cast<int32_t>(inst);
   jv_str(spec, "multi_name", out.multi_name);
 
-  if (op == "studio_note") {
+  if (op == kStudioNoteOp) {
     GradeNode n;
-    n.op = "studio_note";
+    n.op = kStudioNoteOp;
     jv_str(spec, "text", n.multi_name);
+    double ts = 0;
+    if (jv_num(spec, "timestamp", ts)) n.instance = 0;  // notes never carry instances
     out = std::move(n);
     return 0;
   }
-  if (op == "rasterfile") {
-    double mode = 0;
-    if (jv_num(spec, "mode", mode)) out.params.push_back(GradeParamValue::i32("mode", (int32_t)mode));
-    std::string path_v, file_v;
-    if (jv_str(spec, "path", path_v)) out.params.push_back(GradeParamValue::string_of("path", path_v));
-    if (jv_str(spec, "file", file_v)) out.params.push_back(GradeParamValue::string_of("file", file_v));
-    return 0;
+
+  const EngineOpMeta* meta = find_engine_op(op);
+  if (meta == nullptr) {
+    err = "UNKNOWN_METHOD: unknown operation '" + op + "' (accepted: " + catalog_op_list() + ")";
+    return static_cast<int>(RpcError::UnknownMethod);
   }
 
   NSDictionary* params = jv_dict(spec, "params");
-  if (!params) params = spec;
-  const std::vector<StudioOpField> fields = studio_fields(op);
-  std::vector<const char*> allowed = {"enabled", "instance", "multi_name", "params"};
-  for (const auto& f : fields) allowed.push_back(f.key);
-  std::string bad;
-  if (!reject_unknown(params, allowed, bad)) {
-    err = "UNKNOWN_FIELD: " + op + " has no parameter '" + bad + "'";
-    return static_cast<int>(RpcError::UnknownField);
+  if (!params) params = spec;  // top-level parameters stay accepted for compatibility
+
+  // Reject unknown parameters before touching the graph. Every accepted key
+  // comes from the engine catalog (canonical keys plus their published aliases).
+  {
+    std::vector<const char*> allowed = {"op", "enabled", "instance", "multi_name", "params", "mask"};
+    std::vector<std::string> alias_keys;
+    for (const auto& pm : meta->params) {
+      if (pm.alias_of.empty() || pm.alias_of.find('[') != std::string::npos) continue;
+      for (const auto& other : meta->params) {
+        if (other.key == pm.alias_of) alias_keys.push_back(pm.alias_of);
+      }
+    }
+    for (const auto& pm : meta->params) allowed.push_back(pm.key.c_str());
+    for (const auto& k : alias_keys) allowed.push_back(k.c_str());
+    std::string bad;
+    if (!reject_unknown(params, allowed, bad)) {
+      err = "UNKNOWN_FIELD: " + op + " has no parameter '" + bad + "'";
+      return static_cast<int>(RpcError::UnknownField);
+    }
   }
 
-  const bool array_ok = (op == "toneequal" || op == "colorequal");
-  for (const auto& f : fields) {
-    id v = jv(params, f.key);
-    if (!v) continue;
-    if (f.is_bool) {
-      if (![v isKindOfClass:[NSNumber class]]) {
-        err = "INVALID_PARAM: " + op + "." + f.key + " must be a boolean";
+  // Store parameters in catalog order, under their canonical key, so the graph
+  // (and therefore its content hash) is identical no matter which alias an
+  // agent used.
+  for (const auto& pm : meta->params) {
+    id v = jv(params, pm.key.c_str());
+    if (v == nil && !pm.alias_of.empty() && pm.alias_of.find('[') == std::string::npos) {
+      v = jv(params, pm.alias_of.c_str());
+    }
+    if (v == nil) continue;
+    const std::string where = op + "." + pm.key;
+    if (pm.type == "string") {
+      if (![v isKindOfClass:[NSString class]]) {
+        err = "INVALID_PARAM: " + where + " must be a string";
         return static_cast<int>(RpcError::InvalidParam);
       }
-      out.params.push_back(GradeParamValue::boolean_of(f.key, [(NSNumber*)v boolValue]));
+      out.params.push_back(GradeParamValue::string_of(pm.key, jstr((NSString*)v)));
       continue;
     }
-    if (f.is_int) {
+    if (pm.type == "boolean") {
       if (![v isKindOfClass:[NSNumber class]]) {
-        err = "INVALID_PARAM: " + op + "." + f.key + " must be an integer";
+        err = "INVALID_PARAM: " + where + " must be a boolean";
         return static_cast<int>(RpcError::InvalidParam);
       }
-      out.params.push_back(GradeParamValue::i32(f.key, (int32_t)[(NSNumber*)v intValue]));
+      out.params.push_back(GradeParamValue::boolean_of(pm.key, [(NSNumber*)v boolValue]));
       continue;
     }
-    if ([v isKindOfClass:[NSNumber class]]) {
-      out.params.push_back(GradeParamValue::f32(f.key, (float)[(NSNumber*)v doubleValue]));
+    if (pm.type == "points") {
+      if (![v isKindOfClass:[NSArray class]]) {
+        err = "INVALID_PARAM: " + where + " must be an array of {x, y, label} objects";
+        return static_cast<int>(RpcError::InvalidParam);
+      }
+      std::vector<float> flat;  // flattened x, y, label triples
+      for (id e in (NSArray*)v) {
+        if ([e isKindOfClass:[NSDictionary class]]) {
+          NSDictionary* d = (NSDictionary*)e;
+          double x = 0.5, y = 0.5, label = 1;
+          if (!jv_num(d, "x", x) || !jv_num(d, "y", y)) {
+            err = "INVALID_PARAM: " + where + " entries need numeric x and y";
+            return static_cast<int>(RpcError::InvalidParam);
+          }
+          jv_num(d, "label", label);
+          flat.push_back((float)x);
+          flat.push_back((float)y);
+          flat.push_back((float)label);
+          continue;
+        }
+        if ([e isKindOfClass:[NSArray class]] && [(NSArray*)e count] >= 2) {
+          NSArray* a = (NSArray*)e;
+          flat.push_back((float)[(NSNumber*)a[0] doubleValue]);
+          flat.push_back((float)[(NSNumber*)a[1] doubleValue]);
+          flat.push_back(a.count >= 3 ? (float)[(NSNumber*)a[2] doubleValue] : 1.0f);
+          continue;
+        }
+        err = "INVALID_PARAM: " + where + " entries need numeric x and y";
+        return static_cast<int>(RpcError::InvalidParam);
+      }
+      out.params.push_back(GradeParamValue::f32(pm.key, std::move(flat)));
       continue;
     }
-    if (array_ok && [v isKindOfClass:[NSArray class]]) {
-      std::vector<float> vals;
+    const bool wants_int = (pm.type == "integer");
+    if (pm.count > 1) {
+      if (![v isKindOfClass:[NSArray class]] || (int32_t)[(NSArray*)v count] != pm.count) {
+        err = "INVALID_PARAM: " + where + " must be an array of exactly " + std::to_string(pm.count) + " numbers";
+        return static_cast<int>(RpcError::InvalidParam);
+      }
+      std::vector<float> fvals;
+      std::vector<int32_t> ivals;
       for (id e in (NSArray*)v) {
         if (![e isKindOfClass:[NSNumber class]]) {
-          err = "INVALID_PARAM: " + op + "." + f.key + " must be a number array";
+          err = "INVALID_PARAM: " + where + " must contain only numbers";
           return static_cast<int>(RpcError::InvalidParam);
         }
-        vals.push_back((float)[(NSNumber*)e doubleValue]);
+        if (wants_int) ivals.push_back((int32_t)[(NSNumber*)e intValue]);
+        else fvals.push_back((float)[(NSNumber*)e doubleValue]);
       }
-      out.params.push_back(GradeParamValue::f32(f.key, std::move(vals)));
+      if (wants_int) out.params.push_back(GradeParamValue::i32(pm.key, std::move(ivals)));
+      else out.params.push_back(GradeParamValue::f32(pm.key, std::move(fvals)));
       continue;
     }
-    err = "INVALID_PARAM: " + op + "." + f.key + " must be a number";
-    return static_cast<int>(RpcError::InvalidParam);
+    if (![v isKindOfClass:[NSNumber class]]) {
+      err = "INVALID_PARAM: " + where + (wants_int ? " must be an integer" : " must be a number");
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    if (wants_int) out.params.push_back(GradeParamValue::i32(pm.key, (int32_t)[(NSNumber*)v intValue]));
+    else out.params.push_back(GradeParamValue::f32(pm.key, (float)[(NSNumber*)v doubleValue]));
+  }
+
+  // Mask contract (drawn shapes / parametric / raster / AI), parsed by the same
+  // codec routine the CLI uses, so mask semantics cannot drift.
+  id mask_obj = jv(spec, "mask");
+  if (mask_obj != nil) {
+    if (![mask_obj isKindOfClass:[NSDictionary class]]) {
+      err = "INVALID_PARAM: " + op + ".mask must be an object";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    if (!meta->mask) {
+      err = "INVALID_PARAM: operation '" + op + "' does not accept a mask";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    const std::string mask_json = json_text_of(mask_obj);
+    if (mask_json.empty()) {
+      err = "INVALID_PARAM: " + op + ".mask must be a JSON object";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    GradeMask gm;
+    std::string merr;
+    if (!mask_from_json_object(mask_json, exif_orientation, gm, merr)) {
+      err = "INVALID_PARAM: " + op + ".mask: " + merr;
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    if (gm.enabled || !gm.shapes.empty() || gm.parametric.enabled || gm.raster.enabled || gm.ai.enabled) {
+      out.mask = gm;
+    }
   }
   return 0;
 }
@@ -716,7 +749,7 @@ bool StudioKernel::Impl::graph_from_ops(NSArray* ops, const GradeGraph& base, Gr
       return false;
     }
     GradeNode n;
-    const int rc = lower_op((NSString*)name, spec, n, err);
+    const int rc = lower_op((NSString*)name, spec, out.source.exif_orientation, n, err);
     if (rc != 0) return false;
     nodes.push_back(std::move(n));
   }
@@ -1639,6 +1672,10 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     std::string hash_err;
     std::string checked_hash;
     if (!graph_hash(g, checked_hash, hash_err)) errors.push_back(hash_err);
+    // Report the hash of the graph that was actually validated (base graph +
+    // `ops`), never the base commit's hash: an agent feeds this value back as
+    // expect_head, so it has to name the result, not the starting point.
+    else ghash = checked_hash;
     const bool valid = errors.empty();
     const auto lossy = lossy_constructs(g);
     std::ostringstream os;
@@ -2251,6 +2288,20 @@ std::string StudioKernel::describe_json() const {
   os << "{\"kernel\":\"blazingtable-studio\",\"version\":" << q(kKernelVersion)
      << ",\"store\":" << q(impl_->store_dir)
      << ",\"gpu\":" << q(impl_->device ? [[impl_->device name] UTF8String] : "none")
+     // The op/param catalog is the engine catalog itself (see
+     // core/xmp_codec.h): identical bytes to `blazingtable-cli --print-schema`'s
+     // x-blazingtable-ops, so Studio and the CLI can never disagree again.
+     << ",\"op_count\":" << engine_op_catalog().size()
+     << ",\"ops\":" << engine_op_catalog_json()
+     << ",\"mask\":" << engine_mask_schema_json()
+     << ",\"multi_instance_ops\":[";
+  bool first_inst = true;
+  for (const auto& op : engine_multi_instance_ops()) {
+    os << (first_inst ? "" : ",") << q(op);
+    first_inst = false;
+  }
+  os << "],\"studio_ops\":[\"studio_note\"]"
+     << ",\"schema_source\":\"blazingtable-cli --print-schema x-blazingtable-ops\""
      << ",\"methods\":" << impl_->describe_methods_json()
      << ",\"tools\":" << studio_tools_json() << "}";
   return os.str();

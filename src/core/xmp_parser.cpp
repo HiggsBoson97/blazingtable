@@ -1,4 +1,5 @@
 #include "core/xmp_parser.h"
+#include "core/xmp_codec.h"
 #include "core/raw_loader.h"
 #include <pugixml.hpp>
 #include <zlib.h>
@@ -544,7 +545,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       read_at(pts, 12, s.ry);
       float deg = 0.0f;
       read_at(pts, 16, deg);
-      s.rotation = deg * 3.14159265f / 180.0f;
+      s.rotation = xmp_deg_to_rad(deg);
       read_at(pts, 20, s.feather);
       s.rx = std::max(0.002f, s.rx);
       s.ry = std::max(0.002f, s.ry);
@@ -571,7 +572,7 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
       read_at(pts, 4, s.cy);
       float deg = 0.0f;
       read_at(pts, 8, deg);
-      s.rotation = deg * 3.14159265f / 180.0f;
+      s.rotation = xmp_deg_to_rad(deg);
       read_at(pts, 12, s.feather);
       s.feather = std::clamp(s.feather, 0.005f, 1.0f);
       me.shapes.push_back(s);

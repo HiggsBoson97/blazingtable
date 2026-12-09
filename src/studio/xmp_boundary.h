@@ -53,6 +53,13 @@ struct ImportResult {
 bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
                          std::vector<BoundaryWarning>& out_warnings, std::string& err);
 
+// Canonical mask JSON (the compiler's mask contract) -> GradeMask and back.
+// Both directions delegate to the codec, so drawn / parametric / raster / AI
+// mask semantics have exactly one author across CLI, MCP and the desktop GUI.
+bool mask_from_json_object(const std::string& mask_json, int32_t exif_orientation, GradeMask& out_mask,
+                           std::string& err);
+std::string mask_to_json_object(const GradeMask& mask);
+
 // GradeGraph -> darktable .xmp XML (returned as a string; the caller writes it).
 // Returns BoundaryError::LossyExport (err prefixed "XMP_LOSSY_EXPORT") describing
 // every unrepresentable construct when allow_lossy == false.
