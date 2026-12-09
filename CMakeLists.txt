@@ -222,24 +222,31 @@ set(APP_BUNDLE ${CMAKE_BINARY_DIR}/Blazingtable.app)
 set(INFO_PLIST ${CMAKE_BINARY_DIR}/Info.plist)
 configure_file(${CMAKE_SOURCE_DIR}/src/app/Info.plist.in ${INFO_PLIST} @ONLY)
 
+# Every SwiftUI source under src/app/ (Canvas, Core incl. StudioKernelClient.swift,
+# Prototypes, Theme, main.swift). CONFIGURE_DEPENDS re-globs when files are added.
+file(GLOB_RECURSE APP_SWIFT_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/app/*.swift)
+list(SORT APP_SWIFT_SOURCES)
+set(APP_BRIDGING_HEADER ${CMAKE_SOURCE_DIR}/src/bridge/bt_desktop_bridging.h)
+
 add_custom_command(
   OUTPUT ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable
-  COMMAND swiftc -O
-    -import-objc-header ${CMAKE_SOURCE_DIR}/src/bridge/bt_capi.h
-    ${CMAKE_SOURCE_DIR}/src/app/BlazingtableApp.swift
+  COMMAND swiftc -O -swift-version 6
+    -I ${CMAKE_SOURCE_DIR}/src
+    -import-objc-header ${APP_BRIDGING_HEADER}
+    ${APP_SWIFT_SOURCES}
     ${CMAKE_BINARY_DIR}/libblazingtable_core.a
     -L${HOMEBREW_PREFIX}/lib -lraw -lpugixml -lturbojpeg -lz -lc++
     -framework Foundation -framework Metal -framework MetalFX -framework MetalPerformanceShaders
     -framework MetalKit -framework CoreGraphics -framework ImageIO
     -framework CoreImage -framework CoreVideo -framework CoreML
     -framework Vision -framework Accelerate -framework UniformTypeIdentifiers
-    -framework QuartzCore -framework AppKit
+    -framework QuartzCore -framework AppKit -framework SwiftUI
     -o ${APP_BIN}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${APP_BUNDLE}/Contents/MacOS ${APP_BUNDLE}/Contents/Resources
   COMMAND ${CMAKE_COMMAND} -E copy ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable
   COMMAND ${CMAKE_COMMAND} -E copy ${INFO_PLIST} ${APP_BUNDLE}/Contents/Info.plist
   COMMAND ${CMAKE_COMMAND} -E copy ${METAL_LIB} ${APP_BUNDLE}/Contents/Resources/spatial_kernels.metallib
-  DEPENDS blazingtable_core metal_shaders ${CMAKE_SOURCE_DIR}/src/app/BlazingtableApp.swift ${CMAKE_SOURCE_DIR}/src/bridge/bt_capi.h ${INFO_PLIST}
+  DEPENDS blazingtable_core metal_shaders ${APP_SWIFT_SOURCES} ${APP_BRIDGING_HEADER} ${CMAKE_SOURCE_DIR}/src/bridge/bt_capi.h ${CMAKE_SOURCE_DIR}/src/studio/studio_capi.h ${INFO_PLIST}
   COMMENT "Building native Swift + MetalKit Blazingtable.app bundle"
 )
 add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable)

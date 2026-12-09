@@ -50,6 +50,21 @@ static bt::studio::ViewOptions to_view(const bt_studio_view_opts_c* o) {
   return v;
 }
 
+static void fill_stats(bt_studio_stats_c* out_stats, const bt::PipeStats& stats) {
+  if (!out_stats) return;
+  out_stats->gpu_ms = stats.gpu_ms;
+  out_stats->wall_ms = stats.wall_ms;
+  out_stats->ane_ms = stats.ane_ms;
+  out_stats->dispatches = stats.dispatch_count;
+  out_stats->fused_ops = stats.fused_ops_count;
+  out_stats->out_width = stats.out_width;
+  out_stats->out_height = stats.out_height;
+  out_stats->nan_count = stats.nan_count;
+  out_stats->inf_count = stats.inf_count;
+  out_stats->used_ane = stats.used_ane;
+  out_stats->used_fusion = stats.used_fusion;
+}
+
 extern "C" {
 
 bt_studio_t* bt_studio_create(const char* metallib_path, const char* store_dir) {
@@ -96,20 +111,44 @@ bool bt_studio_render_to_texture(bt_studio_t* studio,
     set_err(err_buf, err_len, err);
     return false;
   }
-  if (out_stats) {
-    out_stats->gpu_ms = stats.gpu_ms;
-    out_stats->wall_ms = stats.wall_ms;
-    out_stats->ane_ms = stats.ane_ms;
-    out_stats->dispatches = stats.dispatch_count;
-    out_stats->fused_ops = stats.fused_ops_count;
-    out_stats->out_width = stats.out_width;
-    out_stats->out_height = stats.out_height;
-    out_stats->nan_count = stats.nan_count;
-    out_stats->inf_count = stats.inf_count;
-    out_stats->used_ane = stats.used_ane;
-    out_stats->used_fusion = stats.used_fusion;
-  }
+  fill_stats(out_stats, stats);
   return true;
+}
+
+bool bt_studio_render_original_to_texture(bt_studio_t* studio,
+                                         const char* doc_id,
+                                         void* mtl_texture,
+                                         const bt_studio_view_opts_c* view_opts,
+                                         bt_studio_stats_c* out_stats,
+                                         char* err_buf,
+                                         int err_len) {
+  if (!studio || !studio->ready) {
+    set_err(err_buf, err_len, "studio kernel not initialized");
+    return false;
+  }
+  if (!doc_id || !mtl_texture) {
+    set_err(err_buf, err_len, "doc_id and mtl_texture are required");
+    return false;
+  }
+  bt::PipeStats stats{};
+  const bt::studio::ViewOptions view = to_view(view_opts);
+  std::string err;
+  if (!studio->kernel.render_original_to_texture(doc_id, mtl_texture, view, stats, err)) {
+    set_err(err_buf, err_len, err);
+    return false;
+  }
+  fill_stats(out_stats, stats);
+  return true;
+}
+
+bool bt_studio_get_scopes_histogram(bt_studio_t* studio, uint32_t out_hist1024[1024]) {
+  if (!studio || !studio->ready || !out_hist1024) return false;
+  return studio->kernel.copy_scopes_histogram(out_hist1024);
+}
+
+void* bt_studio_get_mtl_device(bt_studio_t* studio) {
+  if (!studio || !studio->ready) return nullptr;
+  return studio->kernel.mtl_device();
 }
 
 uint64_t bt_studio_decode_count(bt_studio_t* studio) {

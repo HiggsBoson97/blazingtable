@@ -63,6 +63,15 @@ bool bt_render_to_texture(bt_engine_t* eng,
                           void* mtl_texture,
                           bt_stats_c* out_stats);
 
+// Zero-copy render of the unedited camera-normal baseline, for Before/After
+// split-wipe and hold-to-compare. Same RAW, EXIF orientation and display
+// options as bt_render_to_texture(), but a neutral 0 EV exposure + AgX tone map
+// instead of the graded stack. Display-only: it never mutates the PipeState and
+// therefore never leaks into a commit, an .xmp or an export.
+bool bt_render_original_to_texture(bt_engine_t* eng,
+                                   void* mtl_texture,
+                                   bt_stats_c* out_stats);
+
 // Full-res export via Apple Media Engine (HEIF/JPEG) or 8/16-bit PNG/TIFF
 bool bt_export_full(bt_engine_t* eng,
                     const char* out_path,
