@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Metal
+import ImageIO
 import UniformTypeIdentifiers
 
 // MARK: - Stage Model
@@ -86,6 +87,8 @@ public struct VelocityShootPrototype: View {
     @State private var impactPercent: Double = 100
     @State private var openGroups: Set<String> = ["Tone & Light"]
     @State private var catalogQuery: String = ""
+    @State private var comparePhotos: [URL] = []
+    @State private var showingFocusCompare = false
 
     public init(doc: PipeDocument) {
         self.doc = doc
@@ -97,6 +100,12 @@ public struct VelocityShootPrototype: View {
             content
         }
         .background(BTTheme.canvasWell)
+        .onChange(of: doc.photos.map(\.url)) { _, urls in
+            if comparePhotos.contains(where: { !urls.contains($0) }) {
+                comparePhotos = []
+                showingFocusCompare = false
+            }
+        }
         .onChange(of: flagFilter) { _, newValue in
             doc.cullFilter = newValue == .all ? "all" : newValue.rawValue
         }
@@ -152,7 +161,13 @@ public struct VelocityShootPrototype: View {
                 presentOpenPanel(allowDirectory: true)
             }
 
-            syncPicksButton
+            if stage == .cull {
+                VelocityPillButton("Compare \(comparePhotos.count)/2", systemImage: "rectangle.split.2x1", isActive: showingFocusCompare) {
+                    if comparePhotos.count == 2 { showingFocusCompare.toggle() }
+                }
+                .disabled(comparePhotos.count != 2)
+                .help("Select two photos using the compare buttons")
+            }
         }
         .padding(.horizontal, BTSpace.md)
         .frame(height: 46)
@@ -361,28 +376,99 @@ public struct VelocityShootPrototype: View {
             if doc.photos.isEmpty {
                 emptyFolderState
             } else {
-                ScrollView {
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: CGFloat(thumbSize)), spacing: BTSpace.md)],
-                        spacing: BTSpace.md
-                    ) {
-                        ForEach(doc.filteredPhotos) { photo in
-                            VelocityCullCard(
-                                photo: photo,
-                                isCurrent: photo.url == doc.currentPhotoURL,
-                                onOpen: { openInLoupe(photo.url) },
-                                onFlag: { flag in doc.setPickFlag(flag, for: photo.url) },
-                                onRate: { rating in doc.setRating(rating, for: photo.url) }
-                            )
+                if showingFocusCompare, comparePhotos.count == 2 {
+                    HStack(spacing: 1) {
+                        ForEach(comparePhotos, id: \.self) { url in
+                            if let photo = doc.photos.first(where: { $0.url == url }) {
+                                VelocityFocusComparePhoto(photo: photo)
+                                    .onTapGesture { doc.loadPhoto(url) }
+                            }
                         }
                     }
-                    .padding(BTSpace.lg)
+                    .background(BTTheme.hairline)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: BTSpace.lg) {
+                            ForEach(burstGroups, id: \.first!.url) { group in
+                                if isBurst(group) {
+                                    Text("BURST · \(group.count) PHOTOS")
+                                        .font(BTTheme.fontSection)
+                                        .foregroundStyle(BTTheme.textSecondary)
+                                }
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: CGFloat(thumbSize)), spacing: BTSpace.md)], spacing: BTSpace.md) {
+                                    ForEach(group) { photo in
+                                        VelocityCullCard(
+                                            photo: photo,
+                                            isCurrent: photo.url == doc.currentPhotoURL,
+                                            isCompared: comparePhotos.contains(photo.url),
+                                            onSelect: { doc.loadPhoto(photo.url) },
+                                            onCompare: { toggleCompare(photo.url) },
+                                            onOpen: { openInLoupe(photo.url) },
+                                            onFlag: { flag in doc.setPickFlag(flag, for: photo.url) },
+                                            onRate: { rating in doc.setRating(rating, for: photo.url) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        .padding(BTSpace.lg)
+                    }
+                    .background(BTTheme.canvasWell)
                 }
-                .background(BTTheme.canvasWell)
 
                 Rectangle().fill(BTTheme.hairline).frame(height: 1)
                 cullShortcutBar
             }
+        }
+    }
+
+    private var burstGroups: [[CullPhotoItem]] {
+        let sorted = doc.filteredPhotos.sorted {
+            switch ($0.captureDate, $1.captureDate) {
+            case let (a?, b?): return a == b ? $0.filename < $1.filename : a < b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return $0.filename.localizedStandardCompare($1.filename) == .orderedAscending
+            }
+        }
+        var groups: [[CullPhotoItem]] = []
+        for photo in sorted {
+            if let date = photo.captureDate, let last = groups.last?.last?.captureDate,
+               date.timeIntervalSince(last) <= 2 {
+                groups[groups.count - 1].append(photo)
+            } else {
+                groups.append([photo])
+            }
+        }
+        var sections: [[CullPhotoItem]] = []
+        var singles: [CullPhotoItem] = []
+        for group in groups {
+            if group.count == 1 {
+                singles.append(contentsOf: group)
+            } else {
+                if !singles.isEmpty { sections.append(singles); singles = [] }
+                sections.append(group)
+            }
+        }
+        if !singles.isEmpty { sections.append(singles) }
+        return sections
+    }
+
+    private func isBurst(_ group: [CullPhotoItem]) -> Bool {
+        guard group.count > 1 else { return false }
+        return zip(group, group.dropFirst()).allSatisfy { first, second in
+            guard let a = first.captureDate, let b = second.captureDate else { return false }
+            return b.timeIntervalSince(a) <= 2
+        }
+    }
+
+    private func toggleCompare(_ url: URL) {
+        if let index = comparePhotos.firstIndex(of: url) {
+            comparePhotos.remove(at: index)
+            showingFocusCompare = false
+        } else {
+            if comparePhotos.count == 2 { comparePhotos.removeFirst() }
+            comparePhotos.append(url)
         }
     }
 
@@ -968,6 +1054,9 @@ public struct VelocityShootPrototype: View {
 private struct VelocityCullCard: View {
     let photo: CullPhotoItem
     let isCurrent: Bool
+    let isCompared: Bool
+    let onSelect: () -> Void
+    let onCompare: () -> Void
     let onOpen: () -> Void
     let onFlag: (String) -> Void
     let onRate: (Int) -> Void
@@ -1025,6 +1114,12 @@ private struct VelocityCullCard: View {
 
                 if isHovering {
                     HStack(spacing: 4) {
+                        Button(action: onCompare) {
+                            Image(systemName: isCompared ? "checkmark.circle.fill" : "plus.circle")
+                                .foregroundStyle(isCompared ? BTTheme.accentAmber : BTTheme.textPrimary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(isCompared ? "Remove from compare" : "Select for 1:1 compare")
                         flagButton("pick", symbol: "checkmark", tint: BTTheme.pickGreen)
                         flagButton("reject", symbol: "xmark", tint: BTTheme.rejectRed)
                         flagButton("unflagged", symbol: "minus", tint: BTTheme.textSecondary)
@@ -1054,6 +1149,7 @@ private struct VelocityCullCard: View {
             .clipShape(RoundedRectangle(cornerRadius: BTRadius.md, style: .continuous))
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { onOpen() }
+            .simultaneousGesture(TapGesture(count: 1).onEnded { onSelect() })
 
             HStack(spacing: BTSpace.xs) {
                 Text(photo.filename)
@@ -1768,5 +1864,57 @@ private struct VelocityScrubChrome: View {
             .padding(.bottom, BTSpace.xl)
         }
         .allowsHitTesting(false)
+    }
+}
+
+private struct VelocityFocusComparePhoto: View {
+    let photo: CullPhotoItem
+    private var url: URL { photo.url }
+    @State private var image: CGImage?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if photo.analyzed {
+                    Text(String(format: "Sharpness %.2f", photo.focusSharpness))
+                    Text(photo.eyesOpen ? "Eyes open" : "Eyes closed")
+                }
+                Text("1:1 · scroll to inspect")
+            }
+            .font(BTTheme.fontCaption)
+            .foregroundStyle(BTTheme.textSecondary)
+            .padding(BTSpace.sm)
+            ScrollView([.horizontal, .vertical]) {
+                if let image {
+                    let scale = NSScreen.main?.backingScaleFactor ?? 1
+                    Image(decorative: image, scale: scale)
+                        .interpolation(.none)
+                } else if failed {
+                    Text("Full-resolution image unavailable")
+                        .foregroundStyle(BTTheme.textSecondary)
+                        .padding()
+                } else {
+                    ProgressView().padding()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(BTTheme.canvasWell)
+        .task(id: url) {
+            image = nil
+            failed = false
+            let imageURL = url
+            let decoded = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil) else { return nil }
+                return CGImageSourceCreateImageAtIndex(source, 0, nil)
+            }.value
+            guard !Task.isCancelled else { return }
+            image = decoded
+            failed = decoded == nil
+        }
     }
 }

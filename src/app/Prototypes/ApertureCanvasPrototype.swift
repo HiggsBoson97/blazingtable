@@ -123,6 +123,7 @@ fileprivate enum ApertureColorDeck: String, CaseIterable, Identifiable {
 public struct ApertureCanvasPrototype: View {
     @Bindable var doc: PipeDocument
 
+    @State private var studioPanel = 0
     @State private var activeIntent: ApertureIntent?
     @State private var showScopePill: Bool = true
     @State private var catalogQuery: String = ""
@@ -183,7 +184,11 @@ public struct ApertureCanvasPrototype: View {
 
                 HStack(alignment: .bottom, spacing: BTSpace.md) {
                     Spacer(minLength: 0)
-                    if let intent = activeIntent {
+                    if studioPanel == 1 {
+                        BranchGraphView(doc: doc).frame(width: cardWidth, height: 430)
+                    } else if studioPanel == 2 {
+                        AIEditLedgerView(doc: doc).frame(width: cardWidth, height: 430)
+                    } else if let intent = activeIntent {
                         inspectorCard(for: intent)
                     }
                 }
@@ -245,10 +250,16 @@ public struct ApertureCanvasPrototype: View {
                 glassToggle("rectangle.split.2x1", isOn: doc.compareMode == .splitWipe, tint: BTTheme.accentAmber, hint: "Split wipe compare") {
                     doc.compareMode = (doc.compareMode == .splitWipe) ? .off : .splitWipe
                 }
+                glassToggle("rectangle.split.2x1", isOn: doc.compareMode == .sideBySide, tint: BTTheme.accentAmber, hint: "Side-by-side original") {
+                    doc.compareMode = doc.compareMode == .sideBySide ? .off : .sideBySide
+                }
                 glassToggle("camera.aperture", isOn: doc.autoLensEnabled, tint: BTTheme.accentAmber, hint: "Auto lens correction") {
                     doc.autoLensEnabled.toggle()
                     doc.applyDisplayOptions()
                 }
+                glassToggle("slider.horizontal.3", isOn: studioPanel == 0, tint: BTTheme.accentAmber, hint: "Sliders") { studioPanel = 0 }
+                glassToggle("point.topleft.down.curvedto.point.bottomright.up", isOn: studioPanel == 1, tint: BTTheme.accentAmber, hint: "Branch graph") { studioPanel = studioPanel == 1 ? 0 : 1 }
+                glassToggle("list.bullet.rectangle", isOn: studioPanel == 2, tint: BTTheme.accentAmber, hint: "AI edit ledger") { studioPanel = studioPanel == 2 ? 0 : 2 }
                 glassToggle("film", isOn: doc.showFilmstrip, tint: BTTheme.accentAmber, hint: "Filmstrip (F)") {
                     doc.showFilmstrip.toggle()
                 }

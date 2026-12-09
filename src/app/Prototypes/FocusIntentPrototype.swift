@@ -83,6 +83,7 @@ public struct FocusIntentPrototype: View {
     @Bindable var doc: PipeDocument
     @Binding var showCommandPalette: Bool
 
+    @State private var studioPanel = 0
     @State private var stackOrder: FocusStackOrder = .workflow
     @State private var expandedOp: String?
     @State private var catalogQuery: String = ""
@@ -456,6 +457,18 @@ public struct FocusIntentPrototype: View {
         VStack(spacing: 0) {
             stickyScopeHeader
             Rectangle().fill(BTTheme.hairline).frame(height: 1)
+            Picker("Inspector", selection: $studioPanel) {
+                Text("Sliders").tag(0)
+                Text("Graph").tag(1)
+                Text("Ledger").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .padding(BTSpace.sm)
+            if studioPanel == 1 {
+                BranchGraphView(doc: doc)
+            } else if studioPanel == 2 {
+                AIEditLedgerView(doc: doc)
+            } else {
             inspectorTabs
             Rectangle().fill(BTTheme.hairline).frame(height: 1)
             ScrollView(.vertical, showsIndicators: false) {
@@ -469,6 +482,7 @@ public struct FocusIntentPrototype: View {
                 }
                 .padding(BTSpace.md)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
             }
         }
         .background(BTTheme.panelSurface)

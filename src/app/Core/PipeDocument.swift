@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import Metal
 import Observation
+import ImageIO
 import UniformTypeIdentifiers
 
 // MARK: - Prototype & Comparison Enums
@@ -205,12 +206,10 @@ public struct CullPhotoItem: Identifiable {
     public var eyesOpen: Bool
     public var rating: Int             // 0..5
     public var isLoaded: Bool
+    public var captureDate: Date?
 
-    /// True once the ANE cull probe has returned a verdict for this photo.
-    public var analyzed: Bool {
-        get { isLoaded }
-        set { isLoaded = newValue }
-    }
+    /// True once the cull probe returned focus and eye metadata.
+    public var analyzed: Bool = false
 
     public init(
         url: URL,
@@ -221,7 +220,8 @@ public struct CullPhotoItem: Identifiable {
         focusSharpness: Double = 0.0,
         eyesOpen: Bool = true,
         rating: Int = 0,
-        isLoaded: Bool = false
+        isLoaded: Bool = false,
+        captureDate: Date? = nil
     ) {
         self.url = url
         self.filename = filename ?? url.lastPathComponent
@@ -232,6 +232,7 @@ public struct CullPhotoItem: Identifiable {
         self.eyesOpen = eyesOpen
         self.rating = rating
         self.isLoaded = isLoaded
+        self.captureDate = captureDate
     }
 }
 
@@ -250,6 +251,7 @@ private struct BackgroundPhotoProbe: Sendable {
     let cullScore: Double?
     let focusSharpness: Double?
     let eyesOpen: Bool?
+    let captureDate: Date?
 }
 
 // MARK: - PipeDocument (Unified Observable Darkroom State)
@@ -291,6 +293,7 @@ public final class PipeDocument {
     // Global Workspace UI State (shared by Develop / Canvas / Cull)
     public var showCommandPalette: Bool = false
     public var showExportDrawer: Bool = false
+    public var canvasSurround: CanvasSurround = .neutralGray
     public var showFilmstrip: Bool = false
     public var isSoloCanvas: Bool = false
     /// `"light"` | `"color"` | `"masks"` | `"all"`
@@ -1071,8 +1074,11 @@ public final class PipeDocument {
         folderLoadGeneration &+= 1
         let gen = folderLoadGeneration
 
-        photos = matching.prefix(240).map { url in
-            CullPhotoItem(url: url, isLoaded: url == currentPhotoURL)
+        let saved = UserDefaults.standard.dictionary(forKey: "BlazingtableCullDecisions") as? [String: [String: Any]] ?? [:]
+        photos = matching.map { url in
+            let decision = saved[url.absoluteString]
+            return CullPhotoItem(url: url, pickFlag: decision?["flag"] as? String ?? "unflagged",
+                                 rating: decision?["rating"] as? Int ?? 0, isLoaded: url == currentPhotoURL)
         }
 
         let urlsToProbe = photos.map(\.url)
@@ -1100,9 +1106,7 @@ public final class PipeDocument {
                            let img = Self.makeNSImage(rgba: rgba, width: result.width, height: result.height) {
                             self.photos[idx].thumbnail = img
                         }
-                        if let flag = result.pickFlag {
-                            self.photos[idx].pickFlag = flag
-                        }
+                        self.photos[idx].captureDate = result.captureDate
                         if let score = result.cullScore {
                             self.photos[idx].cullScore = score
                         }
@@ -1112,6 +1116,7 @@ public final class PipeDocument {
                         if let eyes = result.eyesOpen {
                             self.photos[idx].eyesOpen = eyes
                         }
+                        self.photos[idx].analyzed = result.focusSharpness != nil && result.eyesOpen != nil
                     }
 
                     if nextIdx < urlsToProbe.count {
@@ -1158,6 +1163,16 @@ public final class PipeDocument {
             }
         }
 
+        var captureDate: Date?
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any],
+           let dateString = exif[kCGImagePropertyExifDateTimeOriginal] as? String {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            captureDate = formatter.date(from: dateString)
+        }
         return BackgroundPhotoProbe(
             url: url,
             rgba: rgbaData,
@@ -1166,7 +1181,8 @@ public final class PipeDocument {
             pickFlag: flag,
             cullScore: score,
             focusSharpness: sharp,
-            eyesOpen: eyes
+            eyesOpen: eyes,
+            captureDate: captureDate
         )
     }
 
@@ -1302,6 +1318,7 @@ public final class PipeDocument {
         guard let target = url ?? currentPhotoURL,
               let idx = photos.firstIndex(where: { $0.url == target }) else { return }
         photos[idx].pickFlag = flag
+        saveCullDecision(photos[idx])
         showToast("\(photos[idx].filename) marked \(flag.uppercased())")
     }
 
@@ -1310,11 +1327,25 @@ public final class PipeDocument {
               let idx = photos.firstIndex(where: { $0.url == target }) else { return }
         let clamped = max(0, min(5, rating))
         photos[idx].rating = clamped
+        saveCullDecision(photos[idx])
         showToast("\(photos[idx].filename) rated \(clamped)★")
     }
 
+    private func saveCullDecision(_ photo: CullPhotoItem) {
+        var saved = UserDefaults.standard.dictionary(forKey: "BlazingtableCullDecisions") as? [String: [String: Any]] ?? [:]
+        saved[photo.url.absoluteString] = ["flag": photo.pickFlag, "rating": photo.rating]
+        UserDefaults.standard.set(saved, forKey: "BlazingtableCullDecisions")
+    }
+
     public func stepPhoto(_ delta: Int) {
-        let list = filteredPhotos
+        let list = activePrototype == .velocity ? filteredPhotos.sorted {
+            switch ($0.captureDate, $1.captureDate) {
+            case let (a?, b?): return a == b ? $0.filename < $1.filename : a < b
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return $0.filename.localizedStandardCompare($1.filename) == .orderedAscending
+            }
+        } : filteredPhotos
         guard !list.isEmpty else { return }
         if let cur = currentPhotoURL, let idx = list.firstIndex(where: { $0.url == cur }) {
             let nextIdx = (idx + delta + list.count) % list.count
@@ -1482,7 +1513,6 @@ public final class PipeDocument {
         }
         speedEditKey = lowered
         speedEditLabel = spec.label
-        beginCoalescedEdit()
         refreshSpeedEditReadout()
     }
 
@@ -1499,7 +1529,9 @@ public final class PipeDocument {
     /// Spacebar while the key is held: snap the parameter back to its neutral default.
     public func resetSpeedEdit() {
         guard let spec = activeSpeedEditSpec else { return }
+        beginCoalescedEdit()
         speedEditApply(spec, newValue: spec.neutral)
+        endCoalescedEdit()
         refreshSpeedEditReadout()
         showToast("\(spec.label) reset")
     }

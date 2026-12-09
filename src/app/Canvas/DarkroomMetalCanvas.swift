@@ -36,6 +36,8 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public var isSpeedEditing: Bool = false
 
     private var lastSpeedDragY: CGFloat?
+    private var speedScrollEnd: DispatchWorkItem?
+    public var onSpeedEditGesture: ((Bool) -> Void)?
 
     private var originalScratchTexture: MTLTexture?
     private var blitQueue: MTLCommandQueue?
@@ -110,6 +112,11 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
 
     public override func scrollWheel(with event: NSEvent) {
         if isSpeedEditing {
+            speedScrollEnd?.cancel()
+            onSpeedEditGesture?(true)
+            let end = DispatchWorkItem { [weak self] in self?.onSpeedEditGesture?(false) }
+            speedScrollEnd = end
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: end)
             let raw = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 8.0
             onSpeedEditDelta?(Double(raw) / 620.0, event.modifierFlags.contains(.option))
             return
@@ -136,6 +143,9 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if isSpeedEditing {
+            speedScrollEnd?.cancel()
+            onSpeedEditGesture?(false)
+            onSpeedEditGesture?(true)
             lastSpeedDragY = pt.y
             return
         }
@@ -194,6 +204,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public override func mouseUp(with event: NSEvent) {
         if isSpeedEditing {
             lastSpeedDragY = nil
+            onSpeedEditGesture?(false)
             return
         }
         if directCanvasScrubMode && lastScrubPoint != nil {
@@ -423,6 +434,7 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         let view = host.canvasView
         host.imageAspectRatio = doc.displayAspectRatio
         host.insetPadding = insetPadding
+        host.layer?.backgroundColor = doc.canvasSurround.nsColor.cgColor
 
         view.engine = doc.engine
         view.renderOriginalOnly = renderOriginalOnly
@@ -484,6 +496,9 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
                 document.setParam(op: "colorbalancergb", key: "contrast", value: .double(nextCon))
             }
         }
+        view.onSpeedEditGesture = { began in
+            if began { document.beginCoalescedEdit() } else { document.endCoalescedEdit() }
+        }
         view.onSpeedEditDelta = { delta, fine in
             document.adjustSpeedEdit(delta: delta, fine: fine)
         }
@@ -537,7 +552,7 @@ public struct DarkroomCanvasContainer: View {
             let imageRect = computeImageRect(in: geo.size, padding: BTSpace.lg)
 
             ZStack {
-                BTTheme.canvasWell
+                doc.canvasSurround.color
 
                 if doc.currentPhotoURL == nil {
                     emptyDropzoneView
@@ -571,10 +586,26 @@ public struct DarkroomCanvasContainer: View {
                     }
                 }
 
+                VStack {
+                    HStack {
+                        Picker("Surround", selection: $doc.canvasSurround) {
+                            ForEach(CanvasSurround.allCases) { surround in
+                                Text(surround.rawValue).tag(surround)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 130)
+                        .help("Canvas surround")
+                        .padding(BTSpace.sm)
+                        Spacer()
+                    }
+                    Spacer()
+                }
+
                 // Hold-Original / Mode micro-indicator
                 if doc.currentPhotoURL != nil && doc.isShowingOriginal {
                     VStack {
-                        DarkroomBadge("ORIGINAL", tint: BTTheme.textPrimary, filled: false, icon: "eye")
+                        DarkroomBadge("CAMERA NORMAL / ORIGINAL", tint: BTTheme.textPrimary, filled: false, icon: "eye")
                             .padding(.top, BTSpace.md)
                         Spacer()
                     }
@@ -635,7 +666,7 @@ public struct DarkroomCanvasContainer: View {
         HStack(spacing: 0) {
             ZStack(alignment: .topLeading) {
                 EDRMetalViewRepresentable(doc: doc, renderOriginalOnly: true, insetPadding: BTSpace.md)
-                DarkroomBadge("BEFORE", tint: BTTheme.textSecondary)
+                DarkroomBadge("CAMERA NORMAL / ORIGINAL", tint: BTTheme.textSecondary)
                     .padding(BTSpace.md)
             }
 
@@ -843,7 +874,7 @@ private struct SplitWipeOverlay: View {
 
         ZStack(alignment: .topLeading) {
             // BEFORE / AFTER micro-pills
-            DarkroomBadge("BEFORE", tint: BTTheme.textPrimary)
+            DarkroomBadge("CAMERA NORMAL / ORIGINAL", tint: BTTheme.textPrimary)
                 .position(x: imageRect.minX + 42, y: imageRect.minY + 18)
                 .allowsHitTesting(false)
 

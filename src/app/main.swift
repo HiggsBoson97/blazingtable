@@ -1358,8 +1358,22 @@ final class GlobalKeyMonitor {
         guard !typing, flags.isDisjoint(with: [.command, .control, .option]) else { return event }
         let key = (event.charactersIgnoringModifiers ?? "").lowercased()
 
+        if doc.activePrototype == .velocity {
+            switch key {
+            case "p": doc.setPickFlag("pick"); return nil
+            case "x": doc.setPickFlag("reject"); return nil
+            case "u": doc.setPickFlag("unflagged"); return nil
+            case "0", "1", "2", "3", "4", "5":
+                if let rating = Int(key) { doc.setRating(rating) }
+                return nil
+            default: break
+            }
+            if event.keyCode == 123 { doc.stepPhoto(-1); return nil }
+            if event.keyCode == 124 { doc.stepPhoto(1); return nil }
+        }
+
         // Speed Edit hold-keys
-        if Self.speedEditKeys.contains(key) {
+        if doc.activePrototype != .velocity && Self.speedEditKeys.contains(key) {
             if doc.speedEditKey == nil {
                 doc.beginSpeedEdit(key: key)
             }

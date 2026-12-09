@@ -1,6 +1,23 @@
 import SwiftUI
 import AppKit
 
+public enum CanvasSurround: String, CaseIterable, Identifiable {
+    case neutralGray = "Neutral Gray"
+    case darkMatte = "Dark Matte"
+    case midGray = "Mid Gray"
+
+    public var id: String { rawValue }
+    public var level: Double {
+        switch self {
+        case .neutralGray: return 28.0 / 255.0
+        case .darkMatte: return 12.0 / 255.0
+        case .midGray: return 96.0 / 255.0
+        }
+    }
+    public var color: Color { Color(red: level, green: level, blue: level) }
+    public var nsColor: NSColor { NSColor(srgbRed: level, green: level, blue: level, alpha: 1) }
+}
+
 // MARK: - Calibrated Achromatic Darkroom Palette (18% Neutral Inspired)
 
 public enum BTTheme {
