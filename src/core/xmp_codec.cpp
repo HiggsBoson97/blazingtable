@@ -554,6 +554,14 @@ static void parse_json_mask(const JsonVal& jmask,
   if (const auto* param = jmask.get("parametric"); param && param->is_obj()) {
     bp.mask_mode |= 5u;  // DEVELOP_MASK_ENABLED | DEVELOP_MASK_CONDITIONAL
     out.parametric.enabled = true;
+    // The canonical dump publishes darktable's raw channel bitfield next to the
+    // named channel objects. Honouring it keeps a condition-less parametric mask
+    // (`blendif == 0`, where darktable's mask is fully open and only the blend
+    // opacity gates the module) round-tripping byte-exactly instead of being
+    // rewritten into an EMPTY_PARAMETRIC_MASK export failure.
+    const JsonVal* raw_bf = param->get("blendif");
+    const bool has_raw_bf = raw_bf && raw_bf->is_num();
+    if (has_raw_bf) bp.blendif |= uint32_t(static_cast<uint32_t>(int64_t(raw_bf->num)));
     auto load_chan = [&](const char* key, int ch_idx) {
       const auto* jc = param->get(key);
       if (!jc || !jc->is_obj()) return;
@@ -571,7 +579,7 @@ static void parse_json_mask(const JsonVal& jmask,
     load_chan("Jz", 8);
     load_chan("Cz", 9);
     load_chan("hz", 10);
-    if ((bp.blendif & 0x7FFFu) == 0) {
+    if (!has_raw_bf && (bp.blendif & 0x7FFFu) == 0) {
       DiagnosticIssue d;
       d.severity = "error";
       d.code = "EMPTY_PARAMETRIC_MASK";
@@ -909,14 +917,31 @@ static const std::vector<OpSpec>& op_specs() {
         BT_I(sigmoid, color_processing, 0, 0, 1), BT_F(sigmoid, hue_preservation, 100.0),
         BT_F(sigmoid, red_inset, 0.0), BT_F(sigmoid, green_inset, 0.0), BT_F(sigmoid, blue_inset, 0.0)}},
       {"agx", BT_EN(agx.enabled), nullptr,
+       // Field-for-field the darktable 5.7 agx blob layout (see pack_agx): every
+       // byte the parser reads is published and re-applied, so an imported .xmp
+       // keeps its look, its curve and its primaries/rotations verbatim.
        {BT_F(agx, look_lift, 0.0), BT_F(agx, look_slope, 1.0), BT_F(agx, look_brightness, 1.0),
-        BT_F(agx, look_saturation, 1.0), BT_F(agx, range_black_relative_ev, -10.0),
-        BT_F(agx, range_white_relative_ev, 6.5), BT_F(agx, curve_pivot_x, 0.606060606061),
+        BT_F(agx, look_saturation, 1.0), BT_F(agx, look_original_hue_mix_ratio, 0.6),
+        BT_F(agx, range_black_relative_ev, -10.0),
+        BT_F(agx, range_white_relative_ev, 6.5), BT_F(agx, dynamic_range_scaling, 0.1),
+        BT_F(agx, curve_pivot_x, 0.606060606061),
         BT_F(agx, curve_pivot_y_linear_output, 0.18), BT_F(agx, curve_contrast_around_pivot, 3.0),
+        BT_F(agx, curve_linear_ratio_below_pivot, 0.0), BT_F(agx, curve_linear_ratio_above_pivot, 0.0),
         BT_F(agx, curve_toe_power, 1.5), BT_F(agx, curve_shoulder_power, 3.3), BT_F(agx, curve_gamma, 2.2),
+        ParamSpec{"auto_gamma", ParamKind::Bool, 1, 0.0, BT_AT(agx.auto_gamma)},
         BT_F(agx, curve_target_display_black_ratio, 0.0), BT_F(agx, curve_target_display_white_ratio, 1.0),
-        BT_F(agx, red_inset, 0.0), BT_F(agx, green_inset, 0.0), BT_F(agx, blue_inset, 0.0),
-        ParamSpec{"disable_primaries_adjustments", ParamKind::Bool, 1, 0.0, BT_AT(agx.disable_primaries_adjustments)}}},
+        BT_I(agx, base_primaries, 1),
+        ParamSpec{"disable_primaries_adjustments", ParamKind::Bool, 1, 0.0, BT_AT(agx.disable_primaries_adjustments)},
+        BT_F(agx, red_inset, 0.0), BT_F(agx, red_rotation, 0.0),
+        BT_F(agx, green_inset, 0.0), BT_F(agx, green_rotation, 0.0),
+        BT_F(agx, blue_inset, 0.0), BT_F(agx, blue_rotation, 0.0),
+        BT_F(agx, master_outset_ratio, 1.0), BT_F(agx, master_unrotation_ratio, 1.0),
+        BT_F(agx, red_outset, 0.0), BT_F(agx, red_unrotation, 0.0),
+        BT_F(agx, green_outset, 0.0), BT_F(agx, green_unrotation, 0.0),
+        BT_F(agx, blue_outset, 0.0), BT_F(agx, blue_unrotation, 0.0),
+        ParamSpec{"completely_reverse_primaries", ParamKind::Bool, 1, 0.0, BT_AT(agx.completely_reverse_primaries)},
+        ParamSpec{"target_white_from_output", ParamKind::Bool, 1, 0.0, BT_AT(agx.target_white_from_output)},
+        BT_F(agx, hdr_purity, 0.5)}},
       {"filmicrgb", BT_EN(filmicrgb.enabled), nullptr,
        {ParamSpec{"grey_source", ParamKind::Float, 1, 0.1845, BT_AT(filmicrgb.grey_source), {}, "gray"},
         BT_F(filmicrgb, black_ev, -8.0), BT_F(filmicrgb, white_ev, 4.0), BT_F(filmicrgb, contrast, 1.25),
@@ -1156,8 +1181,11 @@ static void emit_mask_for(std::ostringstream& os, const OpSpec& spec, PipeState&
   emit_mask_json(os, m);
 }
 
-static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeState& st) {
-  os << "    {\"op\":\"" << spec.op << "\",\"enabled\":true,\"params\":{";
+// Emits the `"params":{...}` fragment of an OpSpec exactly once, so every
+// hand-written multi-instance emitter (exposure, colorbalancergb, toneequal) is
+// guaranteed to publish the same contract as the generic single-instance path.
+static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeState& st) {
+  os << "\"params\":{";
   for (size_t i = 0; i < spec.params.size(); ++i) {
     const auto& p = spec.params[i];
     os << (i ? "," : "") << "\"" << p.key << "\":";
@@ -1174,6 +1202,11 @@ static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeSt
     }
   }
   os << "}";
+}
+
+static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeState& st) {
+  os << "    {\"op\":\"" << spec.op << "\",\"enabled\":true,";
+  emit_spec_params(os, spec, st);
   emit_mask_for(os, spec, st);
   os << "}";
 }
@@ -1189,7 +1222,7 @@ namespace {
 // Operations PipeState can instantiate more than once (dedicated instance
 // vectors in the pipeline state). One authority for Studio + .xmp boundary.
 bool multi_instance_op(const std::string& op) {
-  return op == "exposure" || op == "colorbalancergb" || op == "rasterfile";
+  return op == "exposure" || op == "colorbalancergb" || op == "rasterfile" || op == "toneequal";
 }
 
 const char* engine_param_type(ParamKind k) {
@@ -1258,6 +1291,17 @@ const EngineOpMeta* find_engine_op(const std::string& op) {
 }
 
 bool engine_op_known(const std::string& op) { return find_engine_op(op) != nullptr; }
+
+bool engine_applies_op(const std::string& op) {
+  if (find_engine_op(op) != nullptr) return true;
+  // Baseline modules are applied by the raw loader / colour pipeline rather than
+  // by a parameterized IOP, so they are not part of the op catalog but are still
+  // fully executed: rawprepare (levels + crop), demosaic (RCD / EXIF geometry),
+  // colorin / colorout (ICC in/out), gamma (display curve) and highlights.
+  return op == "rawprepare" || op == "demosaic" || op == "colorin" || op == "colorout" ||
+         op == "gamma" || op == "highlights" || op == "flip" || op == "crop" ||
+         op == "temperature" || op == "mask_manager" || op == "finalscale";
+}
 
 const EngineParamMeta* find_engine_op_param(const EngineOpMeta& op, const std::string& key,
                                             int32_t* index) {
@@ -1443,7 +1487,8 @@ float xmp_rad_to_deg(float rad) {
 
 std::string emit_darktable_xmp(const PipeState& state,
                                const std::string& dt_target,
-                               bool is_rgb_input) {
+                               bool is_rgb_input,
+                               std::map<std::string, std::string>* emitted_params) {
   const bool dt57 = (dt_target == "5.7");
   std::ostringstream masks_xml;
   std::ostringstream hist_xml;
@@ -1530,9 +1575,19 @@ std::string emit_darktable_xmp(const PipeState& state,
     return encode_dt_blob_gz(pack_blendop_v14(bp));
   };
 
+  // Rows preserved verbatim own their operation slot: emitting the declarative
+  // pack as well would produce a second history row with a *truncated* parameter
+  // block, and darktable replays the last row for a given (op, multi_priority).
+  std::set<std::string> verbatim_keys;
+  for (const auto& oe : state.opaque_entries) {
+    verbatim_keys.insert(oe.operation + "#" + std::to_string(oe.multi_priority));
+  }
+
   auto emit_hist = [&](const std::string& op, bool enabled, int32_t modver,
                        const std::string& params_blob, int32_t prio,
-                       const std::string& mname, const std::string& blend_blob) {
+                       const std::string& mname, const std::string& blend_blob,
+                       bool from_verbatim = false) {
+    if (!from_verbatim && verbatim_keys.count(op + "#" + std::to_string(prio)) != 0) return;
     hist_xml << "     <rdf:li\n"
              << "      darktable:num=\"" << next_hist_num++ << "\"\n"
              << "      darktable:operation=\"" << xml_escape(op) << "\"\n"
@@ -1541,6 +1596,9 @@ std::string emit_darktable_xmp(const PipeState& state,
              << "      darktable:params=\"" << xml_escape(params_blob) << "\"\n"
              << "      darktable:multi_name=\"" << xml_escape(mname) << "\"\n"
              << "      darktable:multi_priority=\"" << prio << "\"\n";
+    if (emitted_params != nullptr && enabled) {
+      (*emitted_params)[op + "#" + std::to_string(prio)] = params_blob;
+    }
     if (!blend_blob.empty()) {
       hist_xml << "      darktable:blendop_version=\"14\"\n"
                << "      darktable:blendop_params=\"" << xml_escape(blend_blob) << "\"";
@@ -1585,10 +1643,18 @@ std::string emit_darktable_xmp(const PipeState& state,
     emit_hist("exposure", true, 7, encode_dt_blob_hex(pack_exposure_v7(state.exposure)),
               0, state.exposure.multi_name, emit_mask_and_blend(state.exposure.mask));
   }
-  // Tone Equalizer
-  if (state.toneequal.enabled) {
+  // Tone Equalizer (multi-instance in darktable: each instance owns its own
+  // 9-band curve AND its own mask, so collapsing them would silently change the
+  // render -- see the `toneequal` instance audit)
+  if (!state.toneequal_instances.empty()) {
+    for (const auto& te : state.toneequal_instances) {
+      emit_hist("toneequal", te.enabled, 2, encode_dt_blob_gz(pack_toneequal_v2(te)),
+                te.multi_priority, te.multi_name, emit_mask_and_blend(te.mask));
+    }
+  } else if (state.toneequal.enabled) {
     emit_hist("toneequal", true, 2, encode_dt_blob_gz(pack_toneequal_v2(state.toneequal)),
-              0, "", emit_mask_and_blend(state.toneequal.mask));
+              state.toneequal.multi_priority, state.toneequal.multi_name,
+              emit_mask_and_blend(state.toneequal.mask));
   }
   // Crop
   if (state.crop.enabled) {
@@ -1838,12 +1904,13 @@ std::string emit_darktable_xmp(const PipeState& state,
   // Opaque round-trip pass-through entries
   for (const auto& oe : state.opaque_entries) {
     emit_hist(oe.operation, oe.enabled, oe.modversion, oe.params_blob,
-              oe.multi_priority, oe.multi_name, oe.blendop_params_blob);
+              oe.multi_priority, oe.multi_name, oe.blendop_params_blob, true);
   }
 
   // Check if multi-instance requires custom iop_order_version="0" + complete v50/v50_jpg iop_order_list
   bool has_multi = (state.exposure_instances.size() > 1 ||
                     state.colorbalancergb_instances.size() > 1 ||
+                    state.toneequal_instances.size() > 1 ||
                     state.rasterfiles.size() > 1);
   int32_t out_order_ver = has_multi ? 0 : (is_rgb_input ? 5 : state.iop_order_version);
 
@@ -1908,6 +1975,10 @@ std::string emit_darktable_xmp(const PipeState& state,
       } else if (op == "colorbalancergb" && !state.colorbalancergb_instances.empty()) {
         for (const auto& cb : state.colorbalancergb_instances) {
           push_o("colorbalancergb," + std::to_string(cb.multi_priority));
+        }
+      } else if (op == "toneequal" && !state.toneequal_instances.empty()) {
+        for (const auto& te : state.toneequal_instances) {
+          push_o("toneequal," + std::to_string(te.multi_priority));
         }
       } else if (op == "rasterfile" && !state.rasterfiles.empty()) {
         for (const auto& rf : state.rasterfiles) {
@@ -1982,11 +2053,111 @@ std::string emit_darktable_xmp(const PipeState& state,
   return doc.str();
 }
 
+// -----------------------------------------------------------------------------
+// Byte-fidelity gate: never rewrite a module you cannot reproduce.
+//
+// The declarative op contract packs a module's parameter block itself, and a few
+// blocks are not fully covered yet (the complete `denoiseprofile`, `ashift` and
+// `diffuse` structs, for instance). Importing such a row as declarative params and
+// re-emitting it produces a *shorter* block, which is the worst possible outcome:
+// the graph claims the edit is losslessly preserved while darktable would then
+// apply a truncated module. A truncated module is strictly worse than an opaque
+// one, because an opaque row keeps darktable's own bytes and the engine still
+// applies it natively (see replay_opaque_entries).
+//
+// So every enabled row whose re-packed blob does not match the bytes darktable
+// actually wrote is demoted to a verbatim opaque entry. The check is a measurement,
+// not a hand-maintained list: it compares against what the encoder really emits.
+//
+// Two deliberate exceptions:
+//  * a row with a drawn mask keeps its declarative form (masks_history entries
+//    would otherwise be lost) and reports XMP_PARTIAL_MODULE instead;
+//  * the multi-instance custom ops (exposure / toneequal / colorbalancergb /
+//    colorequal) stay declarative because a verbatim row cannot be merged with
+//    their declarative siblings.
+static void demote_unreproducible_rows(PipeState& st) {
+  if (st.history_rows.empty()) return;
+
+  std::map<std::string, std::string> emitted;
+  emit_darktable_xmp(st, "5.6", false, &emitted);
+
+  std::map<std::string, const OpaqueHistoryEntry*> source;
+  for (const auto& hr : st.history_rows) {
+    if (!hr.enabled) continue;
+    source[hr.operation + "#" + std::to_string(hr.multi_priority)] = &hr;
+  }
+  std::set<std::string> already_opaque;
+  for (const auto& oe : st.opaque_entries) {
+    already_opaque.insert(oe.operation + "#" + std::to_string(oe.multi_priority));
+  }
+  static const std::set<std::string> kMultiInstance = {"exposure", "toneequal", "colorbalancergb",
+                                                       "colorequal", "filmicrgb", "sigmoid"};
+
+  for (const auto& [key, row] : source) {
+    if (already_opaque.count(key) != 0) continue;
+    const auto eit = emitted.find(key);
+    if (eit != emitted.end() && eit->second == row->params_blob) continue;
+
+    DiagnosticIssue d;
+    d.severity = "warning";
+    d.operation = row->operation;
+    d.instance = row->multi_priority;
+    d.multi_name = row->multi_name;
+    d.modversion = row->modversion;
+    d.json_pointer = "/ops";
+
+    // Drawn mask: masks_history is only produced on the declarative path.
+    const ModuleMask* mask = nullptr;
+    if (const OpSpec* spec = find_op_spec(row->operation)) mask = spec->mask ? spec->mask(st) : nullptr;
+    if (mask != nullptr && (mask->blend.mask_mode & 2u) != 0) {
+      d.code = "XMP_PARTIAL_MODULE";
+      d.message = "operation '" + row->operation +
+                  "' has a drawn mask, so it stays declarative; the encoder does not "
+                  "reproduce its full parameter block yet";
+      st.diagnostics.push_back(std::move(d));
+      continue;
+    }
+    if (kMultiInstance.count(row->operation) != 0) {
+      d.code = "XMP_PARTIAL_MODULE";
+      d.message = "operation '" + row->operation +
+                  "' is multi-instance, so it stays declarative; the encoder does not "
+                  "reproduce its full parameter block yet";
+      st.diagnostics.push_back(std::move(d));
+      continue;
+    }
+
+    d.code = "XMP_VERBATIM_PASSTHROUGH";
+    d.message = "operation '" + row->operation + "' is preserved verbatim: the encoder "
+                "cannot reproduce its " + std::to_string(row->params_blob.size()) +
+                "-byte parameter block yet, so darktable's own blob is kept untouched "
+                "(the engine still applies the module on render)";
+    st.diagnostics.push_back(std::move(d));
+
+    // Drop the declarative representation so the serializer emits only the
+    // verbatim row, and record the row for the .xmp re-emit.
+    if (const OpSpec* spec = find_op_spec(row->operation)) {
+      *spec->enabled(st) = false;
+    } else if (row->operation == "temperature") {
+      st.temperature.enabled = false;
+    } else if (row->operation == "flip") {
+      st.flip.enabled = false;
+    } else if (row->operation == "crop") {
+      st.crop.enabled = false;
+    } else {
+      // No declarative slot at all: nothing to disable.
+    }
+    OpaqueHistoryEntry oe = *row;
+    oe.num = row->num;
+    st.opaque_entries.push_back(std::move(oe));
+  }
+}
+
 std::string serialize_pipestate_to_json(const PipeState& in_state,
                                         const std::string& source_xmp) {
   PipeState st = in_state;
   g_emit_nonfinite_seen = false;
   g_emit_nonfinite_detail.clear();
+  demote_unreproducible_rows(st);
 
   std::ostringstream os;
   os << std::setprecision(std::numeric_limits<float>::max_digits10);
@@ -2012,6 +2183,23 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     if (!mask_is_meaningful(m)) return;
     os << ",\"mask\":";
     emit_mask_json(os, m);
+  };
+  // toneequal is multi-instance in darktable (each instance carries its own
+  // curve + mask), so it gets the same explicit instance emit as exposure and
+  // colorbalancergb instead of collapsing onto the single-instance slot.
+  auto emit_te = [&](const ToneEqualParams& te, bool with_instance) {
+    const OpSpec* spec = find_op_spec("toneequal");
+    if (!spec) return;
+    PipeState one = st;
+    one.toneequal = te;
+    sep();
+    os << "    {\"op\":\"toneequal\",\"enabled\":" << (te.enabled ? "true" : "false");
+    if (with_instance)
+      os << ",\"instance\":" << te.multi_priority << ",\"multi_name\":\"" << json_escape(te.multi_name) << "\"";
+    os << ",";
+    emit_spec_params(os, *spec, one);
+    emit_mask_tail(te.mask);
+    os << "}";
   };
   auto emit_cb = [&](const ColorBalanceRGBParams& cb, bool with_instance) {
     sep();
@@ -2143,7 +2331,12 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     emit_json_number(os, st.crop.ch, "crop.ch");
     os << "}}";
   }
-  for (const char* op : {"toneequal", "denoiseprofile", "diffuse", "hazeremoval", "lens", "channelmixerrgb"})
+  if (!st.toneequal_instances.empty()) {
+    for (const auto& te : st.toneequal_instances) emit_te(te, true);
+  } else {
+    emit_spec("toneequal");
+  }
+  for (const char* op : {"denoiseprofile", "diffuse", "hazeremoval", "lens", "channelmixerrgb"})
     emit_spec(op);
   if (st.colorequal.enabled) {
     sep();
@@ -2230,6 +2423,7 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     sep();
     os << "    {\"op\":\"" << json_escape(oe.operation) << "\",\"enabled\":" << (oe.enabled ? "true" : "false")
        << ",\"instance\":" << oe.multi_priority
+       << ",\"multi_name\":\"" << json_escape(oe.multi_name) << "\""
        << ",\"modversion\":" << oe.modversion
        << ",\"opaque\":true"
        << ",\"params_blob\":\"" << json_escape(oe.params_blob) << "\""
@@ -2402,6 +2596,7 @@ bool dump_xmp_to_edit_ops(const std::string& xmp_path,
     }
     out_ops.push_back(std::move(op));
   }
+
   return true;
 }
 
@@ -2563,6 +2758,54 @@ static void validate_custom_params(const std::string& op,
   }
 }
 
+// Opaque pass-through rows reach the compiler as verbatim blobs (unknown modules
+// such as darktable's `spots`, baseline modules like `demosaic`, and modules whose
+// parameter block the declarative encoder cannot reproduce). The rendered pipe
+// still needs whatever the engine can apply, so those rows are replayed through
+// the canonical .xmp reader: exactly one author of the native decode, shared by
+// the direct-parse and the graph paths, with the blobs left untouched for the
+// byte-exact re-emit.
+static void replay_opaque_entries(PipeState& st) {
+  if (st.opaque_entries.empty()) return;
+
+  std::ostringstream xml;
+  xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Blazingtable opaque replay\">\n"
+      << " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+      << "  <rdf:Description rdf:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\"\n"
+      << "    darktable:history_end=\"" << st.opaque_entries.size() << "\">\n"
+      << "   <darktable:history>\n    <rdf:Seq>\n";
+  int32_t num = 0;
+  for (const auto& oe : st.opaque_entries) {
+    xml << "     <rdf:li darktable:num=\"" << num++ << "\" darktable:operation=\"" << oe.operation
+        << "\" darktable:enabled=\"" << (oe.enabled ? 1 : 0) << "\" darktable:modversion=\""
+        << oe.modversion << "\" darktable:params=\"" << xml_escape(oe.params_blob)
+        << "\" darktable:multi_name=\"" << xml_escape(oe.multi_name) << "\" darktable:multi_priority=\""
+        << oe.multi_priority << "\"/>\n";
+  }
+  xml << "    </rdf:Seq>\n   </darktable:history>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n";
+
+  PipeState replay;
+  XmpParseOptions replay_opts;
+  replay_opts.unsupported_policy = UnsupportedPolicy::Ignore;
+  std::string replay_err;
+  if (!parse_darktable_xmp_string(xml.str(), replay, replay_err, replay_opts)) return;
+
+  for (const auto& oe : st.opaque_entries) {
+    const std::string& op = oe.operation;
+    if (op == "rawprepare") st.rawprepare = replay.rawprepare;
+    else if (op == "demosaic") st.demosaic = replay.demosaic;
+    else if (op == "highlights") st.highlights = replay.highlights;
+    else if (op == "colorout") st.colorout = replay.colorout;
+    else if (op == "denoiseprofile") st.denoiseprofile = replay.denoiseprofile;
+    else if (op == "ashift") st.ashift = replay.ashift;
+    else if (op == "diffuse") { st.diffuse = replay.diffuse; st.diffuse.enabled = oe.enabled; }
+    else if (op == "temperature") st.temperature = replay.temperature;
+    else if (op == "flip") st.flip = replay.flip;
+    else if (op == "crop") st.crop = replay.crop;
+  }
+}
+
 bool compile_edit_json(const std::string& json_text,
                        const std::string& base_dir,
                        const RawImageInfo* raw_info_opt,
@@ -2633,6 +2876,28 @@ bool compile_edit_json(const std::string& json_text,
       return;
     }
 
+    if (op == "toneequal") {
+      // toneequal instances keep their own curve AND their own mask. Collapsing
+      // them onto one slot silently dropped every instance after the first (and
+      // rewrote the survivor), so instances are keyed by multi_priority exactly
+      // like exposure / colorbalancergb.
+      PipeState scratch;
+      if (const OpSpec* ts = find_op_spec("toneequal")) {
+        apply_op_spec(*ts, scratch, params, inst, ptr);
+      }
+      ToneEqualParams te = scratch.toneequal;
+      te.enabled = enabled;
+      te.multi_priority = inst;
+      te.multi_name = mname;
+      if (mask) parse_json_mask(*mask, exif_orient, te.mask, out_state.diagnostics, ptr + "/mask");
+      bool replaced = false;
+      for (auto& existing : out_state.toneequal_instances) {
+        if (existing.multi_priority == inst) { existing = te; replaced = true; break; }
+      }
+      if (!replaced) out_state.toneequal_instances.push_back(te);
+      out_state.toneequal = te;
+      return;
+    }
     if (const OpSpec* spec = find_op_spec(op)) {
       *spec->enabled(out_state) = enabled;
       apply_op_spec(*spec, out_state, params, inst, ptr);
@@ -2835,6 +3100,12 @@ bool compile_edit_json(const std::string& json_text,
               std::remove_if(out_state.colorbalancergb_instances.begin(), out_state.colorbalancergb_instances.end(),
                              [inst](const ColorBalanceRGBParams& e) { return e.multi_priority == inst; }),
               out_state.colorbalancergb_instances.end());
+        } else if (op == "toneequal") {
+          out_state.toneequal_instances.erase(
+              std::remove_if(out_state.toneequal_instances.begin(), out_state.toneequal_instances.end(),
+                             [inst](const ToneEqualParams& e) { return e.multi_priority == inst; }),
+              out_state.toneequal_instances.end());
+          if (inst == out_state.toneequal.multi_priority) out_state.toneequal.enabled = false;
         } else if (op == "agx") out_state.agx.enabled = false;
         else if (op == "sigmoid") out_state.sigmoid.enabled = false;
         else if (op == "colorequal") out_state.colorequal.enabled = false;
@@ -2842,6 +3113,8 @@ bool compile_edit_json(const std::string& json_text,
       }
     }
   }
+
+  replay_opaque_entries(out_state);
 
   for (const auto& d : out_state.diagnostics) {
     if (d.severity == "error") {

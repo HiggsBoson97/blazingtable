@@ -78,8 +78,13 @@ bool lower_graph_to_pipestate(const GradeGraph& graph, const std::string& base_d
                               const std::optional<RawImageInfo>& raw_info_opt, PipeState& out_state,
                               std::string& err);
 
-// Lists the Studio-only constructs that .xmp cannot represent (empty == lossless).
+// Lists Studio-only constructs that .xmp cannot represent (empty == lossless).
 std::vector<std::string> lossy_constructs(const GradeGraph& graph);
+
+// `op#instance` ids of the opaque pass-through nodes of a graph. They are
+// preserved verbatim in the .xmp but no engine IOP executes them, so `render`
+// reports them instead of pretending they were applied.
+std::vector<std::string> opaque_nodes(const GradeGraph& graph);
 
 // Exposes the declarative JSON edit spec generated from a graph (debug / parity).
 bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::string& err);

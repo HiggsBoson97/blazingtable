@@ -2,6 +2,7 @@
 
 #include "core/types.h"
 #include "core/xmp_parser.h"
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -138,9 +139,19 @@ bool compile_edit_json(const std::string& json_text,
                        const XmpParseOptions& opts = {});
 
 // Emits a darktable 5.6/5.7 compliant .xmp XML document directly from PipeState.
+// `emitted_params`, when given, receives the exact `darktable:params` blob written
+// for every history row, keyed by "op#multi_priority". Import uses it to prove the
+// declarative encoder reproduces a module byte-for-byte before trusting it.
 std::string emit_darktable_xmp(const PipeState& state,
                                const std::string& dt_target = "5.6",
-                               bool is_rgb_input = false);
+                               bool is_rgb_input = false,
+                               std::map<std::string, std::string>* emitted_params = nullptr);
+
+// True when the engine has native behaviour for `op` (an IOP in the op catalog or
+// one of the baseline raw/geometry/colour modules). Opaque history rows for these
+// operations are preserved verbatim in the .xmp *and* applied natively; rows for
+// anything else are preserved but genuinely not executed.
+bool engine_applies_op(const std::string& op);
 
 // Formats PipeState diagnostics as structured JSON.
 std::string format_diagnostics_json(const std::vector<DiagnosticIssue>& diags,

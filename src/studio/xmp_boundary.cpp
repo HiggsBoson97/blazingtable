@@ -282,7 +282,12 @@ std::string mask_to_json(const GradeMask& m) {
     static const char* const kChan[15] = {"gray", "red", "green", "blue", "gray", "red", "green",
                                          "blue", "Jz", "Cz", "hz", "Jz", "Cz", "hz", nullptr};
     os << ",\"parametric\":{";
-    bool first = true;
+    // Always publish darktable's raw channel bitfield: a condition-less
+    // parametric mask (blendif == 0) is fully open and gated only by the blend
+    // opacity, so the compiler must be able to tell it apart from "no parametric
+    // block at all" instead of rejecting the exported mask.
+    os << "\"blendif\":" << m.parametric.blendif;
+    bool first = false;
     std::vector<std::string> emitted;
     for (int c = 0; c < 15; ++c) {
       if (!(m.parametric.blendif & (1u << c)) || kChan[c] == nullptr) continue;
@@ -379,6 +384,14 @@ std::vector<std::string> lossy_constructs(const GradeGraph& graph) {
   return lossy;
 }
 
+std::vector<std::string> opaque_nodes(const GradeGraph& graph) {
+  std::vector<std::string> out;
+  for (const auto& n : graph.nodes) {
+    if (node_is_opaque(n)) out.push_back(n.op + "#" + std::to_string(n.instance));
+  }
+  return out;
+}
+
 bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::string& err) {
   if (!validate_graph(graph, err)) {
     err = std::string(boundary_error_name(BoundaryError::InvalidGraph)) + ": " + err;
@@ -390,7 +403,12 @@ bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::str
   os << ",\"ops\":[";
   bool first = true;
   for (const auto& n : graph.nodes) {
-    if (n.is_studio_only() || !is_representable_op(n.op)) continue;
+    if (n.is_studio_only()) continue;
+    // Opaque pass-through rows (darktable modules the op catalog does not
+    // parameterize, e.g. `spots`, plus the baseline modules such as `demosaic`)
+    // keep travelling verbatim: filtering them on catalog membership would
+    // silently drop them from the lowered pipe and from the re-emitted .xmp.
+    if (!node_is_opaque(n) && !is_representable_op(n.op)) continue;
     if (!first) os << ",";
     first = false;
     os << "{\"op\":" << q(n.op) << ",\"enabled\":" << (n.enabled ? "true" : "false");
@@ -491,13 +509,14 @@ bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
   graph.source.kind = "raw";
   graph.source.exif_orientation = 1;
   for (const auto& d : diags) {
-    if (d.severity == "warning" || d.severity == "info") {
-      BoundaryWarning w;
-      w.code = d.code == "UNSUPPORTED_OP" ? "XMP_OPAQUE_PASSTHROUGH" : "XMP_COERCED";
-      w.operation = d.operation;
-      w.message = d.message;
-      out_warnings.push_back(std::move(w));
-    }
+    if (d.severity != "warning" && d.severity != "info") continue;
+    BoundaryWarning w;
+    if (d.code == "UNSUPPORTED_OP") w.code = "XMP_OPAQUE_PASSTHROUGH";
+    else if (d.code == "XMP_BASELINE_PASSTHROUGH") w.code = "XMP_BASELINE_PASSTHROUGH";
+    else w.code = "XMP_COERCED";
+    w.operation = d.operation;
+    w.message = d.message;
+    out_warnings.push_back(std::move(w));
   }
 
   for (const auto& dop : ops) {
@@ -600,7 +619,8 @@ bool export_graph_to_xmp_code(const GradeGraph& graph, const std::string& dt_tar
   GradeGraph exportable = graph;
   exportable.nodes.clear();
   for (const auto& n : graph.nodes) {
-    if (n.is_studio_only() || !is_representable_op(n.op)) continue;
+    if (n.is_studio_only()) continue;
+    if (!node_is_opaque(n) && !is_representable_op(n.op)) continue;
     if (!is_multi_instance_op(n.op) && n.instance != 0) continue;
     exportable.nodes.push_back(n);
   }

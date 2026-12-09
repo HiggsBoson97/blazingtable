@@ -2721,6 +2721,11 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     else ghash = checked_hash;
     const bool valid = errors.empty();
     const auto lossy = lossy_constructs(g);
+    // A graph that cannot be lowered cannot be exported either, so `xmp_lossless`
+    // must never be true for it: report the compile failure as the unrepresentable
+    // construct instead of claiming a lossless .xmp round-trip.
+    std::vector<std::string> constructs = lossy;
+    if (!lowers && constructs.empty()) constructs.push_back(lower_err);
     std::ostringstream os;
     os << "{\"valid\":" << (valid ? "true" : "false")
        << ",\"operable\":" << (lowers ? "true" : "false")
@@ -2731,11 +2736,11 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (i) os << ",";
       os << q(errors[i]);
     }
-    os << "],\"xmp_lossless\":" << (lossy.empty() ? "true" : "false")
+    os << "],\"xmp_lossless\":" << (constructs.empty() ? "true" : "false")
        << ",\"lossy_constructs\":[";
-    for (size_t i = 0; i < lossy.size(); ++i) {
+    for (size_t i = 0; i < constructs.size(); ++i) {
       if (i) os << ",";
-      os << q(lossy[i]);
+      os << q(constructs[i]);
     }
     os << "],\"op_count\":" << g.nodes.size()
        << ",\"graph_hash\":" << q(ghash) << "}";
@@ -2788,6 +2793,12 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     jv_bool(p, "cache_only", cache_only);
     if (cache_only) spec.format = OutputFormat::None;
 
+    // Opaque pass-through rows (unknown darktable modules such as `spots`, or the
+    // baseline modules the op catalog does not parameterize) are preserved
+    // verbatim in the .xmp but no engine IOP executes them: the render succeeds
+    // and reports them instead of failing or dropping them silently.
+    const std::vector<std::string> opaque = opaque_nodes(g);
+
     ViewOptions view;
     NSDictionary* vj = jv_dict(p, "view");
     bool has_view = false;
@@ -2833,6 +2844,21 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"icc\":{\"embedded\":" << ((spec.color_space != "srgb" || !spec.icc_path.empty()) ? "true" : "false")
        << ",\"path\":" << q(spec.icc_path) << ",\"color_space\":" << q(spec.color_space) << "}";
     if (rr.has_metrics) os << ",\"metrics\":" << metrics_json(rr.metrics);
+    if (!opaque.empty()) {
+      os << ",\"warnings\":[{\"code\":\"OPAQUE_PASSTHROUGH\",\"message\":"
+         << q("opaque history rows are preserved in the .xmp but not executed by the engine") << ",\"ops\":[";
+      for (size_t i = 0; i < opaque.size(); ++i) {
+        if (i) os << ",";
+        os << q(opaque[i]);
+      }
+      os << "]}";
+    }
+    os << ",\"opaque_ops\":[";
+    for (size_t i = 0; i < opaque.size(); ++i) {
+      if (i) os << ",";
+      os << q(opaque[i]);
+    }
+    os << "]";
     os << ",\"audit\":{\"nan_count\":" << rr.nan_count << ",\"inf_count\":" << rr.inf_count << "}}";
     return ok_json(os.str());
   }
