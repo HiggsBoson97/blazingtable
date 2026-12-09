@@ -817,6 +817,13 @@ struct ParamSpec {
   void* (*at)(PipeState&);
   std::vector<int> values = {};
   const char* alias = nullptr;
+  // xmp_only: the field exists in darktable's binary struct -- so --edit-json,
+  // the Studio Graph and the .xmp round-trip must carry it field-for-field --
+  // but no Metal uniform consumes it yet. It is therefore NOT part of the
+  // published rendered contract (--print-schema / --describe / --dump-xmp-json):
+  // advertising a parameter that cannot change a pixel would be a lie, and the
+  // contract gate (bench/edit_contract.py) rejects exactly that.
+  bool xmp_only = false;
 };
 
 struct OpSpec {
@@ -831,16 +838,23 @@ struct OpSpec {
 #define BT_MASK(expr) [](PipeState& s) -> ModuleMask* { return &(s.expr); }
 #define BT_F(op, field, def) ParamSpec{#field, ParamKind::Float, 1, def, BT_AT(op.field)}
 #define BT_I(op, field, def, ...) ParamSpec{#field, ParamKind::Int, 1, def, BT_AT(op.field), {__VA_ARGS__}}
+// XMP-struct-only fields (see ParamSpec::xmp_only): accepted, preserved and
+// re-packaged, but never published in the rendered contract.
+#define BT_X_F(op, field, def) ParamSpec{#field, ParamKind::Float, 1, def, BT_AT(op.field), {}, nullptr, true}
+#define BT_X_I(op, field, def) ParamSpec{#field, ParamKind::Int, 1, def, BT_AT(op.field), {}, nullptr, true}
+#define BT_X_B(op, field, def) ParamSpec{#field, ParamKind::Bool, 1, def, BT_AT(op.field), {}, nullptr, true}
 
 static const std::vector<OpSpec>& op_specs() {
   static const std::vector<OpSpec> specs = {
       {"toneequal", BT_EN(toneequal.enabled), BT_MASK(toneequal.mask),
        // feathering/contrast_boost live in the toneequal v2 blob (offsets 44 and
-       // 52) and drive the guided-filter mask; without them here an imported
-       // .xmp silently collapsed them to the struct defaults on re-export.
+       // 52) next to the guided-filter working range. They must stay carried so
+       // an imported .xmp re-exports its 72-byte blob field-for-field, but the
+       // Metal tone-equalizer consumes neither of them, so they are xmp_only and
+       // never published as a rendered contract key.
        {ParamSpec{"ev", ParamKind::Float, 9, 0.0, BT_AT(toneequal.ev)},
         BT_F(toneequal, smoothing, 1.41421356), BT_F(toneequal, exposure_boost, 0.0),
-        BT_F(toneequal, feathering, 1.0), BT_F(toneequal, contrast_boost, 0.0)}},
+        BT_X_F(toneequal, feathering, 1.0), BT_X_F(toneequal, contrast_boost, 0.0)}},
       {"denoiseprofile", BT_EN(denoiseprofile.enabled), nullptr, {BT_F(denoiseprofile, strength, 1.0)}},
       {"diffuse", BT_EN(diffuse.enabled), BT_MASK(diffuse.mask),
        {BT_I(diffuse, iterations, 8), BT_F(diffuse, sharpness, 0.25)}},
@@ -921,31 +935,37 @@ static const std::vector<OpSpec>& op_specs() {
         BT_I(sigmoid, color_processing, 0, 0, 1), BT_F(sigmoid, hue_preservation, 100.0),
         BT_F(sigmoid, red_inset, 0.0), BT_F(sigmoid, green_inset, 0.0), BT_F(sigmoid, blue_inset, 0.0)}},
       {"agx", BT_EN(agx.enabled), nullptr,
-       // Field-for-field the darktable 5.7 agx blob layout (see pack_agx): every
-       // byte the parser reads is published and re-applied, so an imported .xmp
-       // keeps its look, its curve and its primaries/rotations verbatim.
+       // Field-for-field the darktable 5.7 agx blob layout (see pack_agx). The
+       // fields the Metal agx kernel consumes (look, relative-EV range, curve,
+       // inset primaries, primaries kill switch) are the published rendered
+       // contract; the remaining struct fields (hue-mix ratio, dynamic-range
+       // scaling, linear pivot ratios, auto gamma, base primaries,
+       // rotations / outsets / unrotations, hdr purity) are carried xmp_only so
+       // an imported .xmp keeps its look and its primaries verbatim without
+       // promising a pixel change the shader does not implement yet.
        {BT_F(agx, look_lift, 0.0), BT_F(agx, look_slope, 1.0), BT_F(agx, look_brightness, 1.0),
-        BT_F(agx, look_saturation, 1.0), BT_F(agx, look_original_hue_mix_ratio, 0.6),
+        BT_F(agx, look_saturation, 1.0), BT_X_F(agx, look_original_hue_mix_ratio, 0.6),
         BT_F(agx, range_black_relative_ev, -10.0),
-        BT_F(agx, range_white_relative_ev, 6.5), BT_F(agx, dynamic_range_scaling, 0.1),
+        BT_F(agx, range_white_relative_ev, 6.5), BT_X_F(agx, dynamic_range_scaling, 0.1),
         BT_F(agx, curve_pivot_x, 0.606060606061),
         BT_F(agx, curve_pivot_y_linear_output, 0.18), BT_F(agx, curve_contrast_around_pivot, 3.0),
-        BT_F(agx, curve_linear_ratio_below_pivot, 0.0), BT_F(agx, curve_linear_ratio_above_pivot, 0.0),
+        BT_X_F(agx, curve_linear_ratio_below_pivot, 0.0),
+        BT_X_F(agx, curve_linear_ratio_above_pivot, 0.0),
         BT_F(agx, curve_toe_power, 1.5), BT_F(agx, curve_shoulder_power, 3.3), BT_F(agx, curve_gamma, 2.2),
-        ParamSpec{"auto_gamma", ParamKind::Bool, 1, 0.0, BT_AT(agx.auto_gamma)},
+        BT_X_B(agx, auto_gamma, 0.0),
         BT_F(agx, curve_target_display_black_ratio, 0.0), BT_F(agx, curve_target_display_white_ratio, 1.0),
-        BT_I(agx, base_primaries, 1),
+        BT_X_I(agx, base_primaries, 1),
         ParamSpec{"disable_primaries_adjustments", ParamKind::Bool, 1, 0.0, BT_AT(agx.disable_primaries_adjustments)},
-        BT_F(agx, red_inset, 0.0), BT_F(agx, red_rotation, 0.0),
-        BT_F(agx, green_inset, 0.0), BT_F(agx, green_rotation, 0.0),
-        BT_F(agx, blue_inset, 0.0), BT_F(agx, blue_rotation, 0.0),
-        BT_F(agx, master_outset_ratio, 1.0), BT_F(agx, master_unrotation_ratio, 1.0),
-        BT_F(agx, red_outset, 0.0), BT_F(agx, red_unrotation, 0.0),
-        BT_F(agx, green_outset, 0.0), BT_F(agx, green_unrotation, 0.0),
-        BT_F(agx, blue_outset, 0.0), BT_F(agx, blue_unrotation, 0.0),
-        ParamSpec{"completely_reverse_primaries", ParamKind::Bool, 1, 0.0, BT_AT(agx.completely_reverse_primaries)},
-        ParamSpec{"target_white_from_output", ParamKind::Bool, 1, 0.0, BT_AT(agx.target_white_from_output)},
-        BT_F(agx, hdr_purity, 0.5)}},
+        BT_F(agx, red_inset, 0.0), BT_X_F(agx, red_rotation, 0.0),
+        BT_F(agx, green_inset, 0.0), BT_X_F(agx, green_rotation, 0.0),
+        BT_F(agx, blue_inset, 0.0), BT_X_F(agx, blue_rotation, 0.0),
+        BT_X_F(agx, master_outset_ratio, 1.0), BT_X_F(agx, master_unrotation_ratio, 1.0),
+        BT_X_F(agx, red_outset, 0.0), BT_X_F(agx, red_unrotation, 0.0),
+        BT_X_F(agx, green_outset, 0.0), BT_X_F(agx, green_unrotation, 0.0),
+        BT_X_F(agx, blue_outset, 0.0), BT_X_F(agx, blue_unrotation, 0.0),
+        BT_X_B(agx, completely_reverse_primaries, 0.0),
+        BT_X_B(agx, target_white_from_output, 0.0),
+        BT_X_F(agx, hdr_purity, 0.5)}},
       {"filmicrgb", BT_EN(filmicrgb.enabled), nullptr,
        {ParamSpec{"grey_source", ParamKind::Float, 1, 0.1845, BT_AT(filmicrgb.grey_source), {}, "gray"},
         BT_F(filmicrgb, black_ev, -8.0), BT_F(filmicrgb, white_ev, 4.0), BT_F(filmicrgb, contrast, 1.25),
@@ -1188,11 +1208,17 @@ static void emit_mask_for(std::ostringstream& os, const OpSpec& spec, PipeState&
 // Emits the `"params":{...}` fragment of an OpSpec exactly once, so every
 // hand-written multi-instance emitter (exposure, colorbalancergb, toneequal) is
 // guaranteed to publish the same contract as the generic single-instance path.
-static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeState& st) {
+// `include_xmp_only` is false for every published surface (canonical dump, MCP,
+// --print-schema); the Studio import path sets it so the xmp_only struct fields
+// reach the GradeGraph and can be re-packaged byte-for-byte.
+static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeState& st,
+                             bool include_xmp_only = false) {
   os << "\"params\":{";
-  for (size_t i = 0; i < spec.params.size(); ++i) {
-    const auto& p = spec.params[i];
-    os << (i ? "," : "") << "\"" << p.key << "\":";
+  bool first = true;
+  for (const auto& p : spec.params) {
+    if (p.xmp_only && !include_xmp_only) continue;
+    os << (first ? "" : ",") << "\"" << p.key << "\":";
+    first = false;
     const void* src = p.at(st);
     if (p.count > 1) {
       os << "[";
@@ -1208,9 +1234,10 @@ static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeSta
   os << "}";
 }
 
-static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeState& st) {
+static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeState& st,
+                              bool include_xmp_only = false) {
   os << "    {\"op\":\"" << spec.op << "\",\"enabled\":true,";
-  emit_spec_params(os, spec, st);
+  emit_spec_params(os, spec, st, include_xmp_only);
   emit_mask_for(os, spec, st);
   os << "}";
 }
@@ -1257,8 +1284,21 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
         pm.type = engine_param_type(p.kind);
         pm.count = p.count;
         for (int v : p.values) pm.values.push_back(v);
-        if (p.alias) pm.alias_of = p.alias;
+        pm.xmp_only = p.xmp_only;
+        // A ParamSpec alias ("gray" -> grey_source) is published as its own
+        // entry pointing at the canonical key, never as an alias_of on the
+        // canonical parameter itself: reverting that direction made
+        // `--print-schema` advertise `grey_source` as an alias of `gray`, so
+        // the contract, the canonical dump and the public reference disagreed.
+        const char* alias = p.alias;
+        const EngineParamMeta canonical = pm;
         m.params.push_back(std::move(pm));
+        if (alias != nullptr) {
+          EngineParamMeta am = canonical;
+          am.key = alias;
+          am.alias_of = canonical.key;
+          m.params.push_back(std::move(am));
+        }
       }
       out.push_back(std::move(m));
     }
@@ -1354,10 +1394,12 @@ std::string engine_op_catalog_json() {
     if (!m.normalized.empty()) os << ",\"normalized\":\"" << json_escape(m.normalized) << "\"";
     if (m.multi_instance) os << ",\"multi_instance\":true";
     os << ",\"params\":{";
-    // Aliases are published next to their canonical parameter, in declaration
-    // order, so an agent sees every accepted key exactly once.
+    // One entry per accepted key, emitted once: a canonical parameter first,
+    // then its aliases with `alias_of` pointing back at it. xmp_only struct
+    // fields are deliberately omitted — see ParamSpec::xmp_only.
     bool first_param = true;
     for (const auto& p : m.params) {
+      if (p.xmp_only) continue;
       os << (first_param ? "" : ",") << "\"" << p.key << "\":{\"type\":\"" << p.type << "\"";
       first_param = false;
       if (p.count > 1) os << ",\"count\":" << p.count;
@@ -1366,14 +1408,10 @@ std::string engine_op_catalog_json() {
         for (size_t k = 0; k < p.values.size(); ++k) os << (k ? "," : "") << p.values[k];
         os << "]";
       }
+      if (!p.alias_of.empty()) os << ",\"alias_of\":\"" << json_escape(p.alias_of) << "\"";
       if (p.optional) os << ",\"optional\":true";
       if (p.effect != "pixels") os << ",\"effect\":\"" << json_escape(p.effect) << "\"";
       os << "}";
-    }
-    for (const auto& p : m.params) {
-      if (p.alias_of.empty()) continue;
-      os << ",\"" << p.key << "\":{\"type\":\"" << p.type << "\",\"alias_of\":\""
-         << json_escape(p.alias_of) << "\"}";
     }
     os << "}}";
   }
@@ -2157,7 +2195,8 @@ static void demote_unreproducible_rows(PipeState& st) {
 }
 
 std::string serialize_pipestate_to_json(const PipeState& in_state,
-                                        const std::string& source_xmp) {
+                                        const std::string& source_xmp,
+                                        bool include_xmp_only) {
   PipeState st = in_state;
   g_emit_nonfinite_seen = false;
   g_emit_nonfinite_detail.clear();
@@ -2179,7 +2218,7 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     const OpSpec* spec = find_op_spec(op);
     if (!spec || !*spec->enabled(st)) return;
     sep();
-    emit_op_spec_json(os, *spec, st);
+    emit_op_spec_json(os, *spec, st, include_xmp_only);
   };
   // Shared mask tail so the hand-written emit paths below use the exact same
   // contract as emit_op_spec_json().
@@ -2201,7 +2240,7 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     if (with_instance)
       os << ",\"instance\":" << te.multi_priority << ",\"multi_name\":\"" << json_escape(te.multi_name) << "\"";
     os << ",";
-    emit_spec_params(os, *spec, one);
+    emit_spec_params(os, *spec, one, include_xmp_only);
     emit_mask_tail(te.mask);
     os << "}";
   };
@@ -2532,7 +2571,11 @@ bool dump_xmp_to_edit_ops(const std::string& xmp_path,
   dump_opts.unsupported_policy = UnsupportedPolicy::Warn;
   parse_darktable_xmp(xmp_path, st, err, dump_opts);
   if (st.diagnostics.size() == 1 && st.diagnostics[0].code == "XMP_XML_PARSE") return false;
-  std::string json = serialize_pipestate_to_json(st, xmp_path);
+  // Studio import path: keep the xmp_only struct fields (toneequal's feathering/
+  // contrast_boost, agx's look/rotation/outset tail, ...) so the GradeGraph can
+  // hand them back to the .xmp writer unchanged. The public `--dump-xmp-json`
+  // surface keeps them out of the published rendered contract.
+  std::string json = serialize_pipestate_to_json(st, xmp_path, /*include_xmp_only=*/true);
   if (g_emit_nonfinite_seen) {
     DiagnosticIssue d;
     d.severity = "warning";

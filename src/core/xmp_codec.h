@@ -26,6 +26,10 @@ struct EngineParamMeta {
   std::string alias_of;                   // canonical key this alias writes to
   bool optional = false;
   std::string effect = "pixels";          // pixels | writes_file
+  // Accepted, type-checked, preserved across .xmp import/export, but not part
+  // of the published rendered contract (no Metal uniform consumes it yet), so
+  // it is omitted from --print-schema / --describe / --dump-xmp-json.
+  bool xmp_only = false;
 };
 
 struct EngineOpMeta {
@@ -117,8 +121,12 @@ float xmp_deg_to_rad(float deg);
 float xmp_rad_to_deg(float rad);
 
 // Serializes a live PipeState directly to canonical declarative edit JSON.
+// `include_xmp_only` adds the struct fields that the published rendered contract
+// deliberately omits (see ParamSpec::xmp_only); it is only requested by the
+// Studio import path, which must carry them through to the .xmp writer.
 std::string serialize_pipestate_to_json(const PipeState& state,
-                                        const std::string& source_xmp = "");
+                                        const std::string& source_xmp = "",
+                                        bool include_xmp_only = false);
 
 // Decompiles a darktable .xmp sidecar into structured declarative JSON
 // (exact darktable introspection names + opaque preservation for unknown ops).

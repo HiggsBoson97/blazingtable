@@ -28,6 +28,8 @@ All internal working buffers are **pure FP32 scene-linear Rec2020** (zero early 
 
 The **Keys** column lists every accepted parameter and nothing else. `--print-schema` publishes the same contract as `x-blazingtable-ops` (types, array sizes, allowed integer values, aliases). Any other key fails with `UNKNOWN_PARAM`, a wrong type or an unsupported enum value fails with `INVALID_PARAM_VALUE`, and an unsupported op fails with `UNSUPPORTED_OP` (all exit 3). `--dump-xmp-json` emits exactly these canonical keys with float32-exact precision, so a dumped op recompiles to identical pixels.
 
+Beyond the listed keys, `agx` (hue-mix ratio, dynamic-range scaling, linear pivot ratios, auto gamma, base primaries, rotations/outsets/unrotations, `hdr_purity`) and `toneequal` (`feathering`, `contrast_boost`) carry the rest of darktable's binary struct. Those fields are **accepted and preserved field-for-field** (settability: `--edit-json`, `grade.apply`, `grade.patch`; preservation: `.xmp` → Studio `GradeGraph` → `.xmp`, and `--write-xmp` straight from a source sidecar), but they are deliberately **not published** in `--print-schema` / `--describe` / `--dump-xmp-json` because no Metal uniform consumes them yet — publishing them would promise a pixel change that does not happen. Consequence to know: a recompile that round-trips through `--dump-xmp-json` cannot restore them (they stay at their darktable defaults); keep the source sidecar or use the Studio import/export path when they must survive. `filmicrgb` publishes `gray` as an explicit alias of `grey_source`.
+
 ### Sensor, Optical & Geometry
 | `op` | Keys | Units & notes |
 |---|---|---|
