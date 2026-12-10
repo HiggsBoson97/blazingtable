@@ -144,7 +144,8 @@ static void print_usage() {
                "  --log-json, --compat-report, --on-unsupported=<error|warn|ignore>, --overwrite\n"
                "  --list-ai-models, --ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:...>\n"
                "  --ai-mask-out <mask.png>, --ai-mask-overlay <overlay.jpg>\n"
-               "  --ai-raw-denoise [0..1], --ai-denoise [0..1], --ai-detail <0..1>, --ai-upscale <2|4>\n",
+               "  --ai-raw-denoise [0..1], --ai-raw-blend <0..1>, --ai-denoise [0..1], --ai-detail <0..1>\n"
+               "  --ai-upscale <2|4>, --ai-upscale-sharpness <0..1> (default 0 = off)\n",
                BLAZINGTABLE_VERSION);
 }
 
@@ -197,11 +198,13 @@ int main(int argc, char** argv) {
     bool print_schema = false;
     bool list_ai_models = false;
     bool cli_ai_raw_denoise = false;
-    float cli_ai_raw_denoise_str = 0.65f;
+    float cli_ai_raw_denoise_str = 0.30f;
+    float cli_ai_raw_denoise_blend = 0.70f;
     bool cli_ai_rgb_denoise = false;
     float cli_ai_rgb_denoise_str = 0.65f;
     float cli_ai_detail = 0.35f;
     uint32_t cli_ai_upscale = 0;
+    float cli_ai_upscale_sharpness = 0.0f;
     std::string cli_ai_mask_arg;
     std::string cli_ai_mask_out;
     std::string cli_ai_mask_overlay;
@@ -359,6 +362,8 @@ int main(int argc, char** argv) {
         cli_ai_raw_denoise = true;
         if (i + 1 < argc && (std::isdigit(uint8_t(argv[i + 1][0])) || argv[i + 1][0] == '.'))
           cli_ai_raw_denoise_str = std::clamp(float(std::atof(argv[++i])), 0.05f, 1.0f);
+      } else if (a == "--ai-raw-blend") {
+        std::string v; if (next_val(v)) cli_ai_raw_denoise_blend = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.0f);
       } else if (a == "--ai-denoise") {
         cli_ai_rgb_denoise = true;
         if (i + 1 < argc && (std::isdigit(uint8_t(argv[i + 1][0])) || argv[i + 1][0] == '.'))
@@ -371,6 +376,8 @@ int main(int argc, char** argv) {
         int sc = std::atoi(v.c_str());
         if (sc != 2 && sc != 4) return fail_fast(2, "INVALID_ARG", "--ai-upscale scale must be 2 or 4");
         cli_ai_upscale = uint32_t(sc);
+      } else if (a == "--ai-upscale-sharpness") {
+        std::string v; if (next_val(v)) cli_ai_upscale_sharpness = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.0f);
       } else if (a == "--session") {
         if (!next_val(session_name)) return fail_fast(2, "MISSING_ARG", "--session requires a session name");
       } else if (a == "--live-push") {
@@ -603,10 +610,12 @@ int main(int argc, char** argv) {
           << ",\"auto_grade\":" << (auto_grade ? "true" : "false")
           << ",\"ai_raw_denoise\":" << (cli_ai_raw_denoise ? "true" : "false")
           << ",\"ai_raw_denoise_strength\":" << cli_ai_raw_denoise_str
+          << ",\"ai_raw_denoise_blend\":" << cli_ai_raw_denoise_blend
           << ",\"ai_rgb_denoise\":" << (cli_ai_rgb_denoise ? "true" : "false")
           << ",\"ai_rgb_denoise_strength\":" << cli_ai_rgb_denoise_str
           << ",\"ai_detail\":" << cli_ai_detail
           << ",\"ai_upscale\":" << cli_ai_upscale
+          << ",\"ai_upscale_sharpness\":" << cli_ai_upscale_sharpness
           << ",\"ai_mask_arg\":\"" << bt::json_escape(cli_ai_mask_arg) << "\""
           << ",\"ai_mask_out\":\"" << bt::json_escape(cli_ai_mask_out) << "\""
           << ",\"ai_mask_overlay\":\"" << bt::json_escape(cli_ai_mask_overlay) << "\""
@@ -747,9 +756,9 @@ int main(int argc, char** argv) {
       state.upscale = upscale;
 
       // CLI AI overrides
-      if (cli_ai_raw_denoise) { state.ane.enabled = true; state.ane.raw_denoise.enabled = true; state.ane.raw_denoise.strength = cli_ai_raw_denoise_str; }
+      if (cli_ai_raw_denoise) { state.ane.enabled = true; state.ane.raw_denoise.enabled = true; state.ane.raw_denoise.strength = cli_ai_raw_denoise_str; state.ane.raw_denoise.blend = cli_ai_raw_denoise_blend; }
       if (cli_ai_rgb_denoise) { state.ane.enabled = true; state.ane.rgb_denoise.enabled = true; state.ane.rgb_denoise.strength = cli_ai_rgb_denoise_str; state.ane.rgb_denoise.detail_recovery = cli_ai_detail; }
-      if (cli_ai_upscale == 2u || cli_ai_upscale == 4u) { state.ane.enabled = true; state.ane.upscale.enabled = true; state.ane.upscale.scale = cli_ai_upscale; }
+      if (cli_ai_upscale == 2u || cli_ai_upscale == 4u) { state.ane.enabled = true; state.ane.upscale.enabled = true; state.ane.upscale.scale = cli_ai_upscale; state.ane.upscale.sharpness = cli_ai_upscale_sharpness; }
       if (!cli_ai_mask_arg.empty() || !cli_ai_mask_out.empty() || !cli_ai_mask_overlay.empty()) {
         state.ane.enabled = true; state.ane.mask.enabled = true;
         state.ane.mask.export_png_path = cli_ai_mask_out;
@@ -847,6 +856,7 @@ int main(int argc, char** argv) {
            << ",\"is_rgb_input\":" << (info.is_rgb_input ? "true" : "false")
            << ",\"fp32_pipeline\":true"
            << ",\"geometry\":{\"raw_width\":" << info.raw_width << ",\"raw_height\":" << info.raw_height
+           << ",\"raw_crop_left\":" << info.crop_left << ",\"raw_crop_top\":" << info.crop_top
            << ",\"rawprepare_width\":" << info.rawprepare_width << ",\"rawprepare_height\":" << info.rawprepare_height
            << ",\"exif_width\":" << info.exif_width << ",\"exif_height\":" << info.exif_height
            << ",\"exif_orientation\":" << info.exif_orientation
@@ -861,7 +871,11 @@ int main(int argc, char** argv) {
            << ",\"mask_backend\":\"" << bt::json_escape(stats.ai_mask_backend) << "\""
            << ",\"mask_ms\":" << stats.ai_mask_ms
            << ",\"raw_denoise_backend\":\"" << bt::json_escape(stats.ai_raw_denoise_backend) << "\""
+           << ",\"raw_denoise_sigma_q\":" << stats.ai_raw_denoise_sigma_q
+           << ",\"iso\":" << info.iso
+           << ",\"raw_denoise_iso\":" << stats.ai_raw_denoise_iso
            << ",\"rgb_denoise_backend\":\"" << bt::json_escape(stats.ai_rgb_denoise_backend) << "\""
+           << ",\"rgb_denoise_iso\":" << stats.ai_rgb_denoise_iso
            << ",\"upscale_backend\":\"" << bt::json_escape(stats.ai_upscale_backend) << "\"}"
            << ",\"match_look\":{\"used\":" << (ml_rep.ok ? "true" : "false")
            << ",\"impact\":" << ml_rep.impact

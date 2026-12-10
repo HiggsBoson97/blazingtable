@@ -4,7 +4,7 @@
 
 Blazingtable is an ambitious clean-sheet rewrite of the darktable pixel pipeline directly on Apple Silicon hardware — eliminating GTK, Cairo, X11, OpenGL, OpenCL, CPU pixel-pipe islands, and host↔device memory copies in favor of Unified Memory zero-copy buffers, single-dispatch SRAM demosaicing, runtime MSL shader-graph fusion, the 16-core Apple Neural Engine, and hardware Media Engine / NEON export.
 
-> **Version:** `v0.7.1` (Visual Quality & Optical/Colorimetric Fidelity: GPU-Computed ISO 21496-1 HDR Gain Maps with `0.00 ΔE` SDR Base & `0.0%` Midtone Leakage, Zero-Drift Metal-Native `--match-look` with `--match-groups` & `LOW_SCENE_SIMILARITY` Guardrail, Zero-Guess DNG `OpcodeList3`/Sony MakerNote `--auto-lens` + 16-Tap Catmull-Rom & Multi-Scale Luminance Radial Sharpening, Accurate Vision/CoreML Semantic Masks with `<2%` Warm-Clothing Bleed & `--ai-mask-overlay`; 64/64 automated + visual-invariant checks green)
+> **Version:** `v0.7.2` (Field-Test AI Quality Fixes: ISO-adaptive Anscombe-VST Bayer denoise with per-channel black lanes and gentler `0.30/0.70` defaults, perceptually consistent opponent RGB denoise with bounded chroma DWT detail return and RAW-only ISO conditioning, scene-linear MetalFX upscale with off-by-default bounded sharpening, ColorOut overshoot clamp; plus hardware-verified ISO 21496-1 HDR gain maps, zero-drift `--match-look`, zero-guess `--auto-lens`, and accurate Vision/CoreML semantic masks; 88 automated + visual-invariant checks green)
 > **Target Platform:** Apple Silicon macOS (arm64, M1/M2/M3/M4)
 > **Coexistence:** 100% isolated from stock `darktable.app` — separate binaries, zero shared config/cache/SQLite files.
 
@@ -132,6 +132,28 @@ open /Applications/Blazingtable.app
 
 ---
 
+## AI Denoise & Upscale Contracts (`v0.7.2`)
+
+`blazingtable-cli --list-ai-models` is the **single source of truth** for which backend
+actually runs — it reports `active_backend`, `coreml_executed`, and a per-task note.
+The guarantees below are covered by `tests/test_p5_fieldtest_fixes.py` (synthetic
+`build/gen_torture_dng` fixtures only, no personal media needed):
+
+| Capability | What actually runs | Defaults | Honest limits |
+|---|---|---|---|
+| `--ai-raw-denoise` | Metal 4 Bayer denoise in the **Anscombe VST** domain, sigma from an ISO curve `0.0065·√(ISO/160)` refined per 2×2 quad by `√(local signal)`; low-ISO guard keeps < ISO 400 near-identity; detail returned in the normalized float domain | `strength 0.30`, `blend 0.70` | CoreML RawNIND weights are **not** executed unless a model is exported into a search dir; `black[]` is read in raster (2×2 position) order, honouring per-channel DNG `BlackLevel`/`BlackLevelRepeatDim` and ActiveArea crops |
+| `--ai-denoise` | Metal 4 opponent (linear Rec.2020 luma + signed-sRGB-encoded chroma) bilateral denoise + gated stride-2 pass + exact 3×3 B3-spline DWT detail recovery | `strength 0.65`, `--ai-detail 0.35` | nind_rgb CoreML weights are **not** executed; ISO conditioning applies to **RAW-origin** buffers only (PNG/TIFF/HEIC EXIF ISO is ignored, and `image-derived` denoise is strength-driven); chroma detail return is a bounded 0.5× of `detail_recovery` |
+| `--ai-upscale` | Apple **hardware MetalFX spatial scaler** driven with `MTLFXSpatialScalerColorProcessingModeHDR` (scene-linear, non-negative, no Reinhard tone-map) | `--ai-upscale 2`, `--ai-upscale-sharpness 0.0` | RealPLKSR / CoreML upscale weights are **not** executed; sharpening (`≤ +7.5 %` bounded luminance-only gain) is a mild post-sharpen, not a learned super-resolution model |
+| `--ai-mask` | Apple Vision ANE promptable instance masking + Metal 4 FP32 bilateral mask refine | `--ai-mask subject` | SAM 2.1 / SegNext prompt specs are mapped onto Vision + refine heuristics, not a learned SAM decoder |
+
+Rules of thumb for photo-editing agents:
+
+- Prefer the **defaults**. `--ai-raw-denoise 0.7` is no longer needed and over-smooths texture.
+- `blend` (`--ai-raw-blend`) is honoured by the kernel *and* invalidates the render cache, so it is safe to drive from a slider.
+- Denoise/upscale never wrap highlights: ColorOut clamps to `[0,1]` before quantization, and DWT detail is bounded to `base·4 + 0.05`.
+
+---
+
 ## Repository Structure
 
 ```text
@@ -168,4 +190,5 @@ Each improvement package ships as its own semantic release version (see `AGENTS.
 - **`v0.2.0`** *(next, shaped by photo-editor agent interview)* — Drop-in `darktable-cli` compatibility + agent-native JSON inspect/edit & `.xmp` writer.
 - **`v0.3.0`** — Complete modern scene-referred + geometry/lens IOP suite on Metal 4 with exact `ΔE2000 ≤ 0.1` parity across every module.
 - **`v0.4.0`** — Full CLI + GUI Apple Neural Engine AI suite (SAM 2.1 promptable masking, RawNIND RAW denoise, NIND RGB denoise, RealPLKSR / MetalFX upscaling) with `.xmp` persistence.
+- **`v0.7.2`** *(current)* — AI visual-quality field-test fixes: ISO-adaptive VST Bayer denoise (B13/B14), perceptual RGB denoise with bounded chroma detail (B15), scene-linear MetalFX upscale (B16), plus the Track 1a/1b studio + CLI contract fixes (B1-B12, F1, F5).
 - **`v1.0.0`** — Complete native Apple Silicon replacement for darktable's image processing pipeline with zero legacy slow paths.

@@ -91,10 +91,10 @@ When several tone mappers are enabled, only one renders, in the order `sigmoid`,
 ### Native Apple Silicon AI Ops (`v0.3.0+`)
 | `op` | Keys | Units & notes |
 |---|---|---|
-| `ai_raw_denoise` | `strength`, `blend` | `0.05..1.0`, `0..1`; pre-demosaic 4-plane Bayer VST |
-| `ai_denoise` | `strength`, `detail_recovery`, `chroma_strength` | `0.05..1.0`, `0..1` wavelet DWT, `0..1` |
+| `ai_raw_denoise` | `strength`, `blend` | defaults `0.30` / `0.70`; pre-demosaic Anscombe-VST Bayer denoise with ISO-adaptive sigma (`0.0065·√(ISO/160)`), per-quad signal dependence, low-ISO guard and per-channel `black[]` lanes; `blend` is applied in-kernel and part of the render-cache key |
+| `ai_denoise` | `strength`, `detail_recovery`, `chroma_strength` | defaults `0.65` / `0.35` / `0.85`; linear Rec.2020 opponent denoise with exact signed-sRGB encode, gated stride-2 pass, and a 3×3 B3-spline DWT return. `detail_recovery` restores luminance detail, chroma detail is a bounded `0.5×` of it, and `chroma_strength` is pure chroma NR (higher = smoother). EXIF ISO conditions this filter only for RAW-origin sources |
 | `ai_mask` | `mode`, `points`, `box`, `invert`, `feather`, `export_png` | Mode `"subject"`, `"background"`, `"point"`, `"box"` or a semantic class; points `[{"x":0.5,"y":0.5,"label":1}]`, box `[x0,y0,x1,y1]`; the standalone op only produces the exported mask |
-| `ai_upscale` | `scale`, `sharpness` | Scale `2` or `4`, sharpness `0..1`; Apple Hardware MetalFX |
+| `ai_upscale` | `scale`, `sharpness` | Scale `2` or `4`; `sharpness` defaults to `0.0` (off) and when enabled is a bounded luminance-only unsharp (`≤ +7.5 %`). Runs Apple hardware MetalFX spatial scaler in `MTLFXSpatialScalerColorProcessingModeHDR` (scene-linear, no Reinhard); RealPLKSR weights are not executed |
 
 Modules decoded only from darktable `.xmp` sidecars and rejected in `--edit-json`: rawprepare, highlights, demosaic, scalepixels, rgbcurve, satcurvergb, tonecurve, colorzones, colorcorrection.
 

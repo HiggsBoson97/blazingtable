@@ -120,6 +120,7 @@ class MetalEngine {
     bool hl = false;
     bool raw_denoise = false;
     float raw_denoise_str = 0.0f;
+    float raw_denoise_blend = 0.0f;
   };
   void commit_cache_state(const CacheCommit& c);
   void invalidate_cache_state();
@@ -271,6 +272,7 @@ class MetalEngine {
   bool cached_hl_ = true;
   bool cached_raw_denoise_ = false;
   float cached_raw_denoise_str_ = 0.0f;
+  float cached_raw_denoise_blend_ = 0.0f;
 };
 #endif
 

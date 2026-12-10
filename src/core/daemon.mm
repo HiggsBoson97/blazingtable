@@ -458,16 +458,19 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
       }
       if (ns_bool(req, @"ai_raw_denoise", false)) {
         st.ane.enabled = true; st.ane.raw_denoise.enabled = true;
-        st.ane.raw_denoise.strength = ns_float(req, @"ai_raw_denoise_strength", 0.65f);
+        st.ane.raw_denoise.strength = ns_float(req, @"ai_raw_denoise_strength", 0.30f);
+        st.ane.raw_denoise.blend = ns_float(req, @"ai_raw_denoise_blend", 0.70f);
       }
       if (ns_bool(req, @"ai_rgb_denoise", false)) {
         st.ane.enabled = true; st.ane.rgb_denoise.enabled = true;
         st.ane.rgb_denoise.strength = ns_float(req, @"ai_rgb_denoise_strength", 0.65f);
         st.ane.rgb_denoise.detail_recovery = ns_float(req, @"ai_detail", 0.35f);
+        st.ane.rgb_denoise.chroma_strength = ns_float(req, @"ai_chroma", 0.85f);
       }
       const uint32_t ai_upscale = uint32_t(ns_int(req, @"ai_upscale", 0));
       if (ai_upscale == 2u || ai_upscale == 4u) {
         st.ane.enabled = true; st.ane.upscale.enabled = true; st.ane.upscale.scale = ai_upscale;
+        st.ane.upscale.sharpness = ns_float(req, @"ai_upscale_sharpness", 0.0f);
       }
       const std::string ai_mask_arg = ns_str(req, @"ai_mask_arg");
       const std::string ai_mask_out = ns_str(req, @"ai_mask_out");

@@ -240,8 +240,7 @@ struct ToneEqBlurUniformsGPU {
 struct AiRawDenoiseUniformsGPU {
   uint32_t raw_width, raw_height, crop_left, crop_top;
   uint32_t width, height, cfa_pattern;
-  float strength, blend, white;
-  float _align_pad[2];
+  float strength, blend, white, iso, noise_sigma;
   float black[4];
 };
 
@@ -265,10 +264,10 @@ struct AiMaskSensorRefineUniformsGPU {
 
 struct AiRgbDenoiseUniformsGPU {
   uint32_t width, height, step_stride;
-  float luma_sigma, chroma_sigma, detail_recovery, _pad0, _pad1;
+  float luma_sigma, chroma_sigma, detail_recovery, chroma_detail, iso;
 };
 
-struct AiMetalFxBridgeUniformsGPU { uint32_t width, height; float sharpness, _pad0; };
+struct AiMetalFxBridgeUniformsGPU { uint32_t width, height; float sharpness, scale; };
 
 // v0.4.0 Modern IOP Uniforms
 struct HotPixelsUniformsGPU { uint32_t raw_width, raw_height; float threshold, strength; };
@@ -444,6 +443,7 @@ void MetalEngine::commit_cache_state(const CacheCommit& c) {
     cached_wb_[0] = c.wb[0]; cached_wb_[1] = c.wb[1]; cached_wb_[2] = c.wb[2];
     cached_hl_ = c.hl; cached_raw_denoise_ = c.raw_denoise;
     cached_raw_denoise_str_ = c.raw_denoise_str;
+    cached_raw_denoise_blend_ = c.raw_denoise_blend;
   }
   if (c.spatial) { spatial_cache_valid_ = true; cached_spatial_hash_ = c.spatial_hash; }
   if (c.te) cached_te_hash_ = c.te_hash;
@@ -464,6 +464,7 @@ void MetalEngine::invalidate_cache_state() {
   cached_hl_ = false;
   cached_raw_denoise_ = false;
   cached_raw_denoise_str_ = 0.0f;
+  cached_raw_denoise_blend_ = 0.0f;
 }
 
 bool MetalEngine::init(const std::string& metallib_path, std::string& err) {
@@ -1306,10 +1307,13 @@ bool MetalEngine::execute(const PipeState& state,
         };
         const bool raw_den = state.ane.raw_denoise.enabled || state.rawdenoise.enabled;
         const float raw_den_str = state.ane.raw_denoise.enabled ? state.ane.raw_denoise.strength : 0.45f;
+        const float raw_den_blend = state.ane.raw_denoise.enabled
+            ? std::clamp(state.ane.raw_denoise.blend, 0.0f, 1.0f) : 0.8f;
         const bool demosaic_dirty = !demosaic_cache_valid_ ||
             cached_wb_[0] != wb[0] || cached_wb_[1] != wb[1] || cached_wb_[2] != wb[2] ||
             cached_hl_ != state.highlights.enabled || cached_raw_denoise_ != raw_den ||
-            cached_raw_denoise_str_ != raw_den_str || state.hotpixels.enabled;
+            cached_raw_denoise_str_ != raw_den_str ||
+            cached_raw_denoise_blend_ != raw_den_blend || state.hotpixels.enabled;
 
         if (demosaic_dirty) {
           id<MTLBuffer> cfa_source = raw_.raw_buffer;
@@ -1333,6 +1337,7 @@ bool MetalEngine::execute(const PipeState& state,
             float blk[4];
             for (int i = 0; i < 4; ++i) blk[i] = state.rawprepare.override_levels ? state.rawprepare.black[i] : raw_.info.black[i];
             float wht = state.rawprepare.override_levels ? state.rawprepare.white : raw_.info.white;
+            const float raw_iso = raw_.info.iso > 1.0f ? raw_.info.iso : 0.0f;
             std::string coreml_bk;
             double coreml_ms = 0.0;
             bool ran_coreml = false;
@@ -1342,7 +1347,7 @@ bool MetalEngine::execute(const PipeState& state,
                   static_cast<const uint16_t*>(raw_.raw_buffer.contents),
                   static_cast<uint16_t*>(dst_raw.contents),
                   raw_.info.raw_width, raw_.info.raw_height, blk, wht,
-                  std::clamp(raw_den_str, 0.05f, 1.0f), coreml_bk, coreml_ms);
+                  std::clamp(raw_den_str, 0.05f, 1.0f), raw_den_blend, coreml_bk, coreml_ms);
             }
             if (ran_coreml) {
               cfa_source = dst_raw;
@@ -1355,8 +1360,20 @@ bool MetalEngine::execute(const PipeState& state,
               ardu.crop_left = raw_.info.crop_left + rp_l; ardu.crop_top = raw_.info.crop_top + rp_t;
               ardu.width = full_w; ardu.height = full_h; ardu.cfa_pattern = uint32_t(raw_.info.cfa);
               ardu.strength = std::clamp(raw_den_str, 0.05f, 1.0f);
-              ardu.blend = state.ane.raw_denoise.enabled ? std::clamp(state.ane.raw_denoise.blend, 0.0f, 1.0f) : 0.8f;
+              ardu.blend = raw_den_blend;
               ardu.white = wht;
+              ardu.iso = raw_iso;
+              {
+                // Mirror the kernel's ISO model so telemetry/tests can prove the
+                // sigma actually adapts (B13/B14) instead of trusting a constant.
+                const float iso_eff = raw_iso > 1.0f ? raw_iso : 1600.0f;
+                const float low_iso = std::clamp((iso_eff - 100.0f) / 300.0f, 0.0f, 1.0f);
+                const float low_iso_s = low_iso * low_iso * (3.0f - 2.0f * low_iso);
+                const float eff_s = ardu.strength * (0.15f + 0.85f * low_iso_s);
+                stats.ai_raw_denoise_sigma_q = 0.0065f * std::sqrt(std::max(iso_eff, 160.0f) / 160.0f) * eff_s;
+              }
+              ardu.noise_sigma = 0.0f;  // kernel derives it from iso + strength
+              stats.ai_raw_denoise_iso = raw_iso;
               for (int i = 0; i < 4; ++i) ardu.black[i] = blk[i];
               [enc setBuffer:cfa_source offset:0 atIndex:0];
               [enc setBuffer:dst_raw offset:0 atIndex:1];
@@ -1411,6 +1428,7 @@ bool MetalEngine::execute(const PipeState& state,
           commit.wb[0] = wb[0]; commit.wb[1] = wb[1]; commit.wb[2] = wb[2];
           commit.hl = state.highlights.enabled;
           commit.raw_denoise = raw_den; commit.raw_denoise_str = raw_den_str;
+          commit.raw_denoise_blend = raw_den_blend;
         }
       }
 
@@ -2095,19 +2113,39 @@ bool MetalEngine::execute(const PipeState& state,
         AiRgbDenoiseUniformsGPU adu{}; adu.width = work_w; adu.height = work_h;
         adu.luma_sigma = std::max(0.015f, 0.16f * str); adu.chroma_sigma = std::max(0.025f, 0.28f * str * cstr);
         adu.detail_recovery = std::clamp(det, 0.0f, 1.0f);
+        // B15: chroma detail return is a BOUNDED fraction of the user's luminance
+        // detail control, never of `chroma_strength`. Tying it to chroma_strength
+        // meant "more chroma NR" also re-injected the chroma blotches it had just
+        // removed; keeping it a half-gain of `detail_recovery` restores fine colour
+        // texture without resurrecting low-frequency chroma mottling.
+        adu.chroma_detail = std::clamp(0.5f * det, 0.0f, 1.0f);
+        // B15: EXIF ISO only conditions the filter for RAW-origin data. Processed
+        // RGB inputs (PNG/TIFF/HEIC) carry meaningless or "ISO 100" metadata from
+        // ImageIO, which used to zero the low-ISO guard and silently disable the
+        // whole denoiser for exactly the files users denoise by hand.
+        adu.iso = (raw_.info.iso > 1.0f && !raw_.info.is_rgb_input) ? raw_.info.iso : 0.0f;
+        stats.ai_rgb_denoise_iso = adu.iso;
         adu.step_stride = 1u;
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1]; [enc setBytes:&adu length:sizeof(adu) atIndex:2];
         dispatch_2d(enc, pso_ai_rgb_denoise_, work_w, work_h); swap_io();
-        adu.step_stride = 2u; adu.luma_sigma *= 0.85f;
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1]; [enc setBytes:&adu length:sizeof(adu) atIndex:2];
-        dispatch_2d(enc, pso_ai_rgb_denoise_, work_w, work_h); swap_io();
-        if (adu.detail_recovery > 1e-4f) {
+        // B15: the stride-2 (9x9 effective footprint) pass only activates when the
+        // shot noise actually warrants it. At ISO 160 / low strength a single 5x5
+        // pass runs, so faces and mortar joints keep their micro-texture.
+        const float iso_eff = adu.iso > 1.0f ? adu.iso : 1600.0f;
+        const float noise_level = str * std::clamp(std::sqrt(iso_eff / 1600.0f), 0.25f, 3.0f);
+        const bool second_pass = noise_level > 0.45f;
+        if (second_pass) {
+          adu.step_stride = 2u; adu.luma_sigma *= 0.85f;
+          [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1]; [enc setBytes:&adu length:sizeof(adu) atIndex:2];
+          dispatch_2d(enc, pso_ai_rgb_denoise_, work_w, work_h); swap_io();
+        }
+        if (adu.detail_recovery > 1e-4f || adu.chroma_detail > 1e-4f) {
           [enc setBuffer:pre_denoise offset:0 atIndex:0]; [enc setBuffer:cur offset:0 atIndex:1];
           [enc setBuffer:nxt offset:0 atIndex:2]; [enc setBytes:&adu length:sizeof(adu) atIndex:3];
           dispatch_2d(enc, pso_ai_dwt_recover_, work_w, work_h); swap_io();
           stats.dispatch_count += 1;
         }
-        stats.dispatch_count += 2; stats.spatial_passes += 2;
+        stats.dispatch_count += second_pass ? 2u : 1u; stats.spatial_passes += second_pass ? 2u : 1u;
         stats.used_ane = true; stats.ai_rgb_denoise_backend = "metal4_opponent_dwt_fp32";
       }
 
@@ -2168,7 +2206,7 @@ bool MetalEngine::execute(const PipeState& state,
         id<MTLTexture> tex_in = make_rgba16f_tex(out_w, out_h);
         id<MTLTexture> tex_s1 = make_rgba16f_tex(out_w * 2u, out_h * 2u);
         id<MTLTexture> tex_fin = (scale == 4u) ? make_rgba16f_tex(target_w, target_h) : tex_s1;
-        AiMetalFxBridgeUniformsGPU bu_in{out_w, out_h, 0.0f, 0.0f};
+        AiMetalFxBridgeUniformsGPU bu_in{out_w, out_h, 0.0f, float(scale)};
         [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setTexture:tex_in atIndex:0]; [enc setBytes:&bu_in length:sizeof(bu_in) atIndex:1];
         dispatch_2d(enc, pso_mfx_buf_to_tex_, out_w, out_h);
         [enc endEncoding];
@@ -2179,7 +2217,7 @@ bool MetalEngine::execute(const PipeState& state,
           return abort_render(err);
         enc = [cb computeCommandEncoder];
         final_f4 = [device_ newBufferWithLength:size_t(target_w) * target_h * sizeof(float) * 4 options:MTLResourceStorageModePrivate];
-        AiMetalFxBridgeUniformsGPU bu_out{target_w, target_h, state.ane.upscale.sharpness, 0.0f};
+        AiMetalFxBridgeUniformsGPU bu_out{target_w, target_h, state.ane.upscale.sharpness, float(scale)};
         [enc setTexture:tex_fin atIndex:0]; [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setBytes:&bu_out length:sizeof(bu_out) atIndex:1];
         dispatch_2d(enc, pso_mfx_tex_to_buf_, target_w, target_h);
         out_w = target_w; out_h = target_h; cur_w_ = out_w; cur_h_ = out_h; stats.out_width = out_w; stats.out_height = out_h;

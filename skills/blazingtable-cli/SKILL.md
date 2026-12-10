@@ -3,7 +3,7 @@ name: blazingtable-cli
 description: "Use when processing, color-grading, batch-exporting, AI-masking, denoising, or upscaling RAW/HEIC/JPG/PNG photos via blazingtable-cli or replacing darktable-cli workflows on Apple Silicon."
 ---
 
-# Blazingtable CLI (`blazingtable-cli` v0.7.1)
+# Blazingtable CLI (`blazingtable-cli` v0.7.2)
 
 Native Apple Silicon (Metal 4 FP32 + Apple Vision/CoreML ANE + MetalFX + Media Engine) drop-in replacement for `darktable-cli`, plus a declarative JSON↔`.xmp` compiler and 4 built-in native AI engines. Zero GTK, OpenCL, ONNX Runtime, `lcms2`, or `lensfun`; 100% isolated from `~/.config/darktable` and darktable's SQLite DBs.
 
@@ -27,13 +27,13 @@ Not for: editing Blazingtable's C++/Metal source code (see the repo's `AGENTS.md
 | Warm iterative edits (`<= 5 ms` via `blazingtabled`) | `blazingtable-cli <in> <out> --session <name> --edit-json <spec.json>` | `references/cli-flags-and-telemetry.md` |
 | Live 120 Hz push into open `Blazingtable.app` | `blazingtable-cli --live-push --session desktop --edit-json <spec.json>` | `references/cli-flags-and-telemetry.md` |
 | Inspect or validate a darktable `.xmp` | `blazingtable-cli --dump-xmp-json <xmp>` / `--validate <xmp\|json>` | `references/edit-json-and-iops.md` |
-| Run AI masking, RAW/RGB denoise, or 2×/4× upscale | `--ai-mask`, `--ai-raw-denoise`, `--ai-denoise`, `--ai-upscale` | `references/edit-json-and-iops.md` |
+| Run AI masking, RAW/RGB denoise, or 2×/4× upscale | `--ai-mask`, `--ai-raw-denoise`, `--ai-raw-blend`, `--ai-denoise`, `--ai-detail`, `--ai-upscale`, `--ai-upscale-sharpness` | `references/edit-json-and-iops.md` |
 | Offline shoot culling (100 RAWs in <= 2s, eye/focus/EV) | `blazingtable-cli --cull <dir\|files...>` | `references/cli-flags-and-telemetry.md` |
 | Editable Match Look or 1-click Auto-Grade (0 LUTs, zero GPU drift) | `blazingtable-cli <in> <out> --match-look <ref> [--match-groups normalize,tone,color] [--force-match] --impact 1.0 --write-xmp <xmp>` | `references/cli-flags-and-telemetry.md` |
 | ISO 21496-1 HDR Gain Map / 10-bit PQ / `--auto-lens` | `blazingtable-cli <in> <out.heic> --hdr-gainmap --hdr-headroom 3.0 --auto-lens` | `references/cli-flags-and-telemetry.md` |
 | Semantic AI mask + ruby visual QA overlay | `blazingtable-cli <in> <out.jpg> --ai-mask skin --ai-mask-out mask.png --ai-mask-overlay qa.jpg` | `references/cli-flags-and-telemetry.md` |
 
-Verify installation first if unsure: `blazingtable-cli --version` (expect `0.4.0+`) and `blazingtable-cli --list-ai-models`.
+Verify installation first if unsure: `blazingtable-cli --version` (expect `0.7.2+`) and `blazingtable-cli --list-ai-models`.
 
 ## Drop-In `darktable-cli` Workflow
 
@@ -62,27 +62,36 @@ blazingtable-cli --import ./shoot_raws/ --import hero.ARW ./exports/ --out-ext j
 
 ## Native Apple Silicon AI Workflow
 
-All 4 darktable 5.7 AI tasks run natively out of the box (zero download, zero ONNX Runtime) and automatically upgrade to CoreML ANE if `.mlmodelc`/`.mlpackage` models exist in `~/.local/share/blazingtable/models/` or `$BLAZINGTABLE_MODELS`.
+All 4 darktable 5.7 AI tasks run natively out of the box (zero download, zero ONNX Runtime) on Metal 4 + Vision + MetalFX, and automatically upgrade to CoreML ANE if `.mlmodelc`/`.mlpackage` models exist in `~/.local/share/blazingtable/models/` or `$BLAZINGTABLE_MODELS`. **`--list-ai-models` is the source of truth**: it reports `active_backend`, `coreml_executed`, and a per-task note, so never assume a learned model ran.
+
+| Capability | Backend that actually runs | Defaults |
+|---|---|---|
+| `--ai-raw-denoise` | `metal4_bayer_vst_fp32` (Anscombe-VST, ISO-adaptive sigma `0.0065·√(ISO/160)`, per-quad signal dependence, low-ISO guard) | `strength 0.30`, `blend 0.70` |
+| `--ai-denoise` | `metal4_opponent_dwt_fp32` (linear Rec.2020 opponent + signed-sRGB encode, gated stride-2 pass, exact 3×3 B3-spline DWT) | `strength 0.65`, `--ai-detail 0.35` |
+| `--ai-upscale` | `metalfx_spatial_hw` (Apple hardware MetalFX **spatial** scaler, `MTLFXSpatialScalerColorProcessingModeHDR` scene-linear — no Reinhard) | `2×`, `--ai-upscale-sharpness 0.0` |
+| `--ai-mask` | `apple_vision_instance_ane` + Metal 4 FP32 mask refine | `--ai-mask subject` |
+
+Honest limits: nind_rgb (RGB denoise) and RealPLKSR (upscale) CoreML weights are **not** shipped/executed; RawNIND runs through a CoreML tile overlap-add path only when a model exists; ISO conditioning for `--ai-denoise` applies to **RAW-origin** inputs only.
 
 ```bash
 # 1. Pre-demosaic Bayer RAW denoise (runs BEFORE FP32 SRAM RCD demosaic)
-blazingtable-cli high_iso.ARW out.jpg --ai-raw-denoise 0.80
+blazingtable-cli high_iso.ARW out.jpg --ai-raw-denoise 0.30 --ai-raw-blend 0.70
 
 # 2. RGB denoise + exact wavelet DWT luminance detail recovery (prevents plastic skin/texture)
-blazingtable-cli noisy.jpg out.png --ai-denoise 0.70 --ai-detail 0.45
+blazingtable-cli noisy.jpg out.png --ai-denoise 0.65 --ai-detail 0.35
 
 # 3. Promptable & Semantic Vision/CoreML ANE mask + 16-bit PNG & ruby visual QA overlay
 blazingtable-cli portrait.ARW out.jpg --ai-mask skin --ai-mask-out skin_mask.png --ai-mask-overlay skin_qa.jpg
 blazingtable-cli stage.ARW out.jpg --ai-mask point:0.55,0.60 --ai-mask-out actor_mask.png
 blazingtable-cli frame.jpg out.jpg --ai-mask box:0.20,0.20,0.80,0.80 --ai-mask-out box_mask.png
 
-# 4. Native Apple MetalFX hardware 2x or 4x super-resolution (HDR-safe reversible Reinhard bridge)
-blazingtable-cli crop.jpg print.png --ai-upscale 2
+# 4. Native Apple MetalFX hardware 2x or 4x super-resolution (scene-linear HDR contract, sharpening off by default)
+blazingtable-cli crop.jpg print.png --ai-upscale 2 --ai-upscale-sharpness 0.0
 ```
 
 To drive module-level AI masking (e.g. `+0.55 EV` on subject AND `-0.50 EV` inverted background vignette in one pass) or persist AI ops into `.xmp`, use `--edit-json` (`references/edit-json-and-iops.md`).
 
-**Done when**: `--log-json` reports `ai.used == true`, expected backend names in `ai.*_backend`, and `audit.nan_count == 0`.
+**Done when**: `--log-json` reports `ai.used == true`, expected backend names in `ai.*_backend`, `ai.raw_denoise_sigma_q > 0` when the Bayer denoiser ran, `ai.raw_denoise_iso` / `ai.rgb_denoise_iso` echoing the ISO that actually conditioned each filter (`0` when it was ignored for processed RGB input), and `audit.nan_count == 0`.
 
 ## Agent JSON Edit-Spec & `.xmp` Compiler Workflow
 

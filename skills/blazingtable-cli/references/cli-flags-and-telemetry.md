@@ -60,7 +60,18 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
 - `--hdr-pq` — Export 10-bit ITU-R BT.2100 PQ (ST 2084) Rec.2020 HEIC via Apple Media Engine.
 - `--hdr-headroom <0.5..4.0>` — HDR highlight headroom stops above SDR white (default `2.5`).
 - `--auto-lens` — Zero-config embedded RAW optical correction + spatially-varying radial corner Lens Sharpness Optimization (zero `lensfun`).
-- `--ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`, `--ai-raw-denoise [0..1]`, `--ai-denoise [0..1]`, `--ai-detail <0..1>`, `--ai-upscale <2|4>`.
+- `--ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`.
+- `--ai-raw-denoise [0..1]` (default `0.30`) — Metal 4 Bayer denoise in the Anscombe-VST domain, ISO-adaptive sigma, low-ISO guard.
+- `--ai-raw-blend <0..1>` (default `0.70`) — how much of the denoised result replaces the original; honoured by the kernel **and** part of the render-cache key, so slider scrubbing never shows stale pixels.
+- `--ai-denoise [0..1]` (default `0.65`) — Metal 4 opponent (linear Rec.2020 luma + signed-sRGB chroma) bilateral denoise with a gated stride-2 pass.
+- `--ai-detail <0..1]` (default `0.35`) — exact 3×3 B3-spline DWT detail recovery; chroma detail is a bounded `0.5×` of this value.
+- `--ai-upscale <2|4>` — Apple hardware MetalFX **spatial** scaler in `HDR` (scene-linear) colour-processing mode. RealPLKSR/CoreML weights are not executed.
+- `--ai-upscale-sharpness <0..1>` (default `0.0`) — off by default; bounded luminance-only unsharp (`≤ +7.5 %`) after upscaling.
+
+> **Behavioural notes (see `--list-ai-models` for the authoritative backend report)**
+> - ISO conditioning applies to **RAW-origin** inputs only. Processed RGB inputs (PNG/TIFF/HEIC) ignore their EXIF ISO, so hand-denoiser strength stays predictable.
+> - `ai_denoise` / `ai_upscale` report `coreml_executed:false`: nind_rgb and RealPLKSR weights are not shipped, so `active_backend` is `metal4_opponent_dwt_fp32` / `metalfx_spatial_hw`.
+> - `ai_raw_denoise` `sigma_model` is `anscombe_vst_iso_sqrt`; set `BLAZINGTABLE_MODELS` (or drop a model into `~/.local/share/blazingtable/models`) to enable a CoreML RawNIND path when one is exported.
 - `--p3`, `--vp <WxH>`, `--quality <0..1>`, `--no-fusion`.
 
 ## Exit Codes
@@ -84,6 +95,7 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
   "fp32_pipeline": true,
   "geometry": {
     "raw_width": 6048, "raw_height": 4024,
+    "raw_crop_left": 12, "raw_crop_top": 0,
     "rawprepare_width": 6024, "rawprepare_height": 4024,
     "exif_width": 6024, "exif_height": 4024,
     "exif_orientation": 8,
@@ -99,7 +111,11 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
     "mask_backend": "apple_vision_instance_ane",
     "mask_ms": 121.1,
     "raw_denoise_backend": "metal4_bayer_vst_fp32",
+    "raw_denoise_sigma_q": 0.00832,
+    "iso": 3200,
+    "raw_denoise_iso": 3200,
     "rgb_denoise_backend": "metal4_opponent_dwt_fp32",
+    "rgb_denoise_iso": 0,
     "upscale_backend": ""
   },
   "match_look": {

@@ -1192,6 +1192,9 @@ kernel void colorout_pack16_f4(device const float4* src [[buffer(0)]],
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
   out = apply_oetf(out, u.transfer_mode);
+  // Fail-safe pack clamp: HDR/sharpen overshoot must never wrap modulo 65536
+  // (which would invert a clipped highlight into a dark, colour-fringed pixel).
+  out = clamp(out, 0.0f, 1.0f);
   dst[idx] = ushort4(ushort(out.r * 65535.0f + 0.5f),
                      ushort(out.g * 65535.0f + 0.5f),
                      ushort(out.b * 65535.0f + 0.5f),
@@ -1210,6 +1213,9 @@ kernel void colorout_pack8_f4(device const float4* src [[buffer(0)]],
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
   out = apply_oetf(out, u.transfer_mode);
+  // Fail-safe pack clamp: HDR/sharpen overshoot must never wrap modulo 256
+  // (which would invert a clipped highlight into a dark, colour-fringed pixel).
+  out = clamp(out, 0.0f, 1.0f);
   dst[idx] = uchar4(uchar(out.r * 255.0f + 0.5f),
                     uchar(out.g * 255.0f + 0.5f),
                     uchar(out.b * 255.0f + 0.5f),

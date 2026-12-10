@@ -67,6 +67,8 @@ class AneEngine {
                               std::string& err);
 
   // Feature 5 (v0.7.0): Tiled CoreML ANE Joint Bayer Raw Denoise (auto-activates when rawnind_bayer.mlmodelc/.mlpackage is installed).
+  // Tiles carry a 32-quad halo of real context and overlap-add with a normalized
+  // feather window, so CoreML mode has no tile seams and honors `blend`.
   bool run_coreml_raw_denoise_u16(const uint16_t* raw_in,
                                   uint16_t* raw_out,
                                   uint32_t raw_w,
@@ -74,6 +76,7 @@ class AneEngine {
                                   const float black[4],
                                   float white,
                                   float strength,
+                                  float blend,
                                   std::string& out_backend,
                                   double& out_ms);
 

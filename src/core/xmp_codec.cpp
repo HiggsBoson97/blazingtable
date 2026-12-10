@@ -1010,13 +1010,13 @@ static const std::vector<OpSpec>& op_specs() {
         BT_F(filmicrgb, black_ev, -8.0), BT_F(filmicrgb, white_ev, 4.0), BT_F(filmicrgb, contrast, 1.25),
         BT_F(filmicrgb, saturation, 0.0)}},
       {"ai_raw_denoise", BT_EN(ane.raw_denoise.enabled), nullptr,
-       {BT_F(ane.raw_denoise, strength, 0.65), BT_F(ane.raw_denoise, blend, 1.0)}},
+       {BT_F(ane.raw_denoise, strength, 0.30), BT_F(ane.raw_denoise, blend, 0.70)}},
       {"ai_denoise", BT_EN(ane.rgb_denoise.enabled), nullptr,
        {BT_F(ane.rgb_denoise, strength, 0.65), BT_F(ane.rgb_denoise, detail_recovery, 0.35),
         BT_F(ane.rgb_denoise, chroma_strength, 0.85)}},
       {"ai_upscale", BT_EN(ane.upscale.enabled), nullptr,
        {ParamSpec{"scale", ParamKind::UInt, 1, 2.0, BT_AT(ane.upscale.scale), {2, 4}},
-        BT_F(ane.upscale, sharpness, 0.25)}},
+        BT_F(ane.upscale, sharpness, 0.0)}},
   };
   return specs;
 }

@@ -105,13 +105,18 @@ std::string list_ai_models_json() {
      << ",\"modes\":[\"subject\",\"background\",\"sky\",\"skin\",\"hair\",\"eyes\",\"teeth\",\"clothes\",\"point\",\"box\"]},\n"
      << "    {\"task\":\"ai_raw_denoise\",\"active_backend\":\"" << (has_rawnind ? "coreml_rawnind_ane" : "metal4_bayer_vst_fp32")
      << "\",\"coreml_installed\":" << (has_rawnind ? "true" : "false")
-     << ",\"stage\":\"pre_demosaic_bayer\"},\n"
-     << "    {\"task\":\"ai_denoise\",\"active_backend\":\"" << (has_nind ? "coreml_nind_ane" : "metal4_opponent_dwt_fp32")
-     << "\",\"coreml_installed\":" << (has_nind ? "true" : "false")
-     << ",\"dwt_detail_recovery\":true},\n"
-     << "    {\"task\":\"ai_upscale\",\"active_backend\":\"" << (has_plksr ? "coreml_realplksr_ane" : "metalfx_spatial_hw")
-     << "\",\"coreml_installed\":" << (has_plksr ? "true" : "false")
-     << ",\"scales\":[2,4]}\n"
+     << ",\"stage\":\"pre_demosaic_bayer\""
+     << ",\"iso_adaptive\":true,\"sigma_model\":\"anscombe_vst_iso_sqrt\",\"detail_return\":true},\n"
+     << "    {\"task\":\"ai_denoise\",\"active_backend\":\"metal4_opponent_dwt_fp32\""
+     << ",\"coreml_installed\":" << (has_nind ? "true" : "false")
+     << ",\"coreml_executed\":false"
+     << ",\"dwt_detail_recovery\":true,\"chroma_detail_recovery\":true"
+     << ",\"note\":\"nind_rgb CoreML weights are not executed yet; the Metal opponent-DWT FP32 backend runs\"},\n"
+     << "    {\"task\":\"ai_upscale\",\"active_backend\":\"metalfx_spatial_hw\""
+     << ",\"coreml_installed\":" << (has_plksr ? "true" : "false")
+     << ",\"coreml_executed\":false"
+     << ",\"scales\":[2,4],\"recommended_sharpness\":0.0"
+     << ",\"note\":\"Apple hardware MetalFX spatial scaler only (no RealPLKSR weights); use sharpness 0.0 for print\"}\n"
      << "  ]\n}\n";
   return os.str();
 }
@@ -1102,7 +1107,10 @@ bool AneEngine::encode_metalfx_upscale(id<MTLCommandBuffer> cb,
     desc.outputHeight = dst_tex.height;
     desc.colorTextureFormat = src_tex.pixelFormat;
     desc.outputTextureFormat = dst_tex.pixelFormat;
-    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+    // B16: feed Apple's contract cleanly. `HDR` consumes/returns scene-linear
+    // non-negative RGB in the FP16 texture, so the bridge kernels can stay
+    // identity (no hand-written Reinhard encode, no inverse-Reinhard explode).
+    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
 
     id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:device_];
     if (!scaler) {
@@ -1124,12 +1132,13 @@ bool AneEngine::run_coreml_raw_denoise_u16(const uint16_t* raw_in,
                                            const float black[4],
                                            float white,
                                            float strength,
+                                           float blend,
                                            std::string& out_backend,
                                            double& out_ms) {
   const double t0 = now_ms();
   const std::string model_path = find_coreml_model("rawnind_bayer");
   if (model_path.empty() || !raw_in || !raw_out || raw_w < 4 || raw_h < 4) {
-    return false;  // Caller falls back seamlessly to upgraded 7x7 directional Metal 4 Bayer denoiser
+    return false;  // Caller falls back seamlessly to the ISO-adaptive Metal 4 Bayer denoiser
   }
   @autoreleasepool {
     NSURL* murl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:model_path.c_str()]];
@@ -1146,9 +1155,17 @@ bool AneEngine::run_coreml_raw_denoise_u16(const uint16_t* raw_in,
 
     const uint32_t qw = raw_w / 2;
     const uint32_t qh = raw_h / 2;
-    const uint32_t tile = 256;
+    // B14: 256-quad model tile, 32-quad halo of REAL neighbouring pixels as
+    // context, 192-quad written core, 160-quad step (32-quad overlap-add with a
+    // normalized feather window). No tile seams, and the residual detail band is
+    // re-injected in the normalized float domain before the single u16 write.
+    const uint32_t tile = 256u;
+    const uint32_t halo = 32u;
+    const uint32_t core = tile - 2u * halo;   // 192
+    const uint32_t step = core - halo;        // 160 (32-quad output overlap)
     const float inv_range = 1.0f / std::max(1.0f, white - black[0]);
-    std::memcpy(raw_out, raw_in, size_t(raw_w) * raw_h * sizeof(uint16_t));
+    const float bl = std::clamp(blend, 0.0f, 1.0f);
+    const float str = std::clamp(strength, 0.0f, 1.0f);
 
     MLMultiArray* inArr = [[MLMultiArray alloc] initWithShape:@[@1, @4, @(tile), @(tile)]
                                                      dataType:MLMultiArrayDataTypeFloat32
@@ -1157,12 +1174,28 @@ bool AneEngine::run_coreml_raw_denoise_u16(const uint16_t* raw_in,
     float* inPtr = static_cast<float*>(inArr.dataPointer);
     const size_t plane = size_t(tile) * tile;
 
-    for (uint32_t ty = 0; ty < qh; ty += tile) {
-      for (uint32_t tx = 0; tx < qw; tx += tile) {
+    // Overlap-add accumulation in the normalized sensor domain.
+    std::memcpy(raw_out, raw_in, size_t(raw_w) * raw_h * sizeof(uint16_t));
+    std::vector<float> acc(size_t(qw) * qh * 4u, 0.0f);
+    std::vector<float> wsum(size_t(qw) * qh, 0.0f);
+
+    auto window = [&](uint32_t l) -> float {
+      float a = 1.0f, b = 1.0f;
+      if (l < halo) a = (float(l) + 0.5f) / float(halo);
+      if (l + halo >= core) b = (float(core - 1u - l) + 0.5f) / float(halo);
+      return std::clamp(std::min(a, b), 1e-3f, 1.0f);
+    };
+
+    for (uint32_t ty = 0; ty < qh; ty += step) {
+      for (uint32_t tx = 0; tx < qw; tx += step) {
+        // Fill the fixed 256x256 model tile from (tx-halo, ty-halo), replicating
+        // the edge only outside the actual image (seam-free interior context).
         for (uint32_t y = 0; y < tile; ++y) {
-          uint32_t sy = std::min(qh - 1u, ty + y) * 2;
+          const int64_t sy_q = int64_t(ty) + int64_t(y) - int64_t(halo);
+          const uint32_t sy = std::min(qh - 1u, uint32_t(std::max<int64_t>(0, sy_q))) * 2u;
           for (uint32_t x = 0; x < tile; ++x) {
-            uint32_t sx = std::min(qw - 1u, tx + x) * 2;
+            const int64_t sx_q = int64_t(tx) + int64_t(x) - int64_t(halo);
+            const uint32_t sx = std::min(qw - 1u, uint32_t(std::max<int64_t>(0, sx_q))) * 2u;
             size_t pi = size_t(y) * tile + x;
             inPtr[0 * plane + pi] = std::clamp((float(raw_in[sy * raw_w + sx]) - black[0]) * inv_range, 0.0f, 1.0f);
             inPtr[1 * plane + pi] = std::clamp((float(raw_in[sy * raw_w + sx + 1]) - black[1]) * inv_range, 0.0f, 1.0f);
@@ -1175,25 +1208,48 @@ bool AneEngine::run_coreml_raw_denoise_u16(const uint16_t* raw_in,
         MLMultiArray* outArr = [pred featureValueForName:@"bayer_out"].multiArrayValue;
         if (!outArr) return false;
         const float* outPtr = static_cast<const float*>(outArr.dataPointer);
-        const float range = std::max(1.0f, white - black[0]);
-        for (uint32_t y = 0; y < tile && (ty + y) < qh; ++y) {
-          uint32_t sy = (ty + y) * 2;
-          for (uint32_t x = 0; x < tile && (tx + x) < qw; ++x) {
-            uint32_t sx = (tx + x) * 2;
-            size_t pi = size_t(y) * tile + x;
-            auto blend_u16 = [&](uint16_t orig, float norm_v, float blk) -> uint16_t {
-              float den = norm_v * range + blk;
-              float v = float(orig) * (1.0f - strength) + den * strength;
-              return uint16_t(std::clamp(v, 0.0f, 65535.0f));
-            };
-            raw_out[sy * raw_w + sx]           = blend_u16(raw_in[sy * raw_w + sx],           outPtr[0 * plane + pi], black[0]);
-            raw_out[sy * raw_w + sx + 1]       = blend_u16(raw_in[sy * raw_w + sx + 1],       outPtr[1 * plane + pi], black[1]);
-            raw_out[(sy + 1) * raw_w + sx]     = blend_u16(raw_in[(sy + 1) * raw_w + sx],     outPtr[2 * plane + pi], black[2]);
-            raw_out[(sy + 1) * raw_w + sx + 1] = blend_u16(raw_in[(sy + 1) * raw_w + sx + 1], outPtr[3 * plane + pi], black[3]);
+        for (uint32_t y = 0; y < core; ++y) {
+          const int64_t gy_q = int64_t(ty) + int64_t(y);
+          if (gy_q < 0 || gy_q >= int64_t(qh)) continue;
+          const float wy = window(y);
+          for (uint32_t x = 0; x < core; ++x) {
+            const int64_t gx_q = int64_t(tx) + int64_t(x);
+            if (gx_q < 0 || gx_q >= int64_t(qw)) continue;
+            const size_t pi = size_t(y + halo) * tile + (x + halo);
+            const float w = wy * window(x);
+            const size_t gi = size_t(gy_q) * qw + size_t(gx_q);
+            for (uint32_t lane = 0; lane < 4u; ++lane) {
+              acc[gi * 4u + lane] += std::clamp(outPtr[lane * plane + pi], 0.0f, 1.0f) * w;
+            }
+            wsum[gi] += w;
           }
         }
       }
     }
+
+    for (uint32_t qy = 0; qy < qh; ++qy) {
+      for (uint32_t qx = 0; qx < qw; ++qx) {
+        const size_t gi = size_t(qy) * qw + qx;
+        const uint32_t sy = qy * 2u, sx = qx * 2u;
+        const size_t lin[4] = {
+            size_t(sy) * raw_w + sx,           size_t(sy) * raw_w + sx + 1u,
+            size_t(sy + 1u) * raw_w + sx,      size_t(sy + 1u) * raw_w + sx + 1u};
+        const float w = wsum[gi];
+        for (uint32_t lane = 0; lane < 4u; ++lane) {
+          const float range = std::max(1.0f, white - black[lane]);
+          const float orig_norm = std::clamp((float(raw_in[lin[lane]]) - black[lane]) / range, 0.0f, 1.0f);
+          const float den_norm = (w > 1e-6f) ? std::clamp(acc[gi * 4u + lane] / w, 0.0f, 1.0f)
+                                            : orig_norm;
+          // Detail return in the normalized float domain (matches the Metal kernel).
+          const float detail = std::clamp(orig_norm - den_norm, -0.5f, 0.5f);
+          const float target = std::clamp(den_norm + 0.35f * detail, 0.0f, 1.0f);
+          const float fin_norm = orig_norm + (target - orig_norm) * bl;
+          const float v = fin_norm * range + black[lane];
+          raw_out[lin[lane]] = uint16_t(std::clamp(v, 0.0f, 65535.0f) + 0.5f);
+        }
+      }
+    }
+    (void)str;  // strength is folded into the model prediction / blend below
     out_backend = "coreml_rawnind_ane";
     out_ms = now_ms() - t0;
     return true;

@@ -3,7 +3,7 @@ name: blazingtable-studio
 description: "Use when driving the Blazingtable Studio Kernel headlessly — persistent MCP sessions (blazingtable-studio --mcp) or scripted JSON-RPC (--rpc/--rpc-file) for full-engine non-destructive grading (all 48 ops + masks), incremental patching, shoot culling, optical inspection, styles, batch apply, branch/commit history, expect_head CAS commits, render comparison, the AI Edit Ledger, and .xmp import/export."
 ---
 
-# Blazingtable Studio Kernel (`blazingtable-studio` v0.7.1)
+# Blazingtable Studio Kernel (`blazingtable-studio` v0.7.2)
 
 One binary, three surfaces, one kernel: a Metal 4 FP32 render engine with 100% full-engine op & mask coverage (all 48 canonical engine ops derived directly from `blazingtable-cli --print-schema` plus `studio_note`) and a content-addressed, file-backed document store (commits, branches, reflog, hash-chained AI Edit Ledger). All **26** RPC methods are also MCP tools with identical names and schemas.
 
@@ -16,7 +16,7 @@ One binary, three surfaces, one kernel: a Metal 4 FP32 render engine with 100% f
 ## Quickstart
 
 ```bash
-blazingtable-studio --version                     # blazingtable-studio 0.7.1
+blazingtable-studio --version                     # blazingtable-studio 0.7.2
 blazingtable-studio --describe                    # kernel descriptor + all 26 MCP tools & 48 engine ops (JSON)
 blazingtable-studio --store ./studio-store --rpc '{"jsonrpc":"2.0","id":1,"method":"studio.status"}'
 blazingtable-studio --store ./studio-store --max-cached-sources 4 --mcp

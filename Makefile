@@ -48,6 +48,7 @@ test: audit
 	python3 bench/test_p1b_rendering_parity.py
 	./$(BUILD)/test_studio_core
 	python3 tests/test_p5_track1b.py
+	python3 tests/test_p5_fieldtest_fixes.py
 	./$(BUILD)/blazingtable-studio --version
 	./$(BUILD)/gen_torture_dng /tmp/bt_capi_probe.dng 320 240
 	rm -rf /tmp/bt_capi_store && ./$(BUILD)/test_studio_capi /tmp/bt_capi_store /tmp/bt_capi_probe.dng
