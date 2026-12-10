@@ -77,7 +77,7 @@ Fields: `doc` (string, optional, ignored). No `doc.open` needed.
 | `branch` / `commit` | – | string ref (default = head) |
 | `output` | – | object `{color_space, bit_depth, width, height, format, quality, roi?, icc_path?}` |
 
-→ Optical & metadata inspection without writing a file: `width`, `height`, `bit_depth`, `exif` (`make`, `model`, `iso`, `shutter`, `aperture`, `focal_length`, `orientation`, `sensor`, `rawprepare`, `rawprepare_offset`, `active`, …), `metrics` (`p01`, `p05`, `p50`, `p95`, `p99`, `mean_luma`, `highlight_clip_pct`, `shadow_clip_pct`, `sharpness`, `noise_sigma`), `audit` (`nan_count`, `inf_count`), `pixels_sha256`, `graph_hash`, `op_count`.
+→ Optical & metadata inspection without writing a file: `width`, `height`, `bit_depth`, `exif` (`make`, `model`, `lens`, `iso`, `shutter`, `aperture`, `focal_mm`, `orientation`, `timestamp`, `capture_datetime`, `date_time_original`, `sensor`, `rawprepare`, `rawprepare_offset`, `active`, …), `metrics` (`p01`, `p05`, `p50`, `p95`, `p99`, `mean_luma`, `highlight_clip_pct`, `shadow_clip_pct`, `sharpness`, `noise_sigma`), `audit` (`nan_count`, `inf_count`), `pixels_sha256`, `graph_hash`, `op_count`.
 
 An **unborn** document (opened, but no commit yet) is inspectable: the response carries `unborn:true`, `commit:""` and a `hint` describing the neutral baseline (explicit `flip` rows + 0 EV exposure + AgX) instead of failing. Nothing is committed or written. An explicitly named `branch` that does not exist, or an unknown commit hash, still returns `COMMIT_NOT_FOUND`.
 
@@ -166,7 +166,13 @@ Fields: `doc`, `branch`. → `{"doc","branch","commit","action":"undo"|"redo"}`;
 | `path` | ✔ | string (folder of RAW/image files) |
 | `limit` | – | integer (`0` = all images) |
 
-→ Read-only triage: `{"items":[{"path","burst_id","sharpness","exposure_score","decision",…}],"summary":{…},"total_ms":…,"ms_per_image":…,"read_only":true}`. Never writes sidecars or modifies source folders.
+→ Read-only triage: `{"items":[{"path","ok","burst_id","cull_score","pick_flag","raw_sharpness","focus_sharpness","face_count","eyes_open","eyes_detected_count","eyes_closed_count","eye_closed_confidence","min_eye_aspect_ratio","mean_luma","clip_hi_pct","clip_lo_pct","dynamic_range_stops","suggested_ev","suggested_wb_r","suggested_wb_b","reject_reasons","suspect_reasons","cpu_ms","wall_ms","ms"}],"summary":{"picks","reviews","rejects"},"total_ms","ms_per_image","cpu_ms_total","read_only":true}`. Never writes sidecars or modifies source folders.
+
+- `burst_id` groups frames captured <= 2.0 s apart (`burst_001`, `burst_002`, …), sorted by EXIF `DateTimeOriginal` with file-mtime/filename fallback. Burst siblings keep distinct scores and can be ranked inside a burst.
+- `raw_sharpness` is the continuous RMS-Laplacian metric (never clamped to 100); `focus_sharpness` is its smooth 0–100 asymptotic map (sharp ≈ 65–95, soft ≈ 15–55). No-face frames use a weighted multi-ROI statistic (center + rule-of-thirds).
+- `cpu_ms` is per-item `CLOCK_THREAD_CPUTIME_ID`, `wall_ms` is per-item elapsed wall time, and `ms` is the per-item work time (`cpu_ms` when available). `total_ms` is the batch wall time, `ms_per_image` is the mean per-item `ms`, and `cpu_ms_total` is the summed per-item CPU time.
+- `eyes_detected_count` / `eyes_closed_count` / `eye_closed_confidence` expose Vision ANE eye telemetry. A single face with a majority of clearly closed eyes (EAR <= ~0.10) is a hard `reject` (`closed_eyes`); group faces and borderline single-face blinks become `pick_flag:"review"` with `suspect_reasons:["closed_eyes_suspect"]` and no score penalty.
+- `reject_reasons` only lists hard rejects; `suspect_reasons` lists review-only cautions.
 
 ### `render`
 | Field | R | Type |
@@ -181,7 +187,7 @@ Fields: `doc`, `branch`. → `{"doc","branch","commit","action":"undo"|"redo"}`;
 
 `output` defaults: `color_space` (`srgb`|`display-p3`|`adobe-rgb`|`rec2020`, default `srgb`), `bit_depth` (8|16, default `16`), `width`/`height` (`0` = full), `roi` = `[x0,y0,x1,y1]` normalized crop rectangle, `format` (`png`|`tiff`|`jpeg`|`heic`|`none`, default `png`), `quality` (1–100, default `95`), `icc_path`. Output files embed source EXIF metadata and the target ICC profile.
 
-→ `{"doc","branch","commit","graph_hash","render_key","pixels_sha256","file_sha256","source_hash","output_path","width","height","bit_depth","roi":{…},"icc":{…},"timing_ms","gpu_ms","export_ms","dispatches","fused_ops","decode_count","cfa_ptr","view_display_only","opaque_ops":[…],"not_executed_ops":[…],"warnings":[…],"metrics":{…},"audit":{"nan_count","inf_count"}}`.
+→ `{"doc","branch","commit","graph_hash","render_key","pixels_sha256","file_sha256","source_hash","output_path","width","height","bit_depth","roi":{…},"icc":{"embedded","path","color_space"},"timing_ms","gpu_ms","export_ms","dispatches","fused_ops","decode_count","cfa_ptr","view_display_only","opaque_ops":[…],"not_executed_ops":[…],"warnings":[…],"metrics":{…},"audit":{"nan_count","inf_count"}}`. `icc.embedded` is measured from the written container bytes (JPEG APP2 / PNG iCCP / TIFF tag 34675 / HEIC `colr prof`), not inferred from the requested color space; sRGB JPEG and 8/16-bit TIFF exports now carry a real sRGB ICC profile.
 
 `opaque_ops` lists every verbatim `.xmp` pass-through row (baseline modules such as `demosaic`/`highlights`/`flip`, demoted-but-replayable rows such as `agx`/`lens`/`cacorrectrgb`, and genuinely unknown modules). All of them are executed natively except `not_executed_ops`, which is the only group that raises an `OPAQUE_PASSTHROUGH` warning — an empty `not_executed_ops` means nothing was silently skipped.
 

@@ -118,6 +118,7 @@ struct RenderResult {
   uint32_t fused_ops = 0;
   uint32_t nan_count = 0;
   uint32_t inf_count = 0;
+  bool icc_embedded = false;  // a real ICC profile is present in the written file
   uint64_t decode_count = 0;
   std::string cfa_ptr;
   std::string source_identity;  // path-free content hash of the source

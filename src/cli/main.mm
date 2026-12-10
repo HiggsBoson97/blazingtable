@@ -814,10 +814,23 @@ int main(int argc, char** argv) {
           return fail_fast(4, "HDR_PQ_EXPORT_FAILED", err);
         }
       } else {
+        // B10: carry real DateTimeOriginal (plus the source identity fields) into
+        // the exported file instead of writing PixExif-less output.
+        bt::ExportMetadata meta;
+        meta.make = info.make;
+        meta.model = info.model;
+        meta.lens = info.lens_name;
+        meta.iso = info.iso;
+        meta.aperture = info.aperture;
+        meta.shutter = info.shutter;
+        meta.orientation = 1;  // rotation is already baked into the pixels
+        meta.timestamp = info.capture_datetime;
+        meta.software = std::string("Blazingtable ") + BLAZINGTABLE_VERSION;
         if (!bt::export_image_media_engine(output_path, fmt, engine.output_pixels(),
                                            engine.output_width(), engine.output_height(),
                                            effective_ocs, jpeg_quality, exp_ms, err,
-                                           state.colorout.icc_file, state.colorout.intent)) {
+                                           state.colorout.icc_file, state.colorout.intent,
+                                           &meta)) {
           return fail_fast(4, "EXPORT_FAILED", err);
         }
       }

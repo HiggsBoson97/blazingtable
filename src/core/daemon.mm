@@ -548,10 +548,23 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
               engine_->output_width(), engine_->output_height(), float(quality) / 100.0f,
               export_ms, err);
         } else {
+          bt::ExportMetadata meta;
+          if (engine_->has_raw()) {
+            const bt::RawImageInfo& ri = engine_->raw_info();
+            meta.make = ri.make;
+            meta.model = ri.model;
+            meta.lens = ri.lens_name;
+            meta.iso = ri.iso;
+            meta.aperture = ri.aperture;
+            meta.shutter = ri.shutter;
+            meta.orientation = 1;
+            meta.timestamp = ri.capture_datetime;
+            meta.software = std::string("Blazingtable ") + BLAZINGTABLE_VERSION;
+          }
           export_ok = export_image_media_engine(
               output, fmt, engine_->output_pixels(), engine_->output_width(), engine_->output_height(),
               effective_ocs, float(quality) / 100.0f, export_ms, err,
-              st.colorout.icc_file, st.colorout.intent);
+              st.colorout.icc_file, st.colorout.intent, &meta);
         }
         if (!export_ok) {
           return "{\"ok\":false,\"code\":\"EXPORT_FAILED\",\"error\":\"" + json_escape(err) + "\"}";

@@ -12,13 +12,20 @@ struct CullResult {
   std::string error;
   uint32_t thumb_w = 0;
   uint32_t thumb_h = 0;
-  double ms = 0.0;
+  double ms = 0.0;      // per-item work time (cpu_ms when measured, else wall_ms)
+  double cpu_ms = 0.0;  // per-item CLOCK_THREAD_CPUTIME_ID (never the batch wall time)
+  double wall_ms = 0.0; // per-item elapsed wall time
+  std::string burst_id; // burst grouping (>= 2.0 s gap starts a new burst)
 
   // Focus & Vision ANE Face/Eye telemetry
-  float focus_sharpness = 0.0f;  // 0..100 (eye-ROI weighted when faces exist)
+  float raw_sharpness = 0.0f;     // continuous RMS Laplacian (no 0..100 saturation)
+  float focus_sharpness = 0.0f;   // 0..100 asymptotic map of raw_sharpness
   int32_t face_count = 0;
   bool eyes_open = true;
   float min_eye_aspect_ratio = 1.0f;
+  int32_t eyes_detected_count = 0;
+  int32_t eyes_closed_count = 0;
+  float eye_closed_confidence = 0.0f;  // 0 (open) .. 1 (clearly closed)
 
   // 256-bin exposure / WB telemetry
   float mean_luma = 0.0f;
@@ -35,7 +42,8 @@ struct CullResult {
   // Composite ranking
   float cull_score = 0.0f;  // 0..100
   std::string pick_flag = "review";  // "pick" | "review" | "reject"
-  std::vector<std::string> reject_reasons;
+  std::vector<std::string> reject_reasons;  // hard rejects only
+  std::vector<std::string> suspect_reasons; // review-only (e.g. closed_eyes_suspect)
 };
 
 struct MatchLookOptions {

@@ -575,7 +575,13 @@ struct StudioKernel::Impl {
   // by batch.apply for transient targets and by doc.open.
   std::shared_ptr<DocState> open_doc(const std::string& doc_id, const std::string& path, RpcError& code,
                                      std::string& err);
-  void close_doc(const std::string& doc_id);
+  struct CloseTelemetry {
+    bool released_source = false;
+    uint64_t cached_sources = 0;
+    uint64_t cache_bytes = 0;
+    uint64_t metal_allocated_bytes = 0;
+  };
+  CloseTelemetry close_doc(const std::string& doc_id);
   // Completes graph.source from the decoded sensor info. Used by every commit
   // creator and renderer, so the stored graph hash and the rendered graph hash
   // are the same value (commit graph_hash == render.graph_hash).
@@ -823,9 +829,10 @@ std::shared_ptr<StudioKernel::Impl::DocState> StudioKernel::Impl::open_doc(
   return d;
 }
 
-void StudioKernel::Impl::close_doc(const std::string& doc_id) {
+StudioKernel::Impl::CloseTelemetry StudioKernel::Impl::close_doc(const std::string& doc_id) {
+  CloseTelemetry tel;
   auto it = docs.find(doc_id);
-  if (it == docs.end()) return;
+  if (it == docs.end()) return tel;
   const std::string path = it->second->raw_path;
   docs.erase(it);
   if (last_rendered_doc == doc_id) last_rendered_doc.clear();
@@ -833,7 +840,19 @@ void StudioKernel::Impl::close_doc(const std::string& doc_id) {
   for (const auto& entry : docs) {
     if (entry.second->raw_path == path) referenced = true;
   }
-  if (!referenced) sources.erase(path);
+  // B12: report whether the decoded source was actually evicted, plus the
+  // post-close cache/Metal footprint, instead of a blind "closed": true.
+  if (!referenced) {
+    const auto src = sources.find(path);
+    if (src != sources.end()) {
+      sources.erase(src);
+      tel.released_source = true;
+    }
+  }
+  tel.cached_sources = sources.size();
+  tel.cache_bytes = cache_bytes();
+  tel.metal_allocated_bytes = device ? uint64_t([device currentAllocatedSize]) : 0;
+  return tel;
 }
 
 StudioKernel::Impl::DocState* StudioKernel::Impl::doc(const std::string& id, RpcError& code, std::string& err) {
@@ -1751,9 +1770,10 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
     meta.aperture = d.info.aperture;
     meta.shutter = d.info.shutter;
     meta.orientation = 1;
+    meta.timestamp = d.info.capture_datetime;
     meta.software = std::string("Blazingtable ") + kKernelVersion;
     if (!bt::export_image_media_engine(path, efmt, out_pixels, cw, ch, spec_cs, quality, exp_ms, err,
-                                       spec.icc_path, 0, &meta)) {
+                                       spec.icc_path, 0, &meta, &out.icc_embedded)) {
       code = RpcError::ExportFailed;
       return false;
     }
@@ -2111,8 +2131,14 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   if (method == "doc.close") {
     if (docs.find(doc_id) == docs.end()) return fail(RpcError::DocNotFound, "DOC_NOT_FOUND: " + doc_id);
-    close_doc(doc_id);
-    return ok_json("{\"doc\":" + q(doc_id) + ",\"closed\":true}");
+    const CloseTelemetry tel = close_doc(doc_id);
+    std::ostringstream os;
+    os << "{\"doc\":" << q(doc_id) << ",\"closed\":true"
+       << ",\"released_source\":" << (tel.released_source ? "true" : "false")
+       << ",\"cached_sources\":" << tel.cached_sources
+       << ",\"cache_bytes\":" << tel.cache_bytes
+       << ",\"metal_allocated_bytes\":" << tel.metal_allocated_bytes << "}";
+    return ok_json(os.str());
   }
 
   // ---- doc.get -----------------------------------------------------------
@@ -2587,6 +2613,10 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"shutter\":" << fnum(probe.shutter > 0.0f ? probe.shutter : d->info.shutter)
        << ",\"orientation\":" << d->info.exif_orientation
        << ",\"timestamp\":" << q(probe.timestamp)
+       << ",\"capture_datetime\":"
+       << q(!probe.timestamp.empty() ? probe.timestamp : d->info.capture_datetime)
+       << ",\"date_time_original\":"
+       << q(!probe.timestamp.empty() ? probe.timestamp : d->info.capture_datetime)
        << ",\"is_rgb_input\":" << (d->info.is_rgb_input ? "true" : "false")
        << ",\"sensor\":[" << d->info.raw_width << "," << d->info.raw_height << "]"
        // `rawprepare` is the frame every raster mask must match and the size
@@ -3051,7 +3081,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"roi\":{\"applied\":" << (rr.has_roi ? "true" : "false")
        << ",\"x0\":" << fnum(rr.roi[0]) << ",\"y0\":" << fnum(rr.roi[1])
        << ",\"x1\":" << fnum(rr.roi[2]) << ",\"y1\":" << fnum(rr.roi[3]) << "}"
-       << ",\"icc\":{\"embedded\":" << ((spec.color_space != "srgb" || !spec.icc_path.empty()) ? "true" : "false")
+       << ",\"icc\":{\"embedded\":" << (rr.icc_embedded ? "true" : "false")
        << ",\"path\":" << q(spec.icc_path) << ",\"color_space\":" << q(spec.color_space) << "}";
     if (rr.has_metrics) os << ",\"metrics\":" << metrics_json(rr.metrics);
     if (!not_executed.empty()) {

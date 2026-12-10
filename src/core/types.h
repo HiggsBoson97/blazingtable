@@ -935,6 +935,9 @@ struct RawImageInfo {
   std::string make;
   std::string model;
   std::string lens_name;
+  // EXIF DateTimeOriginal ("YYYY:MM:DD HH:MM:SS"), forwarded to exports and
+  // doc.inspect. Populated from ImageIO for both RAW and RGB inputs.
+  std::string capture_datetime;
   float focal_mm = 0.0f;
   float iso = 100.0f;
   float shutter = 0.0f;

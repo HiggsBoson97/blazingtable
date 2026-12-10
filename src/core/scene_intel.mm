@@ -14,7 +14,10 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <iomanip>
 #include <numeric>
 #include <sstream>
@@ -26,6 +29,106 @@ namespace {
 static double now_ms_s() {
   using clk = std::chrono::steady_clock;
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+// Per-item CPU time. `dispatch_apply` workers share the wall clock, so elapsed
+// wall time per item is meaningless; thread CPU time is what an agent wants.
+static double thread_cpu_ms() {
+  struct timespec ts {};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0.0;
+  return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) / 1e6;
+}
+
+// "YYYY:MM:DD HH:MM:SS" (EXIF) -> Unix epoch seconds. Returns false if absent.
+static bool parse_exif_datetime(const std::string& s, double& out_epoch) {
+  if (s.size() < 19) return false;
+  int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
+  if (std::sscanf(s.c_str(), "%4d:%2d:%2d %2d:%2d:%2d", &Y, &M, &D, &h, &m, &sec) != 6) return false;
+  if (Y < 1900 || M < 1 || M > 12 || D < 1 || D > 31) return false;
+  std::tm tm {};
+  tm.tm_year = Y - 1900;
+  tm.tm_mon = M - 1;
+  tm.tm_mday = D;
+  tm.tm_hour = h;
+  tm.tm_min = m;
+  tm.tm_sec = sec;
+  const time_t t = timegm(&tm);
+  if (t <= 0) return false;
+  out_epoch = double(t);
+  return true;
+}
+
+// Capture timestamp for burst grouping: EXIF DateTimeOriginal, then
+// DateTimeDigitized/TIFF DateTime, then the file mtime. A 0 return means the
+// caller must fall back to filename ordering.
+static double capture_epoch_seconds(const std::string& path) {
+  double epoch = 0.0;
+  @autoreleasepool {
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+    if (src) {
+      CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+      if (props) {
+        NSDictionary* ns = (__bridge NSDictionary*)props;
+        NSDictionary* exif = ns[(id)kCGImagePropertyExifDictionary];
+        NSDictionary* tiff = ns[(id)kCGImagePropertyTIFFDictionary];
+        auto pick = [&](CFStringRef key, NSDictionary* dict) {
+          if (![dict isKindOfClass:[NSDictionary class]]) return false;
+          id v = dict[(__bridge id)key];
+          if (![v isKindOfClass:[NSString class]]) return false;
+          return parse_exif_datetime([(NSString*)v UTF8String], epoch);
+        };
+        if (!pick(kCGImagePropertyExifDateTimeOriginal, exif) &&
+            !pick(kCGImagePropertyExifDateTimeDigitized, exif) &&
+            !pick(kCGImagePropertyTIFFDateTime, tiff)) {
+          epoch = 0.0;
+        }
+        CFRelease(props);
+      }
+      CFRelease(src);
+    }
+  }
+  if (epoch <= 0.0) {
+    std::error_code ec;
+    const auto ft = std::filesystem::last_write_time(path, ec);
+    if (!ec) {
+      const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+          ft - decltype(ft)::clock::now() + std::chrono::system_clock::now());
+      epoch = std::chrono::duration<double>(sys.time_since_epoch()).count();
+    }
+  }
+  return epoch;
+}
+
+// Burst grouping identical to VelocityShootPrototype.swift: sort by capture
+// timestamp, then start a new burst whenever the gap exceeds 2.0 seconds.
+static std::vector<std::string> assign_burst_ids(const std::vector<std::string>& paths) {
+  struct Entry {
+    size_t idx;
+    double ts;
+  };
+  std::vector<Entry> order;
+  order.reserve(paths.size());
+  for (size_t i = 0; i < paths.size(); ++i) order.push_back({i, capture_epoch_seconds(paths[i])});
+  std::stable_sort(order.begin(), order.end(), [&](const Entry& a, const Entry& b) {
+    if (a.ts != b.ts) return a.ts < b.ts;
+    return paths[a.idx] < paths[b.idx];
+  });
+  std::vector<std::string> ids(paths.size());
+  int burst = 0;
+  double last_ts = 0.0;
+  bool first = true;
+  for (const auto& e : order) {
+    // A missing timestamp must not swallow the next real burst: only group
+    // timestamped neighbours; files without any timestamp start a new burst.
+    if (first || e.ts <= 0.0 || last_ts <= 0.0 || (e.ts - last_ts) > 2.0) ++burst;
+    std::ostringstream os;
+    os << "burst_" << std::setw(3) << std::setfill('0') << burst;
+    ids[e.idx] = os.str();
+    last_ts = e.ts;
+    first = false;
+  }
+  return ids;
 }
 
 // Fast RGBA8 preview loader supporting BOTH RAW (via extract_embedded_preview) and RGB (via ImageIO)
@@ -143,11 +246,13 @@ static inline float cie_de2000(float L1, float a1, float b1, float L2, float a2,
   return std::sqrt(std::max(0.0f, tL * tL + tC * tC + tH * tH + RT * tC * tH));
 }
 
-// Compute Laplacian focus sharpness inside a normalized ROI [x0..x1, y0..y1]
-static float compute_roi_sharpness(const std::vector<float>& luma,
-                                   uint32_t w,
-                                   uint32_t h,
-                                   float nx0, float ny0, float nx1, float ny1) {
+// Robust RMS Laplacian inside a normalized ROI (top-30% sharpest tiles). The
+// return value is a continuous raw metric: the 0..100 mapping lives in
+// sharpness_to_score() so focus ranking never saturates on typical detail.
+static float compute_roi_rms_lap(const std::vector<float>& luma,
+                                 uint32_t w,
+                                 uint32_t h,
+                                 float nx0, float ny0, float nx1, float ny1) {
   int x0 = std::max(1, int(nx0 * float(w)));
   int y0 = std::max(1, int(ny0 * float(h)));
   int x1 = std::min(int(w) - 2, int(nx1 * float(w)));
@@ -189,21 +294,43 @@ static float compute_roi_sharpness(const std::vector<float>& luma,
   size_t keep = std::max<size_t>(1, tile_vars.size() / 3);
   float acc = 0.0f;
   for (size_t i = 0; i < keep; ++i) acc += tile_vars[i];
-  float rms_lap = acc / float(keep);
-  // Map RMS Laplacian [0..0.15] -> perceptual sharpness score [0..100]
-  return std::clamp(rms_lap / 0.12f * 100.0f, 0.0f, 100.0f);
+  return acc / float(keep);
+}
+
+// Smooth, asymptotic, non-saturating map: sharp RAWs land in 65..95, soft ones
+// in ~15..55, and the score keeps a non-zero derivative even at the top end.
+// half_point is calibrated on real RAW previews (RMS Laplacian ~0.05-0.35).
+static inline float sharpness_to_score(float raw) {
+  constexpr float kHalfPoint = 0.055f;
+  const float x = std::max(0.0f, raw);
+  return 100.0f * x / (x + kHalfPoint);
+}
+
+// No-face frames: weighted multi-ROI statistic (center + rule-of-thirds) so a
+// single sharp object in a corner cannot dominate the whole frame. The center
+// carries the weight the old default [0.15,0.85] ROI implicitly had.
+static float compute_frame_raw_sharpness(const std::vector<float>& luma, uint32_t w, uint32_t h) {
+  const float center = compute_roi_rms_lap(luma, w, h, 0.28f, 0.28f, 0.72f, 0.72f);
+  const float tl = compute_roi_rms_lap(luma, w, h, 0.05f, 0.05f, 0.45f, 0.45f);
+  const float tr = compute_roi_rms_lap(luma, w, h, 0.55f, 0.05f, 0.95f, 0.45f);
+  const float bl = compute_roi_rms_lap(luma, w, h, 0.05f, 0.55f, 0.45f, 0.95f);
+  const float br = compute_roi_rms_lap(luma, w, h, 0.55f, 0.55f, 0.95f, 0.95f);
+  return 0.40f * center + 0.15f * (tl + tr + bl + br);
 }
 
 static CullResult analyze_one_cull(const std::string& path) {
   CullResult r;
   r.path = path;
   const double t0 = now_ms_s();
+  const double c0 = thread_cpu_ms();
 
   std::vector<uint8_t> rgba;
   uint32_t w = 0, h = 0;
   if (!load_fast_rgba8(path, 384, rgba, w, h)) {
     r.error = "Failed to decode preview for culling";
-    r.ms = now_ms_s() - t0;
+    r.wall_ms = now_ms_s() - t0;
+    r.cpu_ms = thread_cpu_ms() - c0;
+    r.ms = r.cpu_ms > 0.0 ? r.cpu_ms : r.wall_ms;
     return r;
   }
   r.ok = true;
@@ -283,8 +410,7 @@ static CullResult analyze_one_cull(const std::string& path) {
       NSError* ferr = nil;
       if ([handler performRequests:@[ faceReq ] error:&ferr] && faceReq.results.count > 0) {
         r.face_count = int32_t(faceReq.results.count);
-        float min_ear = 1.0f;
-        bool has_eye = false;
+        std::vector<float> ears;
         VNFaceObservation* primary = faceReq.results.firstObject;
         CGRect bb = primary.boundingBox;  // Vision origin is bottom-left
         eye_roi_x0 = std::clamp(float(bb.origin.x), 0.0f, 0.95f);
@@ -305,36 +431,85 @@ static CullResult analyze_one_cull(const std::string& path) {
               maxy = std::max(maxy, float(pts[k].y));
             }
             float ear = (maxy - miny) / std::max(1e-4f, maxx - minx);
-            min_ear = std::min(min_ear, ear);
-            has_eye = true;
+            ears.push_back(ear);
           }
         }
-        if (has_eye) {
+        if (!ears.empty()) {
+          r.eyes_detected_count = int32_t(ears.size());
+          float min_ear = 1.0f;
+          for (float ear : ears) min_ear = std::min(min_ear, ear);
           r.min_eye_aspect_ratio = min_ear;
-          r.eyes_open = (min_ear >= 0.16f);
+          // Smooth EAR -> closed confidence: 0 at >= 0.16 (open), 1 at <= 0.08.
+          auto smoothstep = [](float e0, float e1, float x) {
+            const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+            return t * t * (3.0f - 2.0f * t);
+          };
+          float conf_sum = 0.0f;
+          int32_t clearly_closed = 0;
+          for (float ear : ears) {
+            const float c = 1.0f - smoothstep(0.08f, 0.16f, ear);
+            conf_sum += c;
+            if (c >= 0.75f) ++clearly_closed;  // ~EAR <= 0.10
+          }
+          r.eyes_closed_count = clearly_closed;
+          r.eye_closed_confidence = conf_sum / float(ears.size());
+          r.eyes_open = !(r.face_count == 1 && clearly_closed * 2 > int32_t(ears.size()));
         }
       }
       CGImageRelease(cg);
     }
   }
 
-  r.focus_sharpness = compute_roi_sharpness(luma, w, h, eye_roi_x0, eye_roi_y0, eye_roi_x1, eye_roi_y1);
+  // Focus: eye/face ROI when Vision found a subject, otherwise a weighted
+  // multi-ROI statistic (center + rule-of-thirds) for no-face frames.
+  if (r.face_count > 0) {
+    r.raw_sharpness = compute_roi_rms_lap(luma, w, h, eye_roi_x0, eye_roi_y0, eye_roi_x1, eye_roi_y1);
+  } else {
+    r.raw_sharpness = compute_frame_raw_sharpness(luma, w, h);
+  }
+  r.focus_sharpness = sharpness_to_score(r.raw_sharpness);
 
   // Composite cull score & reject reasons
   float exp_pen = 0.0f;
   if (r.clip_hi_pct > 15.0f) { exp_pen += 30.0f; r.reject_reasons.push_back("overexposed"); }
   if (r.clip_lo_pct > 25.0f || r.mean_luma < 0.06f) { exp_pen += 30.0f; r.reject_reasons.push_back("underexposed"); }
-  if (!r.eyes_open) { exp_pen += 35.0f; r.reject_reasons.push_back("closed_eyes"); }
-  if (r.focus_sharpness < 18.0f) { exp_pen += 35.0f; r.reject_reasons.push_back("blurry"); }
 
-  float dr_bonus = std::clamp((r.dynamic_range_stops - 2.0f) * 3.0f, 0.0f, 15.0f);
-  r.cull_score = std::clamp(r.focus_sharpness * 0.85f + dr_bonus + 10.0f - exp_pen, 0.0f, 100.0f);
+  // B8: only a single, clearly-closed-face frame is a hard reject. Group shots
+  // and borderline single-face blinks become review suspects (never -35).
+  const bool has_eye_data = r.eyes_detected_count > 0;
+  const bool majority_closed = has_eye_data && r.eyes_closed_count * 2 > r.eyes_detected_count;
+  const bool borderline_ear = has_eye_data && r.min_eye_aspect_ratio < 0.16f;
+  if (r.face_count == 1 && majority_closed) {
+    exp_pen += 35.0f;
+    r.reject_reasons.push_back("closed_eyes");
+  } else if (has_eye_data && borderline_ear &&
+             (r.face_count > 1 || r.min_eye_aspect_ratio >= 0.10f)) {
+    r.suspect_reasons.push_back("closed_eyes_suspect");
+  } else if (has_eye_data && r.eyes_closed_count > 0 && r.face_count > 1) {
+    r.suspect_reasons.push_back("closed_eyes_suspect");
+  }
+
+  if (r.focus_sharpness < 14.0f) { exp_pen += 35.0f; r.reject_reasons.push_back("blurry"); }
+
+  // Exposure quality keeps well-exposed soft frames from being promoted by a
+  // flat +10, while still rewarding clean highlight/shadow rendering.
+  float exposure_quality = 100.0f;
+  exposure_quality -= std::min(60.0f, r.clip_hi_pct * 2.0f);
+  exposure_quality -= std::min(60.0f, r.clip_lo_pct * 2.0f);
+  exposure_quality -= std::min(60.0f, std::fabs(r.suggested_ev) * 22.0f);
+  exposure_quality = std::clamp(exposure_quality, 0.0f, 100.0f);
+  const float dr_bonus = std::clamp((r.dynamic_range_stops - 2.0f) * 2.0f, 0.0f, 10.0f);
+  r.cull_score = std::clamp(r.focus_sharpness * 0.70f + exposure_quality * 0.22f + dr_bonus - exp_pen,
+                            0.0f, 100.0f);
 
   if (!r.reject_reasons.empty() || r.cull_score < 35.0f) r.pick_flag = "reject";
-  else if (r.cull_score >= 62.0f) r.pick_flag = "pick";
+  else if (!r.suspect_reasons.empty()) r.pick_flag = "review";
+  else if (r.cull_score >= 75.0f) r.pick_flag = "pick";
   else r.pick_flag = "review";
 
-  r.ms = now_ms_s() - t0;
+  r.wall_ms = now_ms_s() - t0;
+  r.cpu_ms = thread_cpu_ms() - c0;
+  r.ms = r.cpu_ms > 0.0 ? r.cpu_ms : r.wall_ms;
   return r;
 }
 
@@ -605,6 +780,10 @@ std::vector<CullResult> cull_images(const std::vector<std::string>& paths, doubl
     }
   });
 
+  // B7: burst grouping by capture timestamp (EXIF/mtime), <= 2.0 s gap.
+  const std::vector<std::string> burst_ids = assign_burst_ids(paths);
+  for (size_t i = 0; i < results.size(); ++i) results[i].burst_id = burst_ids[i];
+
   std::sort(results.begin(), results.end(), [](const CullResult& a, const CullResult& b) {
     return a.cull_score > b.cull_score;
   });
@@ -621,11 +800,19 @@ std::string format_cull_json(const std::vector<CullResult>& results, double tota
   }
   std::ostringstream os;
   os << std::fixed << std::setprecision(3);
+  double per_image_sum = 0.0;
+  double cpu_total = 0.0;
+  for (const auto& r : results) {
+    per_image_sum += r.ms;
+    cpu_total += r.cpu_ms;
+  }
+  const double ms_per_image = results.empty() ? 0.0 : per_image_sum / double(results.size());
   os << "{\n"
      << "  \"ok\": true,\n"
      << "  \"count\": " << results.size() << ",\n"
      << "  \"total_ms\": " << total_ms << ",\n"
-     << "  \"ms_per_image\": " << (results.empty() ? 0.0 : total_ms / double(results.size())) << ",\n"
+     << "  \"ms_per_image\": " << ms_per_image << ",\n"
+     << "  \"cpu_ms_total\": " << cpu_total << ",\n"
      << "  \"summary\": {\"picks\": " << picks << ", \"reviews\": " << reviews << ", \"rejects\": " << rejects << "},\n"
      << "  \"items\": [\n";
   for (size_t i = 0; i < results.size(); ++i) {
@@ -633,11 +820,16 @@ std::string format_cull_json(const std::vector<CullResult>& results, double tota
     if (i) os << ",\n";
     os << "    {\"path\":\"" << json_escape(r.path) << "\""
        << ",\"ok\":" << (r.ok ? "true" : "false")
+       << ",\"burst_id\":\"" << r.burst_id << "\""
        << ",\"cull_score\":" << r.cull_score
        << ",\"pick_flag\":\"" << r.pick_flag << "\""
+       << ",\"raw_sharpness\":" << r.raw_sharpness
        << ",\"focus_sharpness\":" << r.focus_sharpness
        << ",\"face_count\":" << r.face_count
        << ",\"eyes_open\":" << (r.eyes_open ? "true" : "false")
+       << ",\"eyes_detected_count\":" << r.eyes_detected_count
+       << ",\"eyes_closed_count\":" << r.eyes_closed_count
+       << ",\"eye_closed_confidence\":" << r.eye_closed_confidence
        << ",\"min_eye_aspect_ratio\":" << r.min_eye_aspect_ratio
        << ",\"mean_luma\":" << r.mean_luma
        << ",\"clip_hi_pct\":" << r.clip_hi_pct
@@ -651,7 +843,14 @@ std::string format_cull_json(const std::vector<CullResult>& results, double tota
       if (k) os << ",";
       os << "\"" << r.reject_reasons[k] << "\"";
     }
-    os << "],\"ms\":" << r.ms << "}";
+    os << "],\"suspect_reasons\":[";
+    for (size_t k = 0; k < r.suspect_reasons.size(); ++k) {
+      if (k) os << ",";
+      os << "\"" << r.suspect_reasons[k] << "\"";
+    }
+    os << "],\"cpu_ms\":" << r.cpu_ms
+       << ",\"wall_ms\":" << r.wall_ms
+       << ",\"ms\":" << r.ms << "}";
   }
   os << "\n  ]\n}\n";
   return os.str();
