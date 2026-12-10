@@ -125,4 +125,5 @@ Modules decoded only from darktable `.xmp` sidecars and rejected in `--edit-json
 
 - `blend_mode`: `"normal"` (`24`), `"multiply"` (`9`), `"luminance"` (`19`), `"chroma"` (`20`).
 - `shapes[].type`: `"circle"`, `"ellipse"`, `"gradient"`, `"path"`, `"brush"` (`points: [[x,y], ...]`); `op`: `"union"`, `"intersect"`, `"difference"`.
-- `parametric` channels: `Jz`, `Cz`, `hz` (exact Safdar JzAzBz) or `gray`, `red`, `green`, `blue`.
+- `parametric` channels: `Jz`, `Cz`, `hz` (exact Safdar JzAzBz) or `gray`, `red`, `green`, `blue`. `parametric.feather` / `parametric.blur` (darktable `feathering_radius` / `blur_radius`, px, default `0`) add an edge-aware / plain GPU blur to the evaluated condition; `shapes` feather (`0–1`) is separate and applies to drawn shapes only.
+- `ai.export_png` writes a canonical sensor-orientation matte at `exif.rawprepare` dimensions, peak normalized to `1.0` (no mask opacity baked in) so it can be re-fed as a `rasterfile` mask of equal strength.

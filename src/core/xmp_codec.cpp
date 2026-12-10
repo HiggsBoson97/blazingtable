@@ -445,6 +445,41 @@ static std::vector<uint8_t> pack_toneequal_v2(const ToneEqualParams& p) {
   return b;
 }
 
+// Blazingtable extension: darktable's `mask_points` blob cannot carry a brush/
+// path radius, rotation or feather (its layout is just packed x,y pairs), so a
+// graph -> .xmp -> graph round trip used to lose every authored shape parameter.
+// We keep the standard blob untouched (stock darktable must still read the
+// geometry) and add one namespaced attribute per shape that carries the exact
+// values. Stock darktable ignores unknown `rdf:li` attributes.
+//
+// Format (deliberately tiny, no JSON parser needed on the read side):
+//   v1,<kind>,<cx>,<cy>,<rx>,<ry>,<feather>,<opacity>,<state>,<invert>,x0,y0,x1,y1,...
+static const char* shape_kind_name(MaskShapeKind k) {
+  switch (k) {
+    case MaskShapeKind::Circle: return "circle";
+    case MaskShapeKind::Gradient: return "gradient";
+    case MaskShapeKind::Path: return "path";
+    case MaskShapeKind::Brush: return "brush";
+    default: return "ellipse";
+  }
+}
+
+static std::string shape_params_attr(const MaskShape& s) {
+  std::ostringstream os;
+  os << std::setprecision(9);  // 9 significant digits round-trip a float exactly
+  // v2 adds the rotation that darktable's mask_points blob cannot carry for
+  // brush/path shapes (gradient stores degrees, ellipse stores degrees, but the
+  // polyline blob has no angle slot at all). Kept as an explicit version tag so
+  // v1 sidecars written earlier on this dev branch still parse.
+  os << "v2," << shape_kind_name(s.kind) << ',' << s.cx << ',' << s.cy << ',' << s.rx << ','
+     << s.ry << ',' << s.feather << ',' << s.opacity << ',' << s.state << ',' << (s.invert ? 1 : 0)
+     << ',' << xmp_rad_to_deg(s.rotation);
+  for (size_t i = 0; i + 1 < s.points.size(); i += 2) {
+    os << ',' << s.points[i] << ',' << s.points[i + 1];
+  }
+  return os.str();
+}
+
 static std::vector<uint8_t> pack_rasterfile_v1(const RasterFileInstance& rf) {
   std::vector<uint8_t> b(4100, 0);
   write_at(b, 0, rf.mode);
@@ -511,18 +546,10 @@ static void parse_json_mask(const JsonVal& jmask,
       }
       s.rx = std::max(0.002f, rx);
       s.ry = std::max(0.002f, ry);
-      // darktable's gradient form has no radii: it is a line through (cx, cy)
-      // defined by rotation + feather. Pinning the radii to the value the .xmp
-      // reader reconstructs keeps graph -> .xmp -> graph an exact fixed point
-      // instead of letting a radius silently change on export.
-      if (s.kind == MaskShapeKind::Gradient) {
-        s.rx = 0.25f;
-        s.ry = 0.25f;
-      }
       s.rotation = xmp_deg_to_rad(deg);
-      // Path/brush shapes carry no feather slot in darktable's mask_points blob,
-      // so the reader always reconstructs 0.04 for them. Defaulting to the same
-      // value here keeps compile -> render and dump -> render byte-identical.
+      // Defaults match what a legacy (stock darktable) sidecar reconstructs, but
+      // an authored value is now preserved exactly: the .xmp writer stores the
+      // full shape in `blazingtable:shape_params` next to the standard mask blob.
       const float feather_default = (s.kind == MaskShapeKind::Path || s.kind == MaskShapeKind::Brush)
                                         ? 0.04f : 0.08f;
       s.feather = std::clamp(js.get_f("feather", feather_default), 0.0f, 1.0f);
@@ -562,6 +589,14 @@ static void parse_json_mask(const JsonVal& jmask,
     const JsonVal* raw_bf = param->get("blendif");
     const bool has_raw_bf = raw_bf && raw_bf->is_num();
     if (has_raw_bf) bp.blendif |= uint32_t(static_cast<uint32_t>(int64_t(raw_bf->num)));
+    // Spatial refinement of the parametric mask (blendop v14 feathering_radius /
+    // blur_radius). Accepted under both the darktable field names and the short
+    // `feather` / `blur` spellings the mask JSON publishes.
+    bp.feathering_radius = std::clamp(param->get_f("feathering_radius",
+                                                   param->get_f("feather", bp.feathering_radius)),
+                                      0.0f, 1000.0f);
+    bp.blur_radius = std::clamp(param->get_f("blur_radius", param->get_f("blur", bp.blur_radius)),
+                                0.0f, 1000.0f);
     auto load_chan = [&](const char* key, int ch_idx) {
       const auto* jc = param->get(key);
       if (!jc || !jc->is_obj()) return;
@@ -764,7 +799,11 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
   if (m.blend.mask_mode & 4u) {
     // Full parametric state (per-channel min/low/high/max + boost) round-trips;
     // the compile side accepts either these channel objects or the raw bitfield.
-    os << ",\"parametric\":{\"blendif\":" << m.blend.blendif;
+    os << ",\"parametric\":{\"blendif\":" << m.blend.blendif
+       << ",\"feather\":";
+    emit_json_number(os, m.blend.feathering_radius, "mask.parametric.feather");
+    os << ",\"blur\":";
+    emit_json_number(os, m.blend.blur_radius, "mask.parametric.blur");
     static const char* const kChanNames[15] = {"gray", "red", "green", "blue", "gray", "red", "green",
                                               "blue", "Jz", "Cz", "hz", "Jz", "Cz", "hz", nullptr};
     std::set<std::string> emitted;
@@ -1427,7 +1466,7 @@ std::string engine_mask_schema_json() {
      << "\"shape_fields\":[\"type\",\"cx\",\"cy\",\"rx\",\"ry\",\"rotation_deg\",\"feather\","
      << "\"opacity\",\"invert\",\"op\",\"points\"],"
      << "\"parametric_channels\":[\"Jz\",\"Cz\",\"hz\",\"gray\",\"red\",\"green\",\"blue\"],"
-     << "\"parametric_fields\":[\"min\",\"low\",\"high\",\"max\",\"boost\"],"
+     << "\"parametric_fields\":[\"min\",\"low\",\"high\",\"max\",\"boost\",\"feather\",\"blur\"],"
      << "\"raster\":{\"fields\":[\"source\",\"instance\",\"id\",\"invert\"],"
      << "\"sources\":[\"rasterfile\"]},"
      << "\"ai\":{\"modes\":[\"subject\",\"point\",\"box\"],"
@@ -1591,7 +1630,8 @@ std::string emit_darktable_xmp(const PipeState& state,
                   << "      darktable:mask_version=\"6\"\n"
                   << "      darktable:mask_points=\"" << encode_dt_blob_hex(pts) << "\"\n"
                   << "      darktable:mask_nb=\"" << nb << "\"\n"
-                  << "      darktable:mask_src=\"0000000000000000\"/>\n";
+                  << "      darktable:mask_src=\"0000000000000000\"\n"
+                  << "      blazingtable:shape_params=\"" << xml_escape(shape_params_attr(s)) << "\"/>\n";
         child_refs.push_back({fid, s.state, s.opacity});
       }
       int32_t gid = next_mask_id++;
@@ -2851,6 +2891,49 @@ static void replay_opaque_entries(PipeState& st) {
     else if (op == "flip") st.flip = replay.flip;
     else if (op == "crop") st.crop = replay.crop;
   }
+
+  // Anything the table above does not name is replayed through the declarative
+  // catalog instead of a hand-maintained list. `demote_unreproducible_rows()`
+  // demotes rows whose blob the encoder cannot reproduce byte-for-byte (agx,
+  // channelmixerrgb, lens, cacorrectrgb, sigmoid, colorbalancergb, ...) while the
+  // comment promises "the engine still applies the module on render" — that was
+  // only true for the ten ops hardcoded above, so a `.dtstyle` lost exactly the
+  // recent modules photographers tune most. Emitting the canonical op object from
+  // the re-parsed state and running it through the SAME spec application the
+  // compiler uses makes the contract hold for every catalogued op, automatically.
+  const size_t diag_mark = st.diagnostics.size();
+  // The re-emitted mask JSON is always in sensor space (`emit_mask_json` writes
+  // space:"sensor"), so the orientation is never consulted on this path.
+  const int32_t exif_orient = 1;
+  for (const auto& oe : st.opaque_entries) {
+    const std::string& op = oe.operation;
+    const OpSpec* spec = find_op_spec(op);
+    if (spec == nullptr || multi_instance_op(op)) continue;
+    if (op == "rawprepare" || op == "demosaic" || op == "highlights" || op == "colorout" ||
+        op == "denoiseprofile" || op == "ashift" || op == "diffuse" || op == "temperature" ||
+        op == "flip" || op == "crop") {
+      continue;  // already replayed above
+    }
+    std::ostringstream ojs;
+    ojs << "{";
+    emit_spec_params(ojs, *spec, replay, /*include_xmp_only=*/true);
+    emit_mask_for(ojs, *spec, replay);
+    ojs << "}";
+    JsonVal opv;
+    JsonParser jp(ojs.str());
+    std::string perr;
+    if (!jp.parse(opv, perr) || !opv.is_obj()) continue;
+    *spec->enabled(st) = oe.enabled;
+    apply_op_spec(*spec, st, opv.get("params"), oe.multi_priority, "opaque/" + op);
+    if (const JsonVal* jmask = opv.get("mask"); jmask && spec->mask) {
+      parse_json_mask(*jmask, exif_orient, *spec->mask(st), st.diagnostics,
+                      "opaque/" + op + "/mask");
+    }
+  }
+  // Replay diagnostics describe the re-parse of bytes that already passed the
+  // .xmp reader. They are never user-facing: drop them so a verbatim row cannot
+  // surface a phantom warning about parameters the caller never supplied.
+  if (st.diagnostics.size() > diag_mark) st.diagnostics.resize(diag_mark);
 }
 
 bool compile_edit_json(const std::string& json_text,

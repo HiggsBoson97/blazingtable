@@ -177,54 +177,60 @@ kernel void ai_preview_bgra8_from_f4(device const float4* src [[buffer(0)]],
 // =============================================================================
 // 3. EDGE-AWARE BILATERAL GUIDED AI MASK REFINEMENT (Full-Res FP32!)
 // =============================================================================
-kernel void ai_mask_guided_refine_f4(device const float4* img [[buffer(0)]],
-                                     device const float* coarse_mask [[buffer(1)]],
-                                     device float* mask_out [[buffer(2)]],
-                                     constant AiMaskRefineUniforms& u [[buffer(3)]],
-                                     uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= u.width || gid.y >= u.height) return;
-  const uint idx = gid.y * u.width + gid.x;
-  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
-
+// Shared refine core: upsamples the coarse ANE/SAM matte in `uv` space, snaps it
+// to the full-res guide image edges (5x5 joint bilateral), optionally fuses the
+// prompt color affinity and applies the box-prompt feathering. `uv` is ALWAYS the
+// coordinate frame the coarse mask lives in (cropped upright render space for the
+// compositing matte, the same frame after un-mapping for the sensor-space export).
+static inline float ai_mask_refine_value(device const float4* img,
+                                         uint w, uint h, uint2 gid,
+                                         device const float* coarse_mask,
+                                         uint raw_mask_w, uint raw_mask_h,
+                                         float2 uv,
+                                         uint has_box, uint has_fg_seed,
+                                         float feather,
+                                         float4 box, float4 fg_color, float4 bg_color,
+                                         uint invert) {
   auto sample_coarse = [&](float2 p_uv) -> float {
-    float rx = clamp(p_uv.x * float(u.raw_mask_w) - 0.5f, 0.0f, float(u.raw_mask_w - 1u));
-    float ry = clamp(p_uv.y * float(u.raw_mask_h) - 0.5f, 0.0f, float(u.raw_mask_h - 1u));
+    float rx = clamp(p_uv.x * float(raw_mask_w) - 0.5f, 0.0f, float(raw_mask_w - 1u));
+    float ry = clamp(p_uv.y * float(raw_mask_h) - 0.5f, 0.0f, float(raw_mask_h - 1u));
     uint x0 = uint(floor(rx)), y0 = uint(floor(ry));
-    uint x1 = min(x0 + 1u, u.raw_mask_w - 1u), y1 = min(y0 + 1u, u.raw_mask_h - 1u);
+    uint x1 = min(x0 + 1u, raw_mask_w - 1u), y1 = min(y0 + 1u, raw_mask_h - 1u);
     float fx = rx - float(x0), fy = ry - float(y0);
-    float m00 = coarse_mask[y0 * u.raw_mask_w + x0];
-    float m10 = coarse_mask[y0 * u.raw_mask_w + x1];
-    float m01 = coarse_mask[y1 * u.raw_mask_w + x0];
-    float m11 = coarse_mask[y1 * u.raw_mask_w + x1];
+    float m00 = coarse_mask[y0 * raw_mask_w + x0];
+    float m10 = coarse_mask[y0 * raw_mask_w + x1];
+    float m01 = coarse_mask[y1 * raw_mask_w + x0];
+    float m11 = coarse_mask[y1 * raw_mask_w + x1];
     return mix(mix(m00, m10, fx), mix(m01, m11, fx), fy);
   };
 
+  const uint idx = gid.y * w + gid.x;
   float3 c_rgb = img[idx].rgb;
   // 5x5 Joint Bilateral Guided Filter: snaps ANE mask edges to crisp full-res image edges!
   float acc = 0.0f;
   float wsum = 0.0f;
   const float inv_col = 1.0f / 0.015f;
-  const float2 inv_dim = 1.0f / float2(float(u.width), float(u.height));
+  const float2 inv_dim = 1.0f / float2(float(w), float(h));
   for (int dy = -2; dy <= 2; ++dy) {
-    int ny = clamp(int(gid.y) + dy * 2, 0, int(u.height) - 1);
+    int ny = clamp(int(gid.y) + dy * 2, 0, int(h) - 1);
     for (int dx = -2; dx <= 2; ++dx) {
-      int nx = clamp(int(gid.x) + dx * 2, 0, int(u.width) - 1);
-      float3 nb_rgb = img[uint(ny) * u.width + uint(nx)].rgb;
+      int nx = clamp(int(gid.x) + dx * 2, 0, int(w) - 1);
+      float3 nb_rgb = img[uint(ny) * w + uint(nx)].rgb;
       float3 dc = nb_rgb - c_rgb;
-      float w = exp(-float(dx * dx + dy * dy) * 0.2f - dot(dc, dc) * inv_col);
+      float wgt = exp(-float(dx * dx + dy * dy) * 0.2f - dot(dc, dc) * inv_col);
       float m = sample_coarse((float2(float(nx), float(ny)) + 0.5f) * inv_dim);
-      acc += m * w;
-      wsum += w;
+      acc += m * wgt;
+      wsum += wgt;
     }
   }
   float val = acc / max(wsum, 1e-6f);
 
   // Optional prompt color-affinity fusion when Vision returned low-confidence mask on synthetic/abstract scenes
-  if (u.has_fg_seed) {
-    float d_fg = length(c_rgb - u.fg_color.rgb);
+  if (has_fg_seed) {
+    float d_fg = length(c_rgb - fg_color.rgb);
     float aff = exp(-d_fg * d_fg / 0.04f);
-    if (u.bg_color.a > 0.5f) {
-      float d_bg = length(c_rgb - u.bg_color.rgb);
+    if (bg_color.a > 0.5f) {
+      float d_bg = length(c_rgb - bg_color.rgb);
       aff = aff / max(aff + exp(-d_bg * d_bg / 0.04f), 1e-5f);
     }
     // Blend ANE mask with guided color affinity when coarse mask is uncertain
@@ -233,15 +239,80 @@ kernel void ai_mask_guided_refine_f4(device const float4* img [[buffer(0)]],
   }
 
   // Optional box prompt constraint with soft feathering
-  if (u.has_box) {
-    float f = max(u.feather, 0.005f);
-    float bx = smoothstep(u.box.x - f, u.box.x + f, uv.x) * (1.0f - smoothstep(u.box.z - f, u.box.z + f, uv.x));
-    float by = smoothstep(u.box.y - f, u.box.y + f, uv.y) * (1.0f - smoothstep(u.box.w - f, u.box.w + f, uv.y));
+  if (has_box) {
+    float f = max(feather, 0.005f);
+    float bx = smoothstep(box.x - f, box.x + f, uv.x) * (1.0f - smoothstep(box.z - f, box.z + f, uv.x));
+    float by = smoothstep(box.y - f, box.y + f, uv.y) * (1.0f - smoothstep(box.w - f, box.w + f, uv.y));
     val *= bx * by;
   }
 
-  if (u.invert) val = 1.0f - val;
+  if (invert) val = 1.0f - val;
+  return clamp(val, 0.0f, 1.0f);
+}
+
+kernel void ai_mask_guided_refine_f4(device const float4* img [[buffer(0)]],
+                                     device const float* coarse_mask [[buffer(1)]],
+                                     device float* mask_out [[buffer(2)]],
+                                     constant AiMaskRefineUniforms& u [[buffer(3)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  // `u.opacity` is the CONSUMER weight (blend opacity / ai_mask_strength); the
+  // refine core itself always returns a canonical 0..1 detection matte.
+  const float val = ai_mask_refine_value(img, u.width, u.height, gid, coarse_mask,
+                                         u.raw_mask_w, u.raw_mask_h, uv,
+                                         u.has_box, u.has_fg_seed, u.feather,
+                                         u.box, u.fg_color, u.bg_color, u.invert);
   mask_out[idx] = clamp(val * u.opacity, 0.0f, 1.0f);
+}
+
+// Canonical sensor-space matte for `ai_mask export_png` / `rasterfile` exchange:
+// written at the exact rawprepare dimensions in SENSOR orientation, peak 1.0, no
+// consumer opacity baked in, while the coarse ANE matte is still sampled in the
+// cropped-upright frame it was inferred in.
+struct AiMaskSensorRefineUniforms {
+  uint width;          // sensor-space output width  (rawprepare_width)
+  uint height;         // sensor-space output height (rawprepare_height)
+  uint src_w;          // guide image width  (sensor frame the engine rendered)
+  uint src_h;          // guide image height
+  uint raw_mask_w;
+  uint raw_mask_h;
+  uint flip_mode;
+  uint invert;
+  uint has_box;
+  uint has_fg_seed;
+  float feather;
+  float _pad0;
+  float4 crop;      // upright crop box (x0, y0, x1, y1)
+  float4 box;
+  float4 fg_color;
+  float4 bg_color;
+};
+
+kernel void ai_mask_sensor_refine_f4(device const float4* img [[buffer(0)]],
+                                     device const float* coarse_mask [[buffer(1)]],
+                                     device float* mask_out [[buffer(2)]],
+                                     constant AiMaskSensorRefineUniforms& u [[buffer(3)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const float2 sen_uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  // Inverse of upright_uv_to_sensor_uv(): start from the sensor pixel, land in
+  // the cropped-upright frame the ANE prompt/matte lives in.
+  float2 up_uv = sen_uv;
+  if (u.flip_mode == 3u) up_uv = float2(1.0f - sen_uv.x, 1.0f - sen_uv.y);
+  else if (u.flip_mode == 6u) up_uv = float2(1.0f - sen_uv.y, sen_uv.x);
+  else if (u.flip_mode == 5u) up_uv = float2(sen_uv.y, 1.0f - sen_uv.x);
+  const float2 crop_dim = max(u.crop.zw - u.crop.xy, float2(1e-5f));
+  const float2 uv = clamp((up_uv - u.crop.xy) / crop_dim, 0.0f, 1.0f);
+  // Guide image lookup (identical dimensions unless a rawprepare crop overrides).
+  const uint2 gg = uint2(min(u.src_w - 1u, uint(sen_uv.x * float(u.src_w))),
+                         min(u.src_h - 1u, uint(sen_uv.y * float(u.src_h))));
+  mask_out[gid.y * u.width + gid.x] =
+      clamp(ai_mask_refine_value(img, u.src_w, u.src_h, gg, coarse_mask,
+                                 u.raw_mask_w, u.raw_mask_h, uv,
+                                 u.has_box, u.has_fg_seed, u.feather,
+                                 u.box, u.fg_color, u.bg_color, u.invert), 0.0f, 1.0f);
 }
 
 // =============================================================================

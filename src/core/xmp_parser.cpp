@@ -103,6 +103,64 @@ struct ParsedMaskEntry {
   std::vector<GroupChildRef> children;
 };
 
+// Restore the exact shape parameters Blazingtable wrote next to the standard
+// darktable mask blob (see shape_params_attr() in xmp_codec.cpp). Returns false
+// when the attribute is absent (legacy stock-darktable sidecar) or malformed, in
+// which case the values reconstructed from `mask_points` stand. Format v2 adds
+// the shape rotation after `invert`; v1 (written earlier on this branch, no
+// rotation slot) stays readable.
+static bool apply_shape_params_attr(const std::string& attr, MaskShape& s) {
+  if (attr.empty()) return false;
+  std::vector<std::string> tok;
+  size_t start = 0;
+  while (true) {
+    const size_t comma = attr.find(',', start);
+    tok.push_back(attr.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+    if (comma == std::string::npos) break;
+    start = comma + 1;
+  }
+  if (tok.size() < 10 || (tok[0] != "v1" && tok[0] != "v2")) return false;
+  const bool has_rotation = (tok[0] == "v2");
+  const size_t points_at = has_rotation ? 11 : 10;
+  const std::string& kind = tok[1];
+  auto fnum = [&](size_t i, float fallback) -> float {
+    if (i >= tok.size() || tok[i].empty()) return fallback;
+    char* end = nullptr;
+    const float v = std::strtof(tok[i].c_str(), &end);
+    return (end != tok[i].c_str() && std::isfinite(v)) ? v : fallback;
+  };
+  if (kind == "circle") s.kind = MaskShapeKind::Circle;
+  else if (kind == "gradient") s.kind = MaskShapeKind::Gradient;
+  else if (kind == "path") s.kind = MaskShapeKind::Path;
+  else if (kind == "brush") s.kind = MaskShapeKind::Brush;
+  else s.kind = MaskShapeKind::Ellipse;
+  s.cx = fnum(2, s.cx);
+  s.cy = fnum(3, s.cy);
+  s.rx = std::max(0.002f, fnum(4, s.rx));
+  s.ry = std::max(0.002f, fnum(5, s.ry));
+  s.feather = std::clamp(fnum(6, s.feather), 0.0f, 1.0f);
+  s.opacity = std::clamp(fnum(7, s.opacity), 0.0f, 1.0f);
+  s.state = int32_t(fnum(8, float(s.state)));
+  s.invert = fnum(9, 0.0f) != 0.0f;
+  if (s.invert) s.state |= MASK_STATE_INVERSE;
+  if (has_rotation) s.rotation = xmp_deg_to_rad(fnum(10, 0.0f));
+  std::vector<float> pts;
+  for (size_t i = points_at; i < tok.size(); ++i) {
+    if (tok[i].empty()) continue;
+    char* end = nullptr;
+    const float v = std::strtof(tok[i].c_str(), &end);
+    if (end == tok[i].c_str() || !std::isfinite(v)) continue;
+    pts.push_back(v);
+  }
+  if (s.kind == MaskShapeKind::Path || s.kind == MaskShapeKind::Brush) {
+    if (pts.size() >= 2) {
+      pts.resize(pts.size() & ~size_t(1));
+      s.points = std::move(pts);
+    }
+  }
+  return true;
+}
+
 static void add_diag(PipeState& state,
                      const std::string& severity,
                      const std::string& code,
@@ -602,6 +660,14 @@ static bool parse_xmp_doc(const pugi::xml_document& doc,
         }
       }
       if (s.points.size() >= 4) me.shapes.push_back(s);
+    }
+    // Blazingtable extension attribute: restores the exact shape parameters that
+    // the standard mask_points blob cannot represent (brush/path radius, rotation
+    // and feather, gradient radii). Absent in stock darktable sidecars, where the
+    // reconstructed defaults above remain authoritative.
+    const std::string shape_attr = li.attribute("blazingtable:shape_params").as_string("");
+    if (!shape_attr.empty()) {
+      for (auto& sh : me.shapes) apply_shape_params_attr(shape_attr, sh);
     }
     mask_map[me.id] = std::move(me);
   }

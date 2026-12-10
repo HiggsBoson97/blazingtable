@@ -44,7 +44,7 @@ MCP client config: command `blazingtable-studio`, args `["--mcp","--store","<dir
 | Branch & history | `branch.create` / `list` / `checkout` / `delete`, `doc.log`, `doc.diff`, `grade.undo`, `grade.redo` | Zero-copy branches; reflog-backed undo/redo |
 | Render & compare | `render`, `render.compare` | Embeds source EXIF + target ICC profile; supports `output.roi: [x0,y0,x1,y1]` crop and `include_metrics:true`; `render.compare` is bit-exact on `pixels_sha256` |
 | AI Edit Ledger | `ledger.list`, `ledger.verify` | Hash-chained provenance: `actor`, `prompt`, `changed_ops`, `render_key` |
-| `.xmp` boundary | `xmp.import`, `xmp.export` | Full darktable 5.6/5.7 bidirectional round-trip; preserves opaque modules (e.g. `spots`, `highlights`) losslessly with warnings; refuses `studio_note` / lossy graphs with `XMP_LOSSY_EXPORT` unless `allow_lossy:true` |
+| `.xmp` boundary | `xmp.import`, `xmp.export` | Full darktable 5.6/5.7 bidirectional round-trip; preserves opaque modules losslessly (`XMP_OPAQUE_PASSTHROUGH`) and executes the decodable ones natively; refuses `studio_note` / lossy graphs with `XMP_LOSSY_EXPORT` unless `allow_lossy:true`; reports `darktable_lossless` + `disabled_nodes` for `blazingtable:*`-only ops |
 
 Typical agent loop: `shoot.cull` → `doc.open` → `doc.inspect` → `grade.patch {expect_head}` (or `style.apply`) → `render {include_metrics:true}` → `xmp.export` → `doc.close`.
 
@@ -54,10 +54,11 @@ Typical agent loop: `shoot.cull` → `doc.open` → `doc.inspect` → `grade.pat
 - **Bounded Unified Memory.** Use `--max-cached-sources` (and/or `--cache-mb`) and call `doc.close` when finished with a frame in large shoots; `studio.status` reports `cached_sources`, `cache_bytes`, `cache_evictions`, and `metal_allocated_bytes`.
 - **`REVISION_CONFLICT` = stale head.** Re-read with `doc.get`, inspect with `doc.log` / `doc.diff`, then retry with the fresh head. Nothing is written on conflict.
 - **AI provenance is mandatory.** `actor: {kind: human|agent|system, id, model}`; `kind:"agent"` without `model` is `INVALID_PARAM`. Unknown fields are `UNKNOWN_FIELD`; unknown ops are `UNKNOWN_METHOD`.
-- **Opaque `.xmp` modules.** Unimplemented darktable modules (e.g. `spots`, `highlights`) imported from `.xmp` are preserved byte-for-byte on re-export; `render` skips them safely and reports them in `opaque_ops` and `warnings` (`OPAQUE_PASSTHROUGH`) rather than failing.
+- **Opaque `.xmp` modules.** Rows outside the op catalog are imported as opaque pass-through nodes and re-exported byte-for-byte. Baseline (`demosaic`, `highlights`, `flip`, `rawprepare`, …) and demoted-but-decodable (`agx`, `channelmixerrgb`, `lens`, `cacorrectrgb`, …) rows still run natively on `render`; only genuinely unexecutable rows (e.g. `spots`) appear in `not_executed_ops` and raise `OPAQUE_PASSTHROUGH`.
 - **`ViewOptions` never leak.** `view` (`edr`, `zebras`, `soft_proof`, `soft_proof_profile`) affects only the display render — `render_key`, `pixels_sha256`, `graph_hash`, and written files are unchanged.
 - **RAW sources are read-only.** The kernel only ever reads source RAWs; `batch.apply` refuses `out_dir` equal to a source directory.
 - **`XMP_LOSSY_EXPORT` is a refusal, not a warning.** Narrow the graph (see `grade.validate.lossy_constructs`) or opt in with `allow_lossy:true`; nothing is written on refusal.
+- **Unborn documents are inspectable.** `doc.open` names a branch but lands no commit; `doc.inspect` then returns `unborn:true` plus the neutral baseline metrics and a `hint` — no junk commit is needed and nothing is written. Unknown branch names / commit hashes stay `COMMIT_NOT_FOUND`.
 - Exit codes: `0` = request(s) answered (RPC-level errors are still `0` — read `error`), `2` = bad usage / no request found, `1` = kernel or file init failure.
 
 ## References

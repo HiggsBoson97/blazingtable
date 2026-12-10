@@ -980,7 +980,10 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
           for (uint32_t x = 0; x < mw; ++x) {
             float vx = (float(x) + 0.5f) / float(mw);
             bool in_b = (vx >= spec.box[0] && vx <= spec.box[2] && vy >= spec.box[1] && vy <= spec.box[3]);
-            mask_host[size_t(y) * mw + x] = in_b ? 0.85f : 0.05f;
+            // Canonical detection matte: 1.0 inside the prompt box, 0 outside.
+            // Opacity/feathering are consumer-side (blend.opacity, ai_mask_strength)
+            // and must not be baked into the exported/served matte.
+            mask_host[size_t(y) * mw + x] = in_b ? 1.0f : 0.0f;
           }
         }
       } else if (!spec.points.empty()) {
@@ -1005,6 +1008,25 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
     }
 
     CVPixelBufferRelease(inPB);
+
+    // Canonicalize the coarse detection matte to peak 1.0 (B4 field report).
+    // Apple Vision attention saliency — and person/instance masks on
+    // low-confidence frames — return RELATIVE probabilities whose peak can sit
+    // well below 1.0 (measured 0.60 on a landscape). Every consumer treats the
+    // matte as a selection weight scaled by `ai_mask_strength` / blend opacity,
+    // so a sub-unit peak silently caps the achievable effect and makes
+    // `ai_mask export_png` a non-canonical interchange asset (a `rasterfile`
+    // round-trip would render weaker than the direct AI mask). Rescale the
+    // spatial structure so the matte peaks at full scale; leave degenerate
+    // near-uniform fallbacks untouched (no structure = nothing to normalize).
+    if (!mask_host.empty()) {
+      float mn = mask_host[0], mx = mask_host[0];
+      for (float v : mask_host) { mn = std::min(mn, v); mx = std::max(mx, v); }
+      if ((mx - mn) > 0.02f && mx > 0.02f && mx < 0.999f) {
+        const float inv_mx = 1.0f / mx;
+        for (float& v : mask_host) v = std::clamp(v * inv_mx, 0.0f, 1.0f);
+      }
+    }
 
     out_w = mw;
     out_h = mh;

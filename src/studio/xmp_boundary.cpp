@@ -148,6 +148,8 @@ GradeMask capture_mask(const ModuleMask& m) {
       out.parametric.channels[c] = m.blend.blendif_parameters[c];
     }
     for (size_t c = 0; c < out.parametric.boost.size(); ++c) out.parametric.boost[c] = m.blend.blendif_boost_factors[c];
+    out.parametric.feather = m.blend.feathering_radius;
+    out.parametric.blur = m.blend.blur_radius;
   }
   if (m.blend.mask_mode & 8u) {
     out.raster.enabled = true;
@@ -287,6 +289,8 @@ std::string mask_to_json(const GradeMask& m) {
     // opacity, so the compiler must be able to tell it apart from "no parametric
     // block at all" instead of rejecting the exported mask.
     os << "\"blendif\":" << m.parametric.blendif;
+    os << ",\"feather\":" << fnum(m.parametric.feather)
+       << ",\"blur\":" << fnum(m.parametric.blur);
     bool first = false;
     std::vector<std::string> emitted;
     for (int c = 0; c < 15; ++c) {
@@ -384,10 +388,38 @@ std::vector<std::string> lossy_constructs(const GradeGraph& graph) {
   return lossy;
 }
 
+// Ops Blazingtable serialises exclusively through its own `blazingtable:*`
+// attribute namespace (xmp_codec.cpp `emit_spec` for the ai_* ops). Stock
+// darktable has no IOP for them: it will read the file, ignore the attributes
+// and render as if the op had never been applied.
+bool is_blazingtable_only_op(const std::string& op) {
+  return op == "ai_raw_denoise" || op == "ai_denoise" || op == "ai_upscale" || op == "ai_mask";
+}
+
+std::vector<std::string> darktable_ignored_constructs(const GradeGraph& graph) {
+  std::vector<std::string> out;
+  for (const auto& n : graph.nodes) {
+    if (!n.enabled) continue;
+    if (is_blazingtable_only_op(n.op)) out.push_back("blazingtable_only_op:" + n.op + "#" +
+                                                     std::to_string(n.instance));
+  }
+  return out;
+}
+
 std::vector<std::string> opaque_nodes(const GradeGraph& graph) {
   std::vector<std::string> out;
   for (const auto& n : graph.nodes) {
     if (node_is_opaque(n)) out.push_back(n.op + "#" + std::to_string(n.instance));
+  }
+  return out;
+}
+
+std::vector<std::string> opaque_not_executed_nodes(const GradeGraph& graph) {
+  std::vector<std::string> out;
+  for (const auto& n : graph.nodes) {
+    if (!node_is_opaque(n)) continue;
+    if (bt::engine_applies_op(n.op)) continue;  // baseline or replayed natively
+    out.push_back(n.op + "#" + std::to_string(n.instance));
   }
   return out;
 }
@@ -576,11 +608,14 @@ bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
 bool export_graph_to_xmp_code(const GradeGraph& graph, const std::string& dt_target, bool is_rgb_input,
                               bool allow_lossy, std::string& out_xmp_xml,
                               std::vector<BoundaryWarning>& out_warnings, BoundaryError& out_code,
-                              std::string& err) {
+                              std::string& err, bool* out_darktable_lossless,
+                              std::vector<std::string>* out_disabled_nodes) {
   out_code = BoundaryError::Ok;
   out_warnings.clear();
   out_xmp_xml.clear();
   err.clear();
+  if (out_darktable_lossless) *out_darktable_lossless = true;
+  if (out_disabled_nodes) out_disabled_nodes->clear();
 
   std::string verr;
   if (!validate_graph(graph, verr)) {
@@ -610,12 +645,31 @@ bool export_graph_to_xmp_code(const GradeGraph& graph, const std::string& dt_tar
     return false;
   }
   for (const auto& item : lossy) {
+    // AI-only masks are not just dropped: the consumer row is disabled below so
+    // darktable cannot apply it whole-frame. That gets its own, more precise
+    // warning instead of a second "dropped" line.
+    if (item.rfind("mask_ai:", 0) == 0) continue;
     BoundaryWarning w;
     w.code = boundary_error_name(BoundaryError::LossyExport);
     w.operation = item;
     w.message = "dropped from export (allow_lossy): " + item;
     out_warnings.push_back(std::move(w));
   }
+
+  // Honest reporting: the ai_* ops and their prompts are exported through
+  // `blazingtable:*` attributes. Nothing is dropped, so this is NOT an
+  // XMP_LOSSY_EXPORT refusal, but stock darktable will silently ignore them.
+  const std::vector<std::string> dt_ignored = darktable_ignored_constructs(graph);
+  for (const auto& item : dt_ignored) {
+    BoundaryWarning w;
+    w.code = "DT_IGNORED_BLAZINGTABLE_ONLY";
+    w.operation = item;
+    w.message = item +
+                " is emitted only as a blazingtable:* extension attribute; stock darktable "
+                "ignores it (darktable_lossless=false)";
+    out_warnings.push_back(std::move(w));
+  }
+  if (out_darktable_lossless) *out_darktable_lossless = dt_ignored.empty();
 
   // Build the declarative spec from the exportable subset, then let the codec
   // do the single authoritative .xmp emission (never duplicate that logic).
@@ -625,7 +679,31 @@ bool export_graph_to_xmp_code(const GradeGraph& graph, const std::string& dt_tar
     if (n.is_studio_only()) continue;
     if (!node_is_opaque(n) && !is_representable_op(n.op)) continue;
     if (!is_multi_instance_op(n.op) && n.instance != 0) continue;
-    exportable.nodes.push_back(n);
+    GradeNode node = n;
+    // An AI-only mask has no darktable blendop representation, and dropping just
+    // the mask would leave the module ENABLED and whole-frame in darktable —
+    // silently applying the effect everywhere instead of inside the subject.
+    // Safe policy: disable the consumer row and say so. (Only reachable with
+    // allow_lossy, which the caller must opt into explicitly.)
+    if (node.mask && node.mask->ai.enabled) {
+      const std::string id = node.op + "#" + std::to_string(node.instance);
+      node.mask->ai = GradeAiMask{};
+      if (!(node.mask->enabled || !node.mask->shapes.empty() || node.mask->parametric.enabled ||
+            node.mask->raster.enabled)) {
+        node.mask = std::nullopt;
+      }
+      node.enabled = false;
+      if (out_disabled_nodes) out_disabled_nodes->push_back(id);
+      BoundaryWarning w;
+      w.code = boundary_error_name(BoundaryError::LossyExport);
+      w.operation = "mask_ai:" + id;
+      w.message = id +
+                  " disabled in the exported .xmp: its AI mask cannot be represented by "
+                  "darktable's blendop, and leaving the row enabled would apply the module "
+                  "to the whole frame";
+      out_warnings.push_back(std::move(w));
+    }
+    exportable.nodes.push_back(std::move(node));
   }
 
   std::string spec_json;
@@ -661,7 +739,7 @@ bool export_graph_to_xmp(const GradeGraph& graph, const std::string& dt_target, 
                          std::vector<BoundaryWarning>& out_warnings, std::string& err) {
   BoundaryError code = BoundaryError::Ok;
   return export_graph_to_xmp_code(graph, dt_target, is_rgb_input, allow_lossy, out_xmp_xml, out_warnings, code,
-                                  err);
+                                  err, nullptr, nullptr);
 }
 
 }  // namespace studio

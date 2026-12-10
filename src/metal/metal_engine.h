@@ -135,6 +135,8 @@ class MetalEngine {
                       const CropParams& crop,
                       uint32_t& dispatch_count,
                       uint32_t& mask_passes);
+  // `sensor_img` / `sensor_w/h` (optional) is the pre-flip sensor frame used as
+  // the guide for a canonical `export_png` matte at rawprepare dimensions.
   bool compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                 const AiMaskSpec& spec,
                                 float opacity,
@@ -142,7 +144,14 @@ class MetalEngine {
                                 uint32_t w,
                                 uint32_t h,
                                 PipeStats& stats,
-                                std::string& err);
+                                std::string& err,
+                                id<MTLBuffer> sensor_img = nil,
+                                uint32_t sensor_w = 0,
+                                uint32_t sensor_h = 0,
+                                uint32_t sensor_src_w = 0,
+                                uint32_t sensor_src_h = 0,
+                                uint32_t flip_mode = 1,
+                                const CropParams& crop = CropParams{});
   void fill_fused_fp32_uniforms(const PipeState& state,
                                 uint32_t w,
                                 uint32_t h,
@@ -165,6 +174,7 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_xtrans_f4_ = nil;
   id<MTLComputePipelineState> pso_flip_crop_f4_ = nil;
   id<MTLComputePipelineState> pso_mask_eval_f4_ = nil;
+  id<MTLComputePipelineState> pso_mask_blur_sep_f4_ = nil;
   id<MTLComputePipelineState> pso_colorin_f4_ = nil;
   id<MTLComputePipelineState> pso_exposure_f4_ = nil;
   id<MTLComputePipelineState> pso_te_ext_f4_ = nil;
@@ -189,6 +199,7 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_ai_raw_denoise_ = nil;
   id<MTLComputePipelineState> pso_ai_preview_bgra_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
+  id<MTLComputePipelineState> pso_ai_mask_sensor_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_rgb_denoise_ = nil;
   id<MTLComputePipelineState> pso_ai_dwt_recover_ = nil;
   id<MTLComputePipelineState> pso_mfx_buf_to_tex_ = nil;
@@ -224,6 +235,12 @@ class MetalEngine {
   id<MTLBuffer> buf_pong_f4_ = nil;
   id<MTLBuffer> buf_orig_f4_ = nil;
   id<MTLBuffer> buf_mask_f32_ = nil;          // Shared work-res float
+  // Scratch ping/pong for the parametric-mask separable refinement
+  // (blendop v14 feathering_radius / blur_radius). Lazily sized to work_w*work_h.
+  id<MTLBuffer> buf_mask_scratch_a_f32_ = nil;
+  id<MTLBuffer> buf_mask_scratch_b_f32_ = nil;
+  size_t buf_mask_scratch_a_bytes_ = 0;
+  size_t buf_mask_scratch_b_bytes_ = 0;
   id<MTLBuffer> buf_mask_exp_f32_ = nil;      // Cached exposure mask for fused path
   id<MTLBuffer> buf_mask_cb_f32_ = nil;       // Cached colorbalancergb mask for fused path
   id<MTLBuffer> buf_dummy_f32_ = nil;
