@@ -77,7 +77,9 @@ Fields: `doc` (string, optional, ignored). No `doc.open` needed.
 | `branch` / `commit` | – | string ref (default = head) |
 | `output` | – | object `{color_space, bit_depth, width, height, format, quality, roi?, icc_path?}` |
 
-→ Optical & metadata inspection without writing a file: `width`, `height`, `bit_depth`, `exif` (`make`, `model`, `iso`, `shutter`, `aperture`, `focal_length`, `orientation`, …), `metrics` (`p01`, `p05`, `p50`, `p95`, `p99`, `mean_luma`, `highlight_clip_pct`, `shadow_clip_pct`, `sharpness`, `noise_sigma`), `audit` (`nan_count`, `inf_count`), `pixels_sha256`, `graph_hash`, `op_count`.
+→ Optical & metadata inspection without writing a file: `width`, `height`, `bit_depth`, `exif` (`make`, `model`, `lens`, `iso`, `shutter`, `aperture`, `focal_mm`, `orientation`, `timestamp`, `capture_datetime`, `date_time_original`, `sensor`, `rawprepare`, `rawprepare_offset`, `active`, …), `metrics` (`p01`, `p05`, `p50`, `p95`, `p99`, `mean_luma`, `highlight_clip_pct`, `shadow_clip_pct`, `sharpness`, `noise_sigma`), `audit` (`nan_count`, `inf_count`), `pixels_sha256`, `graph_hash`, `op_count`.
+
+An **unborn** document (opened, but no commit yet) is inspectable: the response carries `unborn:true`, `commit:""` and a `hint` describing the neutral baseline (explicit `flip` rows + 0 EV exposure + AgX) instead of failing. Nothing is committed or written. An explicitly named `branch` that does not exist, or an unknown commit hash, still returns `COMMIT_NOT_FOUND`.
 
 ### `doc.log`
 Fields: `doc`, `branch`, `limit` (default `100`, newest first).
@@ -164,7 +166,13 @@ Fields: `doc`, `branch`. → `{"doc","branch","commit","action":"undo"|"redo"}`;
 | `path` | ✔ | string (folder of RAW/image files) |
 | `limit` | – | integer (`0` = all images) |
 
-→ Read-only triage: `{"items":[{"path","burst_id","sharpness","exposure_score","decision",…}],"summary":{…},"total_ms":…,"ms_per_image":…,"read_only":true}`. Never writes sidecars or modifies source folders.
+→ Read-only triage: `{"items":[{"path","ok","burst_id","cull_score","pick_flag","raw_sharpness","focus_sharpness","face_count","eyes_open","eyes_detected_count","eyes_closed_count","eye_closed_confidence","min_eye_aspect_ratio","mean_luma","clip_hi_pct","clip_lo_pct","dynamic_range_stops","suggested_ev","suggested_wb_r","suggested_wb_b","reject_reasons","suspect_reasons","cpu_ms","wall_ms","ms"}],"summary":{"picks","reviews","rejects"},"total_ms","ms_per_image","cpu_ms_total","read_only":true}`. Never writes sidecars or modifies source folders.
+
+- `burst_id` groups frames captured <= 2.0 s apart (`burst_001`, `burst_002`, …), sorted by EXIF `DateTimeOriginal` with file-mtime/filename fallback. Burst siblings keep distinct scores and can be ranked inside a burst.
+- `raw_sharpness` is the continuous RMS-Laplacian metric (never clamped to 100); `focus_sharpness` is its smooth 0–100 asymptotic map (sharp ≈ 65–95, soft ≈ 15–55). No-face frames use a weighted multi-ROI statistic (center + rule-of-thirds).
+- `cpu_ms` is per-item `CLOCK_THREAD_CPUTIME_ID`, `wall_ms` is per-item elapsed wall time, and `ms` is the per-item work time (`cpu_ms` when available). `total_ms` is the batch wall time, `ms_per_image` is the mean per-item `ms`, and `cpu_ms_total` is the summed per-item CPU time.
+- `eyes_detected_count` / `eyes_closed_count` / `eye_closed_confidence` expose Vision ANE eye telemetry. A single face with a majority of clearly closed eyes (EAR <= ~0.10) is a hard `reject` (`closed_eyes`); group faces and borderline single-face blinks become `pick_flag:"review"` with `suspect_reasons:["closed_eyes_suspect"]` and no score penalty.
+- `reject_reasons` only lists hard rejects; `suspect_reasons` lists review-only cautions.
 
 ### `render`
 | Field | R | Type |
@@ -179,7 +187,9 @@ Fields: `doc`, `branch`. → `{"doc","branch","commit","action":"undo"|"redo"}`;
 
 `output` defaults: `color_space` (`srgb`|`display-p3`|`adobe-rgb`|`rec2020`, default `srgb`), `bit_depth` (8|16, default `16`), `width`/`height` (`0` = full), `roi` = `[x0,y0,x1,y1]` normalized crop rectangle, `format` (`png`|`tiff`|`jpeg`|`heic`|`none`, default `png`), `quality` (1–100, default `95`), `icc_path`. Output files embed source EXIF metadata and the target ICC profile.
 
-→ `{"doc","branch","commit","graph_hash","render_key","pixels_sha256","file_sha256","source_hash","output_path","width","height","bit_depth","roi":{…},"icc":{…},"timing_ms","gpu_ms","export_ms","dispatches","fused_ops","decode_count","cfa_ptr","view_display_only","opaque_ops":[…],"warnings":[…],"metrics":{…},"audit":{"nan_count","inf_count"}}`.
+→ `{"doc","branch","commit","graph_hash","render_key","pixels_sha256","file_sha256","source_hash","output_path","width","height","bit_depth","roi":{…},"icc":{"embedded","path","color_space"},"timing_ms","gpu_ms","export_ms","dispatches","fused_ops","decode_count","cfa_ptr","view_display_only","opaque_ops":[…],"not_executed_ops":[…],"warnings":[…],"metrics":{…},"audit":{"nan_count","inf_count"}}`. `icc.embedded` is measured from the written container bytes (JPEG APP2 / PNG iCCP / TIFF tag 34675 / HEIC `colr prof`), not inferred from the requested color space; sRGB JPEG and 8/16-bit TIFF exports now carry a real sRGB ICC profile.
+
+`opaque_ops` lists every verbatim `.xmp` pass-through row (baseline modules such as `demosaic`/`highlights`/`flip`, demoted-but-replayable rows such as `agx`/`lens`/`cacorrectrgb`, and genuinely unknown modules). All of them are executed natively except `not_executed_ops`, which is the only group that raises an `OPAQUE_PASSTHROUGH` warning — an empty `not_executed_ops` means nothing was silently skipped.
 
 ### `render.compare`
 Fields: `doc`, `a` (R), `b` (R), `output`.
@@ -190,8 +200,8 @@ Fields: `doc`, `a` (R), `b` (R), `output`.
 - `ledger.verify`: `doc` → `{"doc","verified":bool,"entries":N,"tampered":bool,"first_bad_seq":-1,"error":""}`
 
 ### `xmp.import` / `xmp.export`
-- `xmp.import`: `doc`, `path` (R), `branch` (new name created from HEAD), `actor`, `message`, `timestamp` → `{"doc","branch","commit","graph_hash","op_count","warnings":[{"code","operation","message"}]}`. Preserves multi-instance ops, full `toneequal` (72-byte v2), `diffuse` (60-byte), `agx` (144/152-byte), parametric-only masks (`blendif == 0`), and opaque modules (e.g. `spots`, `highlights`) with `XMP_OPAQUE_PASSTHROUGH` / `XMP_PARAMS_UNDECODABLE` warnings.
-- `xmp.export`: `doc`, `branch`/`commit`, `path`, `allow_lossy` (default `false`), `dt_target` (default `"5.6"`) → `{"doc","commit","graph_hash","path","xmp_sha256","lossless":bool,"warnings":[…]}`. Refuses lossy graphs with `XMP_LOSSY_EXPORT` unless `allow_lossy:true`.
+- `xmp.import`: `doc`, `path` (R), `branch` (new name created from HEAD), `actor`, `message`, `timestamp` → `{"doc","branch","commit","graph_hash","op_count","warnings":[{"code","operation","message"}]}`. Preserves multi-instance ops, full `toneequal` (72-byte v2), `diffuse` (60-byte), `agx` (144/152-byte), parametric-only masks (`blendif == 0`), and opaque modules with `XMP_OPAQUE_PASSTHROUGH` / `XMP_PARAMS_UNDECODABLE` warnings. Baseline modules (`demosaic`, `highlights`, `flip`, `rawprepare`, …) are reported as `XMP_BASELINE_PASSTHROUGH` and executed natively on `render`.
+- `xmp.export`: `doc`, `branch`/`commit`, `path`, `allow_lossy` (default `false`), `dt_target` (default `"5.6"`) → `{"doc","commit","graph_hash","path","xmp_sha256","lossless":bool,"darktable_lossless":bool,"disabled_nodes":[…],"warnings":[…]}`. Refuses lossy graphs with `XMP_LOSSY_EXPORT` unless `allow_lossy:true`. `lossless` describes Blazingtable's own round-trip; `darktable_lossless` additionally requires stock darktable to reproduce the file (AI `blazingtable:*` ops report `false` via `DT_IGNORED_BLAZINGTABLE_ONLY`, and `allow_lossy` with an AI mask disables its consumer row, listed in `disabled_nodes`).
 
 ## 3. Error Surface
 
@@ -217,9 +227,11 @@ Every kernel error is `{"jsonrpc":"2.0","id":…,"error":{"code":<int>,"message"
 
 The Studio Kernel derives its entire op and parameter schema directly from the central Blazingtable engine (`blazingtable-cli --print-schema` / `x-blazingtable-ops`) — **zero duplicate whitelists**:
 - **48 canonical engine ops** covering RAW prep, geometry (`flip`, `crop`, `ashift`, `lens`, `cacorrectrgb`), tone & color (`exposure`, `temperature`, `channelmixerrgb`, `colorbalancergb`, `colorequal`, `toneequal`, `agx`, `sigmoid`, `filmicrgb`, `rgbcurve`, `rgblevels`, `basecurve`, `primaries`, `velvia`, `vibrance`, `monochrome`, `lut3d`, …), denoise & detail (`denoiseprofile`, `nlmeans`, `rawdenoise`, `hotpixels`, `diffuse`, `sharpen`, `hazeremoval`, `vignette`, `grain`, …), `rasterfile`, and Apple Silicon AI ops (`ai_raw_denoise`, `ai_denoise`, `ai_mask`, `ai_upscale`).
+- **AI op semantics (`v0.7.2`):** `ai_raw_denoise` defaults to `strength 0.30` / `blend 0.70`, runs an ISO-adaptive Anscombe-VST Bayer denoise (sigma `0.0065·√(ISO/160)`, refined per 2×2 quad by `√(local signal)`, near-identity below ISO 400) with per-channel `black[]` lanes, and treats `blend` as part of the render-cache key so `grade.patch` on `blend` never returns stale pixels. `ai_denoise` defaults to `strength 0.65` / `detail_recovery 0.35` / `chroma_strength 0.85`; its EXIF ISO conditioning applies to RAW-origin sources only and chroma detail recovery is a bounded `0.5×` of `detail_recovery`. `ai_upscale` defaults to `scale 2` / `sharpness 0.0` and runs Apple hardware MetalFX in the scene-linear `...ColorProcessingModeHDR` contract. `--list-ai-models` (CLI) reports which backend actually executed, including `coreml_executed:false` where learned weights are not shipped.
 - **Studio-only op:** `studio_note` (carries `text`; triggers `XMP_LOSSY_EXPORT` unless `allow_lossy:true`).
 - **Masks & multi-instance:** Drawn, parametric (including parametric-only `blendif == 0`), raster, and AI masks are supported on all mask-capable ops; multi-instance ops (`exposure`, `colorbalancergb`, `toneequal`, `rasterfile`, etc.) preserve distinct `instance` indices and `multi_name`s across `grade.patch`, `render`, and `.xmp` round-trips.
-- **Opaque pass-through:** Imported darktable modules not implemented on GPU (e.g. `spots`, `highlights`) are stored as opaque pass-through nodes, reported in `render` (`opaque_ops` + `OPAQUE_PASSTHROUGH` warning), and re-exported byte-for-byte in `.xmp`.
+- **Opaque pass-through:** Imported darktable modules outside the op catalog are stored as opaque pass-through nodes and re-exported byte-for-byte in `.xmp`. Baseline rows (`demosaic`, `highlights`, `flip`, `rawprepare`, …) and demoted-but-decodable rows (`agx`, `channelmixerrgb`, `lens`, `cacorrectrgb`, …) are still executed natively on `render`; only genuinely unexecutable rows (e.g. `spots`) are listed in `not_executed_ops` and raise `OPAQUE_PASSTHROUGH`. `style.apply` therefore applies its modules instead of looking broken.
+- **Canonical masks:** `mask.parametric.feather` / `mask.parametric.blur` (darktable blendop v14 `feathering_radius` / `blur_radius`) are first-class and rendered by a GPU separable pass; `ai_mask` `export_png` writes a canonical 0–1 matte at `exif.rawprepare` dimensions in sensor orientation, with the detection matte normalized to peak `1.0` and opacity applied only by the consumer. A `rasterfile` re-import of that PNG therefore renders exactly as strongly as the direct AI mask.
 - Inspect the live schema anytime with `blazingtable-studio --describe` (or `studio.describe`).
 
 ## 5. Failure Recovery Recipes

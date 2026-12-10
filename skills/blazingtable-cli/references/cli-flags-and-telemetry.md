@@ -22,6 +22,7 @@ Load this reference when mapping full `darktable-cli` invocations, batch directo
 - `--icc-type <type>` — `SRGB`, `DISPLAYP3`, `ADOBERGB`, `REC2020`, `LIN_REC2020`, `NONE`. Run `--help icc-type` for live list.
 - `--icc-file <path.icc|.icm>` — Load custom ICC profile natively via Apple ColorSync (`CGColorSpaceCreateWithICCData`, zero `lcms2`).
 - `--icc-intent <intent>` — `PERCEPTUAL`, `RELATIVE_COLORIMETRIC`, `SATURATION`, `ABSOLUTE_COLORIMETRIC`, `LAST`. Run `--help icc-intent` for live list.
+- **Export metadata**: every JPEG/TIFF/PNG/HEIC carries the source `DateTimeOriginal` (fallback `DateTimeDigitized` → TIFF `DateTime` → LibRaw timestamp), `Make`/`Model`, lens, ISO, aperture and shutter when known — including sparse mobile DNGs whose LibRaw identity is empty or numeric-only (ImageIO + direct EXIF-tag fallback). Exported files always embed a real ICC profile for sRGB/Display P3/custom profiles: JPEG APP2 `ICC_PROFILE`, PNG `iCCP`, TIFF tag 34675; sRGB is no longer assumed implicitly by the viewer.
 - `--bpp <8|16>` — Deprecated compatibility flag (mapped to `png/bpp` and `tiff/bpp` with warning).
 - `--library <path>` — Accepted as isolated no-op (Blazingtable never touches darktable SQLite DBs).
 - `--verbose`, `--version` (`-v`), `--help` (`-h`) `[icc-type|icc-intent]`.
@@ -50,7 +51,7 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
 - `--live-push` — Push an `--edit-json` patch live into an open `Blazingtable.app` window (default `--session desktop`) or running daemon at 120 Hz (`< 1 ms`).
 - `--no-disk-write` — Skip disk encode in `--session` mode for ultra-fast warm GPU/audit probing.
 - `--daemon-stop` — Cleanly shut down the named `--session` daemon.
-- `--cull <dir|file>` — Offline parallel ANE+Metal shoot culling (embedded previews + Vision face/eye-openness + eye-ROI sharpness + 256-bin exposure/WB JSON ranking).
+- `--cull <dir|file>` — Offline parallel ANE+Metal shoot culling (embedded previews + Vision face/eye-openness + continuous RMS-Laplacian sharpness + 256-bin exposure/WB JSON ranking). Emits `burst_id` (<= 2.0 s capture groups), `raw_sharpness`/`focus_sharpness`, per-eye `eyes_detected_count`/`eyes_closed_count`/`eye_closed_confidence`, per-item `cpu_ms`/`wall_ms`, batch `total_ms`/`ms_per_image`/`cpu_ms_total`, and separates hard `reject_reasons` from `suspect_reasons` (e.g. `closed_eyes_suspect` → `pick_flag:"review"`).
 - `--match-look <ref_img>` — Solve an editable look match directly into standard IOPs (`exposure`, `toneequal`, `colorbalancergb`, `colorequal`, `agx`, 0 opaque LUTs; repeatable for multi-ref).
 - `--auto-grade` — 1-click editable auto-grade into standard IOPs.
 - `--impact <0..1.25>` — Strength scale for `--match-look` / `--auto-grade`.
@@ -59,7 +60,18 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
 - `--hdr-pq` — Export 10-bit ITU-R BT.2100 PQ (ST 2084) Rec.2020 HEIC via Apple Media Engine.
 - `--hdr-headroom <0.5..4.0>` — HDR highlight headroom stops above SDR white (default `2.5`).
 - `--auto-lens` — Zero-config embedded RAW optical correction + spatially-varying radial corner Lens Sharpness Optimization (zero `lensfun`).
-- `--ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`, `--ai-raw-denoise [0..1]`, `--ai-denoise [0..1]`, `--ai-detail <0..1>`, `--ai-upscale <2|4>`.
+- `--ai-mask <subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1>`, `--ai-mask-out <mask.png>`.
+- `--ai-raw-denoise [0..1]` (default `0.30`) — Metal 4 Bayer denoise in the Anscombe-VST domain, ISO-adaptive sigma, low-ISO guard.
+- `--ai-raw-blend <0..1>` (default `0.70`) — how much of the denoised result replaces the original; honoured by the kernel **and** part of the render-cache key, so slider scrubbing never shows stale pixels.
+- `--ai-denoise [0..1]` (default `0.65`) — Metal 4 opponent (linear Rec.2020 luma + signed-sRGB chroma) bilateral denoise with a gated stride-2 pass.
+- `--ai-detail <0..1]` (default `0.35`) — exact 3×3 B3-spline DWT detail recovery; chroma detail is a bounded `0.5×` of this value.
+- `--ai-upscale <2|4>` — Apple hardware MetalFX **spatial** scaler in `HDR` (scene-linear) colour-processing mode. RealPLKSR/CoreML weights are not executed.
+- `--ai-upscale-sharpness <0..1>` (default `0.0`) — off by default; bounded luminance-only unsharp (`≤ +7.5 %`) after upscaling.
+
+> **Behavioural notes (see `--list-ai-models` for the authoritative backend report)**
+> - ISO conditioning applies to **RAW-origin** inputs only. Processed RGB inputs (PNG/TIFF/HEIC) ignore their EXIF ISO, so hand-denoiser strength stays predictable.
+> - `ai_denoise` / `ai_upscale` report `coreml_executed:false`: nind_rgb and RealPLKSR weights are not shipped, so `active_backend` is `metal4_opponent_dwt_fp32` / `metalfx_spatial_hw`.
+> - `ai_raw_denoise` `sigma_model` is `anscombe_vst_iso_sqrt`; set `BLAZINGTABLE_MODELS` (or drop a model into `~/.local/share/blazingtable/models`) to enable a CoreML RawNIND path when one is exported.
 - `--p3`, `--vp <WxH>`, `--quality <0..1>`, `--no-fusion`.
 
 ## Exit Codes
@@ -83,6 +95,7 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
   "fp32_pipeline": true,
   "geometry": {
     "raw_width": 6048, "raw_height": 4024,
+    "raw_crop_left": 12, "raw_crop_top": 0,
     "rawprepare_width": 6024, "rawprepare_height": 4024,
     "exif_width": 6024, "exif_height": 4024,
     "exif_orientation": 8,
@@ -98,7 +111,11 @@ Pass `--core` before darktable core flags (`--configdir`, `--cachedir`, `--tmpdi
     "mask_backend": "apple_vision_instance_ane",
     "mask_ms": 121.1,
     "raw_denoise_backend": "metal4_bayer_vst_fp32",
+    "raw_denoise_sigma_q": 0.00832,
+    "iso": 3200,
+    "raw_denoise_iso": 3200,
     "rgb_denoise_backend": "metal4_opponent_dwt_fp32",
+    "rgb_denoise_iso": 0,
     "upscale_backend": ""
   },
   "match_look": {

@@ -69,9 +69,26 @@ struct MaskEvalUniforms {
   float crop_cy;
   float crop_cw;
   float crop_ch;
-  float _pad0;
+  float feather_radius; // blendop v14 feathering_radius (px, guided)
+  float blur_radius;    // blendop v14 blur_radius (px, plain)
   float4 blendif_params[16];  // [min, low, high, max] per channel
   float blendif_boost[16];
+};
+
+// Separable spatial refinement of an already-evaluated mask (`mask_blur_sep_f4`
+// below). One dispatch per axis. `guided` = 1 turns it into a joint bilateral
+// pass against the module input, which is how darktable's
+// `feathering_radius` (edge-aware feathering) differs from a plain
+// `blur_radius` box/gauss blur of the mask.
+struct MaskBlurUniforms {
+  uint width;
+  uint height;
+  int radius;      // px, already clamped by the host
+  uint dir;        // 0 = horizontal, 1 = vertical
+  uint guided;     // 1 = guided by the guide image (feathering_radius)
+  float inv_sigma_s;
+  float inv_sigma_r;
+  float _pad;
 };
 
 struct ExposureInstUniforms {
@@ -656,6 +673,43 @@ kernel void mask_eval_f4(device const float4* img [[buffer(0)]],
   mask_out[idx] = clamp(combined * u.opacity, 0.0f, 1.0f);
 }
 
+// Separable affine (guided or plain) blur of an evaluated mask. Narrow parametric
+// ramps used to posterize into hard bands because blendop v14 `feathering_radius`
+// / `blur_radius` were decoded into `BlendOpParams` but never reached the shader.
+// Two passes (horizontal then vertical) keep it O(2R) per pixel instead of O(R^2).
+kernel void mask_blur_sep_f4(device const float* src [[buffer(0)]],
+                             device float* dst [[buffer(1)]],
+                             device const float4* guide [[buffer(2)]],
+                             constant MaskBlurUniforms& u [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float center = src[idx];
+  if (u.radius <= 0) {
+    dst[idx] = center;
+    return;
+  }
+  const float3 gc = u.guided ? max(guide[idx].rgb, 0.0f) : float3(0.0f);
+  // Cap the tap count so a 64 px radius stays ~17 samples per axis.
+  const int step = max(1, u.radius / 8);
+  float acc = 0.0f;
+  float wsum = 0.0f;
+  for (int t = -u.radius; t <= u.radius; t += step) {
+    const int nx = int(gid.x) + (u.dir == 0u ? t : 0);
+    const int ny = int(gid.y) + (u.dir == 1u ? t : 0);
+    if (nx < 0 || ny < 0 || nx >= int(u.width) || ny >= int(u.height)) continue;
+    const uint nidx = uint(ny) * u.width + uint(nx);
+    float w = exp(-float(t * t) * u.inv_sigma_s * u.inv_sigma_s);
+    if (u.guided) {
+      const float3 d = max(guide[nidx].rgb, 0.0f) - gc;
+      w *= exp(-dot(d, d) * u.inv_sigma_r * u.inv_sigma_r);
+    }
+    acc += w * src[nidx];
+    wsum += w;
+  }
+  dst[idx] = wsum > 1e-8f ? acc / wsum : center;
+}
+
 // =============================================================================
 // 4. COLORIN (Camera -> Rec2020 FP32, NO early clamp!)
 // =============================================================================
@@ -1050,9 +1104,15 @@ kernel void denoise_dual_sram_f4(device const float4* src [[buffer(0)]],
   dst[gid.y * u.width + gid.x] = step(tB, int(tid.x) + 4, int(tid.y) + 4, 2, u.f2);
 }
 
+// `mask_buf` (buffer 3) is the generic blendop v14 mask weight produced by
+// mask_eval_f4 (drawn / parametric / raster) or the AI refine pass. When
+// `u.param0 != 0` every diffusion pass is blended with the untouched input at
+// that pixel, so the module diffuses only inside its mask and the outside stays
+// bit-exact (no post-blend double-pass, no extra full-frame copy).
 kernel void diffuse_sram4_f4(device const float4* src [[buffer(0)]],
                              device float4* dst [[buffer(1)]],
                              constant SpatialF32Uniforms& u [[buffer(2)]],
+                             device const float* mask_buf [[buffer(3)]],
                              uint2 tid [[thread_position_in_threadgroup]],
                              uint2 tgid [[threadgroup_position_in_grid]],
                              uint2 gid [[thread_position_in_grid]]) {
@@ -1084,7 +1144,13 @@ kernel void diffuse_sram4_f4(device const float4* src [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (gid.x >= u.width || gid.y >= u.height) return;
-  dst[gid.y * u.width + gid.x] = pde(tB, int(tid.x) + 2, int(tid.y) + 2);
+  float4 out = pde(tB, int(tid.x) + 2, int(tid.y) + 2);
+  if (u.param0 != 0u) {
+    const int core = (int(tid.y) + 2) * 20 + int(tid.x) + 2;
+    const float w = clamp(mask_buf[uint(gid.y) * u.width + uint(gid.x)], 0.0f, 1.0f);
+    out = mix(tA[core], out, w);
+  }
+  dst[gid.y * u.width + gid.x] = out;
 }
 
 // =============================================================================
@@ -1126,6 +1192,9 @@ kernel void colorout_pack16_f4(device const float4* src [[buffer(0)]],
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
   out = apply_oetf(out, u.transfer_mode);
+  // Fail-safe pack clamp: HDR/sharpen overshoot must never wrap modulo 65536
+  // (which would invert a clipped highlight into a dark, colour-fringed pixel).
+  out = clamp(out, 0.0f, 1.0f);
   dst[idx] = ushort4(ushort(out.r * 65535.0f + 0.5f),
                      ushort(out.g * 65535.0f + 0.5f),
                      ushort(out.b * 65535.0f + 0.5f),
@@ -1144,6 +1213,9 @@ kernel void colorout_pack8_f4(device const float4* src [[buffer(0)]],
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
   out = apply_oetf(out, u.transfer_mode);
+  // Fail-safe pack clamp: HDR/sharpen overshoot must never wrap modulo 256
+  // (which would invert a clipped highlight into a dark, colour-fringed pixel).
+  out = clamp(out, 0.0f, 1.0f);
   dst[idx] = uchar4(uchar(out.r * 255.0f + 0.5f),
                     uchar(out.g * 255.0f + 0.5f),
                     uchar(out.b * 255.0f + 0.5f),

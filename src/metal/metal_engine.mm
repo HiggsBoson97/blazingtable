@@ -84,7 +84,19 @@ static uint64_t hash_mask(const ModuleMask& m, uint32_t w, uint32_t h, uint32_t 
     k = fnv_val(k, s.kind); k = fnv_val(k, s.cx); k = fnv_val(k, s.cy);
     k = fnv_val(k, s.rx); k = fnv_val(k, s.ry); k = fnv_val(k, s.rotation);
     k = fnv_val(k, s.feather); k = fnv_val(k, s.opacity); k = fnv_val(k, s.state);
+    for (float p : s.points) k = fnv_val(k, p);
   }
+  // Parametric feathering / blur radii (blendop v14 feathering_radius / blur_radius).
+  k = fnv_val(k, m.blend.feathering_radius); k = fnv_val(k, m.blend.blur_radius);
+  k = fnv_val(k, m.parametric.enabled);
+  // AI (Vision/CoreML ANE) prompts: without these, re-prompting a mask could not
+  // invalidate an otherwise identical graph.
+  const auto& ai = m.ai;
+  k = fnv_val(k, ai.enabled); k = fnv_val(k, ai.has_box); k = fnv_val(k, ai.invert);
+  k = fnv_val(k, ai.feather); k = fnv_val(k, ai.refine_radius);
+  for (int i = 0; i < 4; ++i) k = fnv_val(k, ai.box[i]);
+  for (char c : ai.mode) k = fnv_val(k, c);
+  for (const auto& p : ai.points) { k = fnv_val(k, p.x); k = fnv_val(k, p.y); k = fnv_val(k, p.label); }
   return k;
 }
 
@@ -122,9 +134,23 @@ struct MaskEvalUniformsGPU {
   uint32_t width, height, mask_mode, mask_combine;
   uint32_t shape_count, blendif, raster_w, raster_h;
   uint32_t raster_invert, flip_mode;
-  float opacity, crop_cx, crop_cy, crop_cw, crop_ch, _pad0;
+  float opacity, crop_cx, crop_cy, crop_cw, crop_ch;
+  float feather_radius, blur_radius;  // blendop v14 parametric mask refinement
+  // MSL `float4 blendif_params[16]` forces 16-byte alignment, so the array starts
+  // at byte 80, NOT at the host's natural byte 68. Without this pad the shader
+  // read every parametric channel range 12 bytes off (= garbage), which made
+  // EVERY parametric/blendif mask evaluate to 0 (and hid `feathering_radius`).
+  float _align_pad[3];
   float blendif_params[64];
   float blendif_boost[16];
+};
+static_assert(sizeof(MaskEvalUniformsGPU) == 80 + 64 * 4 + 16 * 4,
+              "MaskEvalUniformsGPU layout must match Metal MaskEvalUniforms");
+
+struct MaskBlurUniformsGPU {
+  uint32_t width, height, radius, dir;  // dir: 0 = horizontal, 1 = vertical
+  uint32_t guided;
+  float inv_sigma_s, inv_sigma_r, _pad;
 };
 
 struct ExposureInstUniformsGPU {
@@ -214,8 +240,7 @@ struct ToneEqBlurUniformsGPU {
 struct AiRawDenoiseUniformsGPU {
   uint32_t raw_width, raw_height, crop_left, crop_top;
   uint32_t width, height, cfa_pattern;
-  float strength, blend, white;
-  float _align_pad[2];
+  float strength, blend, white, iso, noise_sigma;
   float black[4];
 };
 
@@ -229,12 +254,20 @@ struct AiMaskRefineUniformsGPU {
   float box[4], fg_color[4], bg_color[4];
 };
 
-struct AiRgbDenoiseUniformsGPU {
-  uint32_t width, height, step_stride;
-  float luma_sigma, chroma_sigma, detail_recovery, _pad0, _pad1;
+struct AiMaskSensorRefineUniformsGPU {
+  uint32_t width, height, src_w, src_h;
+  uint32_t raw_mask_w, raw_mask_h;
+  uint32_t flip_mode, invert, has_box, has_fg_seed;
+  float feather, _pad0;
+  float crop[4], box[4], fg_color[4], bg_color[4];
 };
 
-struct AiMetalFxBridgeUniformsGPU { uint32_t width, height; float sharpness, _pad0; };
+struct AiRgbDenoiseUniformsGPU {
+  uint32_t width, height, step_stride;
+  float luma_sigma, chroma_sigma, detail_recovery, chroma_detail, iso;
+};
+
+struct AiMetalFxBridgeUniformsGPU { uint32_t width, height; float sharpness, scale; };
 
 // v0.4.0 Modern IOP Uniforms
 struct HotPixelsUniformsGPU { uint32_t raw_width, raw_height; float threshold, strength; };
@@ -410,6 +443,7 @@ void MetalEngine::commit_cache_state(const CacheCommit& c) {
     cached_wb_[0] = c.wb[0]; cached_wb_[1] = c.wb[1]; cached_wb_[2] = c.wb[2];
     cached_hl_ = c.hl; cached_raw_denoise_ = c.raw_denoise;
     cached_raw_denoise_str_ = c.raw_denoise_str;
+    cached_raw_denoise_blend_ = c.raw_denoise_blend;
   }
   if (c.spatial) { spatial_cache_valid_ = true; cached_spatial_hash_ = c.spatial_hash; }
   if (c.te) cached_te_hash_ = c.te_hash;
@@ -430,6 +464,7 @@ void MetalEngine::invalidate_cache_state() {
   cached_hl_ = false;
   cached_raw_denoise_ = false;
   cached_raw_denoise_str_ = 0.0f;
+  cached_raw_denoise_blend_ = 0.0f;
 }
 
 bool MetalEngine::init(const std::string& metallib_path, std::string& err) {
@@ -468,6 +503,7 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
   if (!(pso_xtrans_f4_ = make_pso(@"xtrans_demosaic_f4"))) return false;
   if (!(pso_flip_crop_f4_ = make_pso(@"flip_crop_scale_f4"))) return false;
   if (!(pso_mask_eval_f4_ = make_pso(@"mask_eval_f4"))) return false;
+  if (!(pso_mask_blur_sep_f4_ = make_pso(@"mask_blur_sep_f4"))) return false;
   if (!(pso_colorin_f4_ = make_pso(@"colorin_f4"))) return false;
   if (!(pso_exposure_f4_ = make_pso(@"exposure_inst_f4"))) return false;
   if (!(pso_te_ext_f4_ = make_pso(@"toneequal_q4_extract_f4"))) return false;
@@ -492,6 +528,7 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
   if (!(pso_ai_raw_denoise_ = make_pso(@"raw_bayer_denoise_u16"))) return false;
   if (!(pso_ai_preview_bgra_ = make_pso(@"ai_preview_bgra8_from_f4"))) return false;
   if (!(pso_ai_mask_refine_ = make_pso(@"ai_mask_guided_refine_f4"))) return false;
+  if (!(pso_ai_mask_sensor_refine_ = make_pso(@"ai_mask_sensor_refine_f4"))) return false;
   if (!(pso_ai_rgb_denoise_ = make_pso(@"ai_rgb_denoise_f4"))) return false;
   if (!(pso_ai_dwt_recover_ = make_pso(@"ai_dwt_detail_recover_f4"))) return false;
   if (!(pso_mfx_buf_to_tex_ = make_pso(@"buf_f4_to_tex_f4"))) return false;
@@ -693,6 +730,8 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
   mu.crop_ch = crop.enabled ? crop.ch : 1.0f;
   std::memcpy(mu.blendif_params, mask.blend.blendif_parameters.data(), sizeof(mu.blendif_params));
   std::memcpy(mu.blendif_boost, mask.blend.blendif_boost_factors.data(), sizeof(mu.blendif_boost));
+  mu.feather_radius = mask.blend.feathering_radius;
+  mu.blur_radius = mask.blend.blur_radius;
 
   id<MTLBuffer> raster_buf = buf_dummy_f32_;
   if (mu.mask_mode & 8u) {
@@ -714,6 +753,52 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
   dispatch_2d(enc, pso_mask_eval_f4_, w, h);
   dispatch_count += 1;
   mask_passes += 1;
+
+  // Parametric mask spatial refinement (blendop v14 feathering_radius/
+  // blur_radius). Both radii are 0 in every darktable default and in every mask
+  // this engine authors today, so the fast path stays BIT-EXACT: nothing below
+  // runs unless the .xmp actually asked for feathering or blur.
+  const float feather_px = std::clamp(mask.blend.feathering_radius, 0.0f, 64.0f);
+  const float blur_px = std::clamp(mask.blend.blur_radius, 0.0f, 64.0f);
+  if (feather_px > 0.0f || blur_px > 0.0f) {
+    const int radius = int(std::lround(std::min(64.0f, std::max(feather_px, blur_px))));
+    if (radius > 0) {
+      const size_t need = size_t(w) * size_t(h) * sizeof(float);
+      if (!buf_mask_scratch_a_f32_ || buf_mask_scratch_a_bytes_ < need) {
+        buf_mask_scratch_a_f32_ = [device_ newBufferWithLength:need options:MTLResourceStorageModeShared];
+        buf_mask_scratch_a_bytes_ = need;
+      }
+      if (!buf_mask_scratch_b_f32_ || buf_mask_scratch_b_bytes_ < need) {
+        buf_mask_scratch_b_f32_ = [device_ newBufferWithLength:need options:MTLResourceStorageModeShared];
+        buf_mask_scratch_b_bytes_ = need;
+      }
+      if (!buf_mask_scratch_a_f32_ || !buf_mask_scratch_b_f32_) return;  // out of memory: keep the sharp mask
+      const float sigma_s = std::max(radius * 0.5f, 0.5f);
+      const float sigma_r = 0.08f;  // edge tolerance on the scene-linear guide
+      MaskBlurUniformsGPU bu{};
+      bu.width = w;
+      bu.height = h;
+      bu.radius = uint32_t(radius);
+      bu.inv_sigma_s = 1.0f / sigma_s;
+      bu.inv_sigma_r = 1.0f / sigma_r;
+      // Pass 1: horizontal, pass 2: vertical. `guided` only for feathering: a
+      // plain `blur_radius` is darktable's non-edge-aware blur of the mask.
+      bu.guided = feather_px > 0.0f ? 1u : 0u;
+      bu.dir = 0;
+      [enc setBuffer:dst_mask_buf offset:0 atIndex:0];
+      [enc setBuffer:buf_mask_scratch_a_f32_ offset:0 atIndex:1];
+      [enc setBuffer:img_buf offset:0 atIndex:2];
+      [enc setBytes:&bu length:sizeof(bu) atIndex:3];
+      dispatch_2d(enc, pso_mask_blur_sep_f4_, w, h);
+      bu.dir = 1;
+      [enc setBuffer:buf_mask_scratch_a_f32_ offset:0 atIndex:0];
+      [enc setBuffer:dst_mask_buf offset:0 atIndex:1];
+      [enc setBytes:&bu length:sizeof(bu) atIndex:3];
+      dispatch_2d(enc, pso_mask_blur_sep_f4_, w, h);
+      dispatch_count += 2;
+      mask_passes += 2;
+    }
+  }
 }
 
 bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
@@ -723,7 +808,14 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                            uint32_t w,
                                            uint32_t h,
                                            PipeStats& stats,
-                                           std::string& err) {
+                                           std::string& err,
+                                           id<MTLBuffer> sensor_img,
+                                           uint32_t sensor_w,
+                                           uint32_t sensor_h,
+                                           uint32_t sensor_src_w,
+                                           uint32_t sensor_src_h,
+                                           uint32_t flip_mode,
+                                           const CropParams& crop) {
   const double t0 = now_ms();
   const uint32_t max_side = 768u;
   uint32_t pw = w, ph = h;
@@ -793,7 +885,43 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
   }
 
   if (!spec.export_png_path.empty()) {
-    if (!export_mask_png16(spec.export_png_path, static_cast<const float*>(buf_mask_f32_.contents), w, h, err)) {
+    // `buf_mask_f32_` is the COMPOSITING matte: cropped/upright render size with
+    // the consumer opacity (ai_mask_strength) already baked in. An exported matte
+    // is an interchange asset (`rasterfile` re-import): it must be a canonical
+    // 0..1 detection matte at the exact rawprepare sensor dimensions in SENSOR
+    // orientation. Re-run the refine pass against the pre-flip sensor frame.
+    const bool can_export_sensor = (sensor_img != nil) && sensor_w > 0 && sensor_h > 0;
+    if (can_export_sensor) {
+      id<MTLBuffer> sensor_mask = [device_ newBufferWithLength:size_t(sensor_w) * sensor_h * sizeof(float)
+                                                  options:MTLResourceStorageModeShared];
+      AiMaskSensorRefineUniformsGPU su{};
+      su.width = sensor_w; su.height = sensor_h;
+      su.src_w = sensor_src_w ? sensor_src_w : sensor_w;
+      su.src_h = sensor_src_h ? sensor_src_h : sensor_h;
+      su.raw_mask_w = mw; su.raw_mask_h = mh;
+      su.flip_mode = flip_mode;
+      su.invert = ru.invert; su.has_box = ru.has_box; su.has_fg_seed = ru.has_fg_seed;
+      su.feather = ru.feather;
+      su.crop[0] = crop.enabled ? crop.cx : 0.0f; su.crop[1] = crop.enabled ? crop.cy : 0.0f;
+      su.crop[2] = crop.enabled ? crop.cw : 1.0f; su.crop[3] = crop.enabled ? crop.ch : 1.0f;
+      for (int i = 0; i < 4; ++i) { su.box[i] = ru.box[i]; su.fg_color[i] = ru.fg_color[i]; su.bg_color[i] = ru.bg_color[i]; }
+      id<MTLCommandBuffer> ecb = [queue_ commandBuffer];
+      id<MTLComputeCommandEncoder> eenc = [ecb computeCommandEncoder];
+      [eenc setBuffer:sensor_img offset:0 atIndex:0];
+      [eenc setBuffer:coarse_buf offset:0 atIndex:1];
+      [eenc setBuffer:sensor_mask offset:0 atIndex:2];
+      [eenc setBytes:&su length:sizeof(su) atIndex:3];
+      dispatch_2d(eenc, pso_ai_mask_sensor_refine_, sensor_w, sensor_h);
+      [eenc endEncoding];
+      [ecb commit];
+      [ecb waitUntilCompleted];
+      stats.dispatch_count += 1;
+      stats.mask_passes += 1;
+      if (!export_mask_png16(spec.export_png_path, static_cast<const float*>(sensor_mask.contents),
+                              sensor_w, sensor_h, err)) {
+        return false;
+      }
+    } else if (!export_mask_png16(spec.export_png_path, static_cast<const float*>(buf_mask_f32_.contents), w, h, err)) {
       return false;
     }
   }
@@ -1086,6 +1214,9 @@ bool MetalEngine::execute(const PipeState& state,
   sh = fnv_val(sh, state.hazeremoval.enabled); sh = fnv_val(sh, state.hazeremoval.strength); sh = fnv_val(sh, state.hazeremoval.distance);
   sh = fnv_val(sh, state.diffuse.enabled); sh = fnv_val(sh, state.diffuse.iterations); sh = fnv_val(sh, state.diffuse.radius);
   sh = fnv_val(sh, state.diffuse.sharpness); sh = fnv_val(sh, state.diffuse.speed); sh = fnv_val(sh, state.diffuse.anisotropy);
+  // A mask edit alone must invalidate the cached spatial snapshot (the mask is
+  // consumed inside the diffusion passes, not as a pointwise afterthought).
+  sh = fnv_val(sh, hash_mask(state.diffuse.mask, work_w, work_h, flip_mode, state.crop));
   sh = fnv_val(sh, state.contrastntexture.enabled); sh = fnv_val(sh, state.contrastntexture.gain_coarse);
   sh = fnv_val(sh, state.contrastntexture.gain_medium); sh = fnv_val(sh, state.contrastntexture.gain_fine);
   sh = fnv_val(sh, state.bilat.enabled); sh = fnv_val(sh, state.bilat.detail); sh = fnv_val(sh, state.bilat.midtone);
@@ -1176,10 +1307,13 @@ bool MetalEngine::execute(const PipeState& state,
         };
         const bool raw_den = state.ane.raw_denoise.enabled || state.rawdenoise.enabled;
         const float raw_den_str = state.ane.raw_denoise.enabled ? state.ane.raw_denoise.strength : 0.45f;
+        const float raw_den_blend = state.ane.raw_denoise.enabled
+            ? std::clamp(state.ane.raw_denoise.blend, 0.0f, 1.0f) : 0.8f;
         const bool demosaic_dirty = !demosaic_cache_valid_ ||
             cached_wb_[0] != wb[0] || cached_wb_[1] != wb[1] || cached_wb_[2] != wb[2] ||
             cached_hl_ != state.highlights.enabled || cached_raw_denoise_ != raw_den ||
-            cached_raw_denoise_str_ != raw_den_str || state.hotpixels.enabled;
+            cached_raw_denoise_str_ != raw_den_str ||
+            cached_raw_denoise_blend_ != raw_den_blend || state.hotpixels.enabled;
 
         if (demosaic_dirty) {
           id<MTLBuffer> cfa_source = raw_.raw_buffer;
@@ -1203,6 +1337,7 @@ bool MetalEngine::execute(const PipeState& state,
             float blk[4];
             for (int i = 0; i < 4; ++i) blk[i] = state.rawprepare.override_levels ? state.rawprepare.black[i] : raw_.info.black[i];
             float wht = state.rawprepare.override_levels ? state.rawprepare.white : raw_.info.white;
+            const float raw_iso = raw_.info.iso > 1.0f ? raw_.info.iso : 0.0f;
             std::string coreml_bk;
             double coreml_ms = 0.0;
             bool ran_coreml = false;
@@ -1212,7 +1347,7 @@ bool MetalEngine::execute(const PipeState& state,
                   static_cast<const uint16_t*>(raw_.raw_buffer.contents),
                   static_cast<uint16_t*>(dst_raw.contents),
                   raw_.info.raw_width, raw_.info.raw_height, blk, wht,
-                  std::clamp(raw_den_str, 0.05f, 1.0f), coreml_bk, coreml_ms);
+                  std::clamp(raw_den_str, 0.05f, 1.0f), raw_den_blend, coreml_bk, coreml_ms);
             }
             if (ran_coreml) {
               cfa_source = dst_raw;
@@ -1225,8 +1360,20 @@ bool MetalEngine::execute(const PipeState& state,
               ardu.crop_left = raw_.info.crop_left + rp_l; ardu.crop_top = raw_.info.crop_top + rp_t;
               ardu.width = full_w; ardu.height = full_h; ardu.cfa_pattern = uint32_t(raw_.info.cfa);
               ardu.strength = std::clamp(raw_den_str, 0.05f, 1.0f);
-              ardu.blend = state.ane.raw_denoise.enabled ? std::clamp(state.ane.raw_denoise.blend, 0.0f, 1.0f) : 0.8f;
+              ardu.blend = raw_den_blend;
               ardu.white = wht;
+              ardu.iso = raw_iso;
+              {
+                // Mirror the kernel's ISO model so telemetry/tests can prove the
+                // sigma actually adapts (B13/B14) instead of trusting a constant.
+                const float iso_eff = raw_iso > 1.0f ? raw_iso : 1600.0f;
+                const float low_iso = std::clamp((iso_eff - 100.0f) / 300.0f, 0.0f, 1.0f);
+                const float low_iso_s = low_iso * low_iso * (3.0f - 2.0f * low_iso);
+                const float eff_s = ardu.strength * (0.15f + 0.85f * low_iso_s);
+                stats.ai_raw_denoise_sigma_q = 0.0065f * std::sqrt(std::max(iso_eff, 160.0f) / 160.0f) * eff_s;
+              }
+              ardu.noise_sigma = 0.0f;  // kernel derives it from iso + strength
+              stats.ai_raw_denoise_iso = raw_iso;
               for (int i = 0; i < 4; ++i) ardu.black[i] = blk[i];
               [enc setBuffer:cfa_source offset:0 atIndex:0];
               [enc setBuffer:dst_raw offset:0 atIndex:1];
@@ -1281,6 +1428,7 @@ bool MetalEngine::execute(const PipeState& state,
           commit.wb[0] = wb[0]; commit.wb[1] = wb[1]; commit.wb[2] = wb[2];
           commit.hl = state.highlights.enabled;
           commit.raw_denoise = raw_den; commit.raw_denoise_str = raw_den_str;
+          commit.raw_denoise_blend = raw_den_blend;
         }
       }
 
@@ -1389,11 +1537,48 @@ bool MetalEngine::execute(const PipeState& state,
       }
       if (state.diffuse.enabled) {
         int passes = std::max(1, (state.diffuse.iterations + 1) / 2);
-        SpatialF32UniformsGPU du{work_w, work_h, 0, 0, state.diffuse.sharpness, state.diffuse.speed, state.diffuse.anisotropy, 0.0f};
+        // `diffuse` advertises mask:true, so the blendop v14 mask must gate the
+        // diffusion itself. The kernel blends every pass with the untouched input
+        // (`mix(src, diffused, mask)`), which keeps the outside bit-exact instead
+        // of a second full-frame pass.
+        const ModuleMask& dm = state.diffuse.mask;
+        const bool d_uses_ai = dm.ai.enabled;
+        const bool d_needs_mask = d_uses_ai || (dm.enabled &&
+            ((dm.has_blend && (dm.blend.mask_mode & 0x0Eu)) || !dm.shapes.empty() ||
+             dm.parametric.enabled));
+        if (d_needs_mask) {
+          if (d_uses_ai) {
+            // Vision/CoreML needs its own committed command buffer, and it must
+            // see the pre-diffuse pixels: flush the spatial chain first.
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (!sync_failed && cb.error) {
+              sync_failed = true;
+              sync_err = std::string("Metal command buffer error (diffuse AI mask sync): ") +
+                         cb.error.localizedDescription.UTF8String;
+            }
+            cb = [queue_ commandBuffer];
+            enc = [cb computeCommandEncoder];
+            const float d_op = dm.has_blend ? std::clamp(dm.blend.opacity / 100.0f, 0.0f, 1.0f)
+                                           : dm.opacity;
+            if (!compute_ai_mask_into_buf(cur, dm.ai, d_op, dm.invert, work_w, work_h, stats, err)) {
+              [enc endEncoding];
+              return abort_render(err);
+            }
+          } else {
+            encode_mask_f4(enc, cur, buf_mask_f32_, dm, work_w, work_h, flip_mode, state.crop,
+                           stats.dispatch_count, stats.mask_passes);
+          }
+        }
+        SpatialF32UniformsGPU du{work_w, work_h, d_needs_mask ? 1u : 0u, 0,
+                                  state.diffuse.sharpness, state.diffuse.speed,
+                                  state.diffuse.anisotropy, 0.0f};
         for (int p = 0; p < passes; ++p) {
           [enc setBuffer:cur offset:0 atIndex:0];
           [enc setBuffer:nxt offset:0 atIndex:1];
           [enc setBytes:&du length:sizeof(du) atIndex:2];
+          [enc setBuffer:buf_mask_f32_ offset:0 atIndex:3];
           dispatch_2d(enc, pso_diffuse_f4_, work_w, work_h);
           swap_io();
           stats.dispatch_count += 1; stats.spatial_passes += 1;
@@ -1652,7 +1837,13 @@ bool MetalEngine::execute(const PipeState& state,
         AiMaskSpec top_spec = state.ane.mask;
         if (!top_spec.enabled) { top_spec.enabled = true; top_spec.mode = "subject"; }
         flush_for_sync();
-        if (!compute_ai_mask_into_buf(cur, top_spec, state.ane.ai_mask_strength, false, work_w, work_h, stats, err)) {
+        // The exported matte must land at rawprepare sensor dimensions in sensor
+        // orientation (what `rasterfile` re-imports), independent of the render
+        // size/orientation: hand the pre-flip sensor frame to the exporter.
+        id<MTLBuffer> sensor_frame = raw_.info.is_rgb_input ? raw_.raw_buffer : buf_demosaic_f4_;
+        if (!compute_ai_mask_into_buf(cur, top_spec, state.ane.ai_mask_strength, false, work_w, work_h,
+                                      stats, err, sensor_frame,
+                                      full_w, full_h, full_w, full_h, flip_mode, state.crop)) {
           [enc endEncoding];
           return abort_render(err);
         }
@@ -1923,19 +2114,39 @@ bool MetalEngine::execute(const PipeState& state,
         AiRgbDenoiseUniformsGPU adu{}; adu.width = work_w; adu.height = work_h;
         adu.luma_sigma = std::max(0.015f, 0.16f * str); adu.chroma_sigma = std::max(0.025f, 0.28f * str * cstr);
         adu.detail_recovery = std::clamp(det, 0.0f, 1.0f);
+        // B15: chroma detail return is a BOUNDED fraction of the user's luminance
+        // detail control, never of `chroma_strength`. Tying it to chroma_strength
+        // meant "more chroma NR" also re-injected the chroma blotches it had just
+        // removed; keeping it a half-gain of `detail_recovery` restores fine colour
+        // texture without resurrecting low-frequency chroma mottling.
+        adu.chroma_detail = std::clamp(0.5f * det, 0.0f, 1.0f);
+        // B15: EXIF ISO only conditions the filter for RAW-origin data. Processed
+        // RGB inputs (PNG/TIFF/HEIC) carry meaningless or "ISO 100" metadata from
+        // ImageIO, which used to zero the low-ISO guard and silently disable the
+        // whole denoiser for exactly the files users denoise by hand.
+        adu.iso = (raw_.info.iso > 1.0f && !raw_.info.is_rgb_input) ? raw_.info.iso : 0.0f;
+        stats.ai_rgb_denoise_iso = adu.iso;
         adu.step_stride = 1u;
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1]; [enc setBytes:&adu length:sizeof(adu) atIndex:2];
         dispatch_2d(enc, pso_ai_rgb_denoise_, work_w, work_h); swap_io();
-        adu.step_stride = 2u; adu.luma_sigma *= 0.85f;
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1]; [enc setBytes:&adu length:sizeof(adu) atIndex:2];
-        dispatch_2d(enc, pso_ai_rgb_denoise_, work_w, work_h); swap_io();
-        if (adu.detail_recovery > 1e-4f) {
+        // B15: the stride-2 (9x9 effective footprint) pass only activates when the
+        // shot noise actually warrants it. At ISO 160 / low strength a single 5x5
+        // pass runs, so faces and mortar joints keep their micro-texture.
+        const float iso_eff = adu.iso > 1.0f ? adu.iso : 1600.0f;
+        const float noise_level = str * std::clamp(std::sqrt(iso_eff / 1600.0f), 0.25f, 3.0f);
+        const bool second_pass = noise_level > 0.45f;
+        if (second_pass) {
+          adu.step_stride = 2u; adu.luma_sigma *= 0.85f;
+          [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1]; [enc setBytes:&adu length:sizeof(adu) atIndex:2];
+          dispatch_2d(enc, pso_ai_rgb_denoise_, work_w, work_h); swap_io();
+        }
+        if (adu.detail_recovery > 1e-4f || adu.chroma_detail > 1e-4f) {
           [enc setBuffer:pre_denoise offset:0 atIndex:0]; [enc setBuffer:cur offset:0 atIndex:1];
           [enc setBuffer:nxt offset:0 atIndex:2]; [enc setBytes:&adu length:sizeof(adu) atIndex:3];
           dispatch_2d(enc, pso_ai_dwt_recover_, work_w, work_h); swap_io();
           stats.dispatch_count += 1;
         }
-        stats.dispatch_count += 2; stats.spatial_passes += 2;
+        stats.dispatch_count += second_pass ? 2u : 1u; stats.spatial_passes += second_pass ? 2u : 1u;
         stats.used_ane = true; stats.ai_rgb_denoise_backend = "metal4_opponent_dwt_fp32";
       }
 
@@ -1996,7 +2207,7 @@ bool MetalEngine::execute(const PipeState& state,
         id<MTLTexture> tex_in = make_rgba16f_tex(out_w, out_h);
         id<MTLTexture> tex_s1 = make_rgba16f_tex(out_w * 2u, out_h * 2u);
         id<MTLTexture> tex_fin = (scale == 4u) ? make_rgba16f_tex(target_w, target_h) : tex_s1;
-        AiMetalFxBridgeUniformsGPU bu_in{out_w, out_h, 0.0f, 0.0f};
+        AiMetalFxBridgeUniformsGPU bu_in{out_w, out_h, 0.0f, float(scale)};
         [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setTexture:tex_in atIndex:0]; [enc setBytes:&bu_in length:sizeof(bu_in) atIndex:1];
         dispatch_2d(enc, pso_mfx_buf_to_tex_, out_w, out_h);
         [enc endEncoding];
@@ -2007,7 +2218,7 @@ bool MetalEngine::execute(const PipeState& state,
           return abort_render(err);
         enc = [cb computeCommandEncoder];
         final_f4 = [device_ newBufferWithLength:size_t(target_w) * target_h * sizeof(float) * 4 options:MTLResourceStorageModePrivate];
-        AiMetalFxBridgeUniformsGPU bu_out{target_w, target_h, state.ane.upscale.sharpness, 0.0f};
+        AiMetalFxBridgeUniformsGPU bu_out{target_w, target_h, state.ane.upscale.sharpness, float(scale)};
         [enc setTexture:tex_fin atIndex:0]; [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setBytes:&bu_out length:sizeof(bu_out) atIndex:1];
         dispatch_2d(enc, pso_mfx_tex_to_buf_, target_w, target_h);
         out_w = target_w; out_h = target_h; cur_w_ = out_w; cur_h_ = out_h; stats.out_width = out_w; stats.out_height = out_h;

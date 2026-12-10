@@ -154,7 +154,8 @@ static inline void scene_rgb(float u, float v, float& r, float& g, float& b) {
   }
 }
 
-static bool write_dng(const std::string& path, uint32_t width, uint32_t height, bool xtrans) {
+static bool write_dng(const std::string& path, uint32_t width, uint32_t height, bool xtrans,
+                       uint32_t iso = 3200u, uint32_t crop_l = 0u, uint32_t crop_t = 0u) {
   std::vector<uint16_t> raw(size_t(width) * height);
 
   // Camera multipliers matching AsShotNeutral = [0.50, 1.00, 0.625]
@@ -238,6 +239,10 @@ static bool write_dng(const std::string& path, uint32_t width, uint32_t height, 
     entries.push_back(make_u16(33421, {2, 2}));                             // CFARepeatPatternDim
     entries.push_back(make_bytes(33422, {0, 1, 1, 2}));                     // CFAPattern = RGGB
   }
+  // ISOSpeedRatings (EXIF-coded tag in IFD0 so the loader's ISO probe sees it).
+  // The generator synthesizes realistic ISO 3200 shot noise plus read noise, so
+  // the metadata must tell the ISO-adaptive AI denoisers the same thing.
+  entries.push_back(make_u16(34855, {uint16_t(std::min<uint32_t>(iso, 65535u))}));
   entries.push_back(make_bytes(50706, {1, 4, 0, 0}));                       // DNGVersion 1.4.0.0
   entries.push_back(make_bytes(50707, {1, 1, 0, 0}));                       // DNGBackwardVersion 1.1.0.0
   entries.push_back(make_ascii(50708, "AppleM4Bench TortureSensor"));       // UniqueCameraModel
@@ -245,8 +250,12 @@ static bool write_dng(const std::string& path, uint32_t width, uint32_t height, 
   entries.push_back(make_u32(50714, {512, 512, 512, 512}));                 // BlackLevel
   entries.push_back(make_u32(50717, {16383}));                              // WhiteLevel
   entries.push_back(make_rational(50718, {{1, 1}, {1, 1}}));                // DefaultScale
-  entries.push_back(make_rational(50719, {{0, 1}, {0, 1}}));                // DefaultCropOrigin
-  entries.push_back(make_rational(50720, {{width, 1}, {height, 1}}));       // DefaultCropSize
+  entries.push_back(make_rational(50719, {{crop_l, 1}, {crop_t, 1}}));      // DefaultCropOrigin
+  entries.push_back(make_rational(50720, {{width - crop_l, 1}, {height - crop_t, 1}}));  // CropSize
+  // ActiveArea (Top, Left, Bottom, Right) — the only DNG tag LibRaw honours to
+  // derive `left_margin` / `top_margin`. An ODD margin shifts the CFA phase, so
+  // this is the generator-level fixture for the black-lane / crop-parity tests.
+  entries.push_back(make_u32(50829, {crop_t, crop_l, height, width}));
   // ColorMatrix1: DNG 1.4 spec XYZ(D65) -> camera raw = diag(AsShotNeutral) * XYZ_D65_to_sRGB
   entries.push_back(make_srational(50721, {
       {16203, 10000}, {-7686, 10000}, {-2493, 10000},
@@ -326,16 +335,34 @@ static bool write_dng(const std::string& path, uint32_t width, uint32_t height, 
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s <out.dng> <width> <height> [xtrans]\n", argv[0]);
+    std::fprintf(stderr,
+                 "usage: %s <out.dng> <width> <height> [xtrans] [iso=<n>] [crop=<l>,<t>]\n",
+                 argv[0]);
     return 1;
   }
   const std::string out = argv[1];
-  const bool xtrans = (argc > 4 && std::string(argv[4]) == "xtrans");
+  bool xtrans = false;
+  uint32_t iso = 3200u;
+  uint32_t crop_l = 0u, crop_t = 0u;
+  for (int i = 4; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "xtrans") xtrans = true;
+    else if (a.rfind("iso=", 0) == 0) iso = uint32_t(std::strtoul(a.c_str() + 4, nullptr, 10));
+    else if (a.rfind("crop=", 0) == 0) {
+      const char* v = a.c_str() + 5;
+      char* end = nullptr;
+      crop_l = uint32_t(std::strtoul(v, &end, 10));
+      if (end && *end == ',') crop_t = uint32_t(std::strtoul(end + 1, nullptr, 10));
+      crop_l = std::min(crop_l, 4u);
+      crop_t = std::min(crop_t, 4u);
+    }
+  }
   uint32_t w = uint32_t(std::strtoul(argv[2], nullptr, 10)) & ~1u;
   uint32_t h = uint32_t(std::strtoul(argv[3], nullptr, 10)) & ~1u;
   if (xtrans) { w -= w % 6u; h -= h % 6u; }
-  if (!write_dng(out, w, h, xtrans)) return 2;
-  std::printf("wrote %s (%ux%u, %.1f MP, %.1f MB)\n", out.c_str(), w, h,
-              (double(w) * h) / 1e6, (double(w) * h * 2.0) / (1024.0 * 1024.0));
+  if (!write_dng(out, w, h, xtrans, iso, crop_l, crop_t)) return 2;
+  std::printf("wrote %s (%ux%u, %.1f MP, %.1f MB, ISO %u, crop %u,%u)\n", out.c_str(), w, h,
+              (double(w) * h) / 1e6, (double(w) * h * 2.0) / (1024.0 * 1024.0), iso,
+              crop_l, crop_t);
   return 0;
 }

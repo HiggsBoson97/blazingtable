@@ -28,7 +28,10 @@ namespace studio {
 
 // Bumped whenever the canonical encoding changes in a way that must invalidate
 // previously stored object hashes.
-constexpr int32_t kGradeSchemaVersion = 1;
+// v2 adds the parametric mask `feather` / `blur` radii to the wire encoding.
+// The wire format is length-free, so the version MUST be bumped: reading a v1
+// document with the v2 reader (or vice versa) would shift every following field.
+constexpr int32_t kGradeSchemaVersion = 2;
 constexpr int32_t kCommitSchemaVersion = 1;
 
 // ---------------------------------------------------------------------------
@@ -96,6 +99,11 @@ struct GradeParametricMask {
   uint32_t blendif = 0;
   std::array<float, 64> channels{};  // 16 * (min, low, high, max)
   std::array<float, 16> boost{};
+  // darktable blendop v14 `feathering_radius` / `blur_radius`, in pixels. They
+  // are the only spatial refinement a parametric (blendif) mask has: without them
+  // a narrow luminance ramp posterizes into hard bands instead of feathering.
+  float feather = 0.0f;
+  float blur = 0.0f;
 };
 
 struct GradeRasterMask {

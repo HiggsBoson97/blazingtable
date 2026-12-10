@@ -686,8 +686,8 @@ public enum ModuleCatalog {
             supportsMask: false,
             supportsMultiInstance: false,
             params: [
-                ParamSpec(id: "strength", label: "Strength", min: 0.0, max: 1.0, defaultValue: 0.65, precision: 2),
-                ParamSpec(id: "blend", label: "Mix", min: 0.0, max: 1.0, defaultValue: 1.0, precision: 2)
+                ParamSpec(id: "strength", label: "Strength", min: 0.0, max: 1.0, defaultValue: 0.30, precision: 2),
+                ParamSpec(id: "blend", label: "Mix", min: 0.0, max: 1.0, defaultValue: 0.70, precision: 2)
             ]
         ),
 
@@ -703,7 +703,7 @@ public enum ModuleCatalog {
             supportsMultiInstance: false,
             params: [
                 ParamSpec(id: "scale", label: "Scale Factor", defaultValue: 2, kind: .choice([("2× Super Res", 2), ("4× Super Res", 4)])),
-                ParamSpec(id: "sharpness", label: "Post-Upscale Crispness", min: 0.0, max: 1.0, defaultValue: 0.25, precision: 2)
+                ParamSpec(id: "sharpness", label: "Post-Upscale Crispness", min: 0.0, max: 1.0, defaultValue: 0.0, precision: 2)
             ]
         ),
 

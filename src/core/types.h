@@ -408,21 +408,21 @@ struct AgXParams {
 
 struct AiRawDenoiseParams {
   bool enabled = false;
-  float strength = 0.65f;  // 0..1
-  float blend = 1.0f;      // 0..1 (1 = full denoised)
+  float strength = 0.30f;  // 0..1 (ISO-adaptive: low-ISO stays near identity)
+  float blend = 0.70f;     // 0..1 (1 = full denoised)
 };
 
 struct AiRgbDenoiseParams {
   bool enabled = false;
   float strength = 0.65f;         // 0..1
   float detail_recovery = 0.35f;  // 0..1 DWT luminance detail recovery
-  float chroma_strength = 0.85f;  // 0..1
+  float chroma_strength = 0.85f;  // 0..1 chroma noise rejection (higher = smoother chroma)
 };
 
 struct AiUpscaleParams {
   bool enabled = false;
   uint32_t scale = 2;      // 2 or 4
-  float sharpness = 0.25f; // 0..1 post-upscale edge polish
+  float sharpness = 0.0f;  // 0..1 optional mild luminance-only unsharp (0 = off)
 };
 
 struct AneAiParams {
@@ -935,6 +935,9 @@ struct RawImageInfo {
   std::string make;
   std::string model;
   std::string lens_name;
+  // EXIF DateTimeOriginal ("YYYY:MM:DD HH:MM:SS"), forwarded to exports and
+  // doc.inspect. Populated from ImageIO for both RAW and RGB inputs.
+  std::string capture_datetime;
   float focal_mm = 0.0f;
   float iso = 100.0f;
   float shutter = 0.0f;
@@ -975,6 +978,9 @@ struct PipeStats {
   double ai_upscale_ms = 0.0;
   std::string ai_mask_backend;
   std::string ai_raw_denoise_backend;
+  float ai_raw_denoise_sigma_q = 0.0f;  // effective normalized-domain noise sigma used by the Bayer VST denoiser
+  float ai_raw_denoise_iso = 0.0f;      // EXIF ISO that actually conditioned the ANE/Metal Bayer denoiser
+  float ai_rgb_denoise_iso = 0.0f;      // EXIF ISO that conditioned the RGB denoiser (0 for processed RGB inputs)
   std::string ai_rgb_denoise_backend;
   std::string ai_upscale_backend;
   uint32_t out_width = 0;

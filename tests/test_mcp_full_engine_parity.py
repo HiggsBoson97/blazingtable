@@ -187,6 +187,32 @@ def gzip_wrapped(raw):
     return c.compress(bytes(raw)) + c.flush()
 
 
+def png_dims(path):
+    """(width, height) straight from the PNG IHDR: no pixel decoding needed."""
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        return (0, 0)
+    return struct.unpack(">II", data[16:24])
+
+
+def bmp_peak_8bit(png_path, tmp_dir):
+    """Peak byte of a PNG rasterised to 8-bit BMP via CoreGraphics (`sips`).
+
+    A canonical 0..1 matte peaks at 255; a matte with the 0.85 render opacity
+    baked in peaks at ~217, so this distinguishes the two without a PNG decoder.
+    """
+    bmp = Path(tmp_dir) / (Path(png_path).stem + "_peak.bmp")
+    r = subprocess.run(["sips", "-s", "format", "bmp", str(png_path), "--out", str(bmp)],
+                       capture_output=True)
+    if r.returncode != 0 or not bmp.exists():
+        return -1
+    data = bmp.read_bytes()
+    if data[:2] != b"BM":
+        return -1
+    off = struct.unpack_from("<I", data, 10)[0]
+    return max(data[off:]) if len(data) > off else -1
+
+
 def xmp_rows(path):
     """{(operation, instance): decoded params/blendop bytes + metadata} of an .xmp."""
     rows = {}
@@ -476,6 +502,20 @@ def section_render_matrix(td):
                   "rotation_deg": 10.0, "feather": 0.08},
                  {"type": "gradient", "cx": 0.5, "cy": 0.5, "rx": 0.6, "ry": 0.6,
                   "rotation_deg": 0.0, "feather": 0.1, "op": "union"}]}},
+            # B1: brush/path shapes carry no radius/rotation/feather slot in
+            # darktable's mask_points blob, so they round-trip through
+            # `blazingtable:shape_params`. Re-rendering the imported sidecar must
+            # reproduce these exact pixels instead of resetting the shapes.
+            {"op": "exposure", "instance": 1, "params": {"ev": -0.35},
+             "mask": {"shapes": [
+                 {"type": "brush", "cx": 0.6, "cy": 0.4, "rx": 0.05, "ry": 0.05,
+                  "rotation_deg": 25.0, "feather": 0.11, "opacity": 0.8,
+                  "points": [[0.52, 0.5], [0.56, 0.49], [0.6, 0.45], [0.63, 0.41]]}]}},
+            {"op": "exposure", "instance": 2, "params": {"ev": 0.2},
+             "mask": {"shapes": [
+                 {"type": "path", "cx": 0.0, "cy": 0.0, "rx": 0.03, "ry": 0.03,
+                  "rotation_deg": -15.0, "feather": 0.21,
+                  "points": [[0.2, 0.8], [0.3, 0.75], [0.4, 0.82]]}]}},
             {"op": "colorbalancergb", "instance": 0, "params": {"global_C": 0.2},
              "mask": {"parametric": {"Jz": {"min": 0.0, "low": 0.1, "high": 0.8, "max": 1.0}}}},
         ]),
@@ -529,6 +569,8 @@ def section_render_matrix(td):
              "params": {"doc": "d", "commit": r["commit"]}},
             {"jsonrpc": "2.0", "id": 3, "method": "xmp.export",
              "params": {"doc": "d", "branch": "main", "path": str(xmp)}},
+            {"jsonrpc": "2.0", "id": 4, "method": "doc.get",
+             "params": {"doc": "d", "branch": "main"}},
         ])
         val, exp = res(out[1]), res(out[2])
         lossless = (val.get("lossy_constructs") or [])
@@ -551,6 +593,8 @@ def section_render_matrix(td):
                         "actor": {"kind": "agent", "id": "parity-agent", "model": "gpt-5-codex"}}},
             {"jsonrpc": "2.0", "id": 13, "method": "render",
              "params": {"doc": "imp", "branch": "roundtrip", "cache_only": True}},
+            {"jsonrpc": "2.0", "id": 14, "method": "doc.get",
+             "params": {"doc": "imp", "branch": "roundtrip"}},
         ])
         check(f"S3_{name}_xmp_import_seed", bool(res(out2[1]).get("commit")),
               f"{err_type(out2[1])} {err2[-160:]}")
@@ -565,6 +609,48 @@ def section_render_matrix(td):
               (re_render.get("audit") or {}).get("nan_count") == 0
               and (re_render.get("audit") or {}).get("inf_count") == 0,
               str(re_render.get("audit")))
+        if name == "masks_drawn":
+            # B1: every shape parameter the mask JSON can express must survive
+            # the .xmp round-trip. darktable's mask_points blob cannot represent
+            # brush/path radius+rotation+feather or gradient radii, so this only
+            # holds if `blazingtable:shape_params` is emitted and honoured.
+            # Both dumps are sensor-space graph masks, so compare them directly.
+            def shapes_of(g):
+                out_shapes = {}
+                for node in (g.get("ops") or {}).get("ops") or []:
+                    shapes = (node.get("mask") or {}).get("shapes") or []
+                    if shapes:
+                        out_shapes[(node["op"], node.get("instance", 0))] = shapes
+                return out_shapes
+
+            before = shapes_of(res(out[3]).get("graph") or {})
+            after = shapes_of(res(out2[4]).get("graph") or {})
+            drift = []
+            for key, want_shapes in before.items():
+                have_shapes = after.get(key)
+                if not have_shapes or len(have_shapes) != len(want_shapes):
+                    drift.append(f"{key}: {have_shapes!r} != {want_shapes!r}")
+                    continue
+                for want, have in zip(want_shapes, have_shapes):
+                    for field in ("type", "cx", "cy", "rx", "ry", "rotation_deg",
+                                  "feather", "opacity", "op"):
+                        wv, hv = want.get(field), have.get(field)
+                        if isinstance(wv, (int, float)) or isinstance(hv, (int, float)):
+                            if wv is None or hv is None or abs(float(wv) - float(hv)) > 1e-5:
+                                drift.append(f"{key}.{field}: {hv!r} != {wv!r}")
+                        elif wv != hv:
+                            drift.append(f"{key}.{field}: {hv!r} != {wv!r}")
+                    wpts, hpts = want.get("points") or [], have.get("points") or []
+                    if len(wpts) != len(hpts):
+                        drift.append(f"{key}.points: {len(hpts)} != {len(wpts)} vertices")
+                    else:
+                        for wp, hp in zip(wpts, hpts):
+                            if abs(float(wp[0]) - float(hp[0])) > 1e-5 or \
+                                    abs(float(wp[1]) - float(hp[1])) > 1e-5:
+                                drift.append(f"{key}.points: {hpts!r} != {wpts!r}")
+                                break
+            check("S3_masks_drawn_xmp_shapes_preserved",
+                  bool(before) and not drift, "; ".join(drift)[:400])
 
     # ---- render.compare + ledger.verify on one store --------------------
     r = rendered.get("color_tone")
@@ -625,6 +711,8 @@ def section_raster_ai_masks(td, rendered_masks_store=None):
          "mask": {"ai": {"mode": "subject", "feather": 0.05}}},
         {"op": "colorbalancergb", "instance": 0, "params": {"global_C": 0.15},
          "mask": {"ai": {"mode": "subject", "invert": True}}},
+        # A blazingtable-only op: representable in OUR codec, ignored by darktable.
+        {"op": "ai_denoise", "params": {"strength": 0.4}},
     ]
     store_ai = td / "store_ai_mask"
     out, err = apply_and_render(store_ai, "d", ops, td / "ai_mask.png", ident=50)
@@ -663,6 +751,59 @@ def section_raster_ai_masks(td, rendered_masks_store=None):
         check("S3b_ai_mask_allow_lossy_succeeds",
               res(out[1]).get("lossless") is False and (td / "ai_mask.xmp").exists(),
               f"{err_type(out[1])} {str(res(out[1]))[:200]}")
+        exp = res(out[1])
+        codes = [w.get("code") for w in (exp.get("warnings") or [])]
+        # B5: ai_* ops are exported but stock darktable ignores them. Say so, and
+        # never claim darktable-lossless.
+        check("B5a_dt_ignored_blazingtable_only_warned",
+              "DT_IGNORED_BLAZINGTABLE_ONLY" in codes
+              and exp.get("darktable_lossless") is False,
+              f"codes={codes} darktable_lossless={exp.get('darktable_lossless')}")
+        check("B5b_ai_only_masks_disable_consumers",
+              {"exposure#0", "colorbalancergb#0"}.issubset(set(exp.get("disabled_nodes") or [])),
+              str(exp.get("disabled_nodes")))
+        rows = xmp_rows(td / "ai_mask.xmp")
+        disabled_ok = all((rows.get(k) or {}).get("enabled") is False
+                          for k in (("exposure", 0), ("colorbalancergb", 0)))
+        check("B5c_disabled_consumer_rows_in_xmp", disabled_ok,
+              str({k: (rows.get(k) or {}).get("enabled") for k in (("exposure", 0), ("colorbalancergb", 0))}))
+
+    # B4: `ai_mask export_png` is an interchange matte: rawprepare dimensions in
+    # sensor orientation, canonical 0..1 (peak must be full scale, not the 0.85
+    # render opacity), and doc.inspect publishes the size `rasterfile` demands.
+    png_ai = td / "ai_mask_canonical.png"
+    out_be, err_be = studio_rpc(td / "store_ai_png", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+         "params": {"doc": "d", "path": str(RAW_IN_USE[0])}},
+        {"jsonrpc": "2.0", "id": 2, "method": "doc.inspect", "params": {"doc": "d"}},
+        {"jsonrpc": "2.0", "id": 3, "method": "grade.apply",
+         "params": {"doc": "d", "expect_head": "*", "actor": AGENT_A,
+                    "ops": [{"op": "ai_mask",
+                             "params": {"mode": "subject", "export_png": str(png_ai)}}]}},
+        {"jsonrpc": "2.0", "id": 4, "method": "render",
+         "params": {"doc": "d", "branch": "main",
+                    "out_path": str(td / "ai_mask_canonical_render.png"),
+                    "output": {"format": "png", "bit_depth": 8}}},
+    ], timeout=1800)
+    exif_be = res(out_be[1]).get("exif") or {}
+    rawprepare = exif_be.get("rawprepare")
+    check("B4h_inspect_exposes_rawprepare",
+          isinstance(rawprepare, list) and len(rawprepare) == 2
+          and all(int(v) > 0 for v in rawprepare), str(exif_be)[:240])
+    check("B4i_ai_mask_export_render",
+          bool(res(out_be[2]).get("commit")) and bool(res(out_be[3]).get("pixels_sha256")),
+          f"{err_type(out_be[2])} {err_be[-200:]}")
+    if png_ai.exists() and isinstance(rawprepare, list):
+        dims = png_dims(png_ai)
+        check("B4j_ai_mask_png_sensor_geometry",
+              list(dims) == [int(v) for v in rawprepare],
+              f"{dims} vs rawprepare={rawprepare}")
+        peak = bmp_peak_8bit(png_ai, td)
+        check("B4k_ai_mask_png_canonical_peak", peak >= 250,
+              f"peak={peak} (a baked 0.85 opacity would peak at ~217)")
+    else:
+        skip("B4j_ai_mask_png_sensor_geometry", "ai_mask export_png did not produce a PNG")
+        skip("B4k_ai_mask_png_canonical_peak", "ai_mask export_png did not produce a PNG")
 
 
 def section_studio_note(td):
@@ -808,6 +949,46 @@ def section_agent_verbs(td):
     check("S5_1l_patch_expect_head_cas",
           stale.get("code") == 40900 and err_type(out[17]) == "REVISION_CONFLICT",
           str(stale)[:200])
+
+    # B3 (field report): a mask-only `set` needs no `params` object at all, yet a
+    # genuinely unknown op parameter must still be rejected (no blanket leniency).
+    out_p, _ = studio_rpc(td / "store_patch", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "p", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "set", "op": "exposure", "instance": 0,
+                               "mask": {"space": "sensor", "shapes": [
+                                   {"type": "ellipse", "cx": 0.5, "cy": 0.5,
+                                    "rx": 0.2, "ry": 0.2, "feather": 0.06}]}}]}},
+        {"jsonrpc": "2.0", "id": 3, "method": "doc.get", "params": {"doc": "p"}},
+        # a real typo must still be UNKNOWN_FIELD -> INVALID_PARAM
+        {"jsonrpc": "2.0", "id": 4, "method": "grade.patch",
+         "params": {"doc": "p", "expect_head": "*", "actor": AGENT_B,
+                    "patches": [{"action": "set", "op": "exposure", "instance": 0,
+                               "params": {"definitely_not_a_param": 1}}]}},
+    ])
+    applied_mask_only = res(out_p[1])
+    exposure_after = {}
+    for o in (res(out_p[2]).get("graph") or {}).get("ops", {}).get("ops") or []:
+        if o.get("op") == "exposure" and int(o.get("instance") or 0) == 0:
+            exposure_after = o
+    mask_after = exposure_after.get("mask") or {}
+    check("B3a_patch_mask_only_set",
+          bool(applied_mask_only.get("commit"))
+          and bool((mask_after.get("shapes") or []))
+          and "exposure" in (exposure_after.get("params") or {}),
+          f"{err_type(out_p[1])} commit={str(applied_mask_only.get('commit'))[:12]} "
+          f"mask={str(mask_after)[:180]}")
+    check("B3b_patch_mask_only_keeps_params",
+          set(exposure_after.get("params") or {}) == {"exposure"}
+          and abs(float((exposure_after.get("params") or {}).get("exposure", -1)) - 0.2) < 1e-5,
+          str(exposure_after.get("params"))[:200])
+    # Unknown op parameters are `UNKNOWN_FIELD` everywhere (grade.apply /
+    # grade.validate / grade.patch), per rpc-and-mcp.md — not a generic
+    # INVALID_PARAM, and never silently dropped.
+    check("B3c_patch_rejects_unknown_param",
+          err_type(out_p[3]) == "UNKNOWN_FIELD" and "definitely_not_a_param" in str(out_p[3]),
+          str(out_p[3])[:240])
 
     # provenance: one ledger entry per applied/patch commit, actor preserved
     outl, _ = studio_rpc(td / "store_patch", [
@@ -986,6 +1167,51 @@ def section_agent_verbs(td):
           (inspected.get("metrics") or {}).get("samples") == met.get("samples"),
           f"{str((inspected.get('metrics') or {}).get('samples'))} vs {str(met.get('samples'))}")
     check("S5_4g_inspect_unknown_branch_typed", "error" in out4[5], str(out4[5])[:160])
+
+    # F1: `doc.open` names a branch but lands no commit (an unborn document).
+    # Inspecting it must describe the neutral baseline instead of failing or
+    # forcing the caller to land a junk commit — while an explicitly named
+    # branch that does not exist stays an error (S5_4g).
+    out4b, _ = studio_rpc(td / "store_inspect_unborn", [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "u", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "doc.inspect", "params": {"doc": "u"}},
+        {"jsonrpc": "2.0", "id": 3, "method": "doc.inspect", "params": {"doc": "u", "branch": "HEAD"}},
+    ])
+    fresh = res(out4b[1])
+    check("S5_4h_inspect_unborn_reports_baseline",
+          not out4b[1].get("error") and fresh.get("unborn") is True
+          and fresh.get("commit") == "" and bool(fresh.get("hint"))
+          and int(fresh.get("op_count") or 0) >= 1
+          and fresh.get("output_path") is None
+          and res(out4b[2]).get("unborn") is True,
+          str(fresh)[:240])
+
+    # F5: parametric-mask spatial refinement (`feather` / `blur`, blendop v14)
+    # must actually reach the GPU. With it ignored (pre-fix) the two renders were
+    # pixel-identical because nothing changed the mask raster.
+    def param_masked(feather):
+        return {"op": "exposure", "params": {"exposure": 0.6},
+                "mask": {"space": "sensor", "parametric": {
+                    "Jz": {"min": 0.0, "low": 0.42, "high": 0.58, "max": 1.0},
+                    "feather": feather, "blur": 0.0}}}
+
+    store_f5 = td / "store_f5"
+    out_f0, _ = apply_and_render(store_f5, "d", [param_masked(0.0)],
+                                 td / "F5_feather0.png", ident=80)
+    out_f8, _ = apply_and_render(store_f5, "d", [param_masked(8.0)],
+                                 td / "F5_feather8.png", ident=80)
+    px0 = res(out_f0[2]).get("pixels_sha256") or ""
+    px8 = res(out_f8[2]).get("pixels_sha256") or ""
+    check("F5a_parametric_feather_changes_pixels",
+          bool(px0) and bool(px8) and px0 != px8, f"{px0[:16]} vs {px8[:16]}")
+    out_f5g, _ = studio_rpc(store_f5, [
+        {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "d", "path": str(raw)}},
+        {"jsonrpc": "2.0", "id": 2, "method": "doc.get", "params": {"doc": "d"}},
+    ])
+    f5_param = (((((res(out_f5g[1]).get("graph") or {}).get("ops") or {}).get("ops") or [{}])[0]
+                 .get("mask") or {}).get("parametric") or {})
+    check("F5b_parametric_feather_in_graph",
+          abs(float(f5_param.get("feather") or -1) - 8.0) < 1e-6, str(f5_param)[:240])
 
     # -- 5.5 style.apply (CAS + ledger) ---------------------------------------
     style_path = td / "parity_style.dtstyle"
@@ -1210,6 +1436,56 @@ def section_pilot_regressions(td, verbs):
           and abs(struct.unpack_from("<f", agx_bytes, 88)[0] - 0.5) < 1e-4,
           agx_bytes[:32].hex())
 
+    # B2 (field report): `diffuse` advertises mask:true, so the blendop mask must
+    # gate the diffusion itself. Two renders that differ ONLY in mask geometry must
+    # not be pixel-identical; pre-fix both equalled the whole-frame diffusion.
+    def diffuse_masked(cx):
+        # Only declarable keys: the `diffuse` catalog entry publishes `iterations`
+        # and `sharpness`; `radius` lives in the opaque params blob (offset 8) and
+        # is imported from .xmp, but it is not a settable edit-spec field.
+        return {"op": "diffuse",
+                "params": {"iterations": 3, "sharpness": 0.4},
+                "mask": {"space": "sensor", "shapes": [
+                    {"type": "ellipse", "cx": cx, "cy": 0.5, "rx": 0.18, "ry": 0.3,
+                     "feather": 0.05}]}}
+
+    store_b2m = td / "store_b2_mask"
+    out_l, _ = apply_and_render(store_b2m, "d", [diffuse_masked(0.25)],
+                                td / "B2_mask_left.png", ident=70)
+    out_r, _ = apply_and_render(store_b2m, "d", [diffuse_masked(0.75)],
+                                td / "B2_mask_right.png", ident=70)
+    px_l = res(out_l[2]).get("pixels_sha256") or ""
+    px_r = res(out_r[2]).get("pixels_sha256") or ""
+    check("B2g_diffuse_mask_is_consumed",
+          bool(px_l) and bool(px_r) and px_l != px_r,
+          f"{px_l[:16]} vs {px_r[:16]}")
+    check("B2h_diffuse_mask_invalidates_cache",
+          res(out_l[2]).get("graph_hash") != res(out_r[2]).get("graph_hash"),
+          f"{str(res(out_l[2]).get('graph_hash'))[:16]} vs "
+          f"{str(res(out_r[2]).get('graph_hash'))[:16]}")
+
+    # B2 (cold-review blocker): an AI-only mask on `diffuse` (no drawn shapes,
+    # no parametric mask) must still gate diffusion rather than silently
+    # rendering full-frame.
+    diffuse_unmasked = {"op": "diffuse", "params": {"iterations": 3, "sharpness": 0.4}}
+    diffuse_ai_subj = {"op": "diffuse", "params": {"iterations": 3, "sharpness": 0.4},
+                       "mask": {"ai": {"mode": "subject"}}}
+    diffuse_ai_inv = {"op": "diffuse", "params": {"iterations": 3, "sharpness": 0.4},
+                      "mask": {"ai": {"mode": "subject", "invert": True}}}
+    out_df, _ = apply_and_render(store_b2m, "d", [diffuse_unmasked],
+                                 td / "B2_diffuse_full.png", ident=71)
+    out_da, _ = apply_and_render(store_b2m, "d", [diffuse_ai_subj],
+                                 td / "B2_diffuse_ai.png", ident=72)
+    out_di, _ = apply_and_render(store_b2m, "d", [diffuse_ai_inv],
+                                 td / "B2_diffuse_ai_inv.png", ident=73)
+    px_df = res(out_df[2]).get("pixels_sha256") or ""
+    px_da = res(out_da[2]).get("pixels_sha256") or ""
+    px_di = res(out_di[2]).get("pixels_sha256") or ""
+    check("B2i_diffuse_ai_only_mask_is_consumed",
+          bool(px_df) and bool(px_da) and bool(px_di)
+          and px_da != px_df and px_da != px_di,
+          f"full={px_df[:12]} ai={px_da[:12]} inv={px_di[:12]}")
+
     # -- B3: parametric-only mask blobs (blendif == 0) ------------------------
     out, _ = studio_rpc(td / "store_b3a", [
         {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b3", "path": str(raw)}},
@@ -1277,10 +1553,14 @@ def section_pilot_regressions(td, verbs):
           "the two instances share a params blob")
     check("B4c_multi_instance_validates_lossless", res(out[2]).get("xmp_lossless") is True,
           str(res(out[2]).get("lossy_constructs")))
-    # opaque row: an unimplemented `highlights` instance must pass through and warn
+    # Opaque pass-through: `highlights` has no parameterised IOP but the baseline
+    # pipeline still executes it natively (preserved byte-for-byte, no false
+    # "not executed" warning); `spots` has no native execution path at all, so it
+    # is the row that must land in `not_executed_ops` and warn at render time.
     opaque_blob = bytes(range(32))
     b4_in = write_xmp(td / "B4_opaque.xmp", rows_as_list(a_rows, [
-        {"op": "highlights", "modversion": 4, "inst": 0, "params": opaque_blob}]))
+        {"op": "highlights", "modversion": 4, "inst": 0, "params": opaque_blob},
+        {"op": "spots", "modversion": 2, "inst": 0, "params": bytes(range(64)) * 2}]))
     out, _ = studio_rpc(td / "store_b4b", [
         {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b4", "path": str(raw)}},
         {"jsonrpc": "2.0", "id": 11, "method": "grade.apply",
@@ -1306,9 +1586,14 @@ def section_pilot_regressions(td, verbs):
     check("B4f_opaque_render_continues",
           bool(res(out[4]).get("pixels_sha256")) and "highlights#0" in (res(out[4]).get("opaque_ops") or []),
           f"{str(out[4].get('error'))[:160]} opaque={res(out[4]).get('opaque_ops')}")
-    check("B4g_opaque_render_warns", any(w.get("code") == "OPAQUE_PASSTHROUGH"
-                                         for w in (res(out[4]).get("warnings") or [])),
-          str(res(out[4]).get("warnings"))[:240])
+    b4_render = res(out[4])
+    b4_warns = b4_render.get("warnings") or []
+    b4_not_exec = b4_render.get("not_executed_ops") or []
+    check("B4g_opaque_render_warns",
+          any(w.get("code") == "OPAQUE_PASSTHROUGH"
+              and "spots#0" in (w.get("ops") or []) for w in b4_warns)
+          and b4_not_exec == ["spots#0"],
+          f"warnings={str(b4_warns)[:180]} not_executed={b4_not_exec}")
     # a genuinely unsupported *instance* of a supported op must be refused loudly
     lossy_in = write_xmp(td / "B4_lossy.xmp", [dict(exposure_seed),
                                                {"op": "denoiseprofile", "modversion": 12, "inst": 1,

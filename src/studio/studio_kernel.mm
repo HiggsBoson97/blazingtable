@@ -575,7 +575,13 @@ struct StudioKernel::Impl {
   // by batch.apply for transient targets and by doc.open.
   std::shared_ptr<DocState> open_doc(const std::string& doc_id, const std::string& path, RpcError& code,
                                      std::string& err);
-  void close_doc(const std::string& doc_id);
+  struct CloseTelemetry {
+    bool released_source = false;
+    uint64_t cached_sources = 0;
+    uint64_t cache_bytes = 0;
+    uint64_t metal_allocated_bytes = 0;
+  };
+  CloseTelemetry close_doc(const std::string& doc_id);
   // Completes graph.source from the decoded sensor info. Used by every commit
   // creator and renderer, so the stored graph hash and the rendered graph hash
   // are the same value (commit graph_hash == render.graph_hash).
@@ -614,6 +620,11 @@ struct StudioKernel::Impl {
                      const OutputSpec& spec, const std::string& out_path, const ViewOptions* view,
                      RenderResult& out, RpcError& code, std::string& err,
                      bool want_metrics = false);
+  // Camera-normal baseline: the shot geometry (explicit `flip` rows only) plus a
+  // neutral 0 EV exposure and the AgX tone mapper. Shared by the hold-to-compare
+  // display path and `doc.inspect` on an unborn branch, so an inspect of an empty
+  // branch describes exactly the pixels a display-only baseline would show.
+  GradeGraph neutral_base_graph(DocState& d, const GradeGraph& head);
   std::string graph_json(DocState& d, const GradeGraph& g, const std::string& graph_hash);
   std::string doc_json(DocState& d);
 
@@ -818,9 +829,10 @@ std::shared_ptr<StudioKernel::Impl::DocState> StudioKernel::Impl::open_doc(
   return d;
 }
 
-void StudioKernel::Impl::close_doc(const std::string& doc_id) {
+StudioKernel::Impl::CloseTelemetry StudioKernel::Impl::close_doc(const std::string& doc_id) {
+  CloseTelemetry tel;
   auto it = docs.find(doc_id);
-  if (it == docs.end()) return;
+  if (it == docs.end()) return tel;
   const std::string path = it->second->raw_path;
   docs.erase(it);
   if (last_rendered_doc == doc_id) last_rendered_doc.clear();
@@ -828,7 +840,19 @@ void StudioKernel::Impl::close_doc(const std::string& doc_id) {
   for (const auto& entry : docs) {
     if (entry.second->raw_path == path) referenced = true;
   }
-  if (!referenced) sources.erase(path);
+  // B12: report whether the decoded source was actually evicted, plus the
+  // post-close cache/Metal footprint, instead of a blind "closed": true.
+  if (!referenced) {
+    const auto src = sources.find(path);
+    if (src != sources.end()) {
+      sources.erase(src);
+      tel.released_source = true;
+    }
+  }
+  tel.cached_sources = sources.size();
+  tel.cache_bytes = cache_bytes();
+  tel.metal_allocated_bytes = device ? uint64_t([device currentAllocatedSize]) : 0;
+  return tel;
 }
 
 StudioKernel::Impl::DocState* StudioKernel::Impl::doc(const std::string& id, RpcError& code, std::string& err) {
@@ -976,13 +1000,39 @@ int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, int32_t 
     }
   }
 
+  // The catalog publishes every alias as its own entry (`ev`, alias_of
+  // "exposure"). Only the canonical entry may be stored: resolving the alias
+  // entry's fallback would write the same value twice (`exposure` AND `ev`),
+  // which breaks exact param equality and doubles the canonical wire bytes.
+  std::vector<std::pair<std::string, std::string>> canonical_aliases;  // canonical -> alias
+  for (const auto& pm : meta->params) {
+    if (pm.alias_of.empty() || pm.alias_of.find('[') != std::string::npos) continue;
+    const bool has_canonical =
+        std::any_of(meta->params.begin(), meta->params.end(), [&](const EngineParamMeta& c) {
+          return c.key == pm.alias_of && c.alias_of.empty();
+        });
+    // A lone entry that merely declares alias_of is the only key for that value:
+    // keep it (the `sat_hue_red` -> `sat[0]` slot aliases are handled this way).
+    if (!has_canonical) continue;
+    canonical_aliases.emplace_back(pm.alias_of, pm.key);
+  }
+  auto is_alias_entry = [&](const std::string& key) {
+    return std::any_of(canonical_aliases.begin(), canonical_aliases.end(),
+                       [&](const std::pair<std::string, std::string>& ca) { return ca.second == key; });
+  };
+
   // Store parameters in catalog order, under their canonical key, so the graph
   // (and therefore its content hash) is identical no matter which alias an
   // agent used.
   for (const auto& pm : meta->params) {
+    if (is_alias_entry(pm.key)) continue;
     id v = jv(params, pm.key.c_str());
-    if (v == nil && !pm.alias_of.empty() && pm.alias_of.find('[') == std::string::npos) {
-      v = jv(params, pm.alias_of.c_str());
+    if (v == nil) {
+      for (const auto& ca : canonical_aliases) {
+        if (ca.first != pm.key) continue;
+        v = jv(params, ca.second.c_str());
+        if (v != nil) break;
+      }
     }
     if (v == nil) continue;
     const std::string where = op + "." + pm.key;
@@ -1290,6 +1340,33 @@ std::string StudioKernel::Impl::commit_outcome_json(DocState& d, const CommitOut
   return os.str();
 }
 
+// A `grade.patch` entry is an ENVELOPE around an op spec:
+//   {"action":"set","op":"diffuse","instance":1,"mask":{...}}
+// lower_op() validates every key it is handed against the engine catalog, so
+// handing it the raw envelope would raise `UNKNOWN_FIELD: diffuse has no
+// parameter 'action'`. Strip the envelope keys (they are patch-routing, not op
+// parameters) and keep everything else as implicit params, so a mask-only `set`
+// needs no `params` object at all while genuine typos still fail loudly.
+static NSDictionary* normalize_op_spec(NSDictionary* spec) {
+  // Patch-routing keys that are NOT op parameters and must never reach lower_op.
+  static NSSet* routing = [NSSet setWithObjects:@"action", @"ops", nil];
+  NSMutableDictionary* out = [NSMutableDictionary dictionaryWithCapacity:spec.count];
+  NSDictionary* explicit_params = jv_dict(spec, "params");
+  for (id k in spec) {
+    if (![k isKindOfClass:[NSString class]]) continue;
+    NSString* key = (NSString*)k;
+    if ([routing containsObject:key]) continue;  // strip, do not copy
+    if ([key isEqualToString:@"params"]) {
+      if (explicit_params) out[key] = explicit_params;
+      continue;
+    }
+    // Not a routing key: an op parameter. An explicit `params` object wins over
+    // a flattened top-level parameter (the flattening only exists for back-compat).
+    if (!explicit_params) out[key] = spec[key];
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Ordered patch list (grade.patch / batch.apply)
 // ---------------------------------------------------------------------------
@@ -1340,7 +1417,10 @@ int StudioKernel::Impl::apply_patches(NSArray* patches, GradeGraph& graph, std::
       const bool set_has_inst = jv_num(pj, "instance", set_inst);
       const int32_t set_want_inst = set_has_inst ? static_cast<int32_t>(set_inst) : 0;
       GradeNode incoming;
-      NSMutableDictionary* shim = [pj mutableCopy];
+      // Mask-only / enabled-only `set` (no `params`) is a first-class patch shape:
+      // the envelope is normalized away so the op keeps its existing parameters
+      // and only the touched field changes.
+      NSDictionary* shim = normalize_op_spec(pj);
       const int rc = lower_op([NSString stringWithUTF8String:set_op.c_str()], shim,
                               graph.source.exif_orientation, incoming, err);
       if (rc != 0) return rc;
@@ -1382,8 +1462,8 @@ int StudioKernel::Impl::apply_patches(NSArray* patches, GradeGraph& graph, std::
 
     if (action == "add_instance") {
       GradeNode n;
-      NSMutableDictionary* shim = [pj mutableCopy];
       // lower_op reads the op name from the same dict shape the RPC surface uses.
+      NSDictionary* shim = normalize_op_spec(pj);
       const int rc = lower_op([NSString stringWithUTF8String:op.c_str()], shim,
                                graph.source.exif_orientation, n, err);
       if (rc != 0) return rc;
@@ -1501,6 +1581,24 @@ std::string default_ext(OutputFormat f) {
 // ---------------------------------------------------------------------------
 // Render one commit through the shared engine (stateless per render)
 // ---------------------------------------------------------------------------
+GradeGraph StudioKernel::Impl::neutral_base_graph(DocState& d, const GradeGraph& head) {
+  GradeGraph neutral;
+  neutral.source = head.source;
+  fill_source(d, neutral);
+  for (const auto& n : head.nodes) {
+    if (n.op == "flip") neutral.nodes.push_back(n);
+  }
+  GradeNode ev;
+  ev.op = "exposure";
+  ev.params.push_back(GradeParamValue::f32("exposure", 0.0f));
+  ev.params.push_back(GradeParamValue::f32("black", 0.0f));
+  neutral.nodes.push_back(std::move(ev));
+  GradeNode tone;
+  tone.op = "agx";
+  neutral.nodes.push_back(std::move(tone));
+  return normalize_graph(std::move(neutral));
+}
+
 bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, const GradeGraph& graph,
                                        const OutputSpec& spec, const std::string& out_path,
                                        const ViewOptions* view, RenderResult& out, RpcError& code,
@@ -1672,9 +1770,10 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
     meta.aperture = d.info.aperture;
     meta.shutter = d.info.shutter;
     meta.orientation = 1;
+    meta.timestamp = d.info.capture_datetime;
     meta.software = std::string("Blazingtable ") + kKernelVersion;
     if (!bt::export_image_media_engine(path, efmt, out_pixels, cw, ch, spec_cs, quality, exp_ms, err,
-                                       spec.icc_path, 0, &meta)) {
+                                       spec.icc_path, 0, &meta, &out.icc_embedded)) {
       code = RpcError::ExportFailed;
       return false;
     }
@@ -2032,8 +2131,14 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   if (method == "doc.close") {
     if (docs.find(doc_id) == docs.end()) return fail(RpcError::DocNotFound, "DOC_NOT_FOUND: " + doc_id);
-    close_doc(doc_id);
-    return ok_json("{\"doc\":" + q(doc_id) + ",\"closed\":true}");
+    const CloseTelemetry tel = close_doc(doc_id);
+    std::ostringstream os;
+    os << "{\"doc\":" << q(doc_id) << ",\"closed\":true"
+       << ",\"released_source\":" << (tel.released_source ? "true" : "false")
+       << ",\"cached_sources\":" << tel.cached_sources
+       << ",\"cache_bytes\":" << tel.cache_bytes
+       << ",\"metal_allocated_bytes\":" << tel.metal_allocated_bytes << "}";
+    return ok_json(os.str());
   }
 
   // ---- doc.get -----------------------------------------------------------
@@ -2422,11 +2527,48 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     DocState* d = doc(doc_id, code, err);
     if (!d) return fail(code, err);
     std::string ref;
-    if (!jv_str(p, "commit", ref)) jv_str(p, "branch", ref);
+    // `ref_requested` distinguishes "inspect the document's own active branch"
+    // from "inspect this exact ref". Only the former may legitimately be unborn:
+    // an explicitly named branch/commit that does not exist is a real error.
+    const bool ref_requested = jv_str(p, "commit", ref) || jv_str(p, "branch", ref);
     std::string commit, ghash;
-    if (!resolve_ref(*d, ref, std::string(), commit, ghash, code, err)) return fail(code, err);
+    // An unborn branch (doc.open creates one before the first commit) has no
+    // graph to read, but inspection must still work: read-only verbs report the
+    // neutral baseline instead of failing and forcing a junk commit. An explicitly
+    // named branch that does not exist stays CommitNotFound.
+    bool unborn = false;
+    if (!resolve_ref(*d, ref, std::string(), commit, ghash, code, err)) {
+      // Only a ref that EXISTS but has no commits can be inspected: the store
+      // reports that case as CommitNotFound with the "(unborn branch)" marker, so
+      // match on the marker instead of on the error code alone. A branch that was
+      // never created and a bogus commit hash are hard errors.
+      const bool unborn_ref = err.find("unborn branch") != std::string::npos;
+      bool inspectable_unborn = !ref_requested;
+      if (ref_requested && unborn_ref) {
+        // HEAD/@ always name the document's own branch; any other named branch
+        // must actually exist in the store to count as an inspectable unborn.
+        inspectable_unborn = ref == "HEAD" || ref == "@";
+        if (!inspectable_unborn) {
+          std::vector<std::string> branches;
+          std::string lerr;
+          if (d->store->list_branches(branches, lerr)) {
+            inspectable_unborn = std::find(branches.begin(), branches.end(), ref) != branches.end();
+          }
+        }
+        if (!inspectable_unborn) err = "no commit for '" + ref + "' (branch does not exist)";
+      }
+      if (code != RpcError::CommitNotFound || !unborn_ref || !inspectable_unborn) return fail(code, err);
+      unborn = true;
+      code = RpcError::Ok;
+      err.clear();
+      commit.clear();
+    }
     GradeGraph g;
-    if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
+    if (unborn) {
+      g = neutral_base_graph(*d, GradeGraph());
+    } else if (!d->store->graph_of_commit(commit, g, ghash, err)) {
+      return fail(RpcError::CommitNotFound, err);
+    }
 
     OutputSpec spec;
     std::string spec_err;
@@ -2471,14 +2613,33 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"shutter\":" << fnum(probe.shutter > 0.0f ? probe.shutter : d->info.shutter)
        << ",\"orientation\":" << d->info.exif_orientation
        << ",\"timestamp\":" << q(probe.timestamp)
+       << ",\"capture_datetime\":"
+       << q(!probe.timestamp.empty() ? probe.timestamp : d->info.capture_datetime)
+       << ",\"date_time_original\":"
+       << q(!probe.timestamp.empty() ? probe.timestamp : d->info.capture_datetime)
        << ",\"is_rgb_input\":" << (d->info.is_rgb_input ? "true" : "false")
-       << ",\"sensor\":[" << d->info.raw_width << "," << d->info.raw_height << "]}"
+       << ",\"sensor\":[" << d->info.raw_width << "," << d->info.raw_height << "]"
+       // `rawprepare` is the frame every raster mask must match and the size
+       // `ai_mask export_png` writes; `active` is the post-rawprepare sensor
+       // window (sensor minus the masked border), exposed so an agent never has
+       // to guess which of the two numbers a given tool wants.
+       << ",\"rawprepare\":[" << d->info.rawprepare_width << "," << d->info.rawprepare_height << "]"
+       << ",\"rawprepare_offset\":[" << d->info.crop_left << "," << d->info.crop_top << "]"
+       << ",\"active\":[" << d->info.width << "," << d->info.height << "]}"
+       << ",\"unborn\":" << (unborn ? "true" : "false")
        << ",\"metrics\":" << metrics_json(rr.metrics)
        << ",\"audit\":{\"nan_count\":" << rr.nan_count << ",\"inf_count\":" << rr.inf_count << "}"
        << ",\"timing_ms\":" << rr.timing_ms
        << ",\"gpu_ms\":" << rr.gpu_ms
        << ",\"decode_count\":" << rr.decode_count
-       << ",\"cfa_ptr\":" << q(rr.cfa_ptr) << "}";
+       << ",\"cfa_ptr\":" << q(rr.cfa_ptr);
+    if (unborn) {
+      os << ",\"hint\":" << q("branch '" + rr.branch +
+                               "' has no commit yet: this inspection describes the neutral "
+                               "baseline (0 EV exposure + AgX); call grade.apply to land the "
+                               "first commit");
+    }
+    os << "}";
     return ok_json(os.str());
   }
 
@@ -2803,8 +2964,15 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (i) os << ",";
       os << q(errors[i]);
     }
+    const auto dt_ignored = darktable_ignored_constructs(g);
     os << "],\"xmp_lossless\":" << (constructs.empty() ? "true" : "false")
-       << ",\"lossy_constructs\":[";
+       << ",\"darktable_lossless\":" << ((constructs.empty() && dt_ignored.empty()) ? "true" : "false")
+       << ",\"darktable_ignored\":[";
+    for (size_t i = 0; i < dt_ignored.size(); ++i) {
+      if (i) os << ",";
+      os << q(dt_ignored[i]);
+    }
+    os << "],\"lossy_constructs\":[";
     for (size_t i = 0; i < constructs.size(); ++i) {
       if (i) os << ",";
       os << q(constructs[i]);
@@ -2860,11 +3028,16 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     jv_bool(p, "cache_only", cache_only);
     if (cache_only) spec.format = OutputFormat::None;
 
-    // Opaque pass-through rows (unknown darktable modules such as `spots`, or the
-    // baseline modules the op catalog does not parameterize) are preserved
-    // verbatim in the .xmp but no engine IOP executes them: the render succeeds
-    // and reports them instead of failing or dropping them silently.
+    // Opaque history rows are reported in two DIFFERENT buckets:
+    //   * `opaque_ops` — every verbatim pass-through row (baseline modules such as
+    //     demosaic/highlights, demoted-but-replayable rows such as agx/lens, and
+    //     genuinely unknown modules). Preserved in the .xmp and, for the first two
+    //     groups, executed natively by the engine.
+    //   * `not_executed_ops` (+ one `OPAQUE_PASSTHROUGH` warning) — only the rows
+    //     nothing applies, e.g. `spots`. Warning about baseline modules used to
+    //     make `style.apply` look broken when the modules did run.
     const std::vector<std::string> opaque = opaque_nodes(g);
+    const std::vector<std::string> not_executed = opaque_not_executed_nodes(g);
 
     ViewOptions view;
     NSDictionary* vj = jv_dict(p, "view");
@@ -2908,18 +3081,26 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"roi\":{\"applied\":" << (rr.has_roi ? "true" : "false")
        << ",\"x0\":" << fnum(rr.roi[0]) << ",\"y0\":" << fnum(rr.roi[1])
        << ",\"x1\":" << fnum(rr.roi[2]) << ",\"y1\":" << fnum(rr.roi[3]) << "}"
-       << ",\"icc\":{\"embedded\":" << ((spec.color_space != "srgb" || !spec.icc_path.empty()) ? "true" : "false")
+       << ",\"icc\":{\"embedded\":" << (rr.icc_embedded ? "true" : "false")
        << ",\"path\":" << q(spec.icc_path) << ",\"color_space\":" << q(spec.color_space) << "}";
     if (rr.has_metrics) os << ",\"metrics\":" << metrics_json(rr.metrics);
-    if (!opaque.empty()) {
+    if (!not_executed.empty()) {
       os << ",\"warnings\":[{\"code\":\"OPAQUE_PASSTHROUGH\",\"message\":"
-         << q("opaque history rows are preserved in the .xmp but not executed by the engine") << ",\"ops\":[";
-      for (size_t i = 0; i < opaque.size(); ++i) {
+         << q("these history rows are preserved verbatim in the .xmp but no engine "
+              "operation executes them")
+         << ",\"ops\":[";
+      for (size_t i = 0; i < not_executed.size(); ++i) {
         if (i) os << ",";
-        os << q(opaque[i]);
+        os << q(not_executed[i]);
       }
       os << "]}]";  // close "ops", the warning object, then the warnings array
     }
+    os << ",\"not_executed_ops\":[";
+    for (size_t i = 0; i < not_executed.size(); ++i) {
+      if (i) os << ",";
+      os << q(not_executed[i]);
+    }
+    os << "]";
     os << ",\"opaque_ops\":[";
     for (size_t i = 0; i < opaque.size(); ++i) {
       if (i) os << ",";
@@ -3171,8 +3352,10 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     std::vector<BoundaryWarning> warnings;
     BoundaryError bcode = BoundaryError::Ok;
     std::string xerr;
+    bool darktable_lossless = true;
+    std::vector<std::string> disabled_nodes;
     if (!export_graph_to_xmp_code(g, dt_target, d->info.is_rgb_input, allow_lossy, xml, warnings, bcode,
-                                  xerr)) {
+                                  xerr, &darktable_lossless, &disabled_nodes)) {
       if (bcode == BoundaryError::LossyExport) {
         // Refuse instead of silently dropping constructs darktable .xmp cannot
         // express; the caller either narrows the grade or opts into allow_lossy.
@@ -3207,7 +3390,16 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"path\":" << q(out_path)
        << ",\"xmp_sha256\":" << q(sha256_hex(xml))
        << ",\"lossless\":" << (warnings.empty() ? "true" : "false")
-       << ",\"warnings\":[";
+       // `lossless` = Blazingtable's own codec round-trips the graph. `darktable_lossless`
+       // additionally requires stock darktable to reproduce it, which the ai_* ops
+       // (exported only as blazingtable:* attributes) never satisfy.
+       << ",\"darktable_lossless\":" << (darktable_lossless ? "true" : "false")
+       << ",\"disabled_nodes\":[";
+    for (size_t i = 0; i < disabled_nodes.size(); ++i) {
+      if (i) os << ",";
+      os << q(disabled_nodes[i]);
+    }
+    os << "],\"warnings\":[";
     for (size_t i = 0; i < warnings.size(); ++i) {
       if (i) os << ",";
       os << "{\"code\":" << q(warnings[i].code) << ",\"operation\":" << q(warnings[i].operation)
@@ -3392,21 +3584,7 @@ bool StudioKernel::render_original_to_texture(const std::string& doc_id, void* m
   // Camera-normal baseline: keep the shot geometry (an explicit flip node if the
   // photographer rotated the frame; otherwise the default AUTO flip applies the
   // EXIF orientation), replace the grade with a neutral 0 EV exposure + AgX.
-  GradeGraph neutral;
-  neutral.source = head.source;
-  impl_->fill_source(*d, neutral);
-  for (const auto& n : head.nodes) {
-    if (n.op == "flip") neutral.nodes.push_back(n);
-  }
-  GradeNode ev;
-  ev.op = "exposure";
-  ev.params.push_back(GradeParamValue::f32("exposure", 0.0f));
-  ev.params.push_back(GradeParamValue::f32("black", 0.0f));
-  neutral.nodes.push_back(std::move(ev));
-  GradeNode tone;
-  tone.op = "agx";
-  neutral.nodes.push_back(std::move(tone));
-  neutral = normalize_graph(std::move(neutral));
+  GradeGraph neutral = impl_->neutral_base_graph(*d, head);
 
   bt::PipeState state;
   std::string lerr;

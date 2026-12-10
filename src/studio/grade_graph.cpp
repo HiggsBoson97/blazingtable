@@ -187,6 +187,8 @@ void write_mask(Writer& w, const GradeMask& m) {
   w.u32(m.parametric.blendif);
   for (float v : m.parametric.channels) w.f32(v);
   for (float v : m.parametric.boost) w.f32(v);
+  w.f32(m.parametric.feather);
+  w.f32(m.parametric.blur);
 
   w.u8(m.raster.enabled ? 1u : 0u);
   w.str(m.raster.source);
@@ -240,6 +242,8 @@ GradeMask read_mask(Reader& r) {
   m.parametric.blendif = r.u32();
   for (float& v : m.parametric.channels) v = r.f32();
   for (float& v : m.parametric.boost) v = r.f32();
+  m.parametric.feather = r.f32();
+  m.parametric.blur = r.f32();
 
   m.raster.enabled = r.u8() != 0u;
   m.raster.source = r.str();

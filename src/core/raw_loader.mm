@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <vector>
 
@@ -47,6 +48,147 @@ static constexpr float kDisplayP3ToRec2020[9] = {
 static inline float srgb_eotf(float v) {
   v = std::max(0.0f, v);
   return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
+// Metadata-only ImageIO probe used to fill gaps LibRaw leaves empty (notably
+// sparse mobile DNGs: ISO 0 / numeric-only Model / no DateTimeOriginal).
+struct ImageIoMeta {
+  std::string datetime;
+  std::string make;
+  std::string model;
+  float iso = 0.0f;
+  bool ok = false;
+};
+
+static ImageIoMeta probe_imageio_metadata(const std::string& path) {
+  ImageIoMeta m;
+  @autoreleasepool {
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+    if (!src) return m;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+    CFRelease(src);
+    if (!props) return m;
+    NSDictionary* ns = (__bridge NSDictionary*)props;
+    NSDictionary* tiff = ns[(id)kCGImagePropertyTIFFDictionary];
+    NSDictionary* exif = ns[(id)kCGImagePropertyExifDictionary];
+    auto str = [](NSDictionary* d, CFStringRef k) -> std::string {
+      if (![d isKindOfClass:[NSDictionary class]]) return {};
+      id v = d[(__bridge id)k];
+      return [v isKindOfClass:[NSString class]] ? std::string([(NSString*)v UTF8String]) : std::string{};
+    };
+    m.datetime = str(exif, kCGImagePropertyExifDateTimeOriginal);
+    if (m.datetime.empty()) m.datetime = str(exif, kCGImagePropertyExifDateTimeDigitized);
+    if (m.datetime.empty()) m.datetime = str(tiff, kCGImagePropertyTIFFDateTime);
+    m.make = str(tiff, kCGImagePropertyTIFFMake);
+    m.model = str(tiff, kCGImagePropertyTIFFModel);
+    if ([exif isKindOfClass:[NSDictionary class]]) {
+      id isos = exif[(id)kCGImagePropertyExifISOSpeedRatings];
+      if ([isos isKindOfClass:[NSArray class]] && [(NSArray*)isos count] > 0 &&
+          [[(NSArray*)isos firstObject] isKindOfClass:[NSNumber class]]) {
+        m.iso = [[(NSArray*)isos firstObject] floatValue];
+      }
+    }
+    CFRelease(props);
+    m.ok = !(m.datetime.empty() && m.make.empty() && m.model.empty() && m.iso <= 0.0f);
+  }
+  return m;
+}
+
+// A bare model token like "12" is not a usable camera identity.
+static bool model_is_weak(const std::string& model) {
+  if (model.empty()) return true;
+  return std::all_of(model.begin(), model.end(), [](char c) {
+    return c >= '0' && c <= '9';
+  });
+}
+
+static std::string format_libraw_timestamp(time_t t) {
+  if (t <= 0) return {};
+  std::tm tm {};
+  // LibRaw decodes EXIF's timezone-less timestamp into local time, so format it
+  // back with localtime to reproduce the original wall-clock string.
+  if (!localtime_r(&t, &tm)) return {};
+  char buf[32];
+  std::strftime(buf, sizeof(buf), "%Y:%m:%d %H:%M:%S", &tm);
+  return buf;
+}
+
+// Minimal TIFF/EXIF reader for tags LibRaw + ImageIO both miss on sparse mobile
+// DNGs (notably 0x8827 PhotographicSensitivity / ISOSpeedRatings).
+static bool file_read_at(FILE* fp, uint64_t off, void* dst, size_t n) {
+  return std::fseek(fp, long(off), SEEK_SET) == 0 && std::fread(dst, 1, n, fp) == n;
+}
+
+static bool tiff_rd16(FILE* fp, uint64_t off, bool le, uint16_t& v) {
+  uint8_t b[2];
+  if (!file_read_at(fp, off, b, 2)) return false;
+  v = le ? uint16_t(b[0] | (b[1] << 8)) : uint16_t((b[0] << 8) | b[1]);
+  return true;
+}
+
+static bool tiff_rd32(FILE* fp, uint64_t off, bool le, uint32_t& v) {
+  uint8_t b[4];
+  if (!file_read_at(fp, off, b, 4)) return false;
+  v = le ? (uint32_t(b[0]) | (uint32_t(b[1]) << 8) | (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24))
+        : (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | uint32_t(b[3]);
+  return true;
+}
+
+// Walks IFD0 and the Exif SubIFD looking for SHORT/LONG tag 0x8827.
+static float probe_tiff_exif_iso(const std::string& path) {
+  FILE* fp = std::fopen(path.c_str(), "rb");
+  if (!fp) return 0.0f;
+  uint8_t hdr[8];
+  float iso = 0.0f;
+  if (file_read_at(fp, 0, hdr, 8) && (hdr[0] == 'I' || hdr[0] == 'M')) {
+    const bool le = (hdr[0] == 'I');
+    uint32_t ifd0 = 0;
+    if (tiff_rd32(fp, 4, le, ifd0)) {
+      uint32_t exif_ifd = 0;
+      uint16_t n = 0;
+      if (ifd0 < (1u << 30) && tiff_rd16(fp, ifd0, le, n) && n < 4096) {
+        for (uint16_t i = 0; i < n && !iso; ++i) {
+          const uint64_t e = uint64_t(ifd0) + 2 + uint64_t(i) * 12;
+          uint16_t tag = 0, type = 0;
+          uint32_t count = 0;
+          if (!tiff_rd16(fp, e, le, tag) || !tiff_rd16(fp, e + 2, le, type) ||
+              !tiff_rd32(fp, e + 4, le, count)) continue;
+          if (tag == 0x8827 && count >= 1) {
+            if (type == 3) {
+              uint16_t v = 0;
+              if (tiff_rd16(fp, e + 8, le, v)) iso = float(v);
+            } else if (type == 4) {
+              uint32_t v = 0;
+              if (tiff_rd32(fp, e + 8, le, v)) iso = float(v);
+            }
+          } else if (tag == 0x8769 && type == 4) {
+            tiff_rd32(fp, e + 8, le, exif_ifd);
+          }
+        }
+      }
+      if (exif_ifd && !iso && exif_ifd < (1u << 30) && tiff_rd16(fp, exif_ifd, le, n) && n < 4096) {
+        for (uint16_t i = 0; i < n; ++i) {
+          const uint64_t e = uint64_t(exif_ifd) + 2 + uint64_t(i) * 12;
+          uint16_t tag = 0, type = 0;
+          uint32_t count = 0;
+          if (!tiff_rd16(fp, e, le, tag) || !tiff_rd16(fp, e + 2, le, type) ||
+              !tiff_rd32(fp, e + 4, le, count)) continue;
+          if (tag != 0x8827 || count < 1) continue;
+          if (type == 3) {
+            uint16_t v = 0;
+            if (tiff_rd16(fp, e + 8, le, v)) iso = float(v);
+          } else if (type == 4) {
+            uint32_t v = 0;
+            if (tiff_rd32(fp, e + 8, le, v)) iso = float(v);
+          }
+          if (iso > 0.0f) break;
+        }
+      }
+    }
+  }
+  std::fclose(fp);
+  return iso;
 }
 
 static int32_t exif_orient_to_libraw_flip(int32_t exif_o) {
@@ -107,7 +249,7 @@ static bool load_rgb_image_imageio(id<MTLDevice> device,
     }
 
     int32_t exif_orient = 1;
-    std::string exif_make, exif_model, exif_lens;
+    std::string exif_make, exif_model, exif_lens, exif_datetime;
     float exif_focal = 0.0f, exif_aperture = 0.0f, exif_iso = 100.0f, exif_shutter = 0.0f;
     CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
     if (props) {
@@ -121,6 +263,8 @@ static bool load_rgb_image_imageio(id<MTLDevice> device,
           exif_make = [tiff[(id)kCGImagePropertyTIFFMake] UTF8String];
         if ([tiff[(id)kCGImagePropertyTIFFModel] isKindOfClass:[NSString class]])
           exif_model = [tiff[(id)kCGImagePropertyTIFFModel] UTF8String];
+        if ([tiff[(id)kCGImagePropertyTIFFDateTime] isKindOfClass:[NSString class]])
+          exif_datetime = [tiff[(id)kCGImagePropertyTIFFDateTime] UTF8String];
       }
       NSDictionary* exif = nsProps[(id)kCGImagePropertyExifDictionary];
       if ([exif isKindOfClass:[NSDictionary class]]) {
@@ -134,6 +278,10 @@ static bool load_rgb_image_imageio(id<MTLDevice> device,
           exif_shutter = [exif[(id)kCGImagePropertyExifExposureTime] floatValue];
         if ([exif[(id)kCGImagePropertyExifLensModel] isKindOfClass:[NSString class]])
           exif_lens = [exif[(id)kCGImagePropertyExifLensModel] UTF8String];
+        if ([exif[(id)kCGImagePropertyExifDateTimeOriginal] isKindOfClass:[NSString class]])
+          exif_datetime = [exif[(id)kCGImagePropertyExifDateTimeOriginal] UTF8String];
+        else if ([exif[(id)kCGImagePropertyExifDateTimeDigitized] isKindOfClass:[NSString class]])
+          exif_datetime = [exif[(id)kCGImagePropertyExifDateTimeDigitized] UTF8String];
         id isos = exif[(id)kCGImagePropertyExifISOSpeedRatings];
         if ([isos isKindOfClass:[NSArray class]] && [(NSArray*)isos count] > 0 && [[(NSArray*)isos firstObject] isKindOfClass:[NSNumber class]])
           exif_iso = [[(NSArray*)isos firstObject] floatValue];
@@ -210,6 +358,7 @@ static bool load_rgb_image_imageio(id<MTLDevice> device,
     out.info.flip = exif_orient_to_libraw_flip(exif_orient);
     out.info.make = exif_make.empty() ? "RGB" : exif_make;
     out.info.model = exif_model.empty() ? (is_p3 ? "DisplayP3" : "sRGB") : exif_model;
+    out.info.capture_datetime = exif_datetime;
     out.info.lens_name = exif_lens;
     out.info.focal_mm = exif_focal;
     out.info.aperture = exif_aperture;
@@ -554,6 +703,28 @@ bool load_raw_zero_copy(id<MTLDevice> device,
   out.info.iso = oth.iso_speed;
   out.info.shutter = oth.shutter;
   out.info.aperture = oth.aperture;
+
+  // B10: sparse mobile DNGs leave ISO/Model/DateTime empty in LibRaw's view.
+  // ImageIO reads the real TIFF/EXIF tags, so use it as a fail-loud fallback
+  // instead of exporting model "12" with ISO 0 and no DateTimeOriginal.
+  {
+    const ImageIoMeta meta = probe_imageio_metadata(path);
+    out.info.capture_datetime = meta.datetime.empty()
+        ? format_libraw_timestamp(oth.timestamp)
+        : meta.datetime;
+    if (out.info.iso <= 0.0f) out.info.iso = probe_tiff_exif_iso(path);
+    if (out.info.iso <= 0.0f && meta.iso > 0.0f) out.info.iso = meta.iso;
+    if (out.info.make.empty() && !meta.make.empty()) out.info.make = meta.make;
+    if (model_is_weak(out.info.model)) {
+      if (!meta.model.empty() && !model_is_weak(meta.model)) {
+        out.info.model = meta.model;
+      } else if (!meta.model.empty() || !meta.make.empty()) {
+        const std::string make = meta.make.empty() ? out.info.make : meta.make;
+        const std::string model = meta.model.empty() ? out.info.model : meta.model;
+        out.info.model = make.empty() ? model : (model.empty() ? make : make + " " + model);
+      }
+    }
+  }
 
   // v0.7.1 Real Embedded RAW/DNG Optical Profile Extraction (zero guessing, zero lensfun!)
   // Parses real DNG OpcodeList3 (WarpRectilinear / FixVignetteRadial) and Sony MakerNote optical tables.

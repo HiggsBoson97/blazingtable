@@ -50,7 +50,8 @@ bool export_image_media_engine(const std::string& out_path,
                                std::string& err,
                                const std::string& icc_file_path = "",
                                int32_t rendering_intent = 0,
-                               const ExportMetadata* metadata = nullptr);
+                               const ExportMetadata* metadata = nullptr,
+                               bool* out_icc_embedded = nullptr);
 
 // v0.7.1 ISO 21496-1 Adaptive HDR Gain Map export (JPEG / HEIC):
 // Embeds exact SDR base image (matching exact rendered OutputColorSpace!) + GPU-computed 8-bit log2
