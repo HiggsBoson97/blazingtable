@@ -1464,6 +1464,28 @@ def section_pilot_regressions(td, verbs):
           f"{str(res(out_l[2]).get('graph_hash'))[:16]} vs "
           f"{str(res(out_r[2]).get('graph_hash'))[:16]}")
 
+    # B2 (cold-review blocker): an AI-only mask on `diffuse` (no drawn shapes,
+    # no parametric mask) must still gate diffusion rather than silently
+    # rendering full-frame.
+    diffuse_unmasked = {"op": "diffuse", "params": {"iterations": 3, "sharpness": 0.4}}
+    diffuse_ai_subj = {"op": "diffuse", "params": {"iterations": 3, "sharpness": 0.4},
+                       "mask": {"ai": {"mode": "subject"}}}
+    diffuse_ai_inv = {"op": "diffuse", "params": {"iterations": 3, "sharpness": 0.4},
+                      "mask": {"ai": {"mode": "subject", "invert": True}}}
+    out_df, _ = apply_and_render(store_b2m, "d", [diffuse_unmasked],
+                                 td / "B2_diffuse_full.png", ident=71)
+    out_da, _ = apply_and_render(store_b2m, "d", [diffuse_ai_subj],
+                                 td / "B2_diffuse_ai.png", ident=72)
+    out_di, _ = apply_and_render(store_b2m, "d", [diffuse_ai_inv],
+                                 td / "B2_diffuse_ai_inv.png", ident=73)
+    px_df = res(out_df[2]).get("pixels_sha256") or ""
+    px_da = res(out_da[2]).get("pixels_sha256") or ""
+    px_di = res(out_di[2]).get("pixels_sha256") or ""
+    check("B2i_diffuse_ai_only_mask_is_consumed",
+          bool(px_df) and bool(px_da) and bool(px_di)
+          and px_da != px_df and px_da != px_di,
+          f"full={px_df[:12]} ai={px_da[:12]} inv={px_di[:12]}")
+
     # -- B3: parametric-only mask blobs (blendif == 0) ------------------------
     out, _ = studio_rpc(td / "store_b3a", [
         {"jsonrpc": "2.0", "id": 1, "method": "doc.open", "params": {"doc": "b3", "path": str(raw)}},

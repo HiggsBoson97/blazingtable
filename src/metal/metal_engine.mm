@@ -1542,11 +1542,12 @@ bool MetalEngine::execute(const PipeState& state,
         // (`mix(src, diffused, mask)`), which keeps the outside bit-exact instead
         // of a second full-frame pass.
         const ModuleMask& dm = state.diffuse.mask;
-        const bool d_needs_mask = dm.enabled &&
+        const bool d_uses_ai = dm.ai.enabled;
+        const bool d_needs_mask = d_uses_ai || (dm.enabled &&
             ((dm.has_blend && (dm.blend.mask_mode & 0x0Eu)) || !dm.shapes.empty() ||
-             dm.parametric.enabled);
+             dm.parametric.enabled));
         if (d_needs_mask) {
-          if (dm.ai.enabled) {
+          if (d_uses_ai) {
             // Vision/CoreML needs its own committed command buffer, and it must
             // see the pre-diffuse pixels: flush the spatial chain first.
             [enc endEncoding];
