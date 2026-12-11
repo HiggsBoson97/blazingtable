@@ -376,7 +376,11 @@ static inline float3 apply_oetf(float3 v, uint mode) {
        << "    m = max(m + float3(u.sig_black), 0.0f);\n"
        << "    rgb = max(float3(dot(u.sig_out0.xyz, m), dot(u.sig_out1.xyz, m), dot(u.sig_out2.xyz, m)), 0.0f);\n"
        << "  }\n";
-  } else if (stage_bits & STAGE_AGX) {
+  }
+  // Independent display transforms, in darktable iop_order (sigmoid 45.3 ->
+  // agx 45.5 -> filmicrgb 46.5 -> spektrafilm 46.7). An else-if chain here made
+  // the second one a rendered no-op.
+  if (stage_bits & STAGE_AGX) {
     ss << "  {\n"
        << "    float3 c = max(rgb, 1e-7f);\n"
        << "    float3 ins = max(float3(dot(u.agx_in0.xyz, c), dot(u.agx_in1.xyz, c), dot(u.agx_in2.xyz, c)), 1e-7f);\n"
@@ -392,7 +396,8 @@ static inline float3 apply_oetf(float3 v, uint mode) {
        << "    float3 lin = mix(float3(u.agx_target_black), float3(u.agx_target_white), pow(clamp(cv, 0.0f, 1.0f), float3(max(u.agx_gamma, 0.1f))));\n"
        << "    rgb = max(float3(dot(u.agx_out0.xyz, lin), dot(u.agx_out1.xyz, lin), dot(u.agx_out2.xyz, lin)), 0.0f);\n"
        << "  }\n";
-  } else if (stage_bits & STAGE_FILMICRGB) {
+  }
+  if (stage_bits & STAGE_FILMICRGB) {
     ss << "  {\n"
        << "    float3 c = max(rgb, 1e-6f);\n"
        << "    float nm = max(max(c.r, c.g), max(c.b, 1e-6f));\n"
@@ -406,7 +411,8 @@ static inline float3 apply_oetf(float3 v, uint mode) {
        << "    float lu = dot(o, float3(0.2627f, 0.6780f, 0.0593f));\n"
        << "    rgb = max(float3(lu) + (o - float3(lu)) * max(1.0f + u.filmic_sat * 0.01f, 0.0f), 0.0f);\n"
        << "  }\n";
-  } else if (stage_bits & STAGE_SPEKTRAFILM) {
+  }
+  if (stage_bits & STAGE_SPEKTRAFILM) {
     ss << "  {\n"
        << "    float3 c = max(rgb, 0.0f);\n"
        << "    float3 mapped = pow(c / (c + 0.35f), float3(max(u.spektra_contrast, 0.5f)));\n"
