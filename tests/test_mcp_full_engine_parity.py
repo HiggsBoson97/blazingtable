@@ -1483,7 +1483,7 @@ def section_pilot_regressions(td, verbs):
     px_di = res(out_di[2]).get("pixels_sha256") or ""
     check("B2i_diffuse_ai_only_mask_is_consumed",
           bool(px_df) and bool(px_da) and bool(px_di)
-          and px_da != px_df and px_da != px_di,
+          and px_da != px_df and px_da != px_di and px_di != px_df,
           f"full={px_df[:12]} ai={px_da[:12]} inv={px_di[:12]}")
 
     # -- B3: parametric-only mask blobs (blendif == 0) ------------------------

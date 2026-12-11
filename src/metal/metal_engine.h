@@ -136,6 +136,11 @@ class MetalEngine {
                       const CropParams& crop,
                       uint32_t& dispatch_count,
                       uint32_t& mask_passes);
+  // The pre-flip sensor frame (post-demosaic / RGB input) every AI mask shares:
+  // ANE preview source + canonical `export_png` matte guide.
+  id<MTLBuffer> ai_preview_sensor_frame() const {
+    return raw_.info.is_rgb_input ? raw_.raw_buffer : buf_demosaic_f4_;
+  }
   // `sensor_img` / `sensor_w/h` (optional) is the pre-flip sensor frame used as
   // the guide for a canonical `export_png` matte at rawprepare dimensions.
   bool compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
@@ -199,12 +204,25 @@ class MetalEngine {
   // v0.3.0 Native Apple Silicon AI Compute Pipelines
   id<MTLComputePipelineState> pso_ai_raw_denoise_ = nil;
   id<MTLComputePipelineState> pso_ai_preview_bgra_ = nil;
+  id<MTLComputePipelineState> pso_ai_mask_preview_sample_ = nil;
+  // Photo-domain ANE preview snapshot (pre-grade sensor frame, one per render).
+  id<MTLBuffer> buf_ai_preview_f4_ = nil;
+  uint32_t ai_preview_w_ = 0, ai_preview_h_ = 0;
+  bool ai_preview_valid_ = false;
   id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_sensor_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_rgb_denoise_ = nil;
   id<MTLComputePipelineState> pso_ai_dwt_recover_ = nil;
+  // B15 residual: GPU-side perceptual frame-noise floor estimator.
+  id<MTLComputePipelineState> pso_ai_noise_hist_ = nil;
+  id<MTLComputePipelineState> pso_ai_noise_resolve_ = nil;
   id<MTLComputePipelineState> pso_mfx_buf_to_tex_ = nil;
   id<MTLComputePipelineState> pso_mfx_tex_to_buf_ = nil;
+  // B16 residual: luma/chroma separated spatial super-resolution.
+  id<MTLComputePipelineState> pso_ai_upscale_split_ = nil;
+  id<MTLComputePipelineState> pso_ai_upscale_chroma_smooth_ = nil;
+  id<MTLComputePipelineState> pso_ai_upscale_chroma_ = nil;
+  id<MTLComputePipelineState> pso_ai_upscale_merge_ = nil;
 
   // v0.4.0 Complete Modern Darktable 5.7 FP32 Spatial/Geo/LUT Compute Pipelines
   id<MTLComputePipelineState> pso_hotpixels_u16_ = nil;
@@ -245,6 +263,9 @@ class MetalEngine {
   id<MTLBuffer> buf_mask_exp_f32_ = nil;      // Cached exposure mask for fused path
   id<MTLBuffer> buf_mask_cb_f32_ = nil;       // Cached colorbalancergb mask for fused path
   id<MTLBuffer> buf_dummy_f32_ = nil;
+  // B15 residual: 128-bin log histogram (atomic uint) + [sigma, samples] result.
+  id<MTLBuffer> buf_noise_hist_u32_ = nil;
+  id<MTLBuffer> buf_noise_est_f32_ = nil;
   id<MTLBuffer> buf_audit_ = nil;
   id<MTLBuffer> buf_scopes_hist_ = nil;
   id<MTLBuffer> buf_hdr_linear_f4_ = nil;

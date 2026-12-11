@@ -2876,7 +2876,14 @@ static void replay_opaque_entries(PipeState& st) {
   XmpParseOptions replay_opts;
   replay_opts.unsupported_policy = UnsupportedPolicy::Ignore;
   std::string replay_err;
-  if (!parse_darktable_xmp_string(xml.str(), replay, replay_err, replay_opts)) return;
+  if (!parse_darktable_xmp_string(xml.str(), replay, replay_err, replay_opts)) {
+    std::fprintf(stderr,
+                 "blazingtable: internal: opaque history replay failed to parse its own "
+                 "canonical .xmp (%s); %zu verbatim row(s) are preserved in the sidecar but "
+                 "not applied on render\n",
+                 replay_err.c_str(), st.opaque_entries.size());
+    return;
+  }
 
   for (const auto& oe : st.opaque_entries) {
     const std::string& op = oe.operation;
@@ -2919,10 +2926,23 @@ static void replay_opaque_entries(PipeState& st) {
     emit_spec_params(ojs, *spec, replay, /*include_xmp_only=*/true);
     emit_mask_for(ojs, *spec, replay);
     ojs << "}";
+    // JsonParser keeps a *reference* to the text it parses, so the string must
+    // outlive the parser. Binding it to the temporary returned by ojs.str() left
+    // it dangling and made the parse fail nondeterministically ("Unexpected EOF"),
+    // which silently dropped every catalogued opaque row (agx, lens,
+    // cacorrectrgb, channelmixerrgb, ...) from the rendered pipe.
+    const std::string ojs_text = ojs.str();
     JsonVal opv;
-    JsonParser jp(ojs.str());
+    JsonParser jp(ojs_text);
     std::string perr;
-    if (!jp.parse(opv, perr) || !opv.is_obj()) continue;
+    if (!jp.parse(opv, perr) || !opv.is_obj()) {
+      std::fprintf(stderr,
+                   "blazingtable: internal: opaque history row '%s' re-emitted invalid JSON "
+                   "(%s); the row stays verbatim in the sidecar but is not applied on "
+                   "render\n",
+                   op.c_str(), perr.c_str());
+      continue;
+    }
     *spec->enabled(st) = oe.enabled;
     apply_op_spec(*spec, st, opv.get("params"), oe.multi_priority, "opaque/" + op);
     if (const JsonVal* jmask = opv.get("mask"); jmask && spec->mask) {
