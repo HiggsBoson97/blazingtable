@@ -655,11 +655,23 @@ kernel void ai_rgb_denoise_f4(device const float4* src [[buffer(0)]],
     const float nm = max(noise_est[0], 1e-5f);
     // The recorded floor is a sigma, and the measured-path gains are multiples of
     // it (see metal_engine.mm), so the range sigmas may legitimately reach well
-    // past the ISO model's ~0.09 ceiling on a badly noisy export.
-    lsig = clamp(u.luma_sigma * nm, 0.0015f, 0.30f);
-    csig = clamp(u.chroma_sigma * nm, 0.004f, 0.35f);
+    // past the ISO model's ~0.09 ceiling on a badly noisy export. The floor is
+    // applied ONLY to a channel the user actually enabled: `strength: 0` /
+    // `chroma_strength: 0` must stay an exact zero, not a hidden 0.0015/0.004
+    // range sigma that averages a little anyway.
+    lsig = (u.luma_sigma > 1e-6f) ? clamp(u.luma_sigma * nm, 0.0015f, 0.30f) : 0.0f;
+    csig = (u.chroma_sigma > 1e-6f) ? clamp(u.chroma_sigma * nm, 0.004f, 0.35f) : 0.0f;
+  } else {
+    // EXIF-ISO path: below the low-ISO knee the noise model has nothing left to
+    // remove, so the range sigma is faded towards 0 with the ISO. Fading the
+    // WEIGHT instead (the previous bug) zeroed `inv_ly`, which made every 5x5
+    // neighbour weight exp(0) = 1: an unconditional spatial gaussian blur on
+    // every base-ISO frame, with the user's `strength` disconnected there.
+    lsig *= low_iso;
   }
-  const float inv_ly = (1.0f / max(lsig * lsig, 1e-8f)) * low_iso;
+  // Both channels inert: a true bit-exact identity with no VST round-trip.
+  if (lsig <= 1e-6f && csig <= 1e-6f) { dst[idx] = src[idx]; return; }
+  const float inv_ly = 1.0f / max(lsig * lsig, 1e-8f);
   const float inv_ch = 1.0f / max(csig * csig, 1e-8f);
 
   float acc_y = c_opp.x, wy_sum = 1.0f;
@@ -676,8 +688,12 @@ kernel void ai_rgb_denoise_f4(device const float4* src [[buffer(0)]],
       float dy_diff = nb.x - c_perc.x;
       float2 dc_diff = nb.yz - c_perc.yz;
       float sp = exp(-float(dx * dx + dy * dy) * 0.16f);
-      float wy = sp * exp(-(dy_diff * dy_diff) * inv_ly);
-      float wc = sp * exp(-(dot(dc_diff, dc_diff) + 0.35f * dy_diff * dy_diff) * inv_ch);
+      // A disabled channel takes no neighbour weight at all, so its accumulator
+      // collapses to the centre pixel exactly (the sums stay 1).
+      float wy = (lsig > 1e-6f) ? sp * exp(-(dy_diff * dy_diff) * inv_ly) : 0.0f;
+      float wc = (csig > 1e-6f)
+                     ? sp * exp(-(dot(dc_diff, dc_diff) + 0.35f * dy_diff * dy_diff) * inv_ch)
+                     : 0.0f;
       const float3 nlin = rgb_to_opp_linear(vst_encode(nsrc));
       acc_y += nlin.x * wy;
       wy_sum += wy;

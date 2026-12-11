@@ -19,7 +19,9 @@ Residual items left open by the Phase-2 (`p5-fieldtest-fixes`) branch:
            bound to a temporary `std::string` (`JsonParser jp(ojs.str())`).
   R3 (B15) `ai_denoise` must keep band-pass detail (>= 0.85 of `base`), suppress
            high-ISO chroma noise, and never shift the frame median by more than
-           0.5/255. Low-ISO / clean inputs must stay near-identity.
+           0.5/255. Low-ISO / clean inputs must stay near-identity, including a
+           real base-ISO fixture (EXIF 100) where the low-ISO gate must not turn
+           into an unconditional spatial blur.
   R4 (B16) `ai_upscale` x2 must not fabricate chroma detail: chroma HF energy
            must be <= 1.15x a Lanczos-3 reference while luma stays at least as
            sharp (MetalFX spatial SR on luma only, cubic B-spline chroma).
@@ -607,6 +609,47 @@ def section_r3_rgb_denoise(tmp: Path):
         dshift = abs(median(ydc) - median(ybc)) * 255.0
         check("R3d_clean_frame_stays_near_identity", mad <= 1.0 and dshift <= 0.5,
               f"mean|luma d|={mad:.3f}/255 |dp50|={dshift:.3f}/255")
+
+    # R3e - REAL base ISO. `gen_torture_dng` tags its DNG at EXIF ISO 3200, so
+    # R3d never exercises the low-ISO branch (`smoothstep(100, 400, iso) == 0`).
+    # There the old kernel zeroed `inv_ly` instead of the range sigma, so every
+    # 5x5 neighbour weight became exp(0) = 1: an unconditional gaussian blur
+    # (measured mean 5.08/255, p99 53.5/255) with the `strength` knob dead.
+    lo = tmp / "r3_iso100.dng"
+    patched_lo = patch_dng_u16(clean, lo, 34855, [100])     # PhotographicSensitivity
+    check("R3e_iso100_fixture_generated", patched_lo >= 1, f"iso_tags_patched={patched_lo}")
+    den0 = {"op": "ai_denoise", "instance": 0, "params": {"strength": 0.0}}
+    base_lo = render("iso100_base", [], lo)
+    den_lo = render("iso100_den", [den], lo)
+    flat_lo = render("iso100_den_strength0", [den0], lo)
+    if base_lo is None or den_lo is None or flat_lo is None:
+        check("R3e_iso100_default_strength_is_near_identity", False, "render failed")
+        check("R3f_iso100_strength_zero_is_bit_exact_identity", False, "render failed")
+    else:
+        wl, hl, rows_bl = base_lo
+        _, _, rows_dl = den_lo
+        wf, hf, rows_fl = flat_lo
+        _, _, _, ybl = planes(rows_bl, wl, hl)
+        _, _, _, ydl = planes(rows_dl, wl, hl)
+        dl = sorted(abs(a - b) * 255.0 for a, b in zip(ybl, ydl))
+        mad_lo = sum(dl) / max(len(dl), 1)
+        p99_lo = dl[int(0.99 * (len(dl) - 1))] if dl else 0.0
+        check("R3e_iso100_default_strength_is_near_identity",
+              mad_lo <= 0.5 and p99_lo <= 2.0,
+              f"mean|luma d|={mad_lo:.3f}/255 p99={p99_lo:.3f}/255 (want <= 0.5 / <= 2.0)")
+        # R3f - `strength: 0` must be a TRUE identity on a base-ISO frame: no VST
+        # round-trip, no opponent/DWT gamut-map round-trip, so every channel is
+        # bit-identical to the un-denoised render.
+        dmax = 0.0
+        if (wl, hl) == (wf, hf):
+            for ra, rb in zip(rows_bl, rows_fl):
+                for pa, pb in zip(ra, rb):
+                    dmax = max(dmax, max(abs(pa[0] - pb[0]), abs(pa[1] - pb[1]),
+                                         abs(pa[2] - pb[2])))
+        else:
+            dmax = 1.0
+        check("R3f_iso100_strength_zero_is_bit_exact_identity", dmax == 0.0,
+              f"max|d|={dmax * 65535.0:.0f}/65535 (want 0)")
 
 
 # ---------------------------------------------------------------------------

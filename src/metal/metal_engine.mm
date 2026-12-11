@@ -2186,8 +2186,15 @@ bool MetalEngine::execute(const PipeState& state,
       }
 
       // AI RGB Denoise + Exact Wavelet DWT Detail Recovery
-      if (state.ane.rgb_denoise.enabled || state.ane.ai_denoise) {
-        const float str = state.ane.rgb_denoise.enabled ? state.ane.rgb_denoise.strength : state.ane.ai_denoise_strength;
+      //
+      // `strength: 0` is a documented bit-exact identity, so the stage must not
+      // run at all: the VST/opponent round-trip (and the DWT stage's gamut-map
+      // round-trip) can move a channel by an ULP even with a zero range sigma.
+      const float rgb_denoise_strength =
+          state.ane.rgb_denoise.enabled ? state.ane.rgb_denoise.strength : state.ane.ai_denoise_strength;
+      if ((state.ane.rgb_denoise.enabled || state.ane.ai_denoise) &&
+          std::clamp(rgb_denoise_strength, 0.0f, 1.0f) > 1e-6f) {
+        const float str = rgb_denoise_strength;
         const float det = state.ane.rgb_denoise.enabled ? state.ane.rgb_denoise.detail_recovery : 0.35f;
         const float cstr = state.ane.rgb_denoise.enabled ? state.ane.rgb_denoise.chroma_strength : 0.85f;
         id<MTLBuffer> pre_denoise = buf_orig_f4_;
@@ -2253,9 +2260,12 @@ bool MetalEngine::execute(const PipeState& state,
         // rejects everything beyond a few sigma (real edges), and the DWT stage
         // below returns the 3-7 px micro-texture the user asked for.
         const float luma_gain_measured = 5.0f * sm;
+        // A zero `strength` must not be clamped up to the 0.0015 range-sigma floor
+        // (0 is a bit-exact identity, the floor is a real, if small, blur).
         adu.luma_sigma = measure_noise
                              ? luma_gain_measured
-                             : std::clamp(luma_gain_iso * noise_perc, 0.0015f, 0.09f);
+                             : (sm <= 1e-6f ? 0.0f
+                                            : std::clamp(luma_gain_iso * noise_perc, 0.0015f, 0.09f));
         // The 1-3 px (Nyquist) octave of the residual is the one band where "the
         // detail the user wants back" and "the grain the user asked to remove"
         // are physically the same signal. On RAW the EXIF ISO pins the noise
@@ -2264,10 +2274,12 @@ bool MetalEngine::execute(const PipeState& state,
         // weight puts the export's own grain straight back (the field report's
         // "denoise then grain returns"). 3-7 px micro-texture is not attenuated.
         adu.fine_gain = measure_noise ? 0.30f : 1.0f;
-        adu.chroma_sigma = measure_noise
-                               ? 11.0f * sm * std::clamp(cstr, 0.0f, 1.0f)
-                               : std::clamp(11.0f * sm * std::clamp(cstr, 0.0f, 1.0f) * noise_perc,
-                                            0.004f, 0.22f);
+        const float cg = 11.0f * sm * std::clamp(cstr, 0.0f, 1.0f);
+        // Likewise `chroma_strength: 0` disables chroma averaging outright: keep 0
+        // as 0 instead of clamping it up to the 0.004 range-sigma floor.
+        adu.chroma_sigma = (cg <= 1e-6f)
+                               ? 0.0f
+                               : (measure_noise ? cg : std::clamp(cg * noise_perc, 0.004f, 0.22f));
         adu.detail_recovery = std::clamp(det, 0.0f, 1.0f);
         adu.step_stride = 1u;
         if (measure_noise) {
@@ -2295,7 +2307,6 @@ bool MetalEngine::execute(const PipeState& state,
           [enc setBuffer:buf_noise_est_f32_ offset:0 atIndex:1];
           [enc setBytes:&nu length:sizeof(nu) atIndex:2];
           dispatch_2d(enc, pso_ai_noise_resolve_, 1, 1);
-          stats.used_ane = true;
         }
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1]; [enc setBytes:&adu length:sizeof(adu) atIndex:2];
         [enc setBuffer:buf_noise_est_f32_ offset:0 atIndex:3];
