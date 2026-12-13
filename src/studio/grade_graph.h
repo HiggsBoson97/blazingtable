@@ -116,7 +116,7 @@ struct GradeRasterMask {
 
 struct GradeAiMask {
   bool enabled = false;
-  std::string mode = "subject";  // subject | point | box
+  std::string mode = "subject";  // one of kSupportedAiModes (core/types.h)
   float feather = 0.02f;
   bool invert = false;
   std::vector<std::array<float, 2>> points;

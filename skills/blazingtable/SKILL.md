@@ -4,7 +4,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
   kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
   agent-driven editing sessions, and cull ranking.
-version: 0.8.0
+version: 0.8.1
 ---
 
 # blazingtable
@@ -50,7 +50,8 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   `--icc-intent PERCEPTUAL|RELATIVE_COLORIMETRIC|SATURATION|ABSOLUTE_COLORIMETRIC`,
   `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom <n>`.
 - AI: `--ai-raw-denoise [s]`, `--ai-raw-blend [b]`, `--ai-denoise [s]`, `--ai-detail [d]`,
-  `--ai-upscale 2|4`, `--ai-upscale-sharpness [s]`, `--ai-mask subject|point|box`,
+  `--ai-upscale 2|4`, `--ai-upscale-sharpness [s]`,
+  `--ai-mask subject|background|sky|skin|hair|eyes|teeth|clothes|point|box`,
   `--ai-mask-out <png>`, `--ai-mask-overlay`, `--ane`. Prefer defaults.
 - Optics/look: `--auto-lens` (needs EXIF), `--auto-grade`, `--match-look <ref...>`,
   `--match-groups`, `--impact`, `--force-match`.

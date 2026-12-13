@@ -759,6 +759,7 @@ int run_render(int argc, char** argv) {
            << ",\"ai\":{\"used\":" << (stats.used_ane ? "true" : "false")
            << ",\"mask_backend\":\"" << bt::json_escape(stats.ai_mask_backend) << "\""
            << ",\"mask_ms\":" << stats.ai_mask_ms
+           << ",\"preview_exposure\":" << stats.ai_preview_exposure
            << ",\"raw_denoise_backend\":\"" << bt::json_escape(stats.ai_raw_denoise_backend) << "\""
            << ",\"raw_denoise_sigma_q\":" << stats.ai_raw_denoise_sigma_q
            << ",\"iso\":" << info.iso

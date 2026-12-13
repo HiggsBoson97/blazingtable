@@ -88,22 +88,25 @@ def main():
         check('P1_4_bridge_edr_export_tone_mapping',bp.returncode==0,bp.stderr[-160:])
         # 5. Generic edit-recipe contract: every op/key round-trips through XMP and canonical JSON.
         Contract(CLI, t/'contract', check).run_all()
-        # 6. Drawn masks affect toneequal outside fused fast path.
+        # 6. Drawn masks affect toneequal / channelmixerrgb / colorequal outside fused fast path.
+        #    colorequal (E6 Oklab) is strictly achromatic-preserving on pure grey, so test its
+        #    desaturation mask on a chromatic warm patch where sat=0 actually has chroma to remove.
         write_png(t/'gray.png',64,64,lambda x,y:(90,90,90))
+        write_png(t/'warm.png',64,64,lambda x,y:(140,90,60))
         mask={'shapes':[{'type':'circle','cx':0.2,'cy':0.5,'radius':0.18,'feather':0.01}]}
         specs={
-          'toneequal':{'op':'toneequal','params':{'ev':[4]*9,'smoothing':1.0},'mask':mask},
-          'channelmixerrgb':{'op':'channelmixerrgb','params':{'illuminant':7,'adaptation':1,'x':0.28,'y':0.30},'mask':mask},
-          'colorequal':{'op':'colorequal','params':{'sat':[0.0]*8,'hue':[0.0]*8,'bright':[1.0]*8,'threshold':0.0},'mask':mask},
+          'toneequal':('gray.png',(90,90,90),{'op':'toneequal','params':{'ev':[4]*9,'smoothing':1.0},'mask':mask}),
+          'channelmixerrgb':('gray.png',(90,90,90),{'op':'channelmixerrgb','params':{'illuminant':7,'adaptation':1,'x':0.28,'y':0.30},'mask':mask}),
+          'colorequal':('warm.png',(140,90,60),{'op':'colorequal','params':{'sat':[0.0]*8,'hue':[0.0]*8,'bright':[1.0]*8,'threshold':0.0},'mask':mask}),
         }
         mask_ok=True; details=[]
-        for name,op in specs.items():
+        for name,(src_name,expect_out,op) in specs.items():
             (t/(name+'.json')).write_text(json.dumps({'ops':[op]}))
-            q=cli(t/'gray.png',t/(name+'_masked.png'),'--edit-json',t/(name+'.json'))
+            q=cli(t/src_name,t/(name+'_masked.png'),'--edit-json',t/(name+'.json'))
             if q.returncode: mask_ok=False; details.append(name+':rc'); continue
             w,h,bd,ch,bpp,rows=read_png16(t/(name+'_masked.png'))
             inside=pix(rows,ch,bpp,12,32); outside=pix(rows,ch,bpp,58,32)
-            if inside==outside or outside!=(90,)*ch:
+            if inside==outside or outside!=expect_out[:ch]:
                 mask_ok=False; details.append(name+f':in{inside}/out{outside}')
         check('P1_6_masks_te_chmix_colorequal',mask_ok,';'.join(details))
         # 7. Daemon per-request color/state hygiene.

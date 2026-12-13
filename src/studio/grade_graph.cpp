@@ -703,6 +703,16 @@ bool check_mask(const GradeMask& m, const std::string& where, std::string& err) 
     if (!bits_finite(f32_bits(v))) return bad("ai.box");
   }
   if (!bits_finite(f32_bits(m.ai.feather))) return bad("ai.feather");
+  // `ai.mode` is the closed enum owned by the core catalog. A graph that names any
+  // other prompt used to hash, validate and then render `subject` silently, which
+  // is how `ai: {mode: "skin"}` passed `grade.validate` while the published mask
+  // schema never advertised it. A `.btgrade` may only carry a mode the ANE engine
+  // can actually segment.
+  if (m.ai.enabled && !is_supported_ai_mode(m.ai.mode)) {
+    err = "unsupported ai.mode '" + m.ai.mode + "' in " + where +
+          ".mask.ai.mode; supported modes: " + kSupportedAiModesList;
+    return false;
+  }
   return true;
 }
 
@@ -744,6 +754,13 @@ bool validate_graph(const GradeGraph& graph, std::string& err) {
         return false;
       }
       if (!check_param_value(p, where, err)) return false;
+      if (n.op == "ai_mask" && p.key == "mode") {
+        if (p.kind != ParamKind::String || !is_supported_ai_mode(p.str)) {
+          err = "unsupported ai.mode '" + p.str + "' in " + where +
+                ".params.mode; supported modes: " + kSupportedAiModesList;
+          return false;
+        }
+      }
     }
     if (!bits_finite(f32_bits(n.blend.opacity)) || !bits_finite(f32_bits(n.blend.parameter))) {
       err = where + " has a non-finite blend parameter";

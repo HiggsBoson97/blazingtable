@@ -248,10 +248,16 @@ struct AiRawDenoiseUniformsGPU {
   float black[4];
 };
 
-struct AiPreviewUniformsGPU { uint32_t src_w, src_h, dst_w, dst_h; };
+struct AiPreviewUniformsGPU {
+  uint32_t src_w, src_h, dst_w, dst_h;
+  float exposure, _pad0, _pad1, _pad2;
+};
 struct AiMaskPreviewSampleUniformsGPU {
   uint32_t dst_w, dst_h, src_w, src_h, flip_mode, _pad0, _pad1, _pad2;
   float crop[4];
+  float row0[4], row1[4], row2[4];  // cam_to_rec2020 (identity for RGB input)
+  float exposure;
+  float _pad3, _pad4, _pad5;
 };
 
 struct AiMaskRefineUniformsGPU {
@@ -1010,6 +1016,43 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
   }
 }
 
+// Scene-linear auto-exposure for the ANE preview (computed on the shared
+// Rec2020 preview buffer AFTER cam_to_rec2020 + upright flip + crop).
+//
+// Vision/CoreML are trained on display-range images. A floodlit ISO-4000 RAW
+// frame is still normalised to a clipping white of 1.0, so its faces sit 2-4
+// stops under mid-gray and both `VNDetectFaceLandmarksRequest` and
+// `VNDetectFaceRectanglesRequest` return nothing (measured on DSC01401/01503:
+// zero faces, `ai.skin` 0.0% on target faces). Lift the scene median toward
+// 0.18 (clamped to [1, 8]) with a Reinhard-safe p98 highlight cap (2.5 / p98).
+static float ai_preview_exposure_gain_rec2020(const float* px, uint32_t w, uint32_t h) {
+  if (px == nullptr || w < 8 || h < 8) return 1.0f;
+  const double npix = double(w) * double(h);
+  const uint32_t step = std::max<uint32_t>(1u, uint32_t(std::sqrt(npix / 40000.0)));
+  std::vector<float> luma;
+  luma.reserve(size_t((w / step + 1) * (h / step + 1)));
+  for (uint32_t y = 0; y < h; y += step) {
+    const float* row = px + size_t(y) * w * 4;
+    for (uint32_t x = 0; x < w; x += step) {
+      const float* p = row + size_t(x) * 4;
+      luma.push_back(std::max(0.0f, 0.2627f * p[0] + 0.6780f * p[1] + 0.0593f * p[2]));
+    }
+  }
+  if (luma.size() < 64) return 1.0f;
+  const size_t n = luma.size();
+  auto quantile = [&](double f) {
+    const size_t k = std::min(n - 1, size_t(f * double(n)));
+    std::nth_element(luma.begin(), luma.begin() + std::ptrdiff_t(k), luma.end());
+    return luma[k];
+  };
+  const float p50 = quantile(0.50);
+  const float p98 = quantile(0.98);
+  float gain = 0.18f / std::max(p50, 1e-5f);
+  gain = std::clamp(gain, 1.0f, 8.0f);
+  if (p98 > 1e-5f) gain = std::min(gain, 2.5f / p98);
+  return std::max(1.0f, gain);
+}
+
 bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                            const AiMaskSpec& spec,
                                            float opacity,
@@ -1026,7 +1069,9 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                            uint32_t flip_mode,
                                            const CropParams& crop) {
   const double t0 = now_ms();
-  const uint32_t max_side = 768u;
+  // 1280 keeps ~2.1x the linear detail of the old 768 preview: faces that only
+  // occupy 2-3% of a wide stage shot stay inside Vision's reliable range.
+  const uint32_t max_side = 1280u;
   uint32_t pw = w, ph = h;
   if (std::max(w, h) > max_side) {
     double s = double(max_side) / double(std::max(w, h));
@@ -1048,6 +1093,7 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                                options:MTLResourceStorageModeShared];
       ai_preview_w_ = pw; ai_preview_h_ = ph;
       ai_preview_valid_ = false;
+  ai_preview_exposure_ = 1.0f;
     }
     if (!ai_preview_valid_) {
       AiMaskPreviewSampleUniformsGPU su{};
@@ -1057,6 +1103,13 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
       su.flip_mode = flip_mode;
       su.crop[0] = crop.enabled ? crop.cx : 0.0f; su.crop[1] = crop.enabled ? crop.cy : 0.0f;
       su.crop[2] = crop.enabled ? crop.cw : 1.0f; su.crop[3] = crop.enabled ? crop.ch : 1.0f;
+      static constexpr float kIdentity3[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+      const float* cm = raw_.info.is_rgb_input ? kIdentity3 : cam_to_rec2020_active_;
+      for (int c = 0; c < 4; ++c) { su.row0[c] = 0.0f; su.row1[c] = 0.0f; su.row2[c] = 0.0f; }
+      su.row0[0] = cm[0]; su.row0[1] = cm[1]; su.row0[2] = cm[2];
+      su.row1[0] = cm[3]; su.row1[1] = cm[4]; su.row1[2] = cm[5];
+      su.row2[0] = cm[6]; su.row2[1] = cm[7]; su.row2[2] = cm[8];
+      su.exposure = 1.0f;
       id<MTLCommandBuffer> scb = [queue_ commandBuffer];
       id<MTLComputeCommandEncoder> senc = [scb computeCommandEncoder];
       [senc setBuffer:sensor_img offset:0 atIndex:0];
@@ -1067,15 +1120,21 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
       [scb commit];
       [scb waitUntilCompleted];
       stats.dispatch_count += 1;
+      ai_preview_exposure_ = raw_.info.is_rgb_input
+          ? 1.0f
+          : ai_preview_exposure_gain_rec2020(
+                static_cast<const float*>(buf_ai_preview_f4_.contents), pw, ph);
       ai_preview_valid_ = true;
     }
+    if (std::fabs(ai_preview_exposure_ - 1.0f) > 1e-4f) stats.ai_preview_exposure = ai_preview_exposure_;
     preview_src = buf_ai_preview_f4_;
     preview_src_w = pw; preview_src_h = ph;
   }
   {
     id<MTLCommandBuffer> pcb = [queue_ commandBuffer];
     id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
-    AiPreviewUniformsGPU pu{preview_src_w, preview_src_h, pw, ph};
+    AiPreviewUniformsGPU pu{preview_src_w, preview_src_h, pw, ph,
+                            can_snapshot ? ai_preview_exposure_ : 1.0f, 0.0f, 0.0f, 0.0f};
     [penc setBuffer:preview_src offset:0 atIndex:0];
     [penc setBuffer:prev_buf offset:0 atIndex:1];
     [penc setBytes:&pu length:sizeof(pu) atIndex:2];
@@ -1411,6 +1470,7 @@ bool MetalEngine::execute(const PipeState& state,
   // The ANE preview snapshot is rebuilt from this render's demosaic output (see
   // compute_ai_mask_into_buf): one snapshot, shared by every AI mask below.
   ai_preview_valid_ = false;
+  ai_preview_exposure_ = 1.0f;
   auto abort_render = [&](const std::string& msg) {
     // Nothing this render encoded can be trusted to have reached its
     // destination buffer (the command buffer is dropped uncommitted, or it

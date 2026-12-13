@@ -218,6 +218,7 @@ class MetalEngine {
   id<MTLBuffer> buf_ai_preview_f4_ = nil;
   uint32_t ai_preview_w_ = 0, ai_preview_h_ = 0;
   bool ai_preview_valid_ = false;
+  float ai_preview_exposure_ = 1.0f;
   id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_sensor_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_rgb_denoise_ = nil;

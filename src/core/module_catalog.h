@@ -35,6 +35,8 @@ struct EngineParamMeta {
   //                 `.btgrade` dump, but no Metal uniform consumes it yet, so
   //                 the schema publishes it as carried, never as a rendered knob
   std::string effect = "pixels";
+  // Closed string enum published as `"allowed":[...]`; empty == unconstrained.
+  std::vector<std::string> allowed = {};
   // Internal alias for `effect == "carried"`: keeps the published contract
   // (which omits carried fields when asked to) and the verbatim `.btgrade`
   // writer sharing one catalog.

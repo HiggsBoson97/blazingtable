@@ -136,7 +136,7 @@ can be fed straight back to `render --edit-json`, `render --validate`,
 `schema masks` publishes the mask contract: `shapes[]` (ellipse, circle,
 gradient, brush, path with `union|intersect|diff`), `parametric`
 (Jz/Cz/hz/gray/red/green/blue), `raster` (`rasterfile`), `ai`
-(`subject|point|box`) and `blend_mode` (`normal|multiply|luminance|chroma`).
+(`subject|background|sky|skin|hair|eyes|teeth|clothes|point|box`) and `blend_mode` (`normal|multiply|luminance|chroma`).
 
 ### Instance numbering
 

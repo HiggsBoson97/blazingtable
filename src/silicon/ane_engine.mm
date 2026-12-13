@@ -511,6 +511,31 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
           }
         };
 
+        // Inner-face box rasterizer: SkinTruth v2 samples the middle 52% of the
+        // detected face box (0.24..0.76 on both axes) so hair, scarves, collars
+        // and background never enter a skin measurement. Faces that Vision finds
+        // without a usable contour (rectangles-only detection, turned heads) use
+        // exactly the same inset, which keeps `ai.skin` on flesh instead of
+        // falling back to an un-gated whole-frame Lab locus.
+        auto rasterize_inset_box = [&](const FaceInfo& fi, float lo, float hi,
+                                       std::vector<float>& target) {
+          float cx = 0.5f * (fi.x0 + fi.x1) * float(mw);
+          float cy = 0.5f * (fi.y0 + fi.y1) * float(mh);
+          float rx = std::max(2.0f, 0.5f * (fi.x1 - fi.x0) * (hi - lo) * float(mw));
+          float ry = std::max(2.0f, 0.5f * (fi.y1 - fi.y0) * (hi - lo) * float(mh));
+          int y0 = std::max(0, int(cy - ry - 2.0f)), y1 = std::min(int(mh) - 1, int(cy + ry + 2.0f));
+          int x0 = std::max(0, int(cx - rx - 2.0f)), x1 = std::min(int(mw) - 1, int(cx + rx + 2.0f));
+          for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+              float dx = (float(x) - cx) / rx, dy = (float(y) - cy) / ry;
+              float d = std::max(std::fabs(dx), std::fabs(dy));
+              float v = std::clamp((1.0f - d) * 3.0f, 0.0f, 1.0f);
+              float& dst = target[size_t(y) * mw + x];
+              dst = std::max(dst, v);
+            }
+          }
+        };
+
         auto rasterize_closed_polygon = [&](const std::vector<std::pair<float, float>>& poly, std::vector<float>& target) {
           if (poly.size() < 3) return;
           float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
@@ -581,10 +606,52 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
                 fi.contour_px.emplace_back(fcx - fw_px * 0.34f, ftop + fh_px * 0.14f);
                 rasterize_closed_polygon(fi.contour_px, face_poly_m);
               }
+              if (fi.contour_px.empty()) {
+                // Vision returned the face but no jawline contour (profile/turned
+                // head or heavy shadow): keep the face as a first-class face with
+                // the SkinTruth v2 inner 52% box instead of dropping it.
+                rasterize_inset_box(fi, 0.24f, 0.76f, face_poly_m);
+              }
               rasterize_region_soft(f.landmarks.leftEye, bb, 1.0f, feature_excl_m);
               rasterize_region_soft(f.landmarks.rightEye, bb, 1.0f, feature_excl_m);
               rasterize_region_soft(f.landmarks.innerLips, bb, 0.5f, feature_excl_m);
               faces.push_back(std::move(fi));
+            }
+          }
+
+          // Second face pass: VNDetectFaceRectanglesRequest finds faces the
+          // landmark request rejects (small, occluded, turned, dim). Merge every
+          // non-overlapping box so a real portrait never reaches the un-gated
+          // whole-frame Lab locus — that fall-through is exactly what painted
+          // 24.5% of the upper brick wall on DSC01401 / DSC01503 while missing
+          // every face.
+          {
+            VNDetectFaceRectanglesRequest* rReq = [[VNDetectFaceRectanglesRequest alloc] init];
+            NSError* rerr = nil;
+            if ([handler performRequests:@[ rReq ] error:&rerr]) {
+              for (VNFaceObservation* f in rReq.results) {
+                CGRect bb = f.boundingBox;
+                FaceInfo fi;
+                fi.x0 = float(bb.origin.x);
+                fi.y0 = float(1.0 - (bb.origin.y + bb.size.height));
+                fi.x1 = float(bb.origin.x + bb.size.width);
+                fi.y1 = float(1.0 - bb.origin.y);
+                float area = std::max(1e-6f, (fi.x1 - fi.x0) * (fi.y1 - fi.y0));
+                bool duplicate = false;
+                for (const auto& known : faces) {
+                  float ix = std::min(fi.x1, known.x1) - std::max(fi.x0, known.x0);
+                  float iy = std::min(fi.y1, known.y1) - std::max(fi.y0, known.y0);
+                  if (ix <= 0.0f || iy <= 0.0f) continue;
+                  float inter = ix * iy;
+                  float other = std::max(1e-6f, (known.x1 - known.x0) * (known.y1 - known.y0));
+                  float iou = inter / std::max(1e-6f, area + other - inter);
+                  float cover = inter / std::min(area, other);
+                  if (iou > 0.35f || cover > 0.60f) { duplicate = true; break; }
+                }
+                if (duplicate) continue;
+                rasterize_inset_box(fi, 0.24f, 0.76f, face_poly_m);
+                faces.push_back(std::move(fi));
+              }
             }
           }
 
@@ -703,11 +770,24 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
               }
             }
           } else {
-            // Non-face portrait or synthetic patch: tight CIE Lab skin locus (rejects red/brown/dark clothes!)
+            // No face AND no person: a synthetic patch, a flat texture or a frame
+            // Vision genuinely cannot resolve. Keep the tight CIE Lab skin locus
+            // (it is what makes `--ai-mask skin` work on crops, product shots and
+            // the golden synthetic patches).
+            //
+            // With a person present (`has_person`) the locus is NOT applied
+            // un-gated: a soft shoulder ramp around the segmented subject keeps
+            // warm brick walls, wooden doors and stage drapes out of the matte.
+            // The old `p_gate = 1.0f` fallback lit up 24.5% of the frame on
+            // DSC01401/DSC01503.
             for (uint32_t y = 0; y < mh; ++y) {
               for (uint32_t x = 0; x < mw; ++x) {
                 size_t i = size_t(y) * mw + x;
-                float p_gate = has_person ? person_m[i] : 1.0f;
+                float p_gate = 1.0f;
+                if (has_person) {
+                  const float t = std::clamp((person_m[i] - 0.25f) / 0.30f, 0.0f, 1.0f);
+                  p_gate = t * t * (3.0f - 2.0f * t);  // smoothstep(0.25, 0.55, person)
+                }
                 if (p_gate < 0.02f) continue;
                 float L, a, b_l;
                 bgra_to_lab(x, y, L, a, b_l);

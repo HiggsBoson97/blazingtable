@@ -169,10 +169,21 @@ static void parse_json_mask(const JsonVal& jmask,
     bp.raster_mask_invert = rast->get_b("invert", false);
   }
 
-  // v0.3.0 Native Apple Silicon AI mask (subject / point / box)
+  // v0.3.0 Native Apple Silicon AI mask (subject / point / box) — v0.8.1 adds the
+  // full semantic ladder. `kSupportedAiModes` is the one list; an unknown mode is
+  // a typed error here instead of a silent fall-back to `subject`.
   if (const auto* ai = jmask.get("ai"); ai && ai->is_obj()) {
     out.ai.enabled = true;
     out.ai.mode = ai->get_s("mode", "subject");
+    if (!is_supported_ai_mode(out.ai.mode)) {
+      DiagnosticIssue d;
+      d.severity = "error";
+      d.code = "UNKNOWN_AI_MODE";
+      d.json_pointer = ptr + "/ai/mode";
+      d.message = "Unsupported AI mask mode '" + out.ai.mode + "'; supported modes: " +
+                  kSupportedAiModesList;
+      diags.push_back(std::move(d));
+    }
     out.ai.feather = std::clamp(ai->get_f("feather", 0.02f), 0.002f, 0.5f);
     out.ai.invert = ai->get_b("invert", false);
     out.ai.export_png_path = ai->get_s("export_png", "");
@@ -583,7 +594,19 @@ struct CustomKey {
   std::string alias = {};
   bool optional = false;
   const char* effect = "pixels";
+  // Closed string enum (e.g. ai_mask.mode). Empty == any string. Published in the
+  // op catalog as `"allowed":[...]` so introspection and validation cannot
+  // disagree about which values the renderer can actually execute.
+  std::vector<std::string> allowed = {};
 };
+
+// The canonical `ai.mode` closed enum as a vector, for the custom-op key table.
+static std::vector<std::string> ai_mode_enum() {
+  std::vector<std::string> v;
+  v.reserve(kSupportedAiModeCount);
+  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) v.emplace_back(kSupportedAiModes[i]);
+  return v;
+}
 
 static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
   static const std::map<std::string, std::vector<CustomKey>> keys = [] {
@@ -599,7 +622,9 @@ static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
         {"crop", nums({"cx", "cy", "cw", "ch"})},
         {"rgblevels", nums({"black", "gray", "white"})},
         {"rasterfile", {{"mode", "integer"}, {"path", "string"}, {"file", "string"}}},
-        {"ai_mask", {{"mode", "string"}, {"feather", "number"}, {"invert", "boolean"}, {"export_png", "string", 1, "", true, "writes_file"},
+        {"ai_mask", {{std::string("mode"), "string", 1, "", false, "pixels", ai_mode_enum()},
+                     {"feather", "number"}, {"invert", "boolean"},
+                     {"export_png", "string", 1, "", true, "writes_file"},
                      {"points", "points", 1, "", true}, {"box", "number", 4, "", true}}},
         {"colorbalancergb",
          nums({"shadows_Y", "shadows_C", "shadows_H", "midtones_Y", "midtones_C", "midtones_H", "highlights_Y",
@@ -901,6 +926,7 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
         if (!k.alias.empty()) pm.alias_of = k.alias;
         pm.optional = k.optional;
         pm.effect = k.effect;
+        pm.allowed = k.allowed;
         m.params.push_back(std::move(pm));
       }
       out.push_back(std::move(m));
@@ -993,6 +1019,12 @@ std::string engine_op_catalog_json() {
         for (size_t k = 0; k < p.values.size(); ++k) os << (k ? "," : "") << p.values[k];
         os << "]";
       }
+      if (!p.allowed.empty()) {
+        os << ",\"allowed\":[";
+        for (size_t k = 0; k < p.allowed.size(); ++k)
+          os << (k ? "," : "") << "\"" << json_escape(p.allowed[k]) << "\"";
+        os << "]";
+      }
       if (!p.alias_of.empty()) os << ",\"alias_of\":\"" << json_escape(p.alias_of) << "\"";
       if (p.optional) os << ",\"optional\":true";
       if (p.effect != "pixels") os << ",\"effect\":\"" << json_escape(p.effect) << "\"";
@@ -1006,6 +1038,16 @@ std::string engine_op_catalog_json() {
 
 std::string engine_mask_schema_json() {
   std::ostringstream os;
+  // The AI mode list is generated from `kSupportedAiModes`, never retyped: this
+  // is the same table `parse_json_mask()`, the `ai_mask` op validator and
+  // `grade.validate` consult, so the advertised contract cannot drift from what
+  // the ANE engine can segment.
+  std::string ai_modes;
+  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) {
+    ai_modes += (i ? ",\"" : "\"");
+    ai_modes += kSupportedAiModes[i];
+    ai_modes += "\"";
+  }
   os << "{\"space\":[\"upright\",\"sensor\"],\"default_space\":\"upright\""
      << ",\"shapes\":[\"ellipse\",\"circle\",\"gradient\",\"brush\",\"path\"]"
      << ",\"shape_ops\":[\"union\",\"intersect\",\"diff\"],"
@@ -1015,7 +1057,7 @@ std::string engine_mask_schema_json() {
      << "\"parametric_fields\":[\"min\",\"low\",\"high\",\"max\",\"boost\",\"feather\",\"blur\"],"
      << "\"raster\":{\"fields\":[\"source\",\"instance\",\"id\",\"invert\"],"
      << "\"sources\":[\"rasterfile\"]},"
-     << "\"ai\":{\"modes\":[\"subject\",\"point\",\"box\"],"
+     << "\"ai\":{\"modes\":[" << ai_modes << "],"
      << "\"fields\":[\"mode\",\"feather\",\"invert\",\"points\",\"box\"]},"
      << "\"blend_modes\":[\"normal\",\"multiply\",\"luminance\",\"chroma\"],"
      << "\"combine\":[\"exclusive\",\"inclusive\"]}";
@@ -1547,6 +1589,18 @@ static void validate_custom_params(const std::string& op,
       if (!value.is_str()) {
         add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
                        "Parameter '" + key + "' for operation '" + op + "' must be a string");
+        continue;
+      }
+      if (!ck->allowed.empty() &&
+          std::find(ck->allowed.begin(), ck->allowed.end(), value.str) == ck->allowed.end()) {
+        std::string allowed_list;
+        for (const auto& a : ck->allowed) allowed_list += (allowed_list.empty() ? "" : ", ") + a;
+        // `ai.mode` has its own boundary code so an agent can branch on it
+        // instead of pattern-matching a message.
+        add_param_diag(diags, op == "ai_mask" && key == "mode" ? "UNKNOWN_AI_MODE" : "INVALID_PARAM_VALUE",
+                       op, inst, kp,
+                       "Unsupported value '" + value.str + "' for '" + key + "'; supported values: " +
+                           allowed_list);
       }
       continue;
     }

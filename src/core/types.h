@@ -3,6 +3,7 @@
 #include "core/dng_color.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -109,6 +110,39 @@ struct ParametricMask {
   bool invert = false;
 };
 
+// =============================================================================
+// THE ONE canonical `ai.mode` list.
+//
+// Every surface that advertises or accepts an AI mask mode resolves membership
+// through this table and nothing else:
+//   * `engine_mask_schema_json()`      (`schema masks` / `schema all`)
+//   * `engine_op_catalog_json()`       (`schema ops`, the `ai_mask` op entry)
+//   * `parse_json_mask()`              (an `ai` mask object on any op)
+//   * `validate_custom_params()`       (the standalone `ai_mask` op)
+//   * `bt::studio::check_mask()`       (`grade.validate` on a `.btgrade` graph)
+//   * the ANE engine's mode switch      (`src/silicon/ane_engine.mm`)
+// The eight semantic prompts are Apple Vision / CoreML mattes; `point` and `box`
+// are the interactive seed modes. Anything else is a typed error
+// (`UNKNOWN_AI_MODE`) instead of a silent fall-through to `subject`, which is
+// what let `ai: {mode: "skin"}` pass `grade.validate` while the engine mask
+// schema never advertised it.
+// =============================================================================
+inline constexpr const char* kSupportedAiModes[] = {
+    "subject", "background", "sky",    "skin",    "hair",
+    "eyes",    "teeth",      "clothes", "point",   "box"};
+inline constexpr std::size_t kSupportedAiModeCount =
+    sizeof(kSupportedAiModes) / sizeof(kSupportedAiModes[0]);
+// Comma-separated form for human-facing diagnostics ("subject, background, ...").
+inline const char* const kSupportedAiModesList =
+    "subject, background, sky, skin, hair, eyes, teeth, clothes, point, box";
+
+inline bool is_supported_ai_mode(const std::string& mode) {
+  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) {
+    if (mode == kSupportedAiModes[i]) return true;
+  }
+  return false;
+}
+
 struct AiMaskPoint {
   float x = 0.5f;   // normalized [0..1]
   float y = 0.5f;
@@ -117,7 +151,7 @@ struct AiMaskPoint {
 
 struct AiMaskSpec {
   bool enabled = false;
-  std::string mode = "subject";  // "subject" | "point" | "box"
+  std::string mode = "subject";  // one of kSupportedAiModes
   std::vector<AiMaskPoint> points;
   bool has_box = false;
   float box[4] = {0.0f, 0.0f, 1.0f, 1.0f};  // x0, y0, x1, y1
@@ -981,6 +1015,7 @@ struct PipeStats {
   double ai_mask_ms = 0.0;
   double ai_rgb_denoise_ms = 0.0;
   double ai_upscale_ms = 0.0;
+  float ai_preview_exposure = 1.0f;  // scene-linear lift applied to the shared ANE/Vision preview (1.0 == untouched)
   std::string ai_mask_backend;
   std::string ai_raw_denoise_backend;
   float ai_raw_denoise_sigma_q = 0.0f;  // effective normalized-domain noise sigma used by the Bayer VST denoiser
