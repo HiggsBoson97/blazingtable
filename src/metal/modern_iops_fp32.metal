@@ -2,7 +2,7 @@
 using namespace metal;
 
 // =============================================================================
-// Blazingtable v0.4.0 — Complete Modern Darktable 5.7 Spatial/Geo/LUT FP32 Kernels
+// Blazingtable v0.4.0 — Complete Modern Spatial/Geo/LUT FP32 Kernels
 // Pure FP32 scene-linear Metal 4 kernels for:
 //   - hotpixels (pre-demosaic Bayer median outlier removal)
 //   - rawdenoise (pre-demosaic Bayer threshold)
@@ -479,8 +479,52 @@ kernel void local_contrast_f4(device const float4* src [[buffer(0)]],
     // contrastntexture: f0=coarse, f1=medium, f2=fine
     out = lp_coarse + det_coarse * u.f0 + det_fine * u.f2;
   } else if (u.mode == 1u) {
-    // bilat local contrast: f0=detail
-    out = lp_coarse + (c - lp_coarse) * (1.0f + u.f0);
+    // bilat: f0=detail, f1=midtone fulcrum, f2=sigma_r (range), f3=sigma_s (spatial)
+    //
+    // Real joint spatial/range bilateral filter. sigma_r gates which neighbours
+    // count as "same tone" (edge preservation), sigma_s sets the spatial support,
+    // and the midtone fulcrum weights where the recovered detail lands so that a
+    // low-ISO shot is never shadow-crushed. The detail control is applied as a
+    // gain on the true base/detail split, never as a raw neighbourhood average.
+    const float sig_s = clamp(u.f3, 0.25f, 12.0f);
+    const float sig_r = clamp(u.f2, 0.01f, 4.0f);
+    const int rs = clamp(int(ceil(2.0f * sig_s)), 1, 12);
+    const float inv2ss = 1.0f / (2.0f * sig_s * sig_s);
+    const float inv2sr = 1.0f / (2.0f * sig_r * sig_r);
+    float3 bacc = float3(0.0f);
+    float bw = 0.0f;
+    for (int dy = -rs; dy <= rs; ++dy) {
+      int ny = clamp(int(gid.y) + dy, 0, H - 1);
+      for (int dx = -rs; dx <= rs; ++dx) {
+        int nx = clamp(int(gid.x) + dx, 0, W - 1);
+        float3 p = src[uint(ny) * u.width + uint(nx)].rgb;
+        float3 d = p - c;
+        float ws = exp(-float(dx * dx + dy * dy) * inv2ss);
+        float wr = exp(-dot(d, d) * inv2sr);
+        float w = ws * wr + 1e-8f;
+        bacc += p * w; bw += w;
+      }
+    }
+    float3 base = bacc / max(bw, 1e-6f);
+    // Two distinct bilat responses, selected by `mode` (carried in u.radius here
+    // because the laplacian radius has no meaning for a bilateral base):
+    //   mode 1 (default) = fulcrum-weighted detail return: the midtone fulcrum
+    //            protects shadows, which is what a hand-held high-ISO shot wants.
+    //   mode 2 = plain bilateral detail boost: identical range-gated base, no
+    //            fulcrum gate, so detail is returned evenly across the range.
+    if (u.radius >= 2u) {
+      out = clamp(c + (c - base) * u.f0, 0.0f, 4.0f);
+    } else {
+      // Midtone fulcrum: 0 protects shadows, 1 protects highlights. Default 0.2
+      // keeps hand-held high-ISO shots from crushing blacks.
+      const float fulcrum = clamp(u.f1, 0.0f, 1.0f);
+      const float lum = dot(clamp(c, 0.0f, 1.0f), float3(0.2126f, 0.7152f, 0.0722f));
+      const float lo = fulcrum * 0.5f;
+      const float hi = max(lo + 0.05f, fulcrum * 2.0f);
+      const float gate = smoothstep(lo, hi, lum);
+      const float gain = 1.0f + u.f0 * mix(1.0f - fulcrum, 1.0f + fulcrum, gate);
+      out = clamp(base + (c - base) * gain, 0.0f, 4.0f);
+    }
   } else if (u.mode == 2u) {
     // sharpen (USM): f0=amount, f1=threshold
     float mag = length(det_fine);

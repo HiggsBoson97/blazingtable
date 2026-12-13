@@ -1,4 +1,4 @@
-// Studio Kernel — Stage 1 proof suite (hashes, ledger, store CAS, .xmp boundary).
+// Studio Kernel — core proof suite (hashes, ledger, store CAS, .btgrade boundary).
 //
 // Proves every core primitive the UI overhaul (Stage 3) wires against:
 //   * deterministic canonical hashing (same process AND a fresh subprocess)
@@ -7,16 +7,17 @@
 //   * REVISION_CONFLICT on a stale expect_head (never a silent overwrite)
 //   * hash-chained ledger verification + tamper detection
 //   * OutputSpec / ViewOptions isolation from grade + commit hashes
-//   * .xmp boundary import/export, lowering parity, XMP_LOSSY_EXPORT refusal
+//   * .btgrade round-trip stability, lowering parity, GRADE_UNSUPPORTED_CONSTRUCT refusal
 //
 // Usage: test_studio_core [--print-hashes]
 // Scratch files go to $BT_STUDIO_EVIDENCE (or the system temp dir).
 
-#include "core/xmp_codec.h"
+#include "core/btgrade_codec.h"
+#include "core/module_catalog.h"
+#include "studio/btgrade_boundary.h"
 #include "studio/edit_ledger.h"
 #include "studio/grade_graph.h"
 #include "studio/studio_store.h"
-#include "studio/xmp_boundary.h"
 
 #include <cmath>
 #include <chrono>
@@ -545,35 +546,45 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::cout << "\n[6] .xmp boundary\n";
+  std::cout << "\n[6] .btgrade boundary\n";
   {
-    // export the exportable subset -> xmp -> re-import
-    std::vector<BoundaryWarning> warnings;
-    std::string xmp;
-    std::string xerr;
-    check(export_graph_to_xmp(g, "5.6", false, true, xmp, warnings, xerr), "export_graph_to_xmp(allow_lossy)",
-          xerr);
-    check(!xmp.empty() && xmp.find("<x:xmpmeta") != std::string::npos, "emitted a darktable .xmp document");
+    BtGradeMeta meta;
+    meta.source_path_hint = "sample.dng";
+    std::string ghash;
+    check(graph_hash(g, ghash, err), "sample graph hashes", err);
+    meta.graph_hash = ghash;
 
-    const std::string xmp_path = write_temp(scratch, "grade.xmp", xmp);
+    // export the exportable subset -> .btgrade -> re-import
+    std::vector<BoundaryWarning> warnings;
+    std::string doc;
+    std::string xerr;
+    check(export_graph_to_btgrade(g, meta, true, doc, warnings, xerr), "export_graph_to_btgrade(allow_lossy)",
+          xerr);
+    check(!doc.empty() && doc.find("\"blazingtable-grade\"") != std::string::npos,
+          "emitted a native .btgrade document");
+
+    const std::string grade_path = write_temp(scratch, "grade.btgrade", doc);
     GradeGraph imported;
     std::vector<BoundaryWarning> iwarn;
     std::string ierr;
-    check(import_xmp_to_graph(xmp_path, imported, iwarn, ierr), "import_xmp_to_graph", ierr);
+    BtGradeMeta imeta;
+    check(import_btgrade_to_graph(grade_path, imported, iwarn, ierr, &imeta), "import_btgrade_to_graph", ierr);
     check(!imported.nodes.empty(), "imported graph has nodes",
           std::to_string(imported.nodes.size()) + " <- " + std::to_string(g.nodes.size()));
+    check(imeta.version == kBtGradeVersion, "imported document version is the codec version");
+    check(imeta.source_path_hint == "sample.dng", "source path hint round-trips", imeta.source_path_hint);
 
     std::string hx1, hx2;
-    std::string xmp2;
+    std::string doc2;
     check(graph_hash(imported, hx1, err), "imported graph hashes", err);
-    check(export_graph_to_xmp(imported, "5.6", false, false, xmp2, warnings, xerr),
+    check(export_graph_to_btgrade(imported, imeta, false, doc2, warnings, xerr),
           "round-tripped graph is losslessly exportable", xerr);
     GradeGraph reimported;
-    check(import_xmp_to_graph(write_temp(scratch, "grade2.xmp", xmp2), reimported, iwarn, ierr),
+    check(import_btgrade_to_graph(write_temp(scratch, "grade2.btgrade", doc2), reimported, iwarn, ierr),
           "second import", ierr);
     if (!(graph_hash(reimported, hx2, err) && hx1 == hx2)) {
-      write_temp(scratch, "roundtrip_first.xmp", read_text(xmp_path));
-      write_temp(scratch, "roundtrip_second.xmp", xmp2);
+      write_temp(scratch, "roundtrip_first.btgrade", read_text(grade_path));
+      write_temp(scratch, "roundtrip_second.btgrade", doc2);
       std::ostringstream d;
       d << hx1 << " vs " << hx2 << " (" << imported.nodes.size() << " vs " << reimported.nodes.size()
         << " nodes)";
@@ -582,28 +593,36 @@ int main(int argc, char** argv) {
       check(true, "import/export round-trip is hash stable");
     }
 
-    // lowering parity with compile_edit_json
+    // Lowering parity: the graph path and the declarative edit-spec path must
+    // produce the SAME canonical PipeState JSON, because the module catalog is the
+    // single author of "canonical ops -> PipeState".
     PipeState lowered;
     std::string lerr;
     check(lower_graph_to_pipestate(g, "", std::nullopt, lowered, lerr), "lower_graph_to_pipestate", lerr);
     std::string spec_json;
     check(graph_to_edit_json(g, spec_json, err), "graph_to_edit_json", err);
     PipeState compiled;
-    std::string cxmp;
-    std::string wpath;
     std::string cerr;
-    check(compile_edit_json(spec_json, "", nullptr, compiled, cxmp, wpath, cerr), "compile_edit_json", cerr);
-    const std::string from_graph = emit_darktable_xmp(lowered, "5.6", false);
-    const std::string from_spec = emit_darktable_xmp(compiled, "5.6", false);
+    check(lower_edit_spec(spec_json, nullptr, compiled, cerr), "lower_edit_spec", cerr);
+    const std::string from_graph = serialize_pipestate_to_json(lowered, false);
+    const std::string from_spec = serialize_pipestate_to_json(compiled, false);
     if (from_graph != from_spec) {
-      write_temp(scratch, "lower_graph.xmp", from_graph);
-      write_temp(scratch, "lower_spec.xmp", from_spec);
+      write_temp(scratch, "lower_graph.json", from_graph);
+      write_temp(scratch, "lower_spec.json", from_spec);
     }
-    check(from_graph == from_spec, "lowering is byte-identical to compile_edit_json "
-          "(see lower_graph.xmp / lower_spec.xmp on mismatch)");
-    check(from_graph == xmp, "export_graph_to_xmp equals the lowered PipeState emission");
+    check(from_graph == from_spec, "lowering is byte-identical to lower_edit_spec "
+          "(see lower_graph.json / lower_spec.json on mismatch)");
 
-    // Studio-only construct -> XMP_LOSSY_EXPORT refusal
+    // Idempotence: exporting the imported graph yields the same document, so a
+    // .btgrade file is byte-stable across a hand-off from one process to another.
+    check(doc == doc2 || read_text(grade_path) == doc2,
+          "export(import(export(g))) is byte-identical");
+    // Every emitted document re-imports without a single warning: unknown ops and
+    // unknown params are hard errors, never silent drops.
+    check(iwarn.empty(), "clean round-trip emits no warnings",
+          iwarn.empty() ? "" : iwarn[0].code + " " + iwarn[0].message);
+
+    // Studio-only construct -> GRADE_UNSUPPORTED_CONSTRUCT refusal
     GradeGraph studio = sample_graph();
     GradeNode only;
     only.op = "studio_curve_lut";
@@ -612,38 +631,61 @@ int main(int argc, char** argv) {
     studio.nodes.push_back(only);
     studio = normalize_graph(std::move(studio));
 
-    const std::vector<std::string> lossy = lossy_constructs(studio);
-    check(!lossy.empty() && lossy[0].find("studio_only_op") != std::string::npos,
-          "lossy_constructs detects the Studio-only node", lossy.empty() ? "" : lossy[0]);
+    const std::vector<std::string> lossy = unrepresentable_constructs(studio);
+    check(!lossy.empty() && lossy[0].find("studio") != std::string::npos,
+          "unrepresentable_constructs detects the Studio-only node", lossy.empty() ? "" : lossy[0]);
 
     BoundaryError bcode = BoundaryError::Ok;
     std::string refused;
     std::vector<BoundaryWarning> rwarn;
     std::string rerr;
-    const bool strict_ok = export_graph_to_xmp_code(studio, "5.6", false, false, refused, rwarn, bcode, rerr);
+    const bool strict_ok =
+        export_graph_to_btgrade_code(studio, meta, false, refused, rwarn, bcode, rerr);
     check(!strict_ok, "strict export refuses a Studio-only graph");
-    check(bcode == BoundaryError::LossyExport, "typed error is XMP_LOSSY_EXPORT", rerr);
-    check(rerr.find("XMP_LOSSY_EXPORT") == 0, "error string is prefixed XMP_LOSSY_EXPORT", rerr);
+    check(bcode == BoundaryError::UnsupportedConstruct,
+          "typed error is GRADE_UNSUPPORTED_CONSTRUCT", rerr);
+    check(rerr.find("GRADE_UNSUPPORTED_CONSTRUCT") == 0,
+          "error string is prefixed GRADE_UNSUPPORTED_CONSTRUCT", rerr);
 
     std::string lossy_ok;
     std::vector<BoundaryWarning> lwarn;
     std::string loerr;
-    check(export_graph_to_xmp(studio, "5.6", false, true, lossy_ok, lwarn, loerr),
+    check(export_graph_to_btgrade(studio, meta, true, lossy_ok, lwarn, loerr),
           "allow_lossy=true exports the supported subset", loerr);
-    check(!lwarn.empty() && lwarn[0].code == "XMP_LOSSY_EXPORT", "lossy export reports a structured warning");
+    check(!lwarn.empty() && lwarn[0].code == "GRADE_UNSUPPORTED_CONSTRUCT",
+          "lossy export reports a structured warning");
 
-    // a non-exportable op (unknown to .xmp, no lowering) is also refused
+    // a non-representable op (unknown to the catalog) is also refused
     GradeGraph bad = sample_graph();
     GradeNode unknown;
-    unknown.op = "not_a_darktable_op";
+    unknown.op = "not_a_catalog_op";
     unknown.params.push_back(GradeParamValue::f32("x", 1.0f));
     bad.nodes.push_back(unknown);
-    check(!export_graph_to_xmp(bad, "5.6", false, false, refused, rwarn, rerr),
+    check(!export_graph_to_btgrade(bad, meta, false, refused, rwarn, rerr),
           "unsupported op refused by strict export");
     PipeState bad_state;
     std::string berr;
     check(!lower_graph_to_pipestate(normalize_graph(bad), "", std::nullopt, bad_state, berr),
           "unsupported op refused by lowering", berr);
+
+    // The codec round-trips an arbitary document text without the boundary, and
+    // rejects a foreign document loudly (typed, no partial graph).
+    BtGradeMeta parsed;
+    PipeState parsed_state;
+    check(parse_btgrade_json(doc, nullptr, parsed_state, parsed, ierr),
+          "parse_btgrade_json on our own emission", ierr);
+    check(parsed.graph_hash == ghash, "the document carries the graph hash it was exported from");
+    BtGradeMeta foreign;
+    PipeState foreign_state;
+    std::string ferr;
+    check(!parse_btgrade_json("{\"format\":\"foreign-sidecar\",\"ops\":[]}", nullptr, foreign_state,
+                              foreign, ferr),
+          "a foreign document is rejected", ferr);
+    GradeGraph nothing;
+    std::vector<BoundaryWarning> nw;
+    std::string nerr;
+    check(!import_btgrade_text("{\"format\":\"foreign-sidecar\",\"ops\":[]}", nothing, nw, nerr),
+          "boundary refuses a foreign document", nerr);
   }
 
   std::cout << "\n[7] hardening: id sandbox, \\u decoder, fsync + cross-process lock\n";

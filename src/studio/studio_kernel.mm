@@ -7,14 +7,16 @@
 
 #include "studio/studio_kernel.h"
 
-#include "core/lut_style_loader.h"
+#include "core/lut_loader.h"
+#include "core/version.h"
 #include "core/scene_intel.h"
-#include "core/xmp_codec.h"
+#include "core/btgrade_codec.h"
+#include "core/module_catalog.h"
 #include "metal/metal_engine.h"
 #include "silicon/media_export.h"
 #include "studio/edit_ledger.h"
 #include "studio/studio_store.h"
-#include "studio/xmp_boundary.h"
+#include "studio/btgrade_boundary.h"
 
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -61,7 +63,7 @@ const char* rpc_error_name(RpcError e) {
     case RpcError::DocNotFound: return "DOC_NOT_FOUND";
     case RpcError::BranchNotFound: return "BRANCH_NOT_FOUND";
     case RpcError::CommitNotFound: return "COMMIT_NOT_FOUND";
-    case RpcError::XmpLossyExport: return "XMP_LOSSY_EXPORT";
+    case RpcError::GradeUnsupportedConstruct: return "GRADE_UNSUPPORTED_CONSTRUCT";
     case RpcError::DecodeFailed: return "DECODE_FAILED";
     case RpcError::ExportFailed: return "EXPORT_FAILED";
     case RpcError::RenderFailed: return "RENDER_FAILED";
@@ -81,7 +83,7 @@ int rpc_error_json_code(RpcError e) {
     case RpcError::DocNotFound: return 40401;
     case RpcError::BranchNotFound: return 40402;
     case RpcError::CommitNotFound: return 40403;
-    case RpcError::XmpLossyExport: return 42201;
+    case RpcError::GradeUnsupportedConstruct: return 42201;
     case RpcError::DecodeFailed: return 42202;
     case RpcError::ExportFailed: return 42203;
     case RpcError::RenderFailed: return 42204;
@@ -94,14 +96,19 @@ int rpc_error_json_code(RpcError e) {
 const char* rpc_error_hint(RpcError e) {
   switch (e) {
     case RpcError::Ok: return "";
-    case RpcError::UnknownMethod: return "call studio.describe to list every supported method";
-    case RpcError::UnknownField: return "remove the field, or call studio.describe for the accepted fields";
+    case RpcError::UnknownMethod: return "call agent.describe to list every supported method";
+    case RpcError::UnknownField: return "remove the field, or call agent.describe for the accepted fields";
     case RpcError::InvalidParam: return "check the argument type/range declared by studio.describe";
     case RpcError::RevisionConflict: return "re-read the head with doc.get, then retry grade.apply";
     case RpcError::DocNotFound: return "call doc.open with doc and path first";
     case RpcError::BranchNotFound: return "call branch.list to see the available branches";
-    case RpcError::CommitNotFound: return "call doc.log for the commits reachable from the head";
-    case RpcError::XmpLossyExport: return "export with allow_lossy:true, or drop the studio-only nodes";
+    case RpcError::CommitNotFound:
+      // The common cause is an unborn branch: nothing to render yet, and the fix is
+      // `grade.apply` with expect_head "*" (not a doc.log spelunk).
+      return "land the first commit with grade.apply (expect_head \"*\") if the branch "
+             "is unborn, else call doc.log for the commits reachable from the head";
+    case RpcError::GradeUnsupportedConstruct:
+      return "export with allow_lossy:true, or drop the studio-only constructs";
     case RpcError::DecodeFailed: return "verify the file exists and is a supported RAW/RGB image";
     case RpcError::ExportFailed: return "check the output path is writable and the extension supported";
     case RpcError::RenderFailed: return "call grade.validate on the branch head to inspect the graph";
@@ -506,13 +513,15 @@ bool path_within(const fs::path& child, const fs::path& parent) {
   return true;
 }
 
-std::string temp_xmp_path() {
+// Temporary `.btgrade` path used by import/export round-trips that must go
+// through the filesystem (the boundary reads real files).
+std::string temp_grade_path() {
   std::error_code ec;
   fs::path dir = fs::temp_directory_path(ec);
   if (ec) dir = fs::path("/tmp");
   static uint64_t counter = 0;
   std::ostringstream os;
-  os << "bt-style-" << ::getpid() << "-" << ++counter << ".xmp";
+  os << "bt-grade-" << ::getpid() << "-" << ++counter << ".btgrade";
   return (dir / os.str()).string();
 }
 
@@ -606,7 +615,7 @@ struct StudioKernel::Impl {
     size_t op_count = 0;
   };
   // Commits `next` on `branch` with expect_head CAS + a mandatory AI Edit Ledger
-  // entry. ONE author for grade.apply / grade.patch / style.apply / batch.apply.
+  // entry. ONE author for grade.apply / grade.patch / grade.import / batch.apply.
   bool commit_graph(DocState& d, const std::string& branch, const std::string& expect_head,
                     const GradeGraph& base, GradeGraph next, NSDictionary* p,
                     const ActorInfo& default_actor, const std::string& default_message,
@@ -630,7 +639,6 @@ struct StudioKernel::Impl {
 
   std::string error_json(RpcError code, const std::string& message, const std::string& id_json,
                          const std::vector<std::string>& hints);
-  std::string describe_methods_json() const;
   std::vector<std::string> methods() const;
   RpcResponse handle_impl(NSDictionary* req);
   std::string call_method(const std::string& method, NSDictionary* params,
@@ -917,11 +925,10 @@ bool StudioKernel::Impl::resolve_ref(DocState& d, const std::string& ref_in, con
 // Grade ops JSON -> GradeGraph.
 //
 // The accepted op/param surface is NOT hardcoded here: it is the engine catalog
-// from core/xmp_codec.h (`engine_op_catalog()` / `find_engine_op()`), i.e. the
-// exact same table that powers `blazingtable-cli --print-schema`,
-// compile_edit_json() and the .xmp boundary. Adding a new IOP to the engine
-// makes it immediately usable from the MCP surface — there is nothing to keep
-// in sync by hand.
+// from core/module_catalog.h (`engine_op_catalog()` / `find_engine_op()`), i.e. the
+// exact same table that powers `blazingtable schema ops`, lower_edit_spec() and
+// the .btgrade boundary. Adding a new IOP to the engine makes it immediately
+// usable from the agent surface — there is nothing to keep in sync by hand.
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -1760,7 +1767,7 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
     double exp_ms = 0.0;
     const float quality = float(std::clamp(spec.quality, 1, 100)) / 100.0f;
     // Source EXIF + the target ICC profile are embedded through the same Media
-    // Engine exporter `blazingtable-cli` uses. Orientation is 1 because the
+    // Engine exporter `blazingtable render` uses. Orientation is 1 because the
     // pipeline bakes the EXIF rotation into the pixels before export.
     bt::ExportMetadata meta;
     meta.make = d.info.make;
@@ -1861,7 +1868,7 @@ std::string StudioKernel::Impl::error_json(RpcError code, const std::string& mes
 }
 
 // ---------------------------------------------------------------------------
-// Method surface (single authority for dispatcher + studio.describe + MCP)
+// Method surface (the single authority for the dispatcher and agent.describe)
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -1882,12 +1889,9 @@ std::vector<const char*> method_fields(const std::string& m) {
   if (m == "grade.patch")
     return {"doc", "branch", "expect_head", "patches", "actor", "message", "timestamp", "prompt",
             "request_id"};
-  if (m == "style.apply")
-    return {"doc", "branch", "expect_head", "style", "style_path", "overwrite", "actor", "message",
-            "timestamp", "prompt", "request_id"};
   if (m == "batch.apply")
-    return {"path", "paths", "out_dir", "style", "style_path", "ops", "output", "actor", "message",
-            "timestamp", "prompt", "request_id"};
+    return {"path", "paths", "out_dir", "ops", "output", "actor", "message", "timestamp", "prompt",
+            "request_id"};
   if (m == "shoot.cull") return {"path", "limit"};
   if (m == "grade.validate") return {"doc", "branch", "commit", "ops"};
   if (m == "grade.undo" || m == "grade.redo") return {"doc", "branch"};
@@ -1896,9 +1900,8 @@ std::vector<const char*> method_fields(const std::string& m) {
   if (m == "render.compare") return {"doc", "a", "b", "output"};
   if (m == "ledger.list") return {"doc", "limit"};
   if (m == "ledger.verify") return {"doc"};
-  if (m == "xmp.import") return {"doc", "path", "branch", "actor", "message", "timestamp"};
-  if (m == "xmp.export") return {"doc", "branch", "commit", "path", "allow_lossy", "dt_target"};
-  if (m == "studio.tools") return {};
+  if (m == "grade.import") return {"doc", "path", "branch", "actor", "message", "timestamp"};
+  if (m == "grade.export") return {"doc", "branch", "commit", "path", "allow_lossy"};
   return {};
 }
 
@@ -1918,16 +1921,24 @@ std::string arg_type_name(const std::string& method, const char* field) {
   if (f == "patches") return "array of {action, op?, instance?, params?, ops?}";
   if (f == "paths") return "array of file paths";
   if (f == "out_dir") return "string (output directory, never a source RAW dir)";
-  if (f == "style" || f == "style_path") return "string (darktable style name or .dtstyle path)";
-  if (f == "overwrite") return "boolean";
   if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
   if (f == "limit") return "integer";
-  if (f == "allow_lossy") return "boolean";
+  if (f == "allow_lossy") return "boolean (default false: refuse Studio-only constructs)";
   if (f == "cache_only") return "boolean";
   if (f == "include_metrics") return "boolean";
   if (f == "a" || f == "b") return "string (branch, HEAD, or commit hash)";
   (void)method;
+  return "string";
+}
+
+// JSON Schema type for a field, derived from the same human `accepts` string so
+// there is exactly one type table.
+std::string field_json_type(const std::string& accepts) {
+  if (accepts.rfind("array", 0) == 0) return "array";
+  if (accepts.rfind("object", 0) == 0) return "object";
+  if (accepts.rfind("boolean", 0) == 0) return "boolean";
+  if (accepts.rfind("integer", 0) == 0) return "integer";
   return "string";
 }
 
@@ -1937,27 +1948,8 @@ std::vector<std::string> StudioKernel::Impl::methods() const {
   return {"studio.describe", "studio.status",  "doc.open",       "doc.close",      "doc.get",
           "doc.log",        "doc.diff",       "doc.inspect",    "branch.create",  "branch.list",
           "branch.checkout", "branch.delete",  "grade.apply",    "grade.patch",    "grade.validate",
-          "grade.undo",     "grade.redo",     "style.apply",    "batch.apply",    "shoot.cull",
-          "render",         "render.compare", "ledger.list",    "ledger.verify",  "xmp.import",
-          "xmp.export"};
-}
-
-std::string StudioKernel::Impl::describe_methods_json() const {
-  std::ostringstream os;
-  os << "[";
-  const auto ms = methods();
-  for (size_t i = 0; i < ms.size(); ++i) {
-    if (i) os << ",";
-    os << "{\"method\":" << q(ms[i]) << ",\"fields\":{";
-    const auto fs = method_fields(ms[i]);
-    for (size_t k = 0; k < fs.size(); ++k) {
-      if (k) os << ",";
-      os << q(fs[k]) << ":" << q(arg_type_name(ms[i], fs[k]));
-    }
-    os << "}}";
-  }
-  os << "]";
-  return os.str();
+          "grade.undo",     "grade.redo",     "grade.import",   "grade.export",   "batch.apply",
+          "shoot.cull",     "render",         "render.compare", "ledger.list",    "ledger.verify"};
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,21 +2036,24 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return std::string("{\"jsonrpc\":\"2.0\",\"id\":") + id + ",\"result\":" + payload + "}";
   };
 
+  // One alias, documented: `agent.describe` is the agent-facing spelling of the
+  // kernel descriptor; `studio.describe` stays the canonical name.
+  const std::string canon = (method == "agent.describe") ? std::string("studio.describe") : method;
   bool known = false;
   for (const auto& m : methods()) {
-    if (m == method) { known = true; break; }
+    if (m == canon) { known = true; break; }
   }
   if (!known) {
     return fail(RpcError::UnknownMethod, "UNKNOWN_METHOD: '" + method + "' is not a Studio Kernel method",
-                {"call studio.describe to list every supported method"});
+                {"call agent.describe to list every supported method"});
   }
   if (p) {
     for (NSString* key_obj in p) {
       const std::string ks = jstr(key_obj);
-      if (!kernel_field_known(method, ks)) {
+      if (!kernel_field_known(canon, ks)) {
         return fail(RpcError::UnknownField,
-                    "UNKNOWN_FIELD: " + method + " has no field '" + ks + "'",
-                    {"accepted fields: " + join_list(method_fields(method))});
+                    "UNKNOWN_FIELD: " + canon + " has no field '" + ks + "'",
+                    {"accepted fields: " + join_list(method_fields(canon))});
       }
     }
   }
@@ -2069,7 +2064,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
   // Security boundary: the document id becomes a path component under the store
   // root. Reject anything that is not a plain [A-Za-z0-9._:-] token, so no RPC
-  // or MCP caller can ever reach /tmp, .., or a sibling of the store.
+  // or agent caller can ever reach /tmp, .., or a sibling of the store.
   if (!valid_doc_id(doc_id)) {
     return fail(RpcError::InvalidParam,
                 "INVALID_PARAM: illegal document id '" + doc_id + "' (expected " + doc_id_rule_text() +
@@ -2077,17 +2072,16 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
                 {"document ids are single store-relative tokens, never paths"});
   }
 
-  if (method == "studio.describe") {
+  if (canon == "studio.describe") {
     std::ostringstream os;
-    os << "{\"kernel\":\"blazingtable-studio\",\"version\":" << q(kKernelVersion)
+    os << "{\"kernel\":\"blazingtable\",\"version\":" << q(kKernelVersion)
        << ",\"store\":" << q(store_dir) << ",\"metallib\":" << q(metallib)
        << ",\"gpu\":" << q(device ? [[device name] UTF8String] : "none")
-       << ",\"methods\":" << describe_methods_json()
-       << ",\"tools\":" << studio_tools_json() << "}";
+       << ",\"methods\":" << studio_methods_json() << "}";
     return ok_json(os.str());
   }
 
-  if (method == "studio.status") {
+  if (canon == "studio.status") {
     std::ostringstream os;
     const uint64_t cache_bytes = this->cache_bytes();
     os << "{\"version\":" << q(kKernelVersion)
@@ -2116,7 +2110,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- doc.open ----------------------------------------------------------
-  if (method == "doc.open") {
+  if (canon == "doc.open") {
     std::string path;
     if (!jv_str(p, "path", path) || path.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: doc.open needs a 'path' string",
@@ -2129,7 +2123,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(doc_json(*d));
   }
 
-  if (method == "doc.close") {
+  if (canon == "doc.close") {
     if (docs.find(doc_id) == docs.end()) return fail(RpcError::DocNotFound, "DOC_NOT_FOUND: " + doc_id);
     const CloseTelemetry tel = close_doc(doc_id);
     std::ostringstream os;
@@ -2142,7 +2136,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- doc.get -----------------------------------------------------------
-  if (method == "doc.get") {
+  if (canon == "doc.get") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2174,7 +2168,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- doc.log -----------------------------------------------------------
-  if (method == "doc.log") {
+  if (canon == "doc.log") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2203,7 +2197,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- doc.diff ----------------------------------------------------------
-  if (method == "doc.diff") {
+  if (canon == "doc.diff") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2238,7 +2232,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- branch.create / list / checkout / delete --------------------------
-  if (method == "branch.list") {
+  if (canon == "branch.list") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2261,7 +2255,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(os.str());
   }
 
-  if (method == "branch.create") {
+  if (canon == "branch.create") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2288,7 +2282,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(os.str());
   }
 
-  if (method == "branch.checkout") {
+  if (canon == "branch.checkout") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2322,7 +2316,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(os.str());
   }
 
-  if (method == "branch.delete") {
+  if (canon == "branch.delete") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2351,7 +2345,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- grade.apply / grade.patch (CAS + AI Edit Ledger provenance) -------
-  if (method == "grade.apply" || method == "grade.patch") {
+  if (canon == "grade.apply" || canon == "grade.patch") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2365,7 +2359,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       return fail(RpcError::InvalidParam, "INVALID_PARAM: " + method + " requires 'expect_head'",
                   {"pass the current head commit, or \"*\" to force (dangerous)"});
     }
-    const bool is_patch = (method == "grade.patch");
+    const bool is_patch = (canon == "grade.patch");
     NSArray* ops = jv_array(p, "ops");
     NSArray* patches = jv_array(p, "patches");
     if (is_patch) {
@@ -2421,107 +2415,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(payload);
   }
 
-  // ---- style.apply (darktable .dtstyle -> one CAS commit) -----------------
-  if (method == "style.apply") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
-    std::string style, style_path;
-    if (!jv_str(p, "style", style)) jv_str(p, "style_path", style);
-    if (style.empty()) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: style.apply needs 'style' (name or .dtstyle path)",
-                  {"pass a darktable .dtstyle file path, a name resolved from "
-                   "$BLAZINGTABLE_STYLES or ~/.local/share/blazingtable/styles/"});
-    }
-    std::string branch;
-    if (!jv_str(p, "branch", branch) || branch.empty()) {
-      if (!d->store->head_branch(branch, err)) return fail(RpcError::StoreFailure, err);
-    }
-    std::string expect_head;
-    if (!jv_str(p, "expect_head", expect_head)) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: style.apply requires 'expect_head'",
-                  {"pass the current head commit, or \"*\" to force (dangerous)"});
-    }
-    bool overwrite = false;
-    jv_bool(p, "overwrite", overwrite);
-
-    // One author for ".dtstyle -> ops": the loader converts the style into a
-    // canonical darktable XMP history document, and the SAME .xmp reader the CLI
-    // uses replays it, so `style.apply` and `blazingtable-cli --style` agree.
-    std::string xmp_xml, serr;
-    if (!bt::dtstyle_to_xmp_string(style, xmp_xml, serr)) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: " + serr);
-    }
-    const std::string tmp = temp_xmp_path();
-    {
-      std::ofstream ofs(tmp, std::ios::binary);
-      if (!ofs) return fail(RpcError::ExportFailed, "EXPORT_FAILED: cannot write " + tmp);
-      ofs << xmp_xml;
-      if (!ofs.good()) return fail(RpcError::ExportFailed, "EXPORT_FAILED: write failed " + tmp);
-    }
-    GradeGraph styled;
-    std::vector<BoundaryWarning> warnings;
-    std::string ierr;
-    const bool imported = import_xmp_to_graph(tmp, styled, warnings, ierr);
-    std::error_code rmec;
-    fs::remove(tmp, rmec);
-    if (!imported) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: .dtstyle replay failed: " + ierr);
-    }
-
-    GradeGraph base;
-    std::string head_commit, herr;
-    d->store->branch_head(branch, head_commit, herr);
-    std::string base_graph_hash;
-    if (!head_commit.empty()) {
-      if (!d->store->graph_of_commit(head_commit, base, base_graph_hash, err)) {
-        return fail(RpcError::CommitNotFound, err);
-      }
-    }
-    fill_source(*d, base);
-
-    GradeGraph next;
-    if (overwrite) {
-      next = std::move(styled);
-    } else {
-      // Merge semantics identical to `blazingtable-cli --style`: the style's ops
-      // replace same-named ops and are appended otherwise.
-      next = base;
-      for (const auto& sn : styled.nodes) {
-        int32_t next_instance = 0;
-        for (const auto& e : next.nodes) {
-          if (e.op == sn.op) next_instance = std::max(next_instance, e.instance + 1);
-        }
-        GradeNode n = sn;
-        n.instance = next_instance;
-        next.nodes.push_back(std::move(n));
-      }
-    }
-
-    ActorInfo default_actor;
-    default_actor.kind = "system";
-    default_actor.id = "style.apply";
-    Impl::CommitOutcome co;
-    if (!commit_graph(*d, branch, expect_head, base, std::move(next), p, default_actor, "style.apply",
-                      co, code, err)) {
-      return fail(code, err);
-    }
-    std::string payload = commit_outcome_json(*d, co);
-    payload.erase(payload.size() - 1);
-    payload += ",\"style\":" + q(style) + ",\"overwrite\":" + (overwrite ? "true" : "false") +
-               ",\"warnings\":[";
-    for (size_t i = 0; i < warnings.size(); ++i) {
-      if (i) payload += ",";
-      payload += "{\"code\":" + q(warnings[i].code) + ",\"operation\":" + q(warnings[i].operation) +
-                 ",\"message\":" + q(warnings[i].message) + "}";
-    }
-    payload += "]}";
-    return ok_json(payload);
-  }
-
   // ---- doc.inspect (EXIF + graph + optical telemetry) ---------------------
-  if (method == "doc.inspect") {
+  if (canon == "doc.inspect") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2644,7 +2539,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- shoot.cull (READ-ONLY directory scan + parallel ANE culling) ------
-  if (method == "shoot.cull") {
+  if (canon == "shoot.cull") {
     std::string path;
     if (!jv_str(p, "path", path) || path.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: shoot.cull needs a 'path' (dir or file)");
@@ -2678,7 +2573,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     double cull_ms = 0.0;
     const auto results = bt::cull_images(targets, cull_ms);
     // format_cull_json is the human-facing pretty printer used by
-    // `blazingtable-cli --cull`; the RPC reply must stay on one line.
+    // `blazingtable cull`; the RPC reply must stay on one line.
     std::string payload = compact_json_ws(bt::format_cull_json(results, cull_ms));
     // Read-only by construction: culling never writes a sidecar, a rating or a
     // pixel file next to the source, and the reply says so explicitly.
@@ -2692,16 +2587,16 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return std::string("{\"jsonrpc\":\"2.0\",\"id\":") + id + ",\"result\":" + payload + "}";
   }
 
-  // ---- batch.apply (one style/ops list over many sources) ----------------
-  if (method == "batch.apply") {
-    std::string style, style_path, out_dir, path;
-    if (!jv_str(p, "style", style)) jv_str(p, "style_path", style);
+  // ---- batch.apply (one ops list over many sources) -----------------------
+  if (canon == "batch.apply") {
+    std::string out_dir, path;
     NSArray* ops = jv_array(p, "ops");
     NSArray* paths = jv_array(p, "paths");
     jv_str(p, "path", path);
     jv_str(p, "out_dir", out_dir);
-    if (style.empty() && !ops) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: batch.apply needs 'style' or 'ops'");
+    if (!ops) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: batch.apply needs 'ops'",
+                  {"pass the declarative op array accepted by grade.apply / --edit-json"});
     }
     // Collect the targets: explicit 'paths', or a single 'path' directory.
     std::vector<std::string> targets;
@@ -2732,31 +2627,16 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       return fail(RpcError::InvalidParam, "INVALID_PARAM: batch.apply found no supported images");
     }
 
-    // A style is parsed ONCE and replayed into every target, so a 100-image batch
-    // pays one .dtstyle XML parse.
+    // The op list is lowered ONCE and replayed into every target, so a 100-image
+    // batch pays one catalog validation pass, not one hundred.
     GradeGraph styled;
-    std::vector<BoundaryWarning> warnings;
-    bool have_style = false;
-    if (!style.empty()) {
-      std::string xmp_xml, serr;
-      if (!bt::dtstyle_to_xmp_string(style, xmp_xml, serr)) {
-        return fail(RpcError::InvalidParam, "INVALID_PARAM: " + serr);
-      }
-      const std::string tmp = temp_xmp_path();
-      {
-        std::ofstream ofs(tmp, std::ios::binary);
-        if (!ofs) return fail(RpcError::ExportFailed, "EXPORT_FAILED: cannot write " + tmp);
-        ofs << xmp_xml;
-        if (!ofs.good()) return fail(RpcError::ExportFailed, "EXPORT_FAILED: write failed " + tmp);
-      }
-      std::string ierr;
-      have_style = import_xmp_to_graph(tmp, styled, warnings, ierr);
-      std::error_code rmec;
-      fs::remove(tmp, rmec);
-      if (!have_style) {
-        return fail(RpcError::InvalidParam, "INVALID_PARAM: .dtstyle replay failed: " + ierr);
+    {
+      std::string gerr;
+      if (!graph_from_ops(ops, GradeGraph(), styled, gerr)) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: " + gerr);
       }
     }
+    std::vector<BoundaryWarning> warnings;
 
     ActorInfo merged_actor;
     merged_actor.kind = "system";
@@ -2835,17 +2715,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
         continue;
       }
 
-      GradeGraph next;
-      if (have_style) {
-        next = styled;
-      } else {
-        GradeGraph empty;
-        if (!graph_from_ops(ops, empty, next, err)) {
-          close_doc(transient);
-          emit_fail(err);
-          continue;
-        }
-      }
+      GradeGraph next = styled;
       Impl::CommitOutcome co;
       if (!commit_graph(*td, "main", "*", GradeGraph(), std::move(next), p, merged_actor,
                         "batch.apply", co, code, err)) {
@@ -2880,7 +2750,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     }
 
     std::ostringstream os;
-    os << "{\"count\":" << targets.size() << ",\"style\":" << q(style)
+    os << "{\"count\":" << targets.size()
        << ",\"read_only_sources\":true"
        << ",\"ok_count\":" << ok_count << ",\"fail_count\":" << fail_count
        << ",\"decode_count\":" << decode_count
@@ -2901,7 +2771,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- grade.validate ----------------------------------------------------
-  if (method == "grade.validate") {
+  if (canon == "grade.validate") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2929,9 +2799,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     // `valid` means the graph is a well-formed grade with zero validation
     // errors (validate_graph() passes, every hash is computable, no non-finite
     // parameter). Two independent axes stay separate:
-    //   * lowers_to_pipeline — has a native darktable pipe equivalent (a
-    //     Studio-only op like studio_note is valid but not operable);
-    //   * xmp_lossless — every construct round-trips through .xmp.
+    //   * lowers_to_pipeline — has a native Metal pipe equivalent (a Studio-only
+    //     op like studio_note is valid but not operable);
+    //   * grade_lossless — every construct round-trips through .btgrade.
     bt::PipeState ps;
     std::string lower_err;
     const bool lowers = lower_graph_to_pipestate(
@@ -2948,10 +2818,10 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     // expect_head, so it has to name the result, not the starting point.
     else ghash = checked_hash;
     const bool valid = errors.empty();
-    const auto lossy = lossy_constructs(g);
-    // A graph that cannot be lowered cannot be exported either, so `xmp_lossless`
-    // must never be true for it: report the compile failure as the unrepresentable
-    // construct instead of claiming a lossless .xmp round-trip.
+    const auto lossy = unrepresentable_constructs(g);
+    // A graph that cannot be lowered cannot be exported either, so
+    // `grade_lossless` must never be true for it: report the compile failure as
+    // the unrepresentable construct instead of claiming a lossless round-trip.
     std::vector<std::string> constructs = lossy;
     if (!lowers && constructs.empty()) constructs.push_back(lower_err);
     std::ostringstream os;
@@ -2964,15 +2834,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (i) os << ",";
       os << q(errors[i]);
     }
-    const auto dt_ignored = darktable_ignored_constructs(g);
-    os << "],\"xmp_lossless\":" << (constructs.empty() ? "true" : "false")
-       << ",\"darktable_lossless\":" << ((constructs.empty() && dt_ignored.empty()) ? "true" : "false")
-       << ",\"darktable_ignored\":[";
-    for (size_t i = 0; i < dt_ignored.size(); ++i) {
-      if (i) os << ",";
-      os << q(dt_ignored[i]);
-    }
-    os << "],\"lossy_constructs\":[";
+    os << "],\"grade_lossless\":" << (constructs.empty() ? "true" : "false")
+       << ",\"unrepresentable_constructs\":[";
     for (size_t i = 0; i < constructs.size(); ++i) {
       if (i) os << ",";
       os << q(constructs[i]);
@@ -2983,7 +2846,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- grade.undo / grade.redo ------------------------------------------
-  if (method == "grade.undo" || method == "grade.redo") {
+  if (canon == "grade.undo" || canon == "grade.redo") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -2993,7 +2856,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (!d->store->head_branch(branch, err)) return fail(RpcError::StoreFailure, err);
     }
     std::string out_commit;
-    const bool undo = (method == "grade.undo");
+    const bool undo = (canon == "grade.undo");
     if (!(undo ? d->store->undo(branch, out_commit, err) : d->store->redo(branch, out_commit, err))) {
       return fail(RpcError::InvalidParam, err,
                   {undo ? "nothing to undo on this branch" : "nothing to redo on this branch"});
@@ -3005,7 +2868,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- render ------------------------------------------------------------
-  if (method == "render") {
+  if (canon == "render") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -3028,16 +2891,17 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     jv_bool(p, "cache_only", cache_only);
     if (cache_only) spec.format = OutputFormat::None;
 
-    // Opaque history rows are reported in two DIFFERENT buckets:
-    //   * `opaque_ops` — every verbatim pass-through row (baseline modules such as
-    //     demosaic/highlights, demoted-but-replayable rows such as agx/lens, and
-    //     genuinely unknown modules). Preserved in the .xmp and, for the first two
-    //     groups, executed natively by the engine.
-    //   * `not_executed_ops` (+ one `OPAQUE_PASSTHROUGH` warning) — only the rows
-    //     nothing applies, e.g. `spots`. Warning about baseline modules used to
-    //     make `style.apply` look broken when the modules did run.
-    const std::vector<std::string> opaque = opaque_nodes(g);
-    const std::vector<std::string> not_executed = opaque_not_executed_nodes(g);
+    // `not_executed_ops` (+ one `OP_UNSUPPORTED` warning) names every graph node
+    // the engine has no native behaviour for, so a commit can never silently
+    // render without part of its grade. `studio_note` is documentation, not an
+    // operation, and is excluded.
+    std::vector<std::string> not_executed;
+    for (const auto& n : g.nodes) {
+      if (n.op == kStudioNoteOp) continue;
+      if (!bt::engine_applies_op(n.op)) not_executed.push_back(n.op);
+    }
+    std::sort(not_executed.begin(), not_executed.end());
+    not_executed.erase(std::unique(not_executed.begin(), not_executed.end()), not_executed.end());
 
     ViewOptions view;
     NSDictionary* vj = jv_dict(p, "view");
@@ -3085,9 +2949,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"path\":" << q(spec.icc_path) << ",\"color_space\":" << q(spec.color_space) << "}";
     if (rr.has_metrics) os << ",\"metrics\":" << metrics_json(rr.metrics);
     if (!not_executed.empty()) {
-      os << ",\"warnings\":[{\"code\":\"OPAQUE_PASSTHROUGH\",\"message\":"
-         << q("these history rows are preserved verbatim in the .xmp but no engine "
-              "operation executes them")
+      os << ",\"warnings\":[{\"code\":\"OP_UNSUPPORTED\",\"message\":"
+         << q("these grade nodes have no native engine operation and render as "
+              "pass-through")
          << ",\"ops\":[";
       for (size_t i = 0; i < not_executed.size(); ++i) {
         if (i) os << ",";
@@ -3101,18 +2965,12 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       os << q(not_executed[i]);
     }
     os << "]";
-    os << ",\"opaque_ops\":[";
-    for (size_t i = 0; i < opaque.size(); ++i) {
-      if (i) os << ",";
-      os << q(opaque[i]);
-    }
-    os << "]";
     os << ",\"audit\":{\"nan_count\":" << rr.nan_count << ",\"inf_count\":" << rr.inf_count << "}}";
     return ok_json(os.str());
   }
 
   // ---- render.compare ----------------------------------------------------
-  if (method == "render.compare") {
+  if (canon == "render.compare") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -3160,7 +3018,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- ledger.list / ledger.verify ---------------------------------------
-  if (method == "ledger.list") {
+  if (canon == "ledger.list") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -3196,7 +3054,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(os.str());
   }
 
-  if (method == "ledger.verify") {
+  if (canon == "ledger.verify") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -3206,7 +3064,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     const bool verified = d->ledger->verify_chain(entries, bad_seq, err);
     // F3: the verdict is published BOTH as the JSON-RPC envelope (no top-level
     // "error" member: a tampered ledger is a successful call reporting bad
-    // news) AND as an explicit `ok` field inside the result, so MCP clients
+    // news) AND as an explicit `ok` field inside the result, so agent clients
     // that unwrap `result` can tell tampering from a transport failure without
     // re-inspecting the envelope. `error` stays a result field (the forensic
     // reason), never a JSON-RPC error object.
@@ -3221,26 +3079,26 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(os.str());
   }
 
-  // ---- xmp.import --------------------------------------------------------
-  if (method == "xmp.import") {
+  // ---- grade.import (.btgrade or declarative JSON -> one CAS commit) ------
+  if (canon == "grade.import") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
     if (!d) return fail(code, err);
     std::string path;
     if (!jv_str(p, "path", path) || path.empty()) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: xmp.import needs a 'path'",
-                  {"pass the darktable .xmp sidecar to import"});
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.import needs a 'path'",
+                  {"pass a .btgrade sidecar or a declarative JSON edit spec"});
     }
     std::error_code ec;
     if (!fs::exists(path, ec)) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: no such .xmp: " + path);
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: no such grade file: " + path);
     }
     GradeGraph imported;
     std::vector<BoundaryWarning> warnings;
     std::string ierr;
-    if (!import_xmp_to_graph(path, imported, warnings, ierr)) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: .xmp import failed: " + ierr);
+    if (!import_btgrade_to_graph(path, imported, warnings, ierr)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade import failed: " + ierr);
     }
     fill_source(*d, imported);
     imported = normalize_graph(std::move(imported));
@@ -3254,7 +3112,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (!d->store->head_branch(branch, err)) return fail(RpcError::StoreFailure, err);
     }
     // Importing onto a new branch name creates it from the current HEAD, so an
-    // agent can land an external .xmp beside the existing grade.
+    // agent can land an external grade beside the existing one.
     std::vector<std::string> existing;
     d->store->list_branches(existing, err);
     bool branch_exists = false;
@@ -3271,7 +3129,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     }
     ActorInfo actor;
     actor.kind = "system";
-    actor.id = "xmp.import";
+    actor.id = "grade.import";
     NSDictionary* aj = jv_dict(p, "actor");
     if (aj) {
       std::string s;
@@ -3287,7 +3145,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     if (!cur.empty()) commit.parents = {cur};
     commit.actor = actor;
     jv_str(p, "message", commit.message);
-    if (commit.message.empty()) commit.message = "xmp.import";
+    if (commit.message.empty()) commit.message = "grade.import";
     if (!jv_str(p, "timestamp", commit.timestamp_utc) || commit.timestamp_utc.empty()) {
       commit.timestamp_utc = utc_now_iso8601();
     }
@@ -3313,7 +3171,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     // audit record: an agent that only checks ok/error must see it.
     if (!d->ledger->append(entry, written, lerr2)) {
       return fail(RpcError::StoreFailure,
-                  "STORE_FAILURE: xmp.import committed " + new_commit +
+                  "STORE_FAILURE: grade.import committed " + new_commit +
                       " on branch " + branch + " but the ledger append failed: " + lerr2,
                   {"the commit is present in the store; re-run ledger.verify and re-append the audit entry"});
     }
@@ -3331,8 +3189,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(os.str());
   }
 
-  // ---- xmp.export --------------------------------------------------------
-  if (method == "xmp.export") {
+  // ---- grade.export (commit -> native .btgrade document) -----------------
+  if (canon == "grade.export") {
     RpcError code = RpcError::Ok;
     std::string err;
     DocState* d = doc(doc_id, code, err);
@@ -3346,30 +3204,26 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
     bool allow_lossy = false;
     jv_bool(p, "allow_lossy", allow_lossy);
-    std::string dt_target = "5.6";
-    jv_str(p, "dt_target", dt_target);
-    std::string xml;
+    bt::BtGradeMeta meta = bt::make_btgrade_meta(d->info, std::string(), 95, 16);
+    std::string doc_text;
     std::vector<BoundaryWarning> warnings;
     BoundaryError bcode = BoundaryError::Ok;
     std::string xerr;
-    bool darktable_lossless = true;
-    std::vector<std::string> disabled_nodes;
-    if (!export_graph_to_xmp_code(g, dt_target, d->info.is_rgb_input, allow_lossy, xml, warnings, bcode,
-                                  xerr, &darktable_lossless, &disabled_nodes)) {
-      if (bcode == BoundaryError::LossyExport) {
-        // Refuse instead of silently dropping constructs darktable .xmp cannot
+    if (!export_graph_to_btgrade_code(g, meta, allow_lossy, doc_text, warnings, bcode, xerr)) {
+      if (bcode == BoundaryError::UnsupportedConstruct) {
+        // Refuse instead of silently dropping constructs `.btgrade` cannot
         // express; the caller either narrows the grade or opts into allow_lossy.
         std::ostringstream os;
         os << "{\"jsonrpc\":\"2.0\",\"id\":" << id
-           << ",\"error\":{\"code\":" << rpc_error_json_code(RpcError::XmpLossyExport)
+           << ",\"error\":{\"code\":" << rpc_error_json_code(RpcError::GradeUnsupportedConstruct)
            << ",\"message\":" << q(xerr)
-           << ",\"data\":{\"type\":" << q(rpc_error_name(RpcError::XmpLossyExport))
+           << ",\"data\":{\"type\":" << q(rpc_error_name(RpcError::GradeUnsupportedConstruct))
            << ",\"lossy_constructs\":[";
         for (size_t i = 0; i < warnings.size(); ++i) {
           if (i) os << ",";
           os << q(warnings[i].operation);
         }
-        os << "],\"hints\":[" << q(rpc_error_hint(RpcError::XmpLossyExport)
+        os << "],\"hints\":[" << q(rpc_error_hint(RpcError::GradeUnsupportedConstruct)
                                    + std::string(" or pass allow_lossy:true to drop them"))
            << "]}}}";
         return os.str();
@@ -3381,25 +3235,17 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     if (jv_str(p, "path", out_path) && !out_path.empty()) {
       std::ofstream ofs(out_path);
       if (!ofs) return fail(RpcError::ExportFailed, "EXPORT_FAILED: cannot write " + out_path);
-      ofs << xml;
+      ofs << doc_text;
       if (!ofs.good()) return fail(RpcError::ExportFailed, "EXPORT_FAILED: write failed " + out_path);
     }
     std::ostringstream os;
     os << "{\"doc\":" << q(d->doc_id) << ",\"commit\":" << q(commit)
        << ",\"graph_hash\":" << q(ghash)
        << ",\"path\":" << q(out_path)
-       << ",\"xmp_sha256\":" << q(sha256_hex(xml))
+       << ",\"grade_sha256\":" << q(sha256_hex(doc_text))
        << ",\"lossless\":" << (warnings.empty() ? "true" : "false")
-       // `lossless` = Blazingtable's own codec round-trips the graph. `darktable_lossless`
-       // additionally requires stock darktable to reproduce it, which the ai_* ops
-       // (exported only as blazingtable:* attributes) never satisfy.
-       << ",\"darktable_lossless\":" << (darktable_lossless ? "true" : "false")
-       << ",\"disabled_nodes\":[";
-    for (size_t i = 0; i < disabled_nodes.size(); ++i) {
-      if (i) os << ",";
-      os << q(disabled_nodes[i]);
-    }
-    os << "],\"warnings\":[";
+       << ",\"document\":" << q(doc_text)
+       << ",\"warnings\":[";
     for (size_t i = 0; i < warnings.size(); ++i) {
       if (i) os << ",";
       os << "{\"code\":" << q(warnings[i].code) << ",\"operation\":" << q(warnings[i].operation)
@@ -3621,11 +3467,11 @@ std::string StudioKernel::describe_json() const {
   if (!impl_ || !impl_->device) return "{}";
   std::lock_guard<std::mutex> lk(impl_->mu);
   std::ostringstream os;
-  os << "{\"kernel\":\"blazingtable-studio\",\"version\":" << q(kKernelVersion)
+  os << "{\"kernel\":\"blazingtable-agent\",\"version\":" << q(kKernelVersion)
      << ",\"store\":" << q(impl_->store_dir)
      << ",\"gpu\":" << q(impl_->device ? [[impl_->device name] UTF8String] : "none")
      // The op/param catalog is the engine catalog itself (see
-     // core/xmp_codec.h): identical bytes to `blazingtable-cli --print-schema`'s
+     // core/module_catalog.h): identical bytes to `blazingtable schema ops`'s
      // x-blazingtable-ops, so Studio and the CLI can never disagree again.
      << ",\"op_count\":" << engine_op_catalog().size()
      << ",\"ops\":" << engine_op_catalog_json()
@@ -3637,87 +3483,66 @@ std::string StudioKernel::describe_json() const {
     first_inst = false;
   }
   os << "],\"studio_ops\":[\"studio_note\"]"
-     << ",\"schema_source\":\"blazingtable-cli --print-schema x-blazingtable-ops\""
-     << ",\"methods\":" << impl_->describe_methods_json()
-     << ",\"tools\":" << studio_tools_json() << "}";
+     << ",\"schema_source\":\"blazingtable schema ops\""
+     << ",\"methods\":" << studio_methods_json() << "}";
   return os.str();
 }
 
-std::string StudioKernel::tools_json() const { return studio_tools_json(); }
+std::string StudioKernel::methods_json() const { return studio_methods_json(); }
 
-// MCP tool catalogue: one Tool per Studio Kernel method, with an input schema
-// generated from the same field table the dispatcher validates against, so the
-// agent-facing contract can never drift from the implementation.
-std::string studio_tools_json() {
-  struct ToolDesc { const char* name; const char* title; const char* desc; };
-  static const ToolDesc kTools[] = {
-      {"studio.describe", "Describe the kernel", "Lists every Studio Kernel method, its accepted fields and the GPU/store identity."},
-      {"studio.status", "Kernel status", "Reports version, GPU, store, decode_count and every open document."},
-      {"doc.open", "Open a document", "Attaches a RAW/RGB source to a document and decodes it once into the shared zero-copy cache."},
-      {"doc.close", "Close a document", "Releases the document and its unreferenced decoded source."},
-      {"doc.get", "Get a document revision", "Returns the graph, actor and provenance of a branch head or commit."},
-      {"doc.log", "Read the reflog", "Lists the undo/redo/branch reflog entries for a branch, newest first."},
-      {"doc.diff", "Diff two revisions", "Reports the changed operations and graph hashes between two commits."},
-      {"branch.create", "Create a branch", "Creates a named branch pointer from a commit (no pixel work, no re-decode)."},
-      {"branch.list", "List branches", "Lists every branch with its head commit and which one is checked out."},
-      {"branch.checkout", "Check out a branch", "Moves HEAD to an existing branch."},
-      {"branch.delete", "Delete a branch", "Removes a branch ref (refuses to delete the checked out branch)."},
-      {"grade.apply", "Apply a grade", "Commits a declarative ops list with expect_head compare-and-swap and AI Edit Ledger provenance."},
-      {"grade.validate", "Validate a grade", "Checks a graph lowers to the Metal pipeline and whether .xmp can represent it losslessly."},
-      {"grade.undo", "Undo", "Steps the branch head back one reflog entry."},
-      {"grade.redo", "Redo", "Steps the branch head forward one reflog entry."},
-      {"render", "Render a commit", "Renders a commit and returns render_key, pixels_sha256, file_sha256 and the audit counters."},
-      {"render.compare", "Compare two revisions", "Renders two commits with identical output specs and reports whether pixels are bit-identical."},
-      {"ledger.list", "List the AI Edit Ledger", "Returns the hash-chained ledger entries for the document."},
-      {"ledger.verify", "Verify the ledger", "Recomputes the ledger hash chain and reports tampering."},
-      {"xmp.import", "Import an .xmp sidecar", "Imports a darktable .xmp as a commit on the branch."},
-      {"xmp.export", "Export an .xmp sidecar", "Exports a commit to darktable .xmp, refusing lossy exports unless allow_lossy is set."},
-      {"doc.inspect", "Inspect a revision", "Returns source EXIF, the committed graph and quantitative render telemetry (p01-p99 luma, clip %, sharpness, noise, NaN/Inf audit) without writing a file."},
-      {"grade.patch", "Patch a grade", "Applies an ordered add_instance/remove/enable/disable/set patch list in one expect_head compare-and-swap commit with AI Edit Ledger provenance."},
-      {"style.apply", "Apply a darktable style", "Replays a .dtstyle file as one commit on the branch (same reader as `blazingtable-cli --style`)."},
-      {"batch.apply", "Batch apply a style", "Applies a style or an ops list to many sources, rendering each to out_dir with transient documents; never writes into the source RAW directory."},
-      {"shoot.cull", "Cull a shoot", "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON."},
+// Agent-facing method catalogue: ONE entry per Studio Kernel method, with the
+// input fields generated from the same `method_fields()` table the dispatcher
+// validates against, so the agent contract can never drift from the
+// implementation. This is the ONLY agent surface; there is no second protocol,
+// no tool namespace and no hand-maintained schema.
+std::string studio_methods_json() {
+  struct MethodDesc {
+    const char* name;
+    const char* desc;
+    const char* required;
+  };
+  static const MethodDesc kMethods[] = {
+      {"studio.describe", "Lists every Studio Kernel method, its accepted fields and the GPU/store identity.", ""},
+      {"studio.status", "Reports version, GPU, store, decode_count and every open document.", ""},
+      {"doc.open", "Attaches a RAW/RGB source to a document and decodes it once into the shared zero-copy cache.", "\"path\""},
+      {"doc.close", "Releases the document and its unreferenced decoded source.", ""},
+      {"doc.get", "Returns the graph, actor and provenance of a branch head or commit.", ""},
+      {"doc.log", "Lists the undo/redo/branch reflog entries for a branch, newest first.", ""},
+      {"doc.diff", "Reports the changed operations and graph hashes between two commits.", "\"from\",\"to\""},
+      {"doc.inspect", "Returns source EXIF, the committed graph and quantitative render telemetry (p01-p99 luma, clip %, sharpness, noise, NaN/Inf audit) without writing a file.", ""},
+      {"branch.create", "Creates a named branch pointer from a commit (no pixel work, no re-decode).", "\"name\""},
+      {"branch.list", "Lists every branch with its head commit and which one is checked out.", ""},
+      {"branch.checkout", "Moves HEAD to an existing branch.", "\"name\""},
+      {"branch.delete", "Removes a branch ref (refuses to delete the checked out branch).", "\"name\""},
+      {"grade.apply", "Commits a declarative ops list with expect_head compare-and-swap and AI Edit Ledger provenance.", "\"ops\",\"expect_head\""},
+      {"grade.patch", "Applies an ordered add_instance/remove/enable/disable/set patch list in one expect_head compare-and-swap commit with AI Edit Ledger provenance.", "\"patches\",\"expect_head\""},
+      {"grade.validate", "Checks a graph lowers to the Metal pipeline and whether .btgrade represents it losslessly.", ""},
+      {"grade.undo", "Steps the branch head back one reflog entry.", ""},
+      {"grade.redo", "Steps the branch head forward one reflog entry.", ""},
+      {"grade.import", "Imports a .btgrade sidecar or declarative JSON edit spec as a commit on the branch.", "\"path\""},
+      {"grade.export", "Exports a commit to a native .btgrade document, refusing Studio-only constructs unless allow_lossy is set.", ""},
+      {"batch.apply", "Applies one ops list to many sources, rendering each to out_dir with transient documents; never writes into the source RAW directory.", "\"paths\",\"ops\""},
+      {"shoot.cull", "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON.", "\"path\""},
+      {"render", "Renders a commit and returns render_key, pixels_sha256, file_sha256 and the audit counters.", ""},
+      {"render.compare", "Renders two commits with identical output specs and reports whether pixels are bit-identical.", "\"a\",\"b\""},
+      {"ledger.list", "Returns the hash-chained ledger entries for the document.", ""},
+      {"ledger.verify", "Recomputes the ledger hash chain and reports tampering.", ""},
   };
   std::ostringstream os;
   os << "[";
   bool first = true;
-  for (const auto& t : kTools) {
+  for (const auto& m : kMethods) {
     if (!first) os << ",";
     first = false;
-    os << "{\"name\":" << q(t.name) << ",\"title\":" << q(t.title)
-       << ",\"description\":" << q(t.desc)
-       << ",\"inputSchema\":{\"type\":\"object\",\"properties\":{";
-    const auto fs = method_fields(t.name);
-    bool ffirst = true;
-    for (const char* f : fs) {
-      if (!ffirst) os << ",";
-      ffirst = false;
-      const std::string ft = arg_type_name(t.name, f);
-      if (ft.rfind("object", 0) == 0) {
-        os << q(f) << ":{\"type\":\"object\"}";
-      } else if (ft.rfind("array", 0) == 0) {
-        os << q(f) << ":{\"type\":\"array\"}";
-      } else if (ft.rfind("boolean", 0) == 0) {
-        os << q(f) << ":{\"type\":\"boolean\"}";
-      } else if (ft.rfind("integer", 0) == 0) {
-        os << q(f) << ":{\"type\":\"integer\"}";
-      } else {
-        os << q(f) << ":{\"type\":\"string\"}";
-      }
+    os << "{\"method\":" << q(m.name) << ",\"description\":" << q(m.desc)
+       << ",\"fields\":{";
+    const auto fs = method_fields(m.name);
+    for (size_t i = 0; i < fs.size(); ++i) {
+      if (i) os << ",";
+      os << q(fs[i]) << ":{\"type\":" << q(field_json_type(arg_type_name(m.name, fs[i])))
+         << ",\"accepts\":" << q(arg_type_name(m.name, fs[i])) << "}";
     }
-    os << "},\"additionalProperties\":false,\"required\":[";
-    const std::string n = t.name;
-    std::string req;
-    if (n == "doc.open" || n == "shoot.cull") req = "\"path\"";
-    else if (n == "branch.create" || n == "branch.checkout" || n == "branch.delete") req = "\"name\"";
-    else if (n == "grade.apply") req = "\"ops\",\"expect_head\"";
-    else if (n == "grade.patch") req = "\"patches\",\"expect_head\"";
-    else if (n == "style.apply") req = "\"style\",\"expect_head\"";
-    else if (n == "batch.apply") req = "\"paths\"";
-    else if (n == "doc.diff") req = "\"from\",\"to\"";
-    else if (n == "render.compare") req = "\"a\",\"b\"";
-    else if (n == "xmp.import") req = "\"path\"";
-    os << req << "]}}";
+    os << "},\"required\":[" << m.required << "]}";
   }
   os << "]";
   return os.str();

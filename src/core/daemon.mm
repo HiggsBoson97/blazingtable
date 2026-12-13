@@ -1,8 +1,8 @@
 #import "core/daemon.h"
-#import "core/xmp_codec.h"
-#import "core/xmp_parser.h"
-#import "core/lut_style_loader.h"
+#import "core/btgrade_codec.h"
+#import "core/module_catalog.h"
 #import "core/scene_intel.h"
+#import "core/version.h"
 #import "metal/metal_engine.h"
 #import "silicon/media_export.h"
 
@@ -99,15 +99,14 @@ static int connect_unix(const std::string& path) {
   return fd;
 }
 
+// A warm session is just `blazingtable agent --serve --session <name>`: the
+// binary re-executes ITSELF (no second executable exists on disk).
 static std::string locate_daemon_binary() {
   uint32_t sz = 0;
   _NSGetExecutablePath(nullptr, &sz);
   std::string exe(sz, '\0');
-  if (_NSGetExecutablePath(exe.data(), &sz) == 0) {
-    fs::path p = fs::path(exe.c_str()).parent_path() / "blazingtabled";
-    if (fs::exists(p)) return p.string();
-  }
-  return "blazingtabled";
+  if (_NSGetExecutablePath(exe.data(), &sz) == 0 && !exe.empty()) return exe;
+  return "blazingtable";
 }
 
 bool daemon_request(const std::string& session_name,
@@ -129,10 +128,14 @@ bool daemon_request(const std::string& session_name,
         ::dup2(devnull, STDERR_FILENO);
         if (devnull > 2) ::close(devnull);
       }
-      ::execlp(dbin.c_str(), dbin.c_str(), "--session", session_name.c_str(), nullptr);
+      // ONE binary: the warm session is `blazingtable render --serve-session`,
+      // which owns the resident MetalEngine + PipeState. There is no
+      // `blazingtabled` executable to install, ship or keep in sync.
+      ::execlp(dbin.c_str(), dbin.c_str(), "render", "--serve-session",
+               session_name.c_str(), nullptr);
       _exit(127);
     }
-    // Wait up to 4 seconds for blazingtabled to initialize Metal & bind socket
+    // Wait up to 4 seconds for the warm session to initialize Metal & bind socket
     for (int i = 0; i < 400; ++i) {
       usleep(10000);
       fd = connect_unix(spath);
@@ -140,7 +143,7 @@ bool daemon_request(const std::string& session_name,
     }
   }
   if (fd < 0) {
-    err = "Failed to connect to blazingtabled session '" + session_name + "' (" + spath + ")";
+    err = "Failed to connect to warm session '" + session_name + "' (" + spath + ")";
     return false;
   }
 
@@ -150,12 +153,12 @@ bool daemon_request(const std::string& session_name,
 
   if (!write_all(fd, payload.data(), payload.size())) {
     ::close(fd);
-    err = "Failed to write request to blazingtabled";
+    err = "Failed to write request to the warm session";
     return false;
   }
   if (!read_line(fd, response_json_line, 60000)) {
     ::close(fd);
-    err = "Timeout or EOF reading response from blazingtabled";
+    err = "Timeout or EOF reading response from the warm session";
     return false;
   }
   ::close(fd);
@@ -296,15 +299,12 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         *raw_path_ = input;
       }
       const std::string edit_json_text = ns_str(req, @"edit_json_text");
-      const std::string base_dir = ns_str(req, @"base_dir", ".");
       if (!edit_json_text.empty()) {
         PipeState next;
-        std::string xmp_xml, write_path, err;
-        XmpParseOptions xopts;
-        xopts.unsupported_policy = UnsupportedPolicy::Warn;
-        if (!compile_edit_json(edit_json_text, base_dir,
-                               engine_->has_raw() ? &engine_->raw_info() : nullptr,
-                               next, xmp_xml, write_path, err, xopts)) {
+        std::string err;
+        if (!lower_edit_spec(edit_json_text,
+                             engine_->has_raw() ? &engine_->raw_info() : nullptr,
+                             next, err)) {
           return "{\"ok\":false,\"code\":\"EDIT_JSON_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
         }
         *state_ = std::move(next);
@@ -321,8 +321,7 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
       const std::string input = ns_str(req, @"input");
       const std::string output = ns_str(req, @"output");
       const std::string edit_json_text = ns_str(req, @"edit_json_text");
-      const std::string xmp_path = ns_str(req, @"xmp_path");
-      const std::string base_dir = ns_str(req, @"base_dir", ".");
+      const std::string grade_path = ns_str(req, @"grade_path");
       const uint32_t vp_w = uint32_t(std::max(0, ns_int(req, @"width", 0)));
       const uint32_t vp_h = uint32_t(std::max(0, ns_int(req, @"height", 0)));
       const int quality = std::clamp(ns_int(req, @"quality", 95), 1, 100);
@@ -351,21 +350,16 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
       }
 
       PipeState st;
-      std::string write_xmp_path;
-      std::string emitted_xmp;
       if (!edit_json_text.empty()) {
         std::string err;
-        XmpParseOptions xopts;
-        xopts.unsupported_policy = UnsupportedPolicy::Error;
-        if (!compile_edit_json(edit_json_text, base_dir, &engine_->raw_info(),
-                               st, emitted_xmp, write_xmp_path, err, xopts)) {
+        if (!lower_edit_spec(edit_json_text, &engine_->raw_info(), st, err)) {
           return "{\"ok\":false,\"code\":\"EDIT_JSON_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
         }
-      } else if (!xmp_path.empty()) {
+      } else if (!grade_path.empty()) {
         std::string err;
-        XmpParseOptions xopts;
-        if (!parse_darktable_xmp(xmp_path, st, err, xopts)) {
-          return "{\"ok\":false,\"code\":\"XMP_PARSE_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+        BtGradeMeta gmeta;
+        if (!load_btgrade_file(grade_path, &engine_->raw_info(), st, gmeta, err)) {
+          return "{\"ok\":false,\"code\":\"GRADE_PARSE_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
         }
       } else if (use_session_state) {
         st = *state_;
@@ -404,15 +398,6 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
           return "{\"ok\":false,\"code\":\"AUTO_GRADE_FAILED\",\"error\":\"" + json_escape(ml_rep.error) + "\"}";
         }
       }
-      const std::string style_path = ns_str(req, @"style");
-      if (!style_path.empty()) {
-        std::string style_err;
-        XmpParseOptions style_opts;
-        if (!apply_dtstyle_file(style_path, ns_bool(req, @"style_overwrite", false), st, style_err, style_opts)) {
-          return "{\"ok\":false,\"code\":\"STYLE_ERROR\",\"error\":\"" + json_escape(style_err) + "\"}";
-        }
-      }
-
       if (ns_bool(req, @"display_p3", false)) {
         st.colorout.color_space = OutputColorSpace::DisplayP3;
         st.colorout.display_p3 = true;
@@ -522,14 +507,13 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         return "{\"ok\":false,\"code\":\"GPU_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
       }
 
-      const std::string cli_write_xmp = ns_str(req, @"write_xmp");
-      if (!cli_write_xmp.empty()) {
-        std::ofstream ofs(cli_write_xmp);
-        if (!ofs) return "{\"ok\":false,\"code\":\"WRITE_XMP_FAILED\",\"error\":\"Cannot write XMP: " + json_escape(cli_write_xmp) + "\"}";
-        ofs << emit_darktable_xmp(st, "5.6", engine_->raw_info().is_rgb_input);
-      } else if (!write_xmp_path.empty() && !emitted_xmp.empty()) {
-        std::ofstream ofs(write_xmp_path);
-        ofs << emitted_xmp;
+      const std::string cli_write_grade = ns_str(req, @"write_grade");
+      if (!cli_write_grade.empty()) {
+        BtGradeMeta gmeta = make_btgrade_meta(engine_->raw_info(), output, quality, pack16 ? 16 : 8);
+        std::string werr;
+        if (!write_btgrade_file(cli_write_grade, st, gmeta, werr)) {
+          return "{\"ok\":false,\"code\":\"WRITE_GRADE_FAILED\",\"error\":\"" + json_escape(werr) + "\"}";
+        }
       }
 
       double export_ms = 0.0;

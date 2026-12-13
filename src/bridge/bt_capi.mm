@@ -2,8 +2,8 @@
 #import "core/daemon.h"
 #import "core/raw_loader.h"
 #import "core/scene_intel.h"
-#import "core/xmp_codec.h"
-#import "core/xmp_parser.h"
+#include "core/btgrade_codec.h"
+#include "core/module_catalog.h"
 #import "metal/metal_engine.h"
 #import "silicon/media_export.h"
 
@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -128,14 +129,14 @@ bool bt_get_raw_info(bt_engine_t* eng,
   return true;
 }
 
-bool bt_load_xmp(bt_engine_t* eng, const char* xmp_path, char* err_buf, int err_len) {
-  if (!eng || !xmp_path) return false;
+bool bt_load_btgrade(bt_engine_t* eng, const char* grade_path, char* err_buf, int err_len) {
+  if (!eng || !grade_path) return false;
   std::lock_guard<std::mutex> lk(eng->mu);
   bt::PipeState next;
-  bt::XmpParseOptions opts;
-  opts.unsupported_policy = bt::UnsupportedPolicy::Warn;
+  bt::BtGradeMeta meta;
   std::string err;
-  if (!bt::parse_darktable_xmp(xmp_path, next, err, opts)) {
+  const bt::RawImageInfo* ri = eng->engine.has_raw() ? &eng->engine.raw_info() : nullptr;
+  if (!bt::load_btgrade_file(grade_path, ri, next, meta, err)) {
     set_err(err_buf, err_len, err);
     return false;
   }
@@ -147,28 +148,21 @@ bool bt_load_xmp(bt_engine_t* eng, const char* xmp_path, char* err_buf, int err_
 
 bool bt_apply_json(bt_engine_t* eng,
                    const char* json_spec,
-                   const char* base_dir,
+                   const char* /*base_dir*/,
                    char* err_buf,
                    int err_len) {
   if (!eng || !json_spec) return false;
   std::lock_guard<std::mutex> lk(eng->mu);
   bt::PipeState next;
-  std::string xmp_xml, write_path, err;
-  bt::XmpParseOptions opts;
-  opts.unsupported_policy = bt::UnsupportedPolicy::Warn;
+  std::string err;
   const bt::RawImageInfo* ri = eng->engine.has_raw() ? &eng->engine.raw_info() : nullptr;
-  if (!bt::compile_edit_json(json_spec, base_dir ? base_dir : ".", ri,
-                             next, xmp_xml, write_path, err, opts)) {
+  if (!bt::lower_edit_spec(json_spec, ri, next, err)) {
     set_err(err_buf, err_len, err);
     return false;
   }
   next.colorout.display_p3 = true;
   next.colorout.color_space = bt::OutputColorSpace::DisplayP3;
   eng->state = std::move(next);
-  if (!write_path.empty() && !xmp_xml.empty()) {
-    std::ofstream ofs(write_path);
-    ofs << xmp_xml;
-  }
   return true;
 }
 
@@ -190,26 +184,27 @@ char* bt_get_state_json(bt_engine_t* eng) {
 }
 
 char* bt_get_schema_json(void) {
-  return dup_str(bt::get_edit_json_schema());
+  return dup_str(bt::get_edit_spec_schema());
 }
 
-bool bt_save_xmp(bt_engine_t* eng,
-                 const char* out_xmp_path,
-                 const char* dt_target,
-                 char* err_buf,
-                 int err_len) {
-  if (!eng || !out_xmp_path) return false;
+bool bt_save_btgrade(bt_engine_t* eng,
+                     const char* out_path,
+                     char* err_buf,
+                     int err_len) {
+  if (!eng || !out_path) return false;
   std::lock_guard<std::mutex> lk(eng->mu);
-  const bool is_rgb = eng->engine.has_raw() ? eng->engine.raw_info().is_rgb_input : false;
-  const std::string xml = bt::emit_darktable_xmp(
-      eng->state, (dt_target && dt_target[0]) ? dt_target : "5.6", is_rgb);
-  std::ofstream ofs(out_xmp_path);
-  if (!ofs.is_open()) {
-    set_err(err_buf, err_len, std::string("Cannot write XMP: ") + out_xmp_path);
+  bt::BtGradeMeta meta;
+  if (eng->engine.has_raw()) {
+    meta = bt::make_btgrade_meta(eng->engine.raw_info(), out_path, 90, 16);
+  } else {
+    meta.source_path_hint = std::filesystem::path(out_path).filename().string();
+  }
+  std::string err;
+  if (!bt::write_btgrade_file(out_path, eng->state, meta, err)) {
+    set_err(err_buf, err_len, err);
     return false;
   }
-  ofs << xml;
-  return ofs.good();
+  return true;
 }
 
 bool bt_render_to_texture(bt_engine_t* eng,

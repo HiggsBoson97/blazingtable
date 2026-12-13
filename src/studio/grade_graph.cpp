@@ -1,7 +1,9 @@
 // Studio Kernel — canonical binary encoding + SHA-256 for the immutable grade graph.
-// See grade_graph.h for the invariants. No .xmp / darktable format knowledge here.
+// See grade_graph.h for the invariants. No sidecar-format knowledge lives here.
 
 #include "studio/grade_graph.h"
+
+#include "core/types.h"  // mask-state bit flags (MASK_STATE_*)
 
 #include <CommonCrypto/CommonDigest.h>
 
@@ -267,8 +269,7 @@ GradeMask read_mask(Reader& r) {
   return m;
 }
 
-void write_param(Writer& w, const GradeParamValue& p) {
-  w.str(p.key);
+void write_param(Writer& w, const GradeParamValue& p) {  w.str(p.key);
   w.u8(static_cast<uint8_t>(p.kind));
   switch (p.kind) {
     case ParamKind::Float32:
@@ -409,7 +410,11 @@ void write_node_body(Writer& w, const GradeNode& node) {
   w.str(node.multi_name);
   w.u8(node.enabled ? 1u : 0u);
   w.u32(static_cast<uint32_t>(node.params.size()));
-  for (const auto& p : node.params) write_param(w, p);
+  // Canonical parameter order: the hash of a node (and therefore of a graph)
+  // must not depend on the order a UI / agent happened to push parameters in,
+  // and a `.btgrade` round-trip re-materialises params from a sorted map. Both
+  // sides therefore encode params sorted by key.
+  for (const GradeParamValue* p : canonical_params(node)) write_param(w, *p);
   w.u8(node.mask.has_value() ? 1u : 0u);
   if (node.mask) write_mask(w, *node.mask);
   write_blend(w, node.blend);
@@ -751,8 +756,18 @@ bool validate_graph(const GradeGraph& graph, std::string& err) {
   return true;
 }
 
-GradeGraph normalize_graph(GradeGraph graph) {
-  for (auto& v : graph.source.cam_to_rec2020) v = fold_negative_zero(v);
+// Stable, deterministic parameter ordering shared by the binary hash encoder
+// and every JSON emitter: sorted by key, insertion order preserved on ties.
+std::vector<const GradeParamValue*> canonical_params(const GradeNode& node) {
+  std::vector<const GradeParamValue*> out;
+  out.reserve(node.params.size());
+  for (const auto& p : node.params) out.push_back(&p);
+  std::stable_sort(out.begin(), out.end(),
+                   [](const GradeParamValue* a, const GradeParamValue* b) { return a->key < b->key; });
+  return out;
+}
+
+GradeGraph normalize_graph(GradeGraph graph) {  for (auto& v : graph.source.cam_to_rec2020) v = fold_negative_zero(v);
   for (auto& n : graph.nodes) {
     for (auto& p : n.params) {
       for (auto& f : p.floats) f = fold_negative_zero(f);
@@ -772,6 +787,18 @@ GradeGraph normalize_graph(GradeGraph graph) {
       s.rotation = fold_negative_zero(s.rotation);
       s.feather = fold_negative_zero(s.feather);
       s.opacity = fold_negative_zero(s.opacity);
+      // Exactly one combination bit, always spelled out: a graph authored in code
+      // may leave the redundant UNION bit off while the edit-spec parser (like
+      // serialized blob) always sets it. Folding to a single canonical
+      // op bit keeps both sides hashing and re-exporting identically.
+      constexpr uint32_t kOpBits =
+          MASK_STATE_INTERSECTION | MASK_STATE_DIFFERENCE | MASK_STATE_EXCLUSION | MASK_STATE_UNION;
+      uint32_t op = s.state & kOpBits;
+      if (op & MASK_STATE_INTERSECTION) op = MASK_STATE_INTERSECTION;
+      else if (op & MASK_STATE_DIFFERENCE) op = MASK_STATE_DIFFERENCE;
+      else if (op & MASK_STATE_EXCLUSION) op = MASK_STATE_EXCLUSION;
+      else op = MASK_STATE_UNION;
+      s.state = (s.state & ~kOpBits) | op;
       for (auto& f : s.points) f = fold_negative_zero(f);
     }
     for (auto& pt : m.ai.points) {

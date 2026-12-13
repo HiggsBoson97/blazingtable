@@ -715,7 +715,7 @@ public struct ApertureCanvasPrototype: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Match"
-        panel.message = "Choose a reference image or .xmp sidecar"
+        panel.message = "Choose a reference image or .btgrade sidecar"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         doc.runMatchLook(refURL: url, impact: Float(autoImpact))
     }

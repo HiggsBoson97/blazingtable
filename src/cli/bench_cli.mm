@@ -1,33 +1,29 @@
-// Continuous Interactive Slider-Scrubbing & Full-Silicon Benchmark for Apple M4.
-// Proves locked 120 FPS (<= 8.33 ms/frame) on native Retina viewport + fused vs unfused
-// + ANE zero-copy + Media Engine HEIF/JPEG export + peak RSS <= 4 GB.
+// blazingtable bench — interactive scrub + whole-SoC roofline benchmark.
+//
+//   blazingtable bench <input> [<grade.btgrade>] [--frames N] [--out-dir DIR] [--json]
+//
+// Measures the real interactive path (slider scrubbing at 2560x1600 and 4K
+// Retina, fused vs unfused), the full-resolution export path, the ANE subject
+// mask stage and the Media Engine exporters. Every number is measured on the
+// same workload and the same machine, so a regression is visible immediately.
 
-#import "core/raw_loader.h"
-#import "core/xmp_parser.h"
-#import "metal/metal_engine.h"
-#import "silicon/media_export.h"
+#include "cli/cli.h"
+
+#include "core/btgrade_codec.h"
+#include "core/raw_loader.h"
+#include "metal/metal_engine.h"
+#include "silicon/media_export.h"
 #import <Foundation/Foundation.h>
-#include <mach-o/dyld.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
-static double now_ms() {
+static double now_ms_local() {
   using clk = std::chrono::steady_clock;
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
-
-static std::string exe_dir() {
-  char buf[4096];
-  uint32_t sz = sizeof(buf);
-  if (_NSGetExecutablePath(buf, &sz) == 0) {
-    std::string p(buf);
-    auto slash = p.rfind('/');
-    if (slash != std::string::npos) return p.substr(0, slash);
-  }
-  return ".";
 }
 
 struct ScrubResult {
@@ -93,34 +89,99 @@ static ScrubResult run_scrub(bt::MetalEngine& eng,
   return r;
 }
 
-int main(int argc, char** argv) {
-  const double t_boot = now_ms();
+namespace bt {
+namespace cli {
+
+namespace {
+
+void bench_usage(FILE* out) {
+  std::fprintf(
+      out,
+      "blazingtable bench %s — interactive scrub + roofline benchmark\n"
+      "\n"
+      "Usage: blazingtable bench <input> [<grade.btgrade>] [flags]\n"
+      "\n"
+      "Flags:\n"
+      "  --frames N      Scrub frames per viewport (default 60)\n"
+      "  --out-dir DIR   Where the benchmark exports land (default: the temp dir)\n"
+      "  --json          Emit only the JSON report (default: JSON + a summary line)\n"
+      "  --version, --help\n"
+      "\n"
+      "Reports: cold init, decode, 2560x1600 and 4K Retina scrub p50/p95/p99 FPS,\n"
+      "fused vs unfused dispatch counts, full-res GPU/wall time, ANE mask time,\n"
+      "Media Engine HEIC/JPEG export time and peak RSS.\n",
+      BLAZINGTABLE_VERSION);
+}
+
+}  // namespace
+
+int run_bench(int argc, char** argv) {
   @autoreleasepool {
-    if (argc < 3) {
-      std::fprintf(stderr, "usage: %s <raw.dng> <stack.xmp> [out_dir] [frames=60]\n", argv[0]);
-      return 1;
+    std::string raw_path;
+    std::string grade_path;
+    std::string out_dir = std::filesystem::temp_directory_path().string();
+    int frames = 60;
+    bool json_only = false;
+
+    for (int i = 1; i < argc; ++i) {
+      const std::string a = argv[i];
+      auto next = [&](const char* what) -> const char* {
+        if (i + 1 >= argc) {
+          std::fprintf(stderr, "blazingtable bench: %s requires a value\n", what);
+          std::exit(kExitUsage);
+        }
+        return argv[++i];
+      };
+      if (a == "--help" || a == "-h") { bench_usage(stdout); return kExitOk; }
+      if (a == "--version" || a == "-V") {
+        std::printf("%s %s (bench)\n", kBinaryName, BLAZINGTABLE_VERSION);
+        return kExitOk;
+      }
+      if (a == "--frames") { frames = std::max(1, std::atoi(next("--frames"))); continue; }
+      if (a == "--out-dir") { out_dir = next("--out-dir"); continue; }
+      if (a == "--json") { json_only = true; continue; }
+      if (!a.empty() && a[0] == '-') {
+        std::fprintf(stderr, "blazingtable bench: unknown flag '%s'\n", a.c_str());
+        return kExitUsage;
+      }
+      if (raw_path.empty()) raw_path = a;
+      else if (grade_path.empty()) grade_path = a;
+      else {
+        std::fprintf(stderr, "blazingtable bench: unexpected extra argument '%s'\n", a.c_str());
+        return kExitUsage;
+      }
     }
-    const std::string raw_path = argv[1];
-    const std::string xmp_path = argv[2];
-    const std::string out_dir = (argc >= 4) ? argv[3] : "/tmp";
-    const int frames = (argc >= 5) ? std::atoi(argv[4]) : 60;
+    if (raw_path.empty()) {
+      bench_usage(stderr);
+      return kExitUsage;
+    }
+    if (grade_path.empty()) {
+      const std::string cand = raw_path + kBtGradeExtension;
+      if (std::filesystem::exists(cand)) grade_path = cand;
+    }
+
+    const double t_boot = now_ms_local();
 
     bt::MetalEngine eng;
     std::string err;
     if (!eng.init(bt::resolve_metallib_path(), err)) {
-      std::fprintf(stderr, "init error: %s\n", err.c_str());
-      return 2;
+      std::fprintf(stderr, "error[METAL_INIT_FAILED]: %s\n", err.c_str());
+      return kExitBackendUnavailable;
     }
-    const double cold_init_ms = now_ms() - t_boot;
+    const double cold_init_ms = now_ms_local() - t_boot;
 
     if (!eng.load_raw(raw_path, err)) {
-      std::fprintf(stderr, "raw error: %s\n", err.c_str());
-      return 3;
+      std::fprintf(stderr, "error[IMAGE_LOAD_FAILED] %s: %s\n", raw_path.c_str(), err.c_str());
+      return kExitFailure;
     }
+
     bt::PipeState state;
-    if (!bt::parse_darktable_xmp(xmp_path, state, err)) {
-      std::fprintf(stderr, "xmp error: %s\n", err.c_str());
-      return 4;
+    if (!grade_path.empty()) {
+      bt::BtGradeMeta gmeta;
+      if (!bt::load_btgrade_file(grade_path, nullptr, state, gmeta, err)) {
+        std::fprintf(stderr, "error[GRADE_REJECTED] %s: %s\n", grade_path.c_str(), err.c_str());
+        return kExitGradeRejected;
+      }
     }
 
     // 1. Interactive 4K Retina (3840x2160) Fused vs Unfused
@@ -183,6 +244,16 @@ int main(int argc, char** argv) {
         heic_ms, jpg_ms, cull_ms,
         ane_st.used_ane ? "true" : "false", ane_st.ane_ms, ane_st.wall_ms,
         std::max(vp4k_fused.peak_rss_mb, full_st.peak_rss_mb));
+    if (!json_only) {
+      std::fprintf(stderr,
+                   "4K Retina scrub: %.1f fps p50 / %.1f fps p99; full-res export: %.1f ms; peak RSS %.0f MB\n",
+                   vp4k_fused.fps_p50, vp4k_fused.fps_p99, full_st.wall_ms,
+                   std::max(vp4k_fused.peak_rss_mb, full_st.peak_rss_mb));
+    }
+    return kExitOk;
   }
-  return 0;
 }
+
+}  // namespace cli
+}  // namespace bt
+

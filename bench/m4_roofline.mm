@@ -1,6 +1,6 @@
 // Apple M4 Hardware Roofline & Shader-Graph Fusion Proof (Native Metal).
 // Measures real unified memory bandwidth, FP32/FP16 ALU TFLOPS, dispatch overhead,
-// and 15 unfused RGBA32F passes (darktable style) vs 1 fused Metal pass.
+// and 15 unfused RGBA32F passes (one dispatch per op) vs 1 fused Metal pass.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -20,7 +20,7 @@ kernel void bw_copy(device const float4* inBuf [[buffer(0)]],
   if (gid < n) outBuf[gid] = inBuf[gid];
 }
 
-// Simulates one darktable point-wise IOP pass (exposure/WB/matrix/filmic/blend step)
+// Simulates one unfused point-wise op pass (exposure/WB/matrix/tone-curve/blend step)
 kernel void unfused_op(device const float4* inBuf [[buffer(0)]],
                        device float4* outBuf [[buffer(1)]],
                        constant uint& n [[buffer(2)]],

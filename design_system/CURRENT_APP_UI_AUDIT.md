@@ -2,11 +2,11 @@
 
 ## 0. What This App Is (and Is Not)
 
-> **Blazingtable is not built on darktable's GTK UI.** There is no GTK, GDK, Cairo, Pango, GLib, X11, OpenGL, OpenCL or ONNX Runtime anywhere in the graph: every shipped binary passes the `otool -L` forbidden-library gate with **0** matching links (`AGENTS.md:24-26`).
+> **Blazingtable is not built on reference's GTK UI.** There is no GTK, GDK, Cairo, Pango, GLib, X11, OpenGL, OpenCL or ONNX Runtime anywhere in the graph: every shipped binary passes the `otool -L` forbidden-library gate with **0** matching links (`AGENTS.md:24-26`).
 
 What actually exists today is a **single-file, ~883-line AppKit + `MTKView` developer prototype**: `blazingtable/src/app/BlazingtableApp.swift`. It imports only `AppKit`, `Metal`, `MetalKit`, `Foundation` and `UniformTypeIdentifiers` — **zero SwiftUI** (`BlazingtableApp.swift:6-10`), despite `AGENTS.md:84` describing the app as "SwiftUI + AppKit + MTKView". It compiles to `Blazingtable.app` through `swiftc -O` and one window (`BlazingtableApp.swift:341-579`).
 
-The paradox this audit records: the app starts from a totally clean Apple Silicon slate, and yet it **reproduces darktable's worst UX mental models** — one flat undifferentiated wall of algorithm-named controls, no direct canvas manipulation, no comparison, bottom-of-the-barrel discoverability — **while adding a second layer of raw developer-prototype friction** that darktable does not even have: one-way state that destroys edits, sliders with no numbers, and a neon debug HUD painted over the photograph.
+The paradox this audit records: the app starts from a totally clean Apple Silicon slate, and yet it **reproduces reference's worst UX mental models** — one flat undifferentiated wall of algorithm-named controls, no direct canvas manipulation, no comparison, bottom-of-the-barrel discoverability — **while adding a second layer of raw developer-prototype friction** that reference does not even have: one-way state that destroys edits, sliders with no numbers, and a neon debug HUD painted over the photograph.
 
 Baseline inventory:
 
@@ -42,7 +42,7 @@ Baseline inventory:
 
 ### 1.1 Defect 1 — IOP coverage: ~10 controls for 46+ native Metal IOPs
 
-- `xmp_parser.cpp:365-430` (`is_supported_operation`) recognizes **64** darktable operations.
+- `xmp_parser.cpp:365-430` (`is_supported_operation`) recognizes **64** reference operations.
 - `xmp_codec.cpp` (`compile_edit_json`, from line 1556) compiles **48** distinct native Metal IOPs; `serialize_pipestate_to_json` now emits the same 48 (verified: set difference empty).
 - `BlazingtableApp.swift:486-554` wires controls for **10**: `exposure` (global + masked instance 1), `agx`, `colorbalancergb`, `toneequal`, `hazeremoval`, `vignette`, `grain`, `ai_raw_denoise`, `ai_denoise`, and `lens.auto_lens` (through `bt_set_display_options`).
 - Not one control exists for **white balance (`channelmixerrgb`), crop/straighten (`crop`/`flip`/`ashift`), HSL equalizer (`colorequal`), clarity (`contrastntexture`/`diffuse`), the tone-mapper switch (`sigmoid`/`filmicrgb`), or 3D LUTs (`lut3d`)**.

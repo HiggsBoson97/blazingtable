@@ -14,7 +14,7 @@ Residual items left open by the Phase-2 (`p5-fieldtest-fixes`) branch:
            sensor frame (`ai_mask_preview_sample_f4` / `buf_ai_preview_f4_`).
   R2 (B9)  `agx` produced zero pixels when `sigmoid` was also in the graph:
            the shader fuser collapsed all display transforms into a single
-           `else if` chain, so only the first one ran; and `--dump-xmp-json`
+           `else if` chain, so only the first one ran; and `--dump-grade-json`
            lost every catalogued opaque history row because `JsonParser` was
            bound to a temporary `std::string` (`JsonParser jp(ojs.str())`).
   R3 (B15) `ai_denoise` must keep band-pass detail (>= 0.85 of `base`), suppress
@@ -47,7 +47,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 B = ROOT / "build"
-CLI = B / "blazingtable-cli"
+CLI = B / "blazingtable"
 GEN = B / "gen_torture_dng"
 sys.path.insert(0, str(ROOT / "tests"))
 import test_p5_fieldtest_fixes as ft  # noqa: E402  (stdlib PNG IO + CLI helpers)
@@ -266,7 +266,7 @@ def img_dims(path: Path):
 
 def load_mask16(path: Path):
     """16-bit greyscale (or RGB) matte -> (w, h, rows[y][x] luminance in [0,1])."""
-    w, h, bd, ch, raw = ft.t20.read_png16_rgb(path)
+    w, h, bd, ch, raw = ft.btio.read_png16_rgb(path)
     step = ch * (2 if bd == 16 else 1)
     fmt = ">H" if bd == 16 else ">B"
     scale = 65535.0 if bd == 16 else 255.0
@@ -485,8 +485,8 @@ def section_r2_display_transforms(tmp: Path):
     d_sig_both = mean_abs_delta("sig", "both")
     d_agx_both = mean_abs_delta("agx", "both")
     d_sig_agx = mean_abs_delta("sig", "agx")
-    # `agx` sits after `sigmoid` in the darktable iop_order, so a spec that has
-    # both must differ from either one alone. The 0.7.2 bug made d_sig_both 0.
+    # `agx` sits after `sigmoid` in the scene-referred op order, so a spec that
+    # has both must differ from either one alone. The 0.7.2 bug made d_sig_both 0.
     check("R2a_agx_contributes_with_sigmoid_present",
           d_sig_both is not None and d_sig_both > 0.002,
           f"mean|sigmoid_only - both|={d_sig_both:.5f} (was 0.0 in 0.7.2)")
@@ -499,21 +499,20 @@ def section_r2_display_transforms(tmp: Path):
 
     # R2d - the opaque-history replay must survive a sidecar round trip: the
     # `JsonParser jp(ojs.str())` dangling-temporary bug silently dropped every
-    # catalogued `agx` row on `--dump-xmp-json`.
-    side = tmp / "r2_roundtrip.xmp"
+    # catalogued `agx` row on `--dump-grade-json`.
+    side = tmp / "r2_roundtrip.btgrade"
     sp = tmp / "r2_write.json"
-    sp.write_text(json.dumps({"version": 1, "ops": grade + [sig, agx],
-                              "write_xmp": str(side)}))
+    sp.write_text(json.dumps({"version": 1, "ops": grade + [sig, agx]}))
     out = tmp / "r2_write.png"
-    ft.cli_render(probe, out, "--edit-json", sp, "--width", "300")
-    dump = ft.run([CLI, "--dump-xmp-json", side])
+    ft.cli_render(probe, out, "--edit-json", sp, "--write-grade", side, "--width", "300")
+    dump = ft.run([CLI, "--dump-grade-json", side])
     ops = {}
     if dump.returncode == 0:
         try:
             ops = {o.get("op"): o for o in json.loads(dump.stdout).get("ops", [])}
         except json.JSONDecodeError:
             ops = {}
-    check("R2d_display_transforms_survive_xmp_replay",
+    check("R2d_display_transforms_survive_grade_replay",
           side.exists() and "agx" in ops and "sigmoid" in ops and
           bool(ops.get("agx", {}).get("enabled", False)) and
           bool(ops.get("sigmoid", {}).get("enabled", False)),

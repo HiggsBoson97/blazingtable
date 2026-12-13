@@ -5,9 +5,9 @@ import Metal
 //
 // Thin, typed Swift 6 wrapper over the Studio Kernel C ABI (`studio/studio_capi.h`).
 // The kernel owns documents, branches, commits, the hash-chained AI Edit Ledger,
-// the `.xmp` boundary and the shared decoded-RAW cache; this file owns NO state of
-// its own beyond the opaque kernel handle. The Desktop app, `blazingtable-studio`,
-// the MCP server and the CLI therefore all observe the same history.
+// the `.btgrade` boundary and the shared decoded-RAW cache; this file owns NO state of
+// its own beyond the opaque kernel handle. The Desktop app and `blazingtable
+// agent` / `blazingtable render` therefore all observe the same history.
 
 // MARK: Errors
 
@@ -25,7 +25,7 @@ public struct StudioKernelError: Error, Sendable, Equatable, CustomStringConvert
         self.hints = hints
     }
 
-    /// `grade.apply` / `xmp.import` lost the compare-and-swap: someone else moved the head.
+    /// `grade.apply` / `grade.import` lost the compare-and-swap: someone else moved the head.
     public var isRevisionConflict: Bool { type == "REVISION_CONFLICT" }
     /// The op or one of its params is not part of the kernel's declarative vocabulary.
     public var isUnsupportedOp: Bool { type == "UNKNOWN_METHOD" || type == "UNKNOWN_FIELD" }
@@ -92,7 +92,7 @@ public struct StudioDocInfo: Sendable, Equatable {
     public var branches: [StudioBranch]
 }
 
-/// A commit: either the result of `grade.apply` / `xmp.import`, or the body of `doc.get`.
+/// A commit: either the result of `grade.apply` / `grade.import`, or the body of `doc.get`.
 public struct StudioCommit: Sendable, Equatable, Identifiable {
     public var commit: String
     public var graphHash: String
@@ -153,19 +153,19 @@ public struct StudioDiffEntry: Sendable, Equatable {
 public struct StudioValidation: Sendable, Equatable {
     public var valid: Bool
     public var loweringError: String
-    public var xmpLossless: Bool
-    public var lossyConstructs: [String]
+    public var gradeLossless: Bool
+    public var unrepresentableConstructs: [String]
     public var opCount: Int
 }
 
-public struct StudioXmpImportResult: Sendable, Equatable {
+public struct StudioGradeImportResult: Sendable, Equatable {
     public var branch: String
     public var commit: String
     public var opCount: Int
     public var warnings: [String]
 }
 
-public struct StudioXmpExportResult: Sendable, Equatable {
+public struct StudioGradeExportResult: Sendable, Equatable {
     public var commit: String
     public var path: String
     public var sha256: String
@@ -443,8 +443,8 @@ public final class StudioKernelClient: @unchecked Sendable {
         return StudioValidation(
             valid: r["valid"]?.boolValue ?? false,
             loweringError: r["lowering_error"]?.stringValue ?? "",
-            xmpLossless: r["xmp_lossless"]?.boolValue ?? false,
-            lossyConstructs: r["lossy_constructs"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+            gradeLossless: r["grade_lossless"]?.boolValue ?? false,
+            unrepresentableConstructs: r["unrepresentable_constructs"]?.arrayValue?.compactMap(\.stringValue) ?? [],
             opCount: r["op_count"]?.intValue ?? 0
         )
     }
@@ -511,16 +511,16 @@ public final class StudioKernelClient: @unchecked Sendable {
         )
     }
 
-    // MARK: .xmp Boundary
+    // MARK: .btgrade Boundary
 
     @discardableResult
-    public func importXmp(doc: String, path: String, branch: String? = nil,
-                          actor: StudioActor = .system("xmp.import"),
-                          message: String = "xmp.import") throws -> StudioXmpImportResult {
+    public func importGrade(doc: String, path: String, branch: String? = nil,
+                          actor: StudioActor = .system("grade.import"),
+                          message: String = "grade.import") throws -> StudioGradeImportResult {
         var p: [String: Any] = ["doc": doc, "path": path, "actor": actor.json, "message": message]
         if let branch { p["branch"] = branch }
-        let r = try rpc("xmp.import", p)
-        return StudioXmpImportResult(
+        let r = try rpc("grade.import", p)
+        return StudioGradeImportResult(
             branch: r["branch"]?.stringValue ?? "",
             commit: r["commit"]?.stringValue ?? "",
             opCount: r["op_count"]?.intValue ?? 0,
@@ -529,16 +529,16 @@ public final class StudioKernelClient: @unchecked Sendable {
     }
 
     @discardableResult
-    public func exportXmp(doc: String, path: String?, ref: String? = nil, allowLossy: Bool = false,
-                          dtTarget: String = "5.6") throws -> StudioXmpExportResult {
-        var p: [String: Any] = ["doc": doc, "allow_lossy": allowLossy, "dt_target": dtTarget]
+    public func exportGrade(doc: String, path: String?, ref: String? = nil,
+                            allowLossy: Bool = false) throws -> StudioGradeExportResult {
+        var p: [String: Any] = ["doc": doc, "allow_lossy": allowLossy]
         if let path { p["path"] = path }
         if let ref { p["commit"] = ref }
-        let r = try rpc("xmp.export", p)
-        return StudioXmpExportResult(
+        let r = try rpc("grade.export", p)
+        return StudioGradeExportResult(
             commit: r["commit"]?.stringValue ?? "",
             path: r["path"]?.stringValue ?? (path ?? ""),
-            sha256: r["xmp_sha256"]?.stringValue ?? "",
+            sha256: r["grade_sha256"]?.stringValue ?? "",
             lossless: r["lossless"]?.boolValue ?? false,
             warnings: Self.parseWarnings(r["warnings"])
         )

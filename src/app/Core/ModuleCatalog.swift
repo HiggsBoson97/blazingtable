@@ -474,9 +474,9 @@ public enum ModuleCatalog {
         ),
 
         ModuleSpec(
-            op: "ai_denoise",
+            op: "ane.rgb_denoise",
             displayName: "AI Noise Reduction",
-            technicalName: "ai_denoise (ANE RGB Denoise)",
+            technicalName: "ane.rgb_denoise (ANE RGB Denoise)",
             category: .detailAI,
             tier: 1,
             summary: "Apple Silicon neural noise removal with fine texture preservation.",
@@ -524,7 +524,7 @@ public enum ModuleCatalog {
             technicalName: "filmicrgb",
             category: .tone,
             tier: 2,
-            summary: "Classic scene-referred filmic tone curve for darktable sidecar compatibility.",
+            summary: "Classic scene-referred filmic tone curve, kept for legacy grades.",
             synonyms: ["filmic", "tone mapper", "legacy", "dynamic range"],
             supportsMask: false,
             supportsMultiInstance: false,

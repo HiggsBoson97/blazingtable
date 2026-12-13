@@ -1,6 +1,6 @@
 #import "core/scene_intel.h"
 #import "core/raw_loader.h"
-#import "core/xmp_codec.h"
+#import "core/module_catalog.h"
 #import "metal/metal_engine.h"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -327,13 +327,18 @@ static CullResult analyze_one_cull(const std::string& path) {
   std::vector<uint8_t> rgba;
   uint32_t w = 0, h = 0;
   if (!load_fast_rgba8(path, 384, rgba, w, h)) {
-    r.error = "Failed to decode preview for culling";
+    // An undecodable RAW must name itself: camera identity + compression tag from
+    // a metadata-only probe, so a shooter can tell "this camera's compression is
+    // not supported yet" from "this file is corrupt".
+    const std::string diag = diagnose_raw_file(path);
+    r.error = diag.empty() ? std::string("Failed to decode preview for culling") : diag;
     r.wall_ms = now_ms_s() - t0;
     r.cpu_ms = thread_cpu_ms() - c0;
     r.ms = r.cpu_ms > 0.0 ? r.cpu_ms : r.wall_ms;
     return r;
   }
   r.ok = true;
+  r.backend = "imageio-rgb";
   r.thumb_w = w;
   r.thumb_h = h;
 
@@ -820,6 +825,10 @@ std::string format_cull_json(const std::vector<CullResult>& results, double tota
     if (i) os << ",\n";
     os << "    {\"path\":\"" << json_escape(r.path) << "\""
        << ",\"ok\":" << (r.ok ? "true" : "false")
+       << ",\"backend\":\"" << (r.ok ? r.backend : "failed") << "\""
+       // A failed item carries the typed diagnostic (camera + compression tag for
+       // an unsupported RAW) so a caller never has to guess why a file dropped out.
+       << ",\"error\":\"" << json_escape(r.ok ? std::string() : r.error) << "\""
        << ",\"burst_id\":\"" << r.burst_id << "\""
        << ",\"cull_score\":" << r.cull_score
        << ",\"pick_flag\":\"" << r.pick_flag << "\""

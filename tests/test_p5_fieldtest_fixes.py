@@ -44,11 +44,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 B = ROOT / "build"
-CLI = B / "blazingtable-cli"
-STUDIO = B / "blazingtable-studio"
+CLI = B / "blazingtable"
 GEN = B / "gen_torture_dng"
 sys.path.insert(0, str(ROOT / "bench"))
-import test_v020 as t20  # noqa: E402  (stdlib PNG/TIFF readers + run())
+import btio  # noqa: E402  (stdlib PNG/TIFF readers + run())
 
 ACTOR = {"kind": "agent", "id": "p5-fieldtest-fixes", "model": "regression"}
 W, H = 600, 400          # gen_torture_dng / inject_dng_bayer_noise geometry
@@ -62,13 +61,14 @@ def check(name, ok, detail=""):
 
 
 def run(cmd, timeout=600, stdin=None):
-    return subprocess.run([str(x) for x in cmd], capture_output=True, text=True,
+    return subprocess.run(btio.cli_argv(cmd), capture_output=True, text=True,
                           timeout=timeout, input=stdin)
 
 
 def studio_rpc(store, reqs, timeout=900):
+    """One JSONL batch of JSON-RPC 2.0 calls through `blazingtable agent`."""
     body = "\n".join(json.dumps(r) for r in reqs)
-    r = run([STUDIO, "--store", store, "--rpc-file", "-"], timeout=timeout, stdin=body)
+    r = run([CLI, "agent", "--store", store, "--rpc-file", "-"], timeout=timeout, stdin=body)
     out = []
     for line in (r.stdout or "").splitlines():
         if line.strip():
@@ -123,7 +123,7 @@ def write_png16(path: Path, w: int, h: int, pixels):
 
 def load_rgb16(path: Path):
     """-> (w, h, rows[y][x] = (r, g, b) floats in [0,1])"""
-    w, h, bd, ch, raw = t20.read_png16_rgb(path)
+    w, h, bd, ch, raw = btio.read_png16_rgb(path)
     scale = 65535.0 if bd == 16 else 255.0
     step = ch * (2 if bd == 16 else 1)
     fmt = ">HHH" if bd == 16 else ">BBB"
@@ -258,14 +258,14 @@ def section_b13_b14(tmp: Path):
 
     # ------------------------------------------------------------------ B13a
     # Defaults must be ISO-aware and consistently 0.30/0.70 everywhere (CLI,
-    # XMP writer, spec compiler) — the field test found 0.7 far too strong.
-    xmp = tmp / "ai_defaults.xmp"
+    # .btgrade writer, spec compiler) — the field test found 0.7 far too strong.
+    grade = tmp / "ai_defaults.btgrade"
     r, _ = cli_render(noisy, tmp / "ai_defaults.png",
                       "--ai-raw-denoise", "--ai-denoise", "--ai-upscale", "2",
-                      "--write-xmp", xmp, "--overwrite")
+                      "--write-grade", grade, "--overwrite")
     ops = {}
-    if xmp.exists():
-        rj = run([CLI, "--dump-xmp-json", xmp])
+    if grade.exists():
+        rj = run([CLI, "--dump-grade-json", grade])
         if rj.returncode == 0:
             for op in json.loads(rj.stdout).get("ops", []):
                 ops[op.get("op")] = op
@@ -646,7 +646,7 @@ def section_b16(tmp: Path):
     # ------------------------------------------------------------------ B16d
     # Honest backend reporting: no coreml weights are executed for the RGB
     # denoiser / upscaler, and sharpness 0.0 is the recommended default.
-    r = run([CLI, "--list-ai-models"])
+    r = run([CLI, "list-ai-models"])
     out = r.stdout
     jm = {}
     try:
@@ -678,11 +678,11 @@ def section_phase1_guards(tmp: Path):
 
     # ------------------------------------------------------------------- B1
     # path/brush masks must keep feather / rx / ry / rotation_deg through a
-    # sidecar round-trip instead of resetting to darktable defaults.
+    # sidecar round-trip instead of resetting to catalog defaults.
     b1_spec = tmp / "b1.json"
-    b1_xmp = tmp / "b1.xmp"
+    b1_grade = tmp / "b1.btgrade"
     b1_spec.write_text(json.dumps({
-        "write_xmp": str(b1_xmp),
+        
         "ops": [
             {"op": "exposure", "instance": 0, "params": {"exposure": 0.4},
              "mask": {"shapes": [
@@ -696,15 +696,15 @@ def section_phase1_guards(tmp: Path):
                   "op": "union"}]}},
         ],
     }))
-    rb1, _ = cli_render(probe, tmp / "b1.png", "--edit-json", b1_spec)
-    rd = run([CLI, "--dump-xmp-json", b1_xmp])
+    rb1, _ = cli_render(probe, tmp / "b1.png", "--edit-json", b1_spec, "--write-grade", b1_grade)
+    rd = run([CLI, "--dump-grade-json", b1_grade])
     shapes = {}
     if rd.returncode == 0:
         for op in json.loads(rd.stdout).get("ops", []):
             for sh in (op.get("mask", {}) or {}).get("shapes", []) or []:
                 shapes[sh.get("type")] = sh
     pth, bru = shapes.get("path", {}), shapes.get("brush", {})
-    check("B1_mask_shape_params_survive_xmp_roundtrip",
+    check("B1_mask_shape_params_survive_grade_roundtrip",
           rb1.returncode == 0 and
           abs(float(pth.get("feather", -1)) - 0.08) < 1e-5 and
           abs(float(pth.get("rotation_deg", 999)) + 15.0) < 1e-5 and
@@ -736,8 +736,8 @@ def section_phase1_guards(tmp: Path):
          "params": {"doc": "d", "expect_head": "*", "actor": ACTOR,
                     "ops": [{"op": "ai_raw_denoise", "params": {"strength": 0.3}},
                             {"op": "ai_upscale", "params": {"scale": 2}}]}},
-        {"jsonrpc": "2.0", "id": 5, "method": "xmp.export",
-         "params": {"doc": "d", "path": str(tmp / "guard.xmp")}},
+        {"jsonrpc": "2.0", "id": 5, "method": "grade.export",
+         "params": {"doc": "d", "path": str(tmp / "guard.btgrade")}},
         {"jsonrpc": "2.0", "id": 6, "method": "doc.open",
          "params": {"doc": "fresh", "path": str(probe)}},
         {"jsonrpc": "2.0", "id": 7, "method": "doc.inspect", "params": {"doc": "fresh"}},
@@ -745,6 +745,16 @@ def section_phase1_guards(tmp: Path):
          "params": {"doc": "fresh", "expect_head": "*", "actor": ACTOR,
                     "ops": [{"op": "exposure", "params": {"exposure": 0.1}}]}},
         {"jsonrpc": "2.0", "id": 9, "method": "doc.inspect", "params": {"doc": "fresh"}},
+        # Studio-only constructs must be refused by a strict export and only
+        # dropped (with a loud GRADE_DROPPED warning) under allow_lossy.
+        {"jsonrpc": "2.0", "id": 55, "method": "grade.apply",
+         "params": {"doc": "fresh", "expect_head": "*", "actor": ACTOR,
+                    "ops": [{"op": "studio_note", "params": {}}]}},
+        {"jsonrpc": "2.0", "id": 56, "method": "grade.export",
+         "params": {"doc": "fresh", "path": str(tmp / "guard_strict.btgrade")}},
+        {"jsonrpc": "2.0", "id": 57, "method": "grade.export",
+         "params": {"doc": "fresh", "path": str(tmp / "guard_lossy.btgrade"),
+                    "allow_lossy": True}},
     ]
     resp, err = studio_rpc(store, reqs)
     by = {x.get("id"): x for x in resp}
@@ -756,14 +766,35 @@ def section_phase1_guards(tmp: Path):
 
     # ------------------------------------------------------------------- B5
     p5 = res(by.get(5, {}))
-    xmp_bytes = tmp / "guard.xmp"
+    grade_path = tmp / "guard.btgrade"
     warn_codes = [w.get("code") for w in (p5.get("warnings") or [])]
-    check("B5_ai_ops_flagged_darktable_lossy",
-          not by.get(5, {}).get("error") and p5.get("darktable_lossless") is False and
-          "DT_IGNORED_BLAZINGTABLE_ONLY" in warn_codes and
-          xmp_bytes.exists() and b"blazingtable:ai" in xmp_bytes.read_bytes(),
-          f"lossless={p5.get('lossless')} darktable_lossless={p5.get('darktable_lossless')} "
-          f"warnings={warn_codes}")
+    ai_doc = {}
+    if grade_path.exists():
+        try:
+            ai_doc = json.loads(grade_path.read_text())
+        except json.JSONDecodeError:
+            ai_doc = {}
+    ai_ops = {o.get("op") for o in ai_doc.get("ops", [])}
+    check("B5_ai_ops_export_to_native_btgrade_losslessly",
+          not by.get(5, {}).get("error") and not warn_codes and
+          ai_doc.get("format") == "blazingtable-grade" and
+          {"ai_raw_denoise", "ai_upscale"}.issubset(ai_ops),
+          f"warnings={warn_codes} format={ai_doc.get('format')} ops={sorted(ai_ops)}")
+    strict = by.get(56, {}).get("error", {}) or {}
+    lossy = res(by.get(57, {}))
+    lossy_codes = [w.get("code") for w in (lossy.get("warnings") or [])]
+    lossy_path = tmp / "guard_lossy.btgrade"
+    dropped = []
+    if lossy_path.exists():
+        try:
+            dropped = [o.get("op") for o in json.loads(lossy_path.read_text()).get("ops", [])]
+        except json.JSONDecodeError:
+            dropped = []
+    check("B5b_studio_only_constructs_need_allow_lossy",
+          strict.get("data", {}).get("type") == "GRADE_UNSUPPORTED_CONSTRUCT" and
+          not by.get(57, {}).get("error") and "GRADE_UNSUPPORTED_CONSTRUCT" in lossy_codes and
+          "studio_note" not in dropped,
+          f"strict={strict.get('message')} lossy_warnings={lossy_codes} exported_ops={dropped}")
 
     # ------------------------------------------------------------------- F1
     unborn = res(by.get(7, {}))
@@ -781,7 +812,7 @@ def section_phase1_guards(tmp: Path):
     write_png(sharp, 160, 120,
               lambda x, y: ((255, 255, 255) if ((x // 8) + (y // 8)) % 2 else (0, 0, 0)))
     write_png(flat, 160, 120, lambda x, y: (128, 128, 128))
-    rcull = run([CLI, "--cull", cull_dir])
+    rcull = run([CLI, "cull", cull_dir])
     out = rcull.stdout
     cull = {}
     try:
@@ -842,7 +873,7 @@ def section_phase1_guards(tmp: Path):
 
     # ------------------------------------------------------------------- B12
     store_c = tmp / "store_close"
-    r1 = run([STUDIO, "--store", store_c, "--rpc-file", "-"],
+    r1 = run([CLI, "agent", "--store", store_c, "--rpc-file", "-"],
               stdin="\n".join(json.dumps(x) for x in [
                   {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
                    "params": {"doc": "a", "path": str(probe)}},
@@ -909,7 +940,7 @@ def section_phase1_guards(tmp: Path):
 
 
 def main() -> int:
-    if not (CLI.exists() and GEN.exists() and STUDIO.exists()):
+    if not (CLI.exists() and GEN.exists()):
         print("FATAL: build artifacts missing; run `make build` first")
         return 1
     with tempfile.TemporaryDirectory(prefix="p5_fieldtest_fixes_") as td:

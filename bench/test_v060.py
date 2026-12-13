@@ -3,9 +3,9 @@
 Proves:
   1. Parallel --cull scores 100 images in <= 2.0 s with sharp vs blurry & overexposed discrimination
   2. Editable --match-look achieves >= 70% Lab dE2000 convergence into real inspectable IOPs (0 opaque LUTs)
-  3. Emitted Match Look & semantic-mask .xmp sidecars pass --validate cleanly
+  3. Emitted Match Look .btgrade sidecars pass --validate and --dump-grade-json cleanly
   4. --auto-grade recovers underexposed input cleanly
-  5. 8-class semantic AI masks (sky, skin, background, ...) isolate target regions & persist in .xmp
+  5. 8-class semantic AI masks (sky, skin, background, ...) isolate target regions & persist in .btgrade
 """
 import json
 import math
@@ -19,7 +19,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-CLI = BUILD / "blazingtable-cli"
+CLI = BUILD / "blazingtable"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import btio  # noqa: E402  (single-binary CLI funnel)
 
 failures = []
 
@@ -98,10 +101,7 @@ def read_png16_gray(path: Path):
 
 
 def run(cmd, timeout=60):
-    t0 = time.perf_counter()
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    ms = (time.perf_counter() - t0) * 1000.0
-    return p.returncode, p.stdout, p.stderr, ms
+    return btio.run(cmd, timeout=timeout)
 
 
 def main():
@@ -119,7 +119,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bt_v060_") as td:
         tmp = Path(td)
 
-        # 2. Parallel 100-image --cull throughput + sharp vs blurry vs overexposed discrimination
+        # 2. Parallel 100-image `cull` throughput + sharp vs blurry vs overexposed discrimination
         cull_dir = tmp / "shoot100"
         cull_dir.mkdir()
         sharp_base = tmp / "sharp.png"
@@ -152,7 +152,7 @@ def main():
             else:
                 (cull_dir / f"img_{i:03d}_blown.png").write_bytes(blown_bytes)
 
-        rc_c, out_c, err_c, wall_c = run([str(CLI), "--cull", str(cull_dir)])
+        rc_c, out_c, err_c, wall_c = run([str(CLI), "cull", str(cull_dir), "--json"])
         jc = json.loads(out_c) if rc_c == 0 else {}
         items = jc.get("items", [])
         sharp_scores = [it["cull_score"] for it in items if "_sharp" in it["path"]]
@@ -166,7 +166,7 @@ def main():
               and all("overexposed" in r for r in blown_flags),
               f"100 imgs in {wall_c:.1f}ms ({wall_c/100:.2f}ms/img) | sharp={sharp_scores[0]:.1f} vs blur={blur_scores[0]:.1f}")
 
-        # 3. Editable --match-look convergence (>= 70% dE2000 reduction, 0 opaque LUTs, valid .xmp)
+        # 3. Editable --match-look convergence (>= 70% dE2000 reduction, 0 opaque LUTs, valid .btgrade)
         ref_img = tmp / "ref_warm.png"
         tgt_img = tmp / "target_flat_dark.png"
         # Reference: warm golden high-contrast look
@@ -182,18 +182,18 @@ def main():
             0.14 + 0.30 * (x / w),
         ))
         ml_out = tmp / "matched.jpg"
-        ml_xmp = tmp / "matched.xmp"
+        ml_grade = tmp / "matched.btgrade"
         rc_ml, out_ml, err_ml, _ = run([
             str(CLI), str(tgt_img), str(ml_out),
             "--match-look", str(ref_img), "--impact", "1.0",
-            "--write-xmp", str(ml_xmp), "--log-json"
+            "--write-grade", str(ml_grade), "--log-json"
         ])
         jml = json.loads(out_ml) if rc_ml == 0 else {}
         ml_info = jml.get("match_look", {})
-        rc_val, out_val, _, _ = run([str(CLI), "--validate", str(ml_xmp)])
-        rc_dmp, out_dmp, _, _ = run([str(CLI), "--dump-xmp-json", str(ml_xmp)])
+        rc_val, out_val, _, _ = run([str(CLI), "--validate", str(ml_grade)])
+        rc_dmp, out_dmp, _, _ = run([str(CLI), "--dump-grade-json", str(ml_grade)])
         dmp_ops = [o["op"] for o in json.loads(out_dmp).get("ops", [])] if rc_dmp == 0 else []
-        check("V060_3_match_look_convergence_and_editable_xmp",
+        check("V060_3_match_look_convergence_and_editable_grade",
               rc_ml == 0 and ml_info.get("used") is True
               and ml_info.get("reduction_pct", 0.0) >= 70.0
               and jml.get("audit", {}).get("nan_count") == 0
@@ -203,13 +203,13 @@ def main():
 
         # 4. --auto-grade test
         ag_out = tmp / "autograde.jpg"
-        ag_xmp = tmp / "autograde.xmp"
+        ag_grade = tmp / "autograde.btgrade"
         rc_ag, out_ag, _, _ = run([
             str(CLI), str(tgt_img), str(ag_out),
-            "--auto-grade", "--write-xmp", str(ag_xmp), "--log-json"
+            "--auto-grade", "--write-grade", str(ag_grade), "--log-json"
         ])
-        rc_agv, out_agv, _, _ = run([str(CLI), "--validate", str(ag_xmp)])
-        check("V060_4_auto_grade_and_xmp",
+        rc_agv, out_agv, _, _ = run([str(CLI), "--validate", str(ag_grade)])
+        check("V060_4_auto_grade_and_grade_sidecar",
               rc_ag == 0 and ag_out.exists() and rc_agv == 0 and json.loads(out_agv).get("ok") is True,
               f"rc={rc_ag}, val={rc_agv}")
 
@@ -225,20 +225,20 @@ def main():
         write_png8_rgb(scene_img, 240, 180, scene_fn)
 
         sky_mask_png = tmp / "sky_mask.png"
-        sky_xmp = tmp / "sky_mask.xmp"
+        sky_grade = tmp / "sky_mask.btgrade"
         rc_sky, out_sky, _, _ = run([
             str(CLI), str(scene_img), str(tmp / "sky_out.jpg"),
             "--ai-mask", "sky", "--ai-mask-out", str(sky_mask_png),
-            "--write-xmp", str(sky_xmp), "--log-json"
+            "--write-grade", str(sky_grade), "--log-json"
         ])
         sw, sh, svals = read_png16_gray(sky_mask_png)
         top_sky = sum(svals[y][x] for y in range(10, sh // 2 - 10) for x in range(10, sw - 10)) / ((sh // 2 - 20) * (sw - 20))
         bot_sky = sum(svals[y][x] for y in range(sh // 2 + 10, sh - 10) for x in range(10, sw - 10)) / ((sh // 2 - 20) * (sw - 20))
-        rc_sd, out_sd, _, _ = run([str(CLI), "--dump-xmp-json", str(sky_xmp)])
+        rc_sd, out_sd, _, _ = run([str(CLI), "--dump-grade-json", str(sky_grade)])
         has_persisted_sky = '"mode":"sky"' in out_sd
-        check("V060_5a_semantic_sky_mask_and_xmp_persist",
+        check("V060_5a_semantic_sky_mask_and_grade_persist",
               rc_sky == 0 and top_sky > bot_sky * 3.0 and top_sky > 0.5 and has_persisted_sky,
-              f"backend={json.loads(out_sky)['ai']['mask_backend']}, top={top_sky:.3f} vs bot={bot_sky:.3f}, xmp_persist={has_persisted_sky}")
+              f"backend={json.loads(out_sky)['ai']['mask_backend']}, top={top_sky:.3f} vs bot={bot_sky:.3f}, grade_persist={has_persisted_sky}")
 
         skin_mask_png = tmp / "skin_mask.png"
         rc_sk, out_sk, _, _ = run([

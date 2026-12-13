@@ -1,194 +1,201 @@
 # Blazingtable
 
-**A native Apple Silicon (Metal 4 + Neural Engine + Media Engine) RAW image processing engine built for darktable `.xmp` workflows.**
+**One binary, one sidecar, 100% Apple Silicon native.** Blazingtable is a from-scratch RAW and RGB
+image engine built directly on Metal 4 FP32 compute, the Apple Neural Engine (Vision / CoreML),
+MetalFX, and the hardware Media Engine — with zero third-party editor code, zero legacy UI
+toolkits, and zero optional slow paths.
 
-Blazingtable is an ambitious clean-sheet rewrite of the darktable pixel pipeline directly on Apple Silicon hardware — eliminating GTK, Cairo, X11, OpenGL, OpenCL, CPU pixel-pipe islands, and host↔device memory copies in favor of Unified Memory zero-copy buffers, single-dispatch SRAM demosaicing, runtime MSL shader-graph fusion, the 16-core Apple Neural Engine, and hardware Media Engine / NEON export.
-
-> **Version:** `v0.7.2` (Field-Test AI Quality Fixes: ISO-adaptive Anscombe-VST Bayer denoise with per-channel black lanes and gentler `0.30/0.70` defaults, perceptually consistent opponent RGB denoise with bounded chroma DWT detail return and RAW-only ISO conditioning, scene-linear MetalFX upscale with off-by-default bounded sharpening, ColorOut overshoot clamp; plus hardware-verified ISO 21496-1 HDR gain maps, zero-drift `--match-look`, zero-guess `--auto-lens`, and accurate Vision/CoreML semantic masks; 88 automated + visual-invariant checks green)
-> **Target Platform:** Apple Silicon macOS (arm64, M1/M2/M3/M4)
-> **Coexistence:** 100% isolated from stock `darktable.app` — separate binaries, zero shared config/cache/SQLite files.
+- **Engine version:** `0.8.0` (Independent Big-League v1.0 foundation)
+- **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
+- **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
+- **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format
+- **Dependencies:** `libraw`, `pugixml`, `libpng`, `jpeg-turbo`, Apple frameworks (Metal, MetalKit,
+  Vision, CoreML, CoreImage, ImageIO, ColorSync, Accelerate)
 
 ---
 
-## Quick Install (One Command, Side-by-Side Safe)
-
-### Option 1 — Prebuilt Apple Silicon Binary (Fastest, No Xcode Needed)
+## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/HiggsBoson97/blazingtable/main/install.sh | sh
+# Build from source (recommended for development)
+brew install cmake libraw pugixml libpng jpeg-turbo
+make build          # core lib + blazingtable + Blazingtable.app + metallib
+make audit          # otool -L forbidden-library gate + tracked-path privacy gate
+make test           # C++ kernel tests, every Python suite, bench smoke
+make install        # blazingtable + metallib into ~/.local (PREFIX=... to override)
+make install-app    # /Applications/Blazingtable.app (APP_DIR=... to override)
+make install-skill  # skills/blazingtable -> ~/.empryo/skills/blazingtable
 ```
 
-*(Pass `INSTALL_APP=1` to also install `/Applications/Blazingtable.app`, or `PREFIX=/usr/local` to choose the install prefix. Requires `libraw`, `pugixml`, and `jpeg-turbo` via Homebrew.)*
-
-### Option 2 — Homebrew Formula (Builds Cleanly & Resolves All Dependencies)
-
-```bash
-brew tap HiggsBoson97/blazingtable https://github.com/HiggsBoson97/blazingtable && brew trust higgsboson97/blazingtable && brew install blazingtable
-```
-
-*(Or from a local checkout: `brew install --build-from-source ./Formula/blazingtable.rb`)*
-
-### Option 3 — Local Developer Build (One Command)
-
-```bash
-make test          # Build + forbidden-library audit + 24 MP smoke test
-make install       # Install CLIs + metallib into ~/.local/bin
-make install-app   # Install /Applications/Blazingtable.app
-```
+`make package` produces a universal arm64 tarball plus SHA256 in `dist/`.
 
 ---
 
-## Verified `v0.1.0` Performance Benchmarks
-
-Measured on **Apple M4 (10-core CPU, 10-core GPU, 16-core ANE, 16 GB Unified Memory, macOS 26)** against stock **darktable 5.7.0 arm64** (`CPU` and `OpenCL`) on the exact same files and `.xmp` stacks.
-
-### 100 Real-World 24 MP RAWs (5 Heavy Multi-Module Workflows, 20 Random Photos Each)
-
-Workflows cover low-light dual-pass denoising (`wf1`), landscape clarity/sharpening (`wf2`), editorial color grading with drawn masks (`wf3`), all-modules-on worst case (`wf4`), and commercial multi-instance batch (`wf5`).
-
-| Workload (100 × 24 MP Sony `.ARW`) | Wall Time | Throughput | Amortized / Photo | Peak RSS | Speedup vs Stock DT |
-|---|---:|---:|---:|---:|---:|
-| Stock darktable 5.7 CPU (projected from 15-photo sample) | ~1,132 s | 0.09 img/s | ~11,320 ms | 5,507 MB | 1× |
-| Stock darktable 5.7 OpenCL (projected from 15-photo sample) | ~907 s | 0.11 img/s | ~9,070 ms | 4,768 MB | 1.25× |
-| **Blazingtable v0.1.0 — Full Compute (`blazingtable-batch`)** | **3.84 s** | **26.05 img/s** | **38.4 ms** | **771 MB** | **~236–295×** |
-| **Blazingtable v0.1.0 — Full Compute + Full-Res JPEG Export** | **4.01 s** | **24.91 img/s** | **40.1 ms** | **1,439 MB** | **~226–282×** |
-| **Blazingtable v0.1.0 — Full Compute + JPEG + ANE Subject Mask** | **4.88 s** | **20.48 img/s** | **48.8 ms** | **1,580 MB** | **~186–232×** |
-| **Blazingtable v0.1.0 — Full Compute + Hardware HEIC Export** | **7.49 s** | **13.36 img/s** | **74.9 ms** | **2,913 MB** | **~121–151×** |
-
-### Interactive Scrubbing & Synthetic Roofline (24 MP & 60 MP)
-
-| Metric | Blazingtable v0.1.0 | Notes |
-|---|---:|---|
-| 2560px Retina interactive scrub (`wf4` worst case, fused) | **1.22 ms p50 (823 FPS)** | 1 GPU dispatch, 7 fused IOPs, 0 CPU islands |
-| 4K interactive scrub (`wf4` worst case, fused vs unfused) | **2.06 ms p50 (486 FPS)** | 5.6× faster than unfused 8-dispatch Metal |
-| Cold launch → first rendered 24 MP frame | **105–136 ms** | Metal init + LibRaw decode + full GPU pipe |
-| Full-res 24 MP exact parity vs stock DT CPU (RCD + exposure + colorin/out) | **ΔE2000 = 0.019 / PSNR 75.7 dB** | Exceeds `ΔE2000 ≤ 0.1` / `60 dB` target |
-| Peak RSS (single 24 MP image, CLI) | **111 MB** | ~30–50× lower than stock darktable |
-| Forbidden legacy links (`GTK/Cairo/X11/OpenGL/OpenCL/ONNX`) | **0** | Verified via `otool -L` on every binary |
-
----
-
-## What `v0.1.0` Ships (Improvements)
-
-- **Zero-Copy Unified Memory Pipeline (`src/core/raw_loader.mm`)**: Universal RAW decoding via `LibRaw` directly into page-aligned `MTLBuffer`s (`newBufferWithBytesNoCopy` / `MTLResourceStorageModeShared`), zero host↔device staging copies, full EXIF orientation support.
-- **Single-Dispatch Threadgroup-SRAM Exact RCD Demosaic (`src/metal/spatial_kernels.metal`)**: Fuses rawprepare, white balance, highlight clip, and all 5 Ratio-Corrected Demosaicing (RCD) stages into a single Metal dispatch using 40×32 threadgroup SRAM tiles (`half` precision with exact overflow scaling), eliminating 8 full-res VRAM passes.
-- **Runtime MSL Shader-Graph Fuser (`src/metal/shader_fuser.mm`)**: Compiles active point-wise darktable IOP chains (`colorin`, `exposure`, `channelmixerrgb`, `colorbalancergb`, `filmicrgb`, `agx`, `colorout`, plus drawn & ANE mask blending) into a single specialized Metal kernel with zero intermediate memory traffic and DAG-level caching for interactive scrubbing.
-- **FP16 Spatial & Temporal-Blocked Metal Kernels**: Half-precision `half4` SRAM-tiled implementations of `denoiseprofile` (wavelet), `toneequal` (guided filter), `diffuse` (anisotropic diffusion), `atrous` (edge-aware wavelets), and GPU drawn-mask rasterization (`circle`, `ellipse`, `gradient`, `brush`, `path`).
-- **3-Stage Pipelined Batch Engine (`blazingtable-batch`)**: Decouples parallel LibRaw decode, dual-lane overlapping Metal GPU execution on a shared command queue, and parallel libjpeg-turbo NEON / Apple Media Engine HEIC export.
-- **Darktable 5.7 `.xmp` Sidecar Reader (`src/core/xmp_parser.cpp`)**: Parses `iop_params` (`gzXX` zlib+base64 and hex blobs), `blendop_params`, multi-instance module stacks, and `masks_history`.
-- **Native SwiftUI + AppKit + `MTKView` Desktop App (`Blazingtable`)**: Direct Metal drawable rendering with live slider controls, zero X11/GTK/Quartz overhead.
-- **Apple Neural Engine Saliency Mask (`src/silicon/ane_engine.mm`)**: Built-in macOS Vision saliency segmentation running on the M4 ANE (`--ane`).
-
----
-
-## Explicit `v0.1.0` Limitations & Known Gaps
-
-We keep this section brutally honest so both humans and AI agents know exactly what `v0.1.0` can and cannot do today:
-
-1. **IOP Module Coverage (13 of ~75 darktable modules)**:
-   - Currently implemented: `rawprepare`, `temperature`, `highlights`, `demosaic` (RCD), `denoiseprofile`, `toneequal`, `exposure`, `colorin`, `channelmixerrgb`, `diffuse`, `atrous`, `colorbalancergb`, `filmicrgb`, `agx`, `colorout`.
-   - **Not yet implemented** (silently skipped if present in an `.xmp`): `crop`, `flip`/rotation overrides beyond EXIF, `ashift` (perspective), `lens` (lensfun distortion/CA/vignette), `sigmoid`, `lut3d`, `colorzones`, `tonecurve`, `rgbcurve`, `retouch`, `liquify`, `vignette`, `borders`, `watermark`, parametric blend masks (`blendif`), and legacy display-referred modules.
-2. **Numerical Parity Scope**:
-   - **Exact numerical parity** (`ΔE2000 = 0.019`, `PSNR = 75.7 dB` vs stock darktable CPU) is verified for the core RAW → RCD → colorin → exposure → colorout pipeline.
-   - `filmicrgb`, `toneequal`, `diffuse`, `atrous`, `denoiseprofile`, and `colorbalancergb` are fast Metal implementations that approximate darktable's behavior, **not yet bit-for-bit parity-audited** against darktable's v5 CPU reference.
-3. **`darktable-cli` Flag Compatibility**:
-   - `blazingtable-cli` currently uses its own minimal flag syntax (`<raw> [sidecar.xmp] <out> [--ane] [--p3] [--vp WxH]`). It does **not yet** accept drop-in `darktable-cli` flags (`--width`, `--height`, `--out-ext`, `--hq`, `--upscale`, `--style`, `--core --conf`).
-4. **CLI AI Features**:
-   - Only basic Apple Vision saliency masking (`--ane`) is wired today. Darktable 5.7's 4 AI capabilities — **SAM 2.1 / SegNext promptable object masking**, **RawNIND AI RAW denoise**, **NIND AI RGB denoise**, and **RealPLKSR 2×/4× AI upscale** — are **not yet implemented** in `v0.1.0`. (See `docs/PHOTO_EDITOR_AGENT_INTERVIEW.md` for our active design phase.)
-5. **No Catalog / Lighttable / XMP Writer Yet**:
-   - `v0.1.0` is a read-only `.xmp` processor + minimal interactive darkroom viewer. It does not yet manage a photo library or write modified `.xmp` sidecars back to disk.
-6. **Platform Requirement**:
-   - Exclusively targets Apple Silicon (arm64) macOS with Metal 4 / Xcode command-line tools. No Intel Mac, Linux, or Windows support.
-
----
-
-## Building From Source (Manual)
-
-```bash
-brew install cmake ninja libraw pugixml libpng jpeg-turbo
-make               # Builds CLIs + Blazingtable.app
-make install       # Installs into ~/.local/bin + ~/.local/share/blazingtable
-make install-app   # Installs /Applications/Blazingtable.app
-```
-
-### CLI Examples
-
-```bash
-# Check version
-blazingtable-cli --version
-
-# Process a RAW file with a darktable .xmp sidecar to JPEG/HEIC/PNG/TIFF
-blazingtable-cli photo.ARW edit.xmp output.jpg
-
-# Enable Apple Neural Engine subject mask and Display P3 output
-blazingtable-cli photo.ARW edit.xmp output.heic --ane --p3
-
-# Fast viewport render (2560x1440)
-blazingtable-cli photo.ARW edit.xmp preview.jpg --vp 2560x1440
-
-# Launch the native macOS app bundle
-open /Applications/Blazingtable.app
-```
-
----
-
-## AI Denoise & Upscale Contracts (`v0.7.2`)
-
-`blazingtable-cli --list-ai-models` is the **single source of truth** for which backend
-actually runs — it reports `active_backend`, `coreml_executed`, and a per-task note.
-The guarantees below are covered by `tests/test_p5_fieldtest_fixes.py` (synthetic
-`build/gen_torture_dng` fixtures only, no personal media needed):
-
-| Capability | What actually runs | Defaults | Honest limits |
-|---|---|---|---|
-| `--ai-raw-denoise` | Metal 4 Bayer denoise in the **Anscombe VST** domain, sigma from an ISO curve `0.0065·√(ISO/160)` refined per 2×2 quad by `√(local signal)`; low-ISO guard keeps < ISO 400 near-identity; detail returned in the normalized float domain | `strength 0.30`, `blend 0.70` | CoreML RawNIND weights are **not** executed unless a model is exported into a search dir; `black[]` is read in raster (2×2 position) order, honouring per-channel DNG `BlackLevel`/`BlackLevelRepeatDim` and ActiveArea crops |
-| `--ai-denoise` | Metal 4 opponent (linear Rec.2020 luma + signed-sRGB-encoded chroma) bilateral denoise + gated stride-2 pass + exact 3×3 B3-spline DWT detail recovery | `strength 0.65`, `--ai-detail 0.35` | nind_rgb CoreML weights are **not** executed; ISO conditioning applies to **RAW-origin** buffers only (PNG/TIFF/HEIC EXIF ISO is ignored, and `image-derived` denoise is strength-driven); chroma detail return is a bounded 0.5× of `detail_recovery` |
-| `--ai-upscale` | Apple **hardware MetalFX spatial scaler** driven with `MTLFXSpatialScalerColorProcessingModeHDR` (scene-linear, non-negative, no Reinhard tone-map) | `--ai-upscale 2`, `--ai-upscale-sharpness 0.0` | RealPLKSR / CoreML upscale weights are **not** executed; sharpening (`≤ +7.5 %` bounded luminance-only gain) is a mild post-sharpen, not a learned super-resolution model |
-| `--ai-mask` | Apple Vision ANE promptable instance masking + Metal 4 FP32 bilateral mask refine | `--ai-mask subject` | SAM 2.1 / SegNext prompt specs are mapped onto Vision + refine heuristics, not a learned SAM decoder |
-
-Rules of thumb for photo-editing agents:
-
-- Prefer the **defaults**. `--ai-raw-denoise 0.7` is no longer needed and over-smooths texture.
-- `blend` (`--ai-raw-blend`) is honoured by the kernel *and* invalidates the render cache, so it is safe to drive from a slider.
-- Denoise/upscale never wrap highlights: ColorOut clamps to `[0,1]` before quantization, and DWT detail is bounded to `base·4 + 0.05`.
-
----
-
-## Repository Structure
+## The single binary
 
 ```text
-blazingtable/
-├── AGENTS.md                           # Engineering rules, invariants & release policy for AI agents
-├── CMakeLists.txt                      # Apple Silicon arm64 + Metal + Swift 6 build system
-├── LICENSE                             # GNU GPL v3.0
-├── README.md                           # Project overview, benchmarks, improvements & limitations
-├── docs/
-│   └── PHOTO_EDITOR_AGENT_INTERVIEW.md # Deep design questionnaire for photo-editing AI agents
-├── src/
-│   ├── core/                           # Zero-copy LibRaw loader, PipeState, darktable .xmp parser
-│   ├── metal/                          # Metal 4 engine, runtime MSL shader fuser, SRAM spatial kernels
-│   ├── silicon/                        # Apple Neural Engine (Vision/CoreML) & Media Engine / NEON export
-│   ├── bridge/                         # C ABI bridge (bt_capi.{h,mm}) for Swift 6 interop
-│   ├── cli/                            # blazingtable-cli, blazingtable-batch, blazingtable-bench
-│   └── app/                            # Native SwiftUI + AppKit + MTKView macOS app
-└── bench/
-    ├── gen_torture_dng.cpp             # Synthetic 24 MP / 60 MP Bayer DNG generator
-    ├── m4_roofline.mm                  # Metal memory-bandwidth & fusion roofline probe
-    ├── parity_check.cpp                # CIEDE2000 ΔE & PSNR reference comparison tool
-    ├── stacks/                         # Reference darktable .xmp benchmark stacks
-    ├── workflows/                      # 5 realistic multi-module grading .xmp workflows
-    └── results/                        # Sanitized JSON benchmark telemetry (no personal media/paths)
+blazingtable render   <input> [<grade.btgrade>] <output> [flags]   # single image
+blazingtable batch    <input...> <output_dir> [flags]              # 3-stage async pipeline
+blazingtable agent    --rpc '<json>' | --rpc-file <path> | --serve | --describe
+blazingtable cull     <dir|file...> [--json]                       # read-only shoot culling
+blazingtable bench    [--frames N] [--json] [--out-dir DIR]        # scrub + roofline + export
+blazingtable schema   [edit-spec|grade|masks|ops|all]              # machine-readable contracts
+blazingtable docs     [--skill] [--reference <name>]               # engine-generated agent docs
+blazingtable list-ai-models                                        # which AI backend really runs
+blazingtable version | help [grade|icc-type|icc-intent]
 ```
+
+Everything is one dispatcher (`src/cli/main.mm`) over adapters that link the same engine, the same op
+catalog, and the same `.btgrade` codec, so `blazingtable render --help`, `batch --help`,
+`agent --help`, `cull --help` and `bench --help` describe exactly what each subcommand accepts.
+
+Exit codes are shared by every subcommand: `0` success, `1` IO/decode/render/export failure,
+`2` malformed command line, `3` grade or edit spec rejected by validation, `4` Metal/AI backend
+could not initialise.
+
+### `render`
+
+```bash
+blazingtable render shot.dng out.jpg                          # camera baseline
+blazingtable render shot.dng shot.btgrade out.tiff            # explicit grade
+blazingtable render shot.dng out.png                          # auto-loads shot.dng.btgrade
+blazingtable render --edit-json draft.json shot.dng out.png   # unsaved draft
+blazingtable render shot.dng out.jpg --write-grade shot.btgrade
+blazingtable render --validate shot.btgrade                   # validate before Metal init
+blazingtable render --dump-grade-json shot.btgrade            # resolved params, all defaults
+```
+
+Grades are validated *before* Metal initialises: a bad sidecar fails in microseconds with exit code
+`3` and a typed `GRADE_*` diagnostic instead of a half-rendered image. Notable flag groups:
+
+| Group | Flags |
+|---|---|
+| Geometry | `--width`, `--height`, `--vp WxH`, `--upscale`, `--bpp` |
+| Export | `--out-ext`, `--quality`, `--p3`, `--icc-type`, `--icc-file`, `--icc-intent`, `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom` |
+| AI | `--ai-raw-denoise`, `--ai-raw-blend`, `--ai-denoise`, `--ai-detail`, `--ai-upscale`, `--ai-upscale-sharpness`, `--ai-mask`, `--ai-mask-out`, `--ai-mask-overlay`, `--ane` |
+| Optics / look | `--auto-lens`, `--auto-grade`, `--match-look`, `--match-groups`, `--impact`, `--force-match` |
+| Diagnostics | `--log-json`, `--verbose`, `--no-fusion`, `--no-grade-autoload`, `--no-disk-write` |
+
+Colour management is real: JPEG gets a spliced APP2 ICC profile, PNG an `iCCP` chunk, TIFF tag
+`34675`, HEIC a `prof` box — and exported files carry source EXIF (make, model, lens, ISO, aperture,
+shutter, timestamp, orientation).
+
+### `agent` — persistent JSONL RPC
+
+```bash
+blazingtable agent --store ./studio-store --describe
+echo '{"jsonrpc":"2.0","id":1,"method":"doc.open","params":{"doc":"a","path":"shot.dng"}}' \
+  | blazingtable agent --store ./studio-store --rpc-file -
+```
+
+Methods (`blazingtable agent --describe` is the authority): `studio.describe`, `studio.status`,
+`doc.open|close|get|log|diff|inspect`, `branch.create|list|checkout|delete`, `grade.apply|patch|
+validate|undo|redo|import|export`, `batch.apply`, `shoot.cull`, `render`, `render.compare`,
+`ledger.list|verify`. Failures carry a typed `error.data.type` (`DOC_NOT_FOUND`, `BRANCH_NOT_FOUND`,
+`COMMIT_NOT_FOUND`, `REVISION_CONFLICT`, `INVALID_PARAM`, `GRADE_UNSUPPORTED_CONSTRUCT`,
+`DECODE_FAILED`, `EXPORT_FAILED`, `STORE_FAILURE`). `--max-cached-sources` / `--cache-mb` bound the
+decoded-source cache for long shoots; the kernel is the same one the GUI links.
+
+### `batch` / `cull`
+
+```bash
+blazingtable batch shots/*.dng ./out --out-ext jpg --quality 92 --parallel 4 --json
+blazingtable cull shots/ --json
+```
+
+`batch` overlaps N-thread decode, two alternating Metal queues, and N-thread Media Engine export;
+each input uses its own `<input>.btgrade`. `cull` is strictly read-only (it never writes to the
+source tree): parallel ANE face/eye + focus + histogram scoring, ranked JSON output, and every file
+that cannot be decoded is reported with a typed `error` instead of aborting the run. The
+`shoot.cull` RPC method adds `read_only: true` to the same report.
+
+### `schema` / `docs` — zero doc drift
+
+```bash
+blazingtable schema ops               # every op, param, type, default, range
+blazingtable schema grade             # .btgrade envelope
+blazingtable schema edit-spec         # declarative --edit-json contract
+blazingtable schema masks             # mask + blend JSON
+blazingtable docs --skill             # agent skill brief generated from the live catalog
+```
+
+The op catalog is the single source of truth: `bench/edit_contract.py` fails the build if a
+documented op or parameter drifts from the engine, or if an engine op is undocumented.
 
 ---
 
-## Roadmap
+## `.btgrade` — the native sidecar
 
-Each improvement package ships as its own semantic release version (see `AGENTS.md`):
+```json
+{
+  "format": "blazingtable-grade",
+  "version": 1,
+  "source": {"sha256": "…", "backend": "libraw|ciraw|imageio-rgb", "kind": "raw|rgb"},
+  "graph_hash": "…",
+  "parent": "…",
+  "ledger_head": "…",
+  "ops": [{"op": "colorbalancergb", "instance": 1, "enabled": true, "params": {"contrast": 0.2}}],
+  "output": {"format": "tiff", "bit_depth": 16, "quality": 92}
+}
+```
 
-- **`v0.1.0`** *(current)* — Native Apple Silicon Metal 4 + ANE + Media Engine foundation, 13 core IOPs, 1-dispatch SRAM RCD, runtime MSL fusion, 3-stage batch runner, SwiftUI/Metal app.
-- **`v0.2.0`** *(next, shaped by photo-editor agent interview)* — Drop-in `darktable-cli` compatibility + agent-native JSON inspect/edit & `.xmp` writer.
-- **`v0.3.0`** — Complete modern scene-referred + geometry/lens IOP suite on Metal 4 with exact `ΔE2000 ≤ 0.1` parity across every module.
-- **`v0.4.0`** — Full CLI + GUI Apple Neural Engine AI suite (SAM 2.1 promptable masking, RawNIND RAW denoise, NIND RGB denoise, RealPLKSR / MetalFX upscaling) with `.xmp` persistence.
-- **`v0.7.2`** *(current)* — AI visual-quality field-test fixes: ISO-adaptive VST Bayer denoise (B13/B14), perceptual RGB denoise with bounded chroma detail (B15), scene-linear MetalFX upscale (B16), plus the Track 1a/1b studio + CLI contract fixes (B1-B12, F1, F5).
-- **`v1.0.0`** — Complete native Apple Silicon replacement for darktable's image processing pipeline with zero legacy slow paths.
+`ops[]` is byte-identical to the declarative `--edit-json` contract, so one sidecar round-trips
+through `render --edit-json`, `render --validate`, `render --dump-grade-json`, and the
+`grade.*` RPC methods unchanged. Multi-instance ops (`exposure`, `colorbalancergb`, `toneequal`,
+`rasterfile`) are addressed by `instance`. Boundary diagnostics are explicit: `GRADE_COERCED`
+(clamped into range), `GRADE_DROPPED` (unknown op dropped), `GRADE_UNSUPPORTED_OP`,
+`GRADE_UNSUPPORTED_CONSTRUCT` (strict export refuses; `allow_lossy` drops). Writes are atomic
+(temp + rename) and the Studio store keeps a hash-chained edit ledger per branch.
+
+---
+
+## Engine architecture
+
+| Layer | What it does |
+|---|---|
+| **RAW ladder** | LibRaw (zero-copy uint16 CFA, Bayer + X-Trans) → Apple `CIRAWFilter` fallback → typed `DecodeDiagnostic` (`UNSUPPORTED_RAW_COMPRESSION: <Make> <Model> (compression <n>)`) |
+| **Demosaic** | Single-dispatch threadgroup-SRAM exact RCD, fused with raw-prepare/white-balance |
+| **Metal 4 pipeline** | 48-op catalog: `exposure`, multi-instance `colorbalancergb`, `agx`, `sigmoid`, `filmicrgb`, `toneequal`, `colorequal`, `colorharmonizer`, `primaries`, `lut3d`, `bilat`, `blurs`, `grain`, `vignette`, `graduatednd`, `splittoning`, `monochrome`, `negadoctor`, `spektrafilm`, `contrastntexture`, `hazeremoval`, `cacorrectrgb`, `hotpixels`, `ashift`, `lens`, `crop`, `flip`, `borders`, `enlargecanvas`, `dither`, `censorize`, and more (`blazingtable schema ops`) |
+| **Masks** | Parametric, drawn (circle/ellipse/gradient/brush/path), raster, AI subject/point/box — with `normal|multiply|luminance|chroma` blending, cached by content hash |
+| **Fusion** | Runtime MSL codegen collapses contiguous pointwise stages into one dispatch; DAG + dirty-region caching drives interactive scrubbing |
+| **AI** | Vision ANE promptable masking with Metal bilateral refine; Anscombe-VST Bayer denoise; opponent RGB denoise with bounded wavelet detail return; MetalFX HDR spatial super-resolution |
+| **Export** | Media Engine HEIC, NEON jpeg-turbo, 8/16-bit PNG and TIFF, ColorSync ICC embedding, EXIF/IPTC passthrough |
+| **Studio Kernel** | `grade_graph` + hash-chained `edit_ledger` + atomic content-addressed `studio_store`, shared by CLI, RPC and the SwiftUI app through one C ABI |
+
+**Hard invariant:** `otool -L build/blazingtable` and
+`otool -L build/Blazingtable.app/Contents/MacOS/Blazingtable` must show **0** matches for
+`gtk gdk cairo pango glib X11 OpenGL OpenCL onnx lensfun gphoto flickcurl colord`. `make audit`
+enforces it on every run; `tests/test_p6_independent_blazingtable.py` re-checks it from Python.
+
+---
+
+## Verify it yourself
+
+```bash
+make audit                     # forbidden-libs PASS + privacy PASS
+make test                      # C++ kernel tests + all Python suites + bench smoke
+blazingtable bench --frames 8 --json | python3 -m json.tool
+python3 tests/test_p6_independent_blazingtable.py
+```
+
+Numbers matter only on your hardware, so Blazingtable prints them instead of hardcoding somebody
+else's: `bench-smoke` reports render/replay time, scrub p50 and full-res export GPU time, and
+`blazingtable bench` reports the interactive scrub roofline plus export timings next to peak RSS.
+Every performance claim in a release note must name the workload, the hardware, the A/B pair and the
+peak RSS.
+
+---
+
+## Known limits (honest list)
+
+1. **Apple Silicon only** — arm64 macOS with Metal 4. No Intel Mac, Linux, or Windows.
+2. **Camera support is decoder-bound.** A brand-new camera whose compression neither LibRaw nor
+   Apple `CIRAWFilter` understands fails loudly with `UNSUPPORTED_RAW_COMPRESSION` and the
+   camera/compression identity; it is never silently substituted by an 8-bit preview.
+3. **CoreML task weights are optional.** AI denoise/upscale/mask run natively on Metal/Vision/MetalFX
+   by default; exported CoreML models are used only when present in a search path.
+   `blazingtable list-ai-models` is the authority on what actually executes.
+4. **Op coverage is the catalog, not the universe.** `blazingtable schema ops` lists exactly what
+   renders; anything else is rejected with a typed diagnostic rather than approximated.
+5. **HEIC/HDR gain maps** require hardware and macOS support; other containers fall back to
+   SDR profiles with a logged diagnostic.

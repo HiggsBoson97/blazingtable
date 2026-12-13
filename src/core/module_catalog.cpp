@@ -1,4 +1,5 @@
-#include "core/xmp_codec.h"
+#include "core/module_catalog.h"
+#include "core/json.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -6,8 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -25,469 +24,6 @@ namespace {
 
 // -----------------------------------------------------------------------------
 // Minimal, zero-dependency, strict RFC 8259 JSON parser (for --edit-json)
-// -----------------------------------------------------------------------------
-struct JsonVal;
-using JsonArr = std::vector<JsonVal>;
-using JsonObj = std::map<std::string, JsonVal>;
-
-struct JsonVal {
-  enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;
-  bool b = false;
-  double num = 0.0;
-  std::string str;
-  JsonArr arr;
-  JsonObj obj;
-
-  bool is_obj() const { return kind == Object; }
-  bool is_arr() const { return kind == Array; }
-  bool is_str() const { return kind == String; }
-  bool is_num() const { return kind == Number; }
-  bool is_bool() const { return kind == Bool; }
-
-  const JsonVal* get(const std::string& k) const {
-    if (kind != Object) return nullptr;
-    auto it = obj.find(k);
-    return (it == obj.end()) ? nullptr : &it->second;
-  }
-  double get_num(const std::string& k, double def) const {
-    const auto* v = get(k);
-    return (v && v->is_num()) ? v->num : def;
-  }
-  float get_f(const std::string& k, float def) const { return float(get_num(k, def)); }
-  int32_t get_i(const std::string& k, int32_t def) const { return int32_t(std::llround(get_num(k, def))); }
-  bool get_b(const std::string& k, bool def) const {
-    const auto* v = get(k);
-    if (!v) return def;
-    if (v->is_bool()) return v->b;
-    if (v->is_num()) return v->num != 0.0;
-    return def;
-  }
-  std::string get_s(const std::string& k, const std::string& def = "") const {
-    const auto* v = get(k);
-    return (v && v->is_str()) ? v->str : def;
-  }
-};
-
-class JsonParser {
- public:
-  explicit JsonParser(const std::string& s) : s_(s) {}
-
-  bool parse(JsonVal& out, std::string& err) {
-    skip_ws();
-    if (!parse_val(out, err)) return false;
-    skip_ws();
-    if (pos_ != s_.size()) {
-      err = "Trailing characters after JSON root at byte " + std::to_string(pos_);
-      return false;
-    }
-    return true;
-  }
-
- private:
-  void skip_ws() {
-    while (pos_ < s_.size() && std::isspace(uint8_t(s_[pos_]))) ++pos_;
-  }
-
-  bool parse_val(JsonVal& out, std::string& err) {
-    skip_ws();
-    if (pos_ >= s_.size()) { err = "Unexpected EOF in JSON"; return false; }
-    char c = s_[pos_];
-    if (c == '{') return parse_obj(out, err);
-    if (c == '[') return parse_arr(out, err);
-    if (c == '"') { out.kind = JsonVal::String; return parse_str(out.str, err); }
-    if (c == 't' && s_.compare(pos_, 4, "true") == 0) { pos_ += 4; out.kind = JsonVal::Bool; out.b = true; return true; }
-    if (c == 'f' && s_.compare(pos_, 5, "false") == 0) { pos_ += 5; out.kind = JsonVal::Bool; out.b = false; return true; }
-    if (c == 'n' && s_.compare(pos_, 4, "null") == 0) { pos_ += 4; out.kind = JsonVal::Null; return true; }
-    if (c == '-' || std::isdigit(uint8_t(c))) return parse_num(out, err);
-    err = std::string("Unexpected JSON token '") + c + "' at byte " + std::to_string(pos_);
-    return false;
-  }
-
-  bool parse_str(std::string& out, std::string& err) {
-    if (s_[pos_] != '"') { err = "Expected '\"'"; return false; }
-    ++pos_;
-    out.clear();
-    while (pos_ < s_.size()) {
-      char c = s_[pos_++];
-      if (c == '"') return true;
-      if (c == '\\') {
-        if (pos_ >= s_.size()) { err = "Unterminated escape"; return false; }
-        char e = s_[pos_++];
-        switch (e) {
-          case '"': out.push_back('"'); break;
-          case '\\': out.push_back('\\'); break;
-          case '/': out.push_back('/'); break;
-          case 'b': out.push_back('\b'); break;
-          case 'f': out.push_back('\f'); break;
-          case 'n': out.push_back('\n'); break;
-          case 'r': out.push_back('\r'); break;
-          case 't': out.push_back('\t'); break;
-          case 'u':
-            if (pos_ + 4 > s_.size()) { err = "Bad \\u escape"; return false; }
-            pos_ += 4;
-            out.push_back('?');
-            break;
-          default: out.push_back(e); break;
-        }
-      } else {
-        out.push_back(c);
-      }
-    }
-    err = "Unterminated JSON string";
-    return false;
-  }
-
-  bool parse_num(JsonVal& out, std::string& err) {
-    const char* start = s_.c_str() + pos_;
-    char* end = nullptr;
-    double v = std::strtod(start, &end);
-    if (end == start) { err = "Invalid JSON number"; return false; }
-    pos_ = size_t(end - s_.c_str());
-    out.kind = JsonVal::Number;
-    out.num = v;
-    return true;
-  }
-
-  bool parse_arr(JsonVal& out, std::string& err) {
-    ++pos_;
-    out.kind = JsonVal::Array;
-    out.arr.clear();
-    skip_ws();
-    if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; return true; }
-    while (pos_ < s_.size()) {
-      JsonVal elem;
-      if (!parse_val(elem, err)) return false;
-      out.arr.push_back(std::move(elem));
-      skip_ws();
-      if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
-      if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; return true; }
-      err = "Expected ',' or ']' in JSON array at byte " + std::to_string(pos_);
-      return false;
-    }
-    err = "Unterminated JSON array";
-    return false;
-  }
-
-  bool parse_obj(JsonVal& out, std::string& err) {
-    ++pos_;
-    out.kind = JsonVal::Object;
-    out.obj.clear();
-    skip_ws();
-    if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return true; }
-    while (pos_ < s_.size()) {
-      skip_ws();
-      std::string k;
-      if (!parse_str(k, err)) return false;
-      skip_ws();
-      if (pos_ >= s_.size() || s_[pos_] != ':') { err = "Expected ':' after JSON key"; return false; }
-      ++pos_;
-      JsonVal v;
-      if (!parse_val(v, err)) return false;
-      out.obj[std::move(k)] = std::move(v);
-      skip_ws();
-      if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
-      if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return true; }
-      err = "Expected ',' or '}' in JSON object at byte " + std::to_string(pos_);
-      return false;
-    }
-    err = "Unterminated JSON object";
-    return false;
-  }
-
-  const std::string& s_;
-  size_t pos_ = 0;
-};
-
-template <typename T>
-static void write_at(std::vector<uint8_t>& b, size_t off, const T& val) {
-  if (off + sizeof(T) > b.size()) b.resize(off + sizeof(T), 0);
-  std::memcpy(b.data() + off, &val, sizeof(T));
-}
-
-static void write_cstr(std::vector<uint8_t>& b, size_t off, size_t cap, const std::string& s) {
-  if (off + cap > b.size()) b.resize(off + cap, 0);
-  size_t n = std::min(s.size(), cap > 0 ? cap - 1 : 0);
-  if (n > 0) std::memcpy(b.data() + off, s.data(), n);
-  if (cap > 0) b[off + n] = 0;
-}
-
-static std::string xml_escape(const std::string& s) {
-  std::string out;
-  out.reserve(s.size());
-  for (char c : s) {
-    if (c == '&') out += "&amp;";
-    else if (c == '<') out += "&lt;";
-    else if (c == '>') out += "&gt;";
-    else if (c == '"') out += "&quot;";
-    else out.push_back(c);
-  }
-  return out;
-}
-
-static std::vector<uint8_t> pack_blendop_v14(const BlendOpParams& bp) {
-  std::vector<uint8_t> b(420, 0);
-  write_at(b, 0, bp.mask_mode);
-  write_at(b, 4, bp.blend_cst);
-  write_at(b, 8, bp.blend_mode);
-  write_at(b, 12, bp.blend_parameter);
-  write_at(b, 16, bp.opacity);
-  write_at(b, 20, bp.mask_combine);
-  write_at(b, 24, bp.mask_id);
-  write_at(b, 28, bp.blendif);
-  write_at(b, 32, bp.feathering_radius);
-  write_at(b, 36, bp.feathering_guide);
-  write_at(b, 40, bp.blur_radius);
-  write_at(b, 44, bp.contrast);
-  write_at(b, 48, bp.brightness);
-  write_at(b, 52, bp.details);
-  write_at(b, 56, bp.feather_version);
-  write_at(b, 60, bp.mask_lock);
-  write_at(b, 64, bp.blend_mask_id);
-  std::memcpy(b.data() + 68, bp.blendif_parameters.data(), 64 * sizeof(float));
-  std::memcpy(b.data() + 324, bp.blendif_boost_factors.data(), 16 * sizeof(float));
-  write_cstr(b, 388, 20, bp.raster_mask_source);
-  write_at(b, 408, bp.raster_mask_instance);
-  write_at(b, 412, bp.raster_mask_id);
-  int32_t rinv = bp.raster_mask_invert ? 1 : 0;
-  write_at(b, 416, rinv);
-  return b;
-}
-
-static std::vector<uint8_t> pack_exposure_v7(const ExposureParams& p) {
-  std::vector<uint8_t> b(28, 0);
-  write_at(b, 0, p.mode);
-  write_at(b, 4, p.black);
-  write_at(b, 8, p.ev);
-  write_at(b, 12, p.deflicker_percentile);
-  write_at(b, 16, p.deflicker_target_level);
-  int32_t cb = p.compensate_exposure_bias ? 1 : 0;
-  int32_t ch = p.compensate_hilite_pres ? 1 : 0;
-  write_at(b, 20, cb);
-  write_at(b, 24, ch);
-  return b;
-}
-
-static std::vector<uint8_t> pack_flip_v2(const FlipParams& p) {
-  std::vector<uint8_t> b(4, 0);
-  write_at(b, 0, p.orientation);
-  return b;
-}
-
-static std::vector<uint8_t> pack_crop_v3(const CropParams& p) {
-  std::vector<uint8_t> b(24, 0);
-  write_at(b, 0, p.cx);
-  write_at(b, 4, p.cy);
-  write_at(b, 8, p.cw);
-  write_at(b, 12, p.ch);
-  write_at(b, 16, p.ratio_n);
-  write_at(b, 20, p.ratio_d);
-  return b;
-}
-
-static std::vector<uint8_t> pack_channelmixerrgb_v3(const ChannelMixerRGBParams& p) {
-  std::vector<uint8_t> b(160, 0);
-  for (int i = 0; i < 4; ++i) write_at(b, size_t(i) * 4, p.red[i]);
-  for (int i = 0; i < 4; ++i) write_at(b, 16 + size_t(i) * 4, p.green[i]);
-  for (int i = 0; i < 4; ++i) write_at(b, 32 + size_t(i) * 4, p.blue[i]);
-  for (int i = 0; i < 4; ++i) write_at(b, 48 + size_t(i) * 4, p.saturation_ch[i]);
-  for (int i = 0; i < 4; ++i) write_at(b, 64 + size_t(i) * 4, p.lightness_ch[i]);
-  for (int i = 0; i < 4; ++i) write_at(b, 80 + size_t(i) * 4, p.grey_ch[i]);
-  write_at(b, 120, p.illuminant);
-  write_at(b, 132, p.adaptation);
-  write_at(b, 136, p.x);
-  write_at(b, 140, p.y);
-  write_at(b, 144, p.temperature);
-  write_at(b, 148, p.gamut);
-  int32_t cl = p.clip ? 1 : 0;
-  write_at(b, 152, cl);
-  write_at(b, 156, p.version);
-  return b;
-}
-
-static std::vector<uint8_t> pack_colorequal_v4(const ColorEqualParams& p) {
-  std::vector<uint8_t> b(128, 0);
-  write_at(b, 0, p.threshold);
-  write_at(b, 4, p.smoothing_hue);
-  write_at(b, 8, p.contrast);
-  write_at(b, 12, p.white_level);
-  write_at(b, 16, p.chroma_size);
-  write_at(b, 20, p.param_size);
-  int32_t uf = p.use_filter ? 1 : 0;
-  write_at(b, 24, uf);
-  for (int i = 0; i < 8; ++i) write_at(b, 28 + size_t(i) * 4, p.sat[i]);
-  for (int i = 0; i < 8; ++i) write_at(b, 60 + size_t(i) * 4, p.hue[i]);
-  for (int i = 0; i < 8; ++i) write_at(b, 92 + size_t(i) * 4, p.bright[i]);
-  write_at(b, 124, p.hue_shift);
-  return b;
-}
-
-static std::vector<uint8_t> pack_colorbalancergb_v5(const ColorBalanceRGBParams& p) {
-  std::vector<uint8_t> b(132, 0);
-  write_at(b, 0, p.shadows_Y);
-  write_at(b, 4, p.shadows_C);
-  write_at(b, 8, p.shadows_H);
-  write_at(b, 12, p.midtones_Y);
-  write_at(b, 16, p.midtones_C);
-  write_at(b, 20, p.midtones_H);
-  write_at(b, 24, p.highlights_Y);
-  write_at(b, 28, p.highlights_C);
-  write_at(b, 32, p.highlights_H);
-  write_at(b, 36, p.global_Y);
-  write_at(b, 40, p.global_C);
-  write_at(b, 44, p.global_H);
-  write_at(b, 48, p.shadows_weight);
-  write_at(b, 52, p.white_fulcrum);
-  write_at(b, 56, p.highlights_weight);
-  write_at(b, 60, p.chroma_shadows);
-  write_at(b, 64, p.chroma_highlights);
-  write_at(b, 68, p.chroma_global);
-  write_at(b, 72, p.chroma_midtones);
-  write_at(b, 76, p.saturation_global);
-  write_at(b, 80, p.saturation_highlights);
-  write_at(b, 84, p.saturation_midtones);
-  write_at(b, 88, p.saturation_shadows);
-  write_at(b, 92, p.hue_angle);
-  write_at(b, 96, p.brilliance_global);
-  write_at(b, 100, p.brilliance_highlights);
-  write_at(b, 104, p.brilliance_midtones);
-  write_at(b, 108, p.brilliance_shadows);
-  write_at(b, 112, p.mask_grey_fulcrum);
-  write_at(b, 116, p.vibrance);
-  write_at(b, 120, p.grey_fulcrum);
-  write_at(b, 124, p.contrast);
-  write_at(b, 128, p.saturation_formula);
-  return b;
-}
-
-static std::vector<uint8_t> pack_sigmoid_v3(const SigmoidParams& p, bool v4) {
-  std::vector<uint8_t> b(v4 ? 60 : 56, 0);
-  write_at(b, 0, p.middle_grey_contrast);
-  write_at(b, 4, p.contrast_skewness);
-  write_at(b, 8, p.display_white_target);
-  write_at(b, 12, p.display_black_target);
-  write_at(b, 16, p.color_processing);
-  write_at(b, 20, p.hue_preservation);
-  write_at(b, 24, p.red_inset);
-  write_at(b, 28, p.red_rotation);
-  write_at(b, 32, p.green_inset);
-  write_at(b, 36, p.green_rotation);
-  write_at(b, 40, p.blue_inset);
-  write_at(b, 44, p.blue_rotation);
-  write_at(b, 48, p.purity);
-  write_at(b, 52, p.base_primaries);
-  if (v4) {
-    int32_t wtf = p.white_target_from_output ? 1 : 0;
-    write_at(b, 56, wtf);
-  }
-  return b;
-}
-
-static std::vector<uint8_t> pack_agx(const AgXParams& p, bool v8) {
-  std::vector<uint8_t> b(v8 ? 152 : 144, 0);
-  write_at(b, 0, p.look_lift);
-  write_at(b, 4, p.look_slope);
-  write_at(b, 8, p.look_brightness);
-  write_at(b, 12, p.look_saturation);
-  write_at(b, 16, p.look_original_hue_mix_ratio);
-  write_at(b, 20, p.range_black_relative_ev);
-  write_at(b, 24, p.range_white_relative_ev);
-  write_at(b, 28, p.dynamic_range_scaling);
-  write_at(b, 32, p.curve_pivot_x);
-  write_at(b, 36, p.curve_pivot_y_linear_output);
-  write_at(b, 40, p.curve_contrast_around_pivot);
-  write_at(b, 44, p.curve_linear_ratio_below_pivot);
-  write_at(b, 48, p.curve_linear_ratio_above_pivot);
-  write_at(b, 52, p.curve_toe_power);
-  write_at(b, 56, p.curve_shoulder_power);
-  write_at(b, 60, p.curve_gamma);
-  int32_t ag = p.auto_gamma ? 1 : 0;
-  write_at(b, 64, ag);
-  write_at(b, 68, p.curve_target_display_black_ratio);
-  write_at(b, 72, p.curve_target_display_white_ratio);
-  write_at(b, 76, p.base_primaries);
-  int32_t dp = p.disable_primaries_adjustments ? 1 : 0;
-  write_at(b, 80, dp);
-  write_at(b, 84, p.red_inset);
-  write_at(b, 88, p.red_rotation);
-  write_at(b, 92, p.green_inset);
-  write_at(b, 96, p.green_rotation);
-  write_at(b, 100, p.blue_inset);
-  write_at(b, 104, p.blue_rotation);
-  write_at(b, 108, p.master_outset_ratio);
-  write_at(b, 112, p.master_unrotation_ratio);
-  write_at(b, 116, p.red_outset);
-  write_at(b, 120, p.red_unrotation);
-  write_at(b, 124, p.green_outset);
-  write_at(b, 128, p.green_unrotation);
-  write_at(b, 132, p.blue_outset);
-  write_at(b, 136, p.blue_unrotation);
-  int32_t crp = p.completely_reverse_primaries ? 1 : 0;
-  write_at(b, 140, crp);
-  if (v8) {
-    int32_t two = p.target_white_from_output ? 1 : 0;
-    write_at(b, 144, two);
-    write_at(b, 148, p.hdr_purity);
-  }
-  return b;
-}
-
-static std::vector<uint8_t> pack_toneequal_v2(const ToneEqualParams& p) {
-  std::vector<uint8_t> b(72, 0);
-  for (int i = 0; i < 9; ++i) write_at(b, size_t(i) * 4, p.ev[i]);
-  write_at(b, 36, 5.0f);
-  write_at(b, 40, p.smoothing);
-  write_at(b, 44, p.feathering);
-  write_at(b, 52, p.contrast_boost);
-  write_at(b, 56, p.exposure_boost);
-  write_at(b, 60, int32_t{4});
-  write_at(b, 64, int32_t{5});
-  write_at(b, 68, int32_t{1});
-  return b;
-}
-
-// Blazingtable extension: darktable's `mask_points` blob cannot carry a brush/
-// path radius, rotation or feather (its layout is just packed x,y pairs), so a
-// graph -> .xmp -> graph round trip used to lose every authored shape parameter.
-// We keep the standard blob untouched (stock darktable must still read the
-// geometry) and add one namespaced attribute per shape that carries the exact
-// values. Stock darktable ignores unknown `rdf:li` attributes.
-//
-// Format (deliberately tiny, no JSON parser needed on the read side):
-//   v1,<kind>,<cx>,<cy>,<rx>,<ry>,<feather>,<opacity>,<state>,<invert>,x0,y0,x1,y1,...
-static const char* shape_kind_name(MaskShapeKind k) {
-  switch (k) {
-    case MaskShapeKind::Circle: return "circle";
-    case MaskShapeKind::Gradient: return "gradient";
-    case MaskShapeKind::Path: return "path";
-    case MaskShapeKind::Brush: return "brush";
-    default: return "ellipse";
-  }
-}
-
-static std::string shape_params_attr(const MaskShape& s) {
-  std::ostringstream os;
-  os << std::setprecision(9);  // 9 significant digits round-trip a float exactly
-  // v2 adds the rotation that darktable's mask_points blob cannot carry for
-  // brush/path shapes (gradient stores degrees, ellipse stores degrees, but the
-  // polyline blob has no angle slot at all). Kept as an explicit version tag so
-  // v1 sidecars written earlier on this dev branch still parse.
-  os << "v2," << shape_kind_name(s.kind) << ',' << s.cx << ',' << s.cy << ',' << s.rx << ','
-     << s.ry << ',' << s.feather << ',' << s.opacity << ',' << s.state << ',' << (s.invert ? 1 : 0)
-     << ',' << xmp_rad_to_deg(s.rotation);
-  for (size_t i = 0; i + 1 < s.points.size(); i += 2) {
-    os << ',' << s.points[i] << ',' << s.points[i + 1];
-  }
-  return os.str();
-}
-
-static std::vector<uint8_t> pack_rasterfile_v1(const RasterFileInstance& rf) {
-  std::vector<uint8_t> b(4100, 0);
-  write_at(b, 0, rf.mode);
-  write_cstr(b, 4, 2048, rf.path);
-  write_cstr(b, 2052, 2048, rf.file);
-  return b;
-}
-
 static void parse_json_mask(const JsonVal& jmask,
                             int32_t exif_orient,
                             ModuleMask& out,
@@ -546,9 +82,9 @@ static void parse_json_mask(const JsonVal& jmask,
       }
       s.rx = std::max(0.002f, rx);
       s.ry = std::max(0.002f, ry);
-      s.rotation = xmp_deg_to_rad(deg);
-      // Defaults match what a legacy (stock darktable) sidecar reconstructs, but
-      // an authored value is now preserved exactly: the .xmp writer stores the
+      s.rotation = deg_to_rad(deg);
+      // Defaults match what a legacy sidecar reconstructs, but
+      // an authored value is preserved exactly: the .btgrade writer stores the
       // full shape in `blazingtable:shape_params` next to the standard mask blob.
       const float feather_default = (s.kind == MaskShapeKind::Path || s.kind == MaskShapeKind::Brush)
                                         ? 0.04f : 0.08f;
@@ -581,16 +117,16 @@ static void parse_json_mask(const JsonVal& jmask,
   if (const auto* param = jmask.get("parametric"); param && param->is_obj()) {
     bp.mask_mode |= 5u;  // DEVELOP_MASK_ENABLED | DEVELOP_MASK_CONDITIONAL
     out.parametric.enabled = true;
-    // The canonical dump publishes darktable's raw channel bitfield next to the
+    // The canonical dump publishes the raw channel bitfield next to the
     // named channel objects. Honouring it keeps a condition-less parametric mask
-    // (`blendif == 0`, where darktable's mask is fully open and only the blend
+    // (`blendif == 0`, where the mask is fully open and only the blend
     // opacity gates the module) round-tripping byte-exactly instead of being
     // rewritten into an EMPTY_PARAMETRIC_MASK export failure.
     const JsonVal* raw_bf = param->get("blendif");
     const bool has_raw_bf = raw_bf && raw_bf->is_num();
     if (has_raw_bf) bp.blendif |= uint32_t(static_cast<uint32_t>(int64_t(raw_bf->num)));
     // Spatial refinement of the parametric mask (blendop v14 feathering_radius /
-    // blur_radius). Accepted under both the darktable field names and the short
+    // blur_radius). Accepted under both the long field names and the short
     // `feather` / `blur` spellings the mask JSON publishes.
     bp.feathering_radius = std::clamp(param->get_f("feathering_radius",
                                                    param->get_f("feather", bp.feathering_radius)),
@@ -670,7 +206,7 @@ static void parse_json_mask(const JsonVal& jmask,
 // aggressive enough to constant-fold a plain integer bit test, because the value it
 // reads is assumed finite. Both effects silently disabled every non-finite guard in
 // this codec: a `1e100` JSON literal became +Inf inside PipeState and was then
-// printed verbatim as the non-JSON token `inf`, so `--dump-xmp-json` emitted
+// printed verbatim as the non-JSON token `inf`, so `--dump-grade-json` emitted
 // documents that no JSON parser accepts. Forcing the value through a volatile
 // round-trip makes the read opaque to the optimizer, so the bit pattern that is
 // actually stored is the one tested. This is the only reliable finiteness test
@@ -773,7 +309,7 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
       os << ",\"ry\":";
       emit_json_number(os, s.ry, "mask.shape.ry");
       os << ",\"rotation_deg\":";
-      emit_json_number(os, xmp_rad_to_deg(s.rotation), "mask.shape.rotation_deg");
+      emit_json_number(os, rad_to_deg(s.rotation), "mask.shape.rotation_deg");
       os << ",\"feather\":";
       emit_json_number(os, s.feather, "mask.shape.feather");
       os << ",\"opacity\":";
@@ -856,13 +392,11 @@ struct ParamSpec {
   void* (*at)(PipeState&);
   std::vector<int> values = {};
   const char* alias = nullptr;
-  // xmp_only: the field exists in darktable's binary struct -- so --edit-json,
-  // the Studio Graph and the .xmp round-trip must carry it field-for-field --
-  // but no Metal uniform consumes it yet. It is therefore NOT part of the
-  // published rendered contract (--print-schema / --describe / --dump-xmp-json):
-  // advertising a parameter that cannot change a pixel would be a lie, and the
-  // contract gate (bench/edit_contract.py) rejects exactly that.
-  bool xmp_only = false;
+  // native_only: the field is carried through the grade graph and the .btgrade
+  // sidecar field-for-field, but no Metal uniform consumes it yet. It is
+  // therefore NOT part of the published rendered contract (schema / describe):
+  // advertising a parameter that cannot change a pixel would be a lie.
+  bool native_only = false;
 };
 
 struct OpSpec {
@@ -877,8 +411,8 @@ struct OpSpec {
 #define BT_MASK(expr) [](PipeState& s) -> ModuleMask* { return &(s.expr); }
 #define BT_F(op, field, def) ParamSpec{#field, ParamKind::Float, 1, def, BT_AT(op.field)}
 #define BT_I(op, field, def, ...) ParamSpec{#field, ParamKind::Int, 1, def, BT_AT(op.field), {__VA_ARGS__}}
-// XMP-struct-only fields (see ParamSpec::xmp_only): accepted, preserved and
-// re-packaged, but never published in the rendered contract.
+// Carried-but-not-published fields (see ParamSpec::native_only): accepted and
+// preserved, but never published in the rendered contract.
 #define BT_X_F(op, field, def) ParamSpec{#field, ParamKind::Float, 1, def, BT_AT(op.field), {}, nullptr, true}
 #define BT_X_I(op, field, def) ParamSpec{#field, ParamKind::Int, 1, def, BT_AT(op.field), {}, nullptr, true}
 #define BT_X_B(op, field, def) ParamSpec{#field, ParamKind::Bool, 1, def, BT_AT(op.field), {}, nullptr, true}
@@ -888,8 +422,8 @@ static const std::vector<OpSpec>& op_specs() {
       {"toneequal", BT_EN(toneequal.enabled), BT_MASK(toneequal.mask),
        // feathering/contrast_boost live in the toneequal v2 blob (offsets 44 and
        // 52) next to the guided-filter working range. They must stay carried so
-       // an imported .xmp re-exports its 72-byte blob field-for-field, but the
-       // Metal tone-equalizer consumes neither of them, so they are xmp_only and
+       // a loaded .btgrade re-emits them field-for-field, but the Metal
+       // tone-equalizer consumes neither of them, so they are native_only and
        // never published as a rendered contract key.
        {ParamSpec{"ev", ParamKind::Float, 9, 0.0, BT_AT(toneequal.ev)},
         BT_F(toneequal, smoothing, 1.41421356), BT_F(toneequal, exposure_boost, 0.0),
@@ -951,7 +485,10 @@ static const std::vector<OpSpec>& op_specs() {
        {BT_I(blurs, type, 2, 1, 2), BT_I(blurs, radius, 4), BT_F(blurs, angle, 0.0)}},
       {"grain", BT_EN(grain.enabled), BT_MASK(grain.mask),
        {BT_F(grain, strength, 25.0), BT_F(grain, scale, 1600.0), BT_F(grain, midtones_bias, 1.0)}},
-      {"bilat", BT_EN(bilat.enabled), BT_MASK(bilat.mask), {BT_F(bilat, detail, 0.25)}},
+      {"bilat", BT_EN(bilat.enabled), BT_MASK(bilat.mask),
+       {ParamSpec{"mode", ParamKind::Int, 1, 1.0, BT_AT(bilat.mode), {1, 2}},
+        BT_F(bilat, sigma_r, 0.5), BT_F(bilat, sigma_s, 0.5),
+        BT_F(bilat, detail, 0.25), BT_F(bilat, midtone, 0.2)}},
       {"nlmeans", BT_EN(nlmeans.enabled), BT_MASK(nlmeans.mask), {BT_F(nlmeans, strength, 50.0)}},
       {"sharpen", BT_EN(sharpen.enabled), BT_MASK(sharpen.mask),
        {BT_F(sharpen, amount, 0.5), BT_F(sharpen, threshold, 0.5)}},
@@ -974,13 +511,13 @@ static const std::vector<OpSpec>& op_specs() {
         BT_I(sigmoid, color_processing, 0, 0, 1), BT_F(sigmoid, hue_preservation, 100.0),
         BT_F(sigmoid, red_inset, 0.0), BT_F(sigmoid, green_inset, 0.0), BT_F(sigmoid, blue_inset, 0.0)}},
       {"agx", BT_EN(agx.enabled), nullptr,
-       // Field-for-field the darktable 5.7 agx blob layout (see pack_agx). The
+       // Canonical agx parameter order. The
        // fields the Metal agx kernel consumes (look, relative-EV range, curve,
        // inset primaries, primaries kill switch) are the published rendered
        // contract; the remaining struct fields (hue-mix ratio, dynamic-range
        // scaling, linear pivot ratios, auto gamma, base primaries,
-       // rotations / outsets / unrotations, hdr purity) are carried xmp_only so
-       // an imported .xmp keeps its look and its primaries verbatim without
+       // rotations / outsets / unrotations, hdr purity) are carried native_only so
+       // a loaded .btgrade keeps its look and its primaries verbatim without
        // promising a pixel change the shader does not implement yet.
        {BT_F(agx, look_lift, 0.0), BT_F(agx, look_slope, 1.0), BT_F(agx, look_brightness, 1.0),
         BT_F(agx, look_saturation, 1.0), BT_X_F(agx, look_original_hue_mix_ratio, 0.6),
@@ -1247,15 +784,17 @@ static void emit_mask_for(std::ostringstream& os, const OpSpec& spec, PipeState&
 // Emits the `"params":{...}` fragment of an OpSpec exactly once, so every
 // hand-written multi-instance emitter (exposure, colorbalancergb, toneequal) is
 // guaranteed to publish the same contract as the generic single-instance path.
-// `include_xmp_only` is false for every published surface (canonical dump, MCP,
-// --print-schema); the Studio import path sets it so the xmp_only struct fields
-// reach the GradeGraph and can be re-packaged byte-for-byte.
+// `include_native_only` is false for every *rendered* surface (agent params), and
+// true for the `.btgrade`/canonical dump writer so carried struct fields reach the
+// document (and the GradeGraph) and can be re-packaged byte-for-byte. The op
+// catalog publishes carried keys too, but always with `"effect":"carried"` so no
+// reader mistakes them for a pixel-changing knob.
 static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeState& st,
-                             bool include_xmp_only = false) {
+                             bool include_native_only = false) {
   os << "\"params\":{";
   bool first = true;
   for (const auto& p : spec.params) {
-    if (p.xmp_only && !include_xmp_only) continue;
+    if (p.native_only && !include_native_only) continue;
     os << (first ? "" : ",") << "\"" << p.key << "\":";
     first = false;
     const void* src = p.at(st);
@@ -1274,9 +813,9 @@ static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeSta
 }
 
 static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeState& st,
-                              bool include_xmp_only = false) {
+                              bool include_native_only = false) {
   os << "    {\"op\":\"" << spec.op << "\",\"enabled\":true,";
-  emit_spec_params(os, spec, st, include_xmp_only);
+  emit_spec_params(os, spec, st, include_native_only);
   emit_mask_for(os, spec, st);
   os << "}";
 }
@@ -1285,12 +824,13 @@ static void emit_op_spec_json(std::ostringstream& os, const OpSpec& spec, PipeSt
 
 // ---------------------------------------------------------------------------
 // Public engine op/param catalog — one table for --print-schema,
-// compile_edit_json, Studio Kernel, MCP and the desktop GUI.
+// lower_edit_spec, Studio Kernel and the desktop GUI.
 // ---------------------------------------------------------------------------
 namespace {
 
 // Operations PipeState can instantiate more than once (dedicated instance
-// vectors in the pipeline state). One authority for Studio + .xmp boundary.
+// vectors in the pipeline state). One authority for the CLI, the agent RPC and
+// the Studio kernel.
 bool multi_instance_op(const std::string& op) {
   return op == "exposure" || op == "colorbalancergb" || op == "rasterfile" || op == "toneequal";
 }
@@ -1323,7 +863,8 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
         pm.type = engine_param_type(p.kind);
         pm.count = p.count;
         for (int v : p.values) pm.values.push_back(v);
-        pm.xmp_only = p.xmp_only;
+        pm.native_only = p.native_only;
+        if (p.native_only) pm.effect = "carried";
         // A ParamSpec alias ("gray" -> grey_source) is published as its own
         // entry pointing at the canonical key, never as an alias_of on the
         // canonical parameter itself: reverting that direction made
@@ -1365,7 +906,7 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
 }
 
 const EngineOpMeta* find_engine_op(const std::string& op) {
-  // 'cacorrect' is darktable's pre-5.6 name of the same module.
+  // 'cacorrect' is the historical alias of the same module.
   const std::string name = (op == "cacorrect") ? "cacorrectrgb" : op;
   for (const auto& m : engine_op_catalog()) {
     if (m.op == name) return &m;
@@ -1434,11 +975,11 @@ std::string engine_op_catalog_json() {
     if (m.multi_instance) os << ",\"multi_instance\":true";
     os << ",\"params\":{";
     // One entry per accepted key, emitted once: a canonical parameter first,
-    // then its aliases with `alias_of` pointing back at it. xmp_only struct
-    // fields are deliberately omitted — see ParamSpec::xmp_only.
+    // then its aliases with `alias_of` pointing back at it. Carried struct
+    // fields are published with `"effect":"carried"` — accepted, validated and
+    // re-emitted verbatim, but never advertised as a rendered knob.
     bool first_param = true;
     for (const auto& p : m.params) {
-      if (p.xmp_only) continue;
       os << (first_param ? "" : ",") << "\"" << p.key << "\":{\"type\":\"" << p.type << "\"";
       first_param = false;
       if (p.count > 1) os << ",\"count\":" << p.count;
@@ -1552,7 +1093,7 @@ float upright_to_sensor_angle_deg(float deg, int32_t exif_orient) {
   }
 }
 
-float xmp_deg_to_rad(float deg) {
+float deg_to_rad(float deg) {
   // -ffast-math may reassociate `deg * pi / 180`; the volatile hops force the
   // double-precision evaluation order so every caller rounds identically.
   volatile float d = deg;
@@ -1560,697 +1101,21 @@ float xmp_deg_to_rad(float deg) {
   return static_cast<float>(r);
 }
 
-float xmp_rad_to_deg(float rad) {
+float rad_to_deg(float rad) {
   volatile float r = rad;
   volatile double d = static_cast<double>(r) * 180.0 / 3.14159265358979323846;
   return static_cast<float>(d);
 }
 
-std::string emit_darktable_xmp(const PipeState& state,
-                               const std::string& dt_target,
-                               bool is_rgb_input,
-                               std::map<std::string, std::string>* emitted_params) {
-  const bool dt57 = (dt_target == "5.7");
-  std::ostringstream masks_xml;
-  std::ostringstream hist_xml;
-  std::vector<std::string> order_entries;
-
-  int32_t next_mask_id = 1000;
-  int32_t next_hist_num = 0;
-
-  auto emit_mask_and_blend = [&](const ModuleMask& m) -> std::string {
-    if (!m.has_blend && !m.enabled) return {};
-    BlendOpParams bp = m.blend;
-    if ((bp.mask_mode & 2u) && !m.shapes.empty()) {
-      std::vector<std::tuple<int32_t, uint32_t, float>> child_refs;
-      for (const auto& s : m.shapes) {
-        int32_t fid = next_mask_id++;
-        std::vector<uint8_t> pts;
-        int32_t mtype = 32;  // ELLIPSE
-        int32_t nb = 1;
-        if (s.kind == MaskShapeKind::Circle) {
-          mtype = 1;
-          pts.resize(16, 0);
-          write_at(pts, 0, s.cx);
-          write_at(pts, 4, s.cy);
-          write_at(pts, 8, s.rx);
-          write_at(pts, 12, s.feather);
-        } else if (s.kind == MaskShapeKind::Gradient) {
-          mtype = 16;
-          pts.resize(24, 0);
-          write_at(pts, 0, s.cx);
-          write_at(pts, 4, s.cy);
-          float deg = xmp_rad_to_deg(s.rotation);
-          write_at(pts, 8, deg);
-          write_at(pts, 12, s.feather);
-        } else if (s.kind == MaskShapeKind::Path || s.kind == MaskShapeKind::Brush) {
-          mtype = (s.kind == MaskShapeKind::Brush) ? 64 : 2;
-          nb = int32_t(s.points.size() / 2);
-          pts.resize(size_t(nb) * 8, 0);
-          for (int i = 0; i < nb; ++i) {
-            write_at(pts, size_t(i) * 8 + 0, s.points[size_t(i) * 2 + 0]);
-            write_at(pts, size_t(i) * 8 + 4, s.points[size_t(i) * 2 + 1]);
-          }
-        } else {
-          mtype = 32;
-          pts.resize(28, 0);
-          write_at(pts, 0, s.cx);
-          write_at(pts, 4, s.cy);
-          write_at(pts, 8, s.rx);
-          write_at(pts, 12, s.ry);
-          float deg = xmp_rad_to_deg(s.rotation);
-          write_at(pts, 16, deg);
-          write_at(pts, 20, s.feather);
-        }
-        masks_xml << "     <rdf:li\n"
-                  << "      darktable:mask_num=\"0\"\n"
-                  << "      darktable:mask_id=\"" << fid << "\"\n"
-                  << "      darktable:mask_type=\"" << (mtype | 128) << "\"\n"
-                  << "      darktable:mask_name=\"shape_" << fid << "\"\n"
-                  << "      darktable:mask_version=\"6\"\n"
-                  << "      darktable:mask_points=\"" << encode_dt_blob_hex(pts) << "\"\n"
-                  << "      darktable:mask_nb=\"" << nb << "\"\n"
-                  << "      darktable:mask_src=\"0000000000000000\"\n"
-                  << "      blazingtable:shape_params=\"" << xml_escape(shape_params_attr(s)) << "\"/>\n";
-        child_refs.push_back({fid, s.state, s.opacity});
-      }
-      int32_t gid = next_mask_id++;
-      std::vector<uint8_t> gpts(child_refs.size() * 16, 0);
-      for (size_t i = 0; i < child_refs.size(); ++i) {
-        auto [fid, st, op] = child_refs[i];
-        write_at(gpts, i * 16 + 0, fid);
-        write_at(gpts, i * 16 + 4, gid);
-        write_at(gpts, i * 16 + 8, st);
-        write_at(gpts, i * 16 + 12, op);
-      }
-      masks_xml << "     <rdf:li\n"
-                << "      darktable:mask_num=\"0\"\n"
-                << "      darktable:mask_id=\"" << gid << "\"\n"
-                << "      darktable:mask_type=\"132\"\n"
-                << "      darktable:mask_name=\"grp_" << gid << "\"\n"
-                << "      darktable:mask_version=\"6\"\n"
-                << "      darktable:mask_points=\"" << encode_dt_blob_hex(gpts) << "\"\n"
-                << "      darktable:mask_nb=\"" << child_refs.size() << "\"\n"
-                << "      darktable:mask_src=\"0000000000000000\"/>\n";
-      bp.mask_id = gid;
-    }
-    return encode_dt_blob_gz(pack_blendop_v14(bp));
-  };
-
-  // Rows preserved verbatim own their operation slot: emitting the declarative
-  // pack as well would produce a second history row with a *truncated* parameter
-  // block, and darktable replays the last row for a given (op, multi_priority).
-  std::set<std::string> verbatim_keys;
-  for (const auto& oe : state.opaque_entries) {
-    verbatim_keys.insert(oe.operation + "#" + std::to_string(oe.multi_priority));
-  }
-
-  auto emit_hist = [&](const std::string& op, bool enabled, int32_t modver,
-                       const std::string& params_blob, int32_t prio,
-                       const std::string& mname, const std::string& blend_blob,
-                       bool from_verbatim = false) {
-    if (!from_verbatim && verbatim_keys.count(op + "#" + std::to_string(prio)) != 0) return;
-    hist_xml << "     <rdf:li\n"
-             << "      darktable:num=\"" << next_hist_num++ << "\"\n"
-             << "      darktable:operation=\"" << xml_escape(op) << "\"\n"
-             << "      darktable:enabled=\"" << (enabled ? 1 : 0) << "\"\n"
-             << "      darktable:modversion=\"" << modver << "\"\n"
-             << "      darktable:params=\"" << xml_escape(params_blob) << "\"\n"
-             << "      darktable:multi_name=\"" << xml_escape(mname) << "\"\n"
-             << "      darktable:multi_priority=\"" << prio << "\"\n";
-    if (emitted_params != nullptr && enabled) {
-      (*emitted_params)[op + "#" + std::to_string(prio)] = params_blob;
-    }
-    if (!blend_blob.empty()) {
-      hist_xml << "      darktable:blendop_version=\"14\"\n"
-               << "      darktable:blendop_params=\"" << xml_escape(blend_blob) << "\"";
-    } else {
-      hist_xml << "      darktable:blendop_version=\"14\"\n"
-               << "      darktable:blendop_params=\""
-               << encode_dt_blob_gz(pack_blendop_v14(BlendOpParams{})) << "\"";
-    }
-    hist_xml << "/>\n";
-    if (enabled) {
-      order_entries.push_back(op + ":" + std::to_string(prio));
-    }
-  };
-
-  // Emit rasterfiles
-  for (const auto& rf : state.rasterfiles) {
-    emit_hist("rasterfile", rf.enabled, 1, encode_dt_blob_gz(pack_rasterfile_v1(rf)),
-              rf.multi_priority, rf.multi_name, "");
-  }
-  // White balance multipliers are stored by darktable as unnormalized
-  // red/green/blue camera coefficients.
-  if (state.temperature.enabled && state.temperature.override_wb) {
-    auto b = std::vector<uint8_t>(20, 0);
-    const float red = state.temperature.mul[0] * state.temperature.mul[1];
-    const float green = state.temperature.mul[1];
-    const float blue = state.temperature.mul[2] * state.temperature.mul[1];
-    const float g2 = state.temperature.mul[3] * state.temperature.mul[1];
-    write_at(b, 0, red); write_at(b, 4, green); write_at(b, 8, blue); write_at(b, 12, g2);
-    emit_hist("temperature", true, 4, encode_dt_blob_hex(b), 0, "", "");
-  }
-  // Flip
-  if (state.flip.enabled) {
-    emit_hist("flip", true, 2, encode_dt_blob_hex(pack_flip_v2(state.flip)), 0, "", "");
-  }
-  // Exposure (multi-instance)
-  if (!state.exposure_instances.empty()) {
-    for (const auto& ep : state.exposure_instances) {
-      emit_hist("exposure", ep.enabled, 7, encode_dt_blob_hex(pack_exposure_v7(ep)),
-                ep.multi_priority, ep.multi_name, emit_mask_and_blend(ep.mask));
-    }
-  } else if (state.exposure.enabled) {
-    emit_hist("exposure", true, 7, encode_dt_blob_hex(pack_exposure_v7(state.exposure)),
-              0, state.exposure.multi_name, emit_mask_and_blend(state.exposure.mask));
-  }
-  // Tone Equalizer (multi-instance in darktable: each instance owns its own
-  // 9-band curve AND its own mask, so collapsing them would silently change the
-  // render -- see the `toneequal` instance audit)
-  if (!state.toneequal_instances.empty()) {
-    for (const auto& te : state.toneequal_instances) {
-      emit_hist("toneequal", te.enabled, 2, encode_dt_blob_gz(pack_toneequal_v2(te)),
-                te.multi_priority, te.multi_name, emit_mask_and_blend(te.mask));
-    }
-  } else if (state.toneequal.enabled) {
-    emit_hist("toneequal", true, 2, encode_dt_blob_gz(pack_toneequal_v2(state.toneequal)),
-              state.toneequal.multi_priority, state.toneequal.multi_name,
-              emit_mask_and_blend(state.toneequal.mask));
-  }
-  // Crop
-  if (state.crop.enabled) {
-    emit_hist("crop", true, 3, encode_dt_blob_hex(pack_crop_v3(state.crop)), 0, "", "");
-  }
-  // ChannelMixerRGB
-  if (state.channelmixerrgb.enabled) {
-    emit_hist("channelmixerrgb", true, 3,
-              encode_dt_blob_gz(pack_channelmixerrgb_v3(state.channelmixerrgb)),
-              state.channelmixerrgb.multi_priority, state.channelmixerrgb.multi_name,
-              emit_mask_and_blend(state.channelmixerrgb.mask));
-  }
-  // ColorEqual
-  if (state.colorequal.enabled) {
-    emit_hist("colorequal", true, 4,
-              encode_dt_blob_gz(pack_colorequal_v4(state.colorequal)),
-              state.colorequal.multi_priority, state.colorequal.multi_name,
-              emit_mask_and_blend(state.colorequal.mask));
-  }
-  // ColorBalanceRGB (multi-instance)
-  if (!state.colorbalancergb_instances.empty()) {
-    for (const auto& cb : state.colorbalancergb_instances) {
-      emit_hist("colorbalancergb", cb.enabled, 5,
-                encode_dt_blob_gz(pack_colorbalancergb_v5(cb)),
-                cb.multi_priority, cb.multi_name, emit_mask_and_blend(cb.mask));
-    }
-  } else if (state.colorbalancergb.enabled) {
-    emit_hist("colorbalancergb", true, 5,
-              encode_dt_blob_gz(pack_colorbalancergb_v5(state.colorbalancergb)),
-              0, state.colorbalancergb.multi_name, emit_mask_and_blend(state.colorbalancergb.mask));
-  }
-  // Tone mappers
-  if (state.filmicrgb.enabled) {
-    auto b = std::vector<uint8_t>(36, 0);
-    write_at(b, 0, state.filmicrgb.grey_source); write_at(b, 4, state.filmicrgb.black_ev);
-    write_at(b, 8, state.filmicrgb.white_ev); write_at(b, 20, state.filmicrgb.contrast);
-    write_at(b, 24, state.filmicrgb.latitude); write_at(b, 32, state.filmicrgb.saturation);
-    emit_hist("filmicrgb", true, 6, encode_dt_blob_gz(b), 0, "", "");
-  }
-  if (state.sigmoid.enabled) {
-    emit_hist("sigmoid", true, dt57 ? 4 : 3,
-              encode_dt_blob_gz(pack_sigmoid_v3(state.sigmoid, dt57)), 0, "", "");
-  }
-  if (state.agx.enabled) {
-    emit_hist("agx", true, dt57 ? 8 : 7,
-              encode_dt_blob_gz(pack_agx(state.agx, dt57)), 0, "", "");
-  }
-  // v0.7.x modern IOP round-trip serialization. These writers intentionally
-  // use the same field offsets decoded by xmp_parser.cpp; zero padding preserves
-  // forward-compatible darktable struct tails.
-  auto blob = [](size_t n) { return std::vector<uint8_t>(n, 0); };
-  auto hexz = [](const std::vector<uint8_t>& b) { return encode_dt_blob_gz(b); };
-
-  if (state.hotpixels.enabled) {
-    auto b = blob(8);
-    write_at(b, 0, state.hotpixels.strength); write_at(b, 4, state.hotpixels.threshold);
-    emit_hist("hotpixels", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.rawdenoise.enabled) {
-    auto b = blob(4); write_at(b, 0, state.rawdenoise.threshold);
-    emit_hist("rawdenoise", true, 2, hexz(b), 0, "", "");
-  }
-  if (state.cacorrectrgb.enabled) {
-    auto b = blob(12);
-    write_at(b, 0, state.cacorrectrgb.guide_channel); write_at(b, 4, state.cacorrectrgb.radius); write_at(b, 8, state.cacorrectrgb.strength);
-    emit_hist("cacorrectrgb", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.ashift.enabled) {
-    auto b = blob(16);
-    write_at(b, 0, state.ashift.rotation); write_at(b, 4, state.ashift.lensshift_v);
-    write_at(b, 8, state.ashift.lensshift_h); write_at(b, 12, state.ashift.shear);
-    emit_hist("ashift", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.lens.enabled) {
-    auto b = blob(28);
-    const int32_t auto_lens = state.lens.auto_lens ? 1 : 0;
-    write_at(b, 0, state.lens.k1); write_at(b, 4, state.lens.k2); write_at(b, 8, state.lens.tca_r);
-    write_at(b, 12, state.lens.tca_b); write_at(b, 16, state.lens.vignette_corr); write_at(b, 20, state.lens.lens_sharpness);
-    write_at(b, 24, auto_lens);
-    emit_hist("lens", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.hazeremoval.enabled) {
-    auto b = blob(8); write_at(b, 0, state.hazeremoval.strength); write_at(b, 4, state.hazeremoval.distance);
-    emit_hist("hazeremoval", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.denoiseprofile.enabled) {
-    auto b = blob(20); float radius = 1.0f;
-    write_at(b, 0, radius); write_at(b, 4, state.denoiseprofile.strength);
-    emit_hist("denoiseprofile", true, 12, hexz(b), 0, "", "");
-  }
-  if (state.diffuse.enabled) {
-    auto b = blob(60);
-    write_at(b, 0, state.diffuse.iterations); write_at(b, 4, state.diffuse.sharpness); write_at(b, 8, state.diffuse.radius);
-    emit_hist("diffuse", true, 2, hexz(b), state.diffuse.multi_priority, state.diffuse.multi_name,
-              emit_mask_and_blend(state.diffuse.mask));
-  }
-  if (state.primaries.enabled) {
-    auto b = blob(32);
-    write_at(b, 0, state.primaries.achromatic_tint_hue); write_at(b, 4, state.primaries.achromatic_tint_purity);
-    write_at(b, 8, state.primaries.red_hue); write_at(b, 12, state.primaries.red_purity);
-    write_at(b, 16, state.primaries.green_hue); write_at(b, 20, state.primaries.green_purity);
-    write_at(b, 24, state.primaries.blue_hue); write_at(b, 28, state.primaries.blue_purity);
-    emit_hist("primaries", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.primaries.mask));
-  }
-  if (state.rgblevels.enabled) {
-    auto b = blob(44); write_at(b, 0, state.rgblevels.autoscale);
-    for (int c = 0; c < 3; ++c) for (int k = 0; k < 3; ++k)
-      write_at(b, 8 + size_t(c * 3 + k) * 4, state.rgblevels.levels[c][k]);
-    emit_hist("rgblevels", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.rgblevels.mask));
-  }
-  if (state.colorharmonizer.enabled) {
-    auto b = blob(16);
-    write_at(b, 0, state.colorharmonizer.rule); write_at(b, 4, state.colorharmonizer.anchor_hue);
-    write_at(b, 8, state.colorharmonizer.pull_strength); write_at(b, 12, state.colorharmonizer.neutral_protection);
-    emit_hist("colorharmonizer", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.contrastntexture.enabled) {
-    auto b = blob(20);
-    write_at(b, 0, state.contrastntexture.gain_coarse); write_at(b, 4, state.contrastntexture.gain_medium);
-    write_at(b, 8, state.contrastntexture.gain_fine); write_at(b, 16, state.contrastntexture.halo_control);
-    emit_hist("contrastntexture", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.lut3d.enabled) {
-    auto b = blob(520);
-    const size_t n = std::min<size_t>(511, state.lut3d.filepath.size());
-    if (n) std::memcpy(b.data(), state.lut3d.filepath.data(), n);
-    write_at(b, 512, state.lut3d.colorspace); write_at(b, 516, state.lut3d.interpolation);
-    emit_hist("lut3d", true, 3, hexz(b), 0, "", emit_mask_and_blend(state.lut3d.mask));
-  }
-  if (state.negadoctor.enabled) {
-    auto b = blob(68);
-    write_at(b, 0, state.negadoctor.film_stock);
-    for (int i = 0; i < 4; ++i) write_at(b, 4 + size_t(i) * 4, state.negadoctor.dmin[i]);
-    for (int i = 0; i < 4; ++i) write_at(b, 20 + size_t(i) * 4, state.negadoctor.wb_high[i]);
-    for (int i = 0; i < 4; ++i) write_at(b, 36 + size_t(i) * 4, state.negadoctor.offset[i]);
-    write_at(b, 52, state.negadoctor.dmax); write_at(b, 56, state.negadoctor.black);
-    write_at(b, 60, state.negadoctor.gamma); write_at(b, 64, state.negadoctor.soft_clip);
-    emit_hist("negadoctor", true, 2, hexz(b), 0, "", "");
-  }
-  if (state.spektrafilm.enabled) {
-    auto b = blob(8); write_at(b, 0, state.spektrafilm.contrast); write_at(b, 4, state.spektrafilm.saturation);
-    emit_hist("spektrafilm", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.monochrome.enabled) {
-    auto b = blob(16);
-    write_at(b, 0, state.monochrome.a); write_at(b, 4, state.monochrome.b);
-    write_at(b, 8, state.monochrome.size); write_at(b, 12, state.monochrome.highlights);
-    emit_hist("monochrome", true, 2, hexz(b), 0, "", "");
-  }
-  if (state.colorcontrast.enabled) {
-    auto b = blob(16);
-    write_at(b, 0, state.colorcontrast.a_steepness); write_at(b, 4, state.colorcontrast.a_offset);
-    write_at(b, 8, state.colorcontrast.b_steepness); write_at(b, 12, state.colorcontrast.b_offset);
-    emit_hist("colorcontrast", true, 2, hexz(b), 0, "", "");
-  }
-  if (state.splittoning.enabled) {
-    auto b = blob(24);
-    write_at(b, 0, state.splittoning.shadow_hue); write_at(b, 4, state.splittoning.shadow_saturation);
-    write_at(b, 8, state.splittoning.highlight_hue); write_at(b, 12, state.splittoning.highlight_saturation);
-    write_at(b, 16, state.splittoning.balance); write_at(b, 20, state.splittoning.compress);
-    emit_hist("splittoning", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.graduatednd.enabled) {
-    auto b = blob(24);
-    write_at(b, 0, state.graduatednd.density); write_at(b, 4, state.graduatednd.hardness);
-    write_at(b, 8, state.graduatednd.rotation); write_at(b, 12, state.graduatednd.offset);
-    write_at(b, 16, state.graduatednd.hue); write_at(b, 20, state.graduatednd.saturation);
-    emit_hist("graduatednd", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.vignette.enabled) {
-    auto b = blob(44);
-    const int32_t autoratio = 0, dithering = 0, unbound = 1;
-    const float shape = 1.0f;
-    write_at(b, 0, state.vignette.scale); write_at(b, 4, state.vignette.falloff_scale);
-    write_at(b, 8, state.vignette.brightness); write_at(b, 12, state.vignette.saturation);
-    write_at(b, 16, state.vignette.cx); write_at(b, 20, state.vignette.cy);
-    write_at(b, 24, autoratio); write_at(b, 28, state.vignette.ratio); write_at(b, 32, shape);
-    write_at(b, 36, dithering); write_at(b, 40, unbound);
-    emit_hist("vignette", true, 4, hexz(b), 0, "", "");
-  }
-  if (state.blurs.enabled) {
-    auto b = blob(12); write_at(b, 0, state.blurs.type); write_at(b, 4, state.blurs.radius); write_at(b, 8, state.blurs.angle);
-    emit_hist("blurs", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.grain.enabled) {
-    auto b = blob(16); uint32_t zero = 0;
-    write_at(b, 0, zero); write_at(b, 4, state.grain.scale); write_at(b, 8, state.grain.strength); write_at(b, 12, state.grain.midtones_bias);
-    emit_hist("grain", true, 2, hexz(b), 0, "", "");
-  }
-  if (state.bilat.enabled) {
-    auto b = blob(20);
-    write_at(b, 0, state.bilat.mode); write_at(b, 4, state.bilat.sigma_r); write_at(b, 8, state.bilat.sigma_s);
-    write_at(b, 12, state.bilat.detail); write_at(b, 16, state.bilat.midtone);
-    emit_hist("bilat", true, 3, hexz(b), 0, "", "");
-  }
-  if (state.nlmeans.enabled) {
-    auto b = blob(16);
-    write_at(b, 0, state.nlmeans.radius); write_at(b, 4, state.nlmeans.strength);
-    write_at(b, 8, state.nlmeans.luma); write_at(b, 12, state.nlmeans.chroma);
-    emit_hist("nlmeans", true, 2, hexz(b), 0, "", "");
-  }
-  if (state.sharpen.enabled) {
-    auto b = blob(12);
-    write_at(b, 0, state.sharpen.radius); write_at(b, 4, state.sharpen.amount); write_at(b, 8, state.sharpen.threshold);
-    emit_hist("sharpen", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.highpass.enabled) {
-    auto b = blob(8); write_at(b, 0, state.highpass.sharpness); write_at(b, 4, state.highpass.contrast);
-    emit_hist("highpass", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.lowpass.enabled) {
-    auto b = blob(20);
-    write_at(b, 4, state.lowpass.radius); write_at(b, 8, state.lowpass.contrast);
-    write_at(b, 12, state.lowpass.brightness); write_at(b, 16, state.lowpass.saturation);
-    emit_hist("lowpass", true, 4, hexz(b), 0, "", "");
-  }
-  if (state.soften.enabled) {
-    auto b = blob(16);
-    write_at(b, 0, state.soften.size); write_at(b, 4, state.soften.saturation);
-    write_at(b, 8, state.soften.brightness); write_at(b, 12, state.soften.amount);
-    emit_hist("soften", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.censorize.enabled) {
-    auto b = blob(16);
-    write_at(b, 0, state.censorize.radius_1); write_at(b, 4, state.censorize.pixelate);
-    write_at(b, 8, state.censorize.radius_2); write_at(b, 12, state.censorize.noise);
-    emit_hist("censorize", true, 1, hexz(b), 0, "", emit_mask_and_blend(state.censorize.mask));
-  }
-  if (state.borders.enabled) {
-    auto b = blob(24);
-    write_at(b, 0, state.borders.color[0]); write_at(b, 4, state.borders.color[1]);
-    write_at(b, 8, state.borders.color[2]); write_at(b, 20, state.borders.size);
-    emit_hist("borders", true, 4, hexz(b), 0, "", "");
-  }
-  if (state.enlargecanvas.enabled) {
-    auto b = blob(16);
-    write_at(b, 0, state.enlargecanvas.percent_left); write_at(b, 4, state.enlargecanvas.percent_right);
-    write_at(b, 8, state.enlargecanvas.percent_top); write_at(b, 12, state.enlargecanvas.percent_bottom);
-    emit_hist("enlargecanvas", true, 1, hexz(b), 0, "", "");
-  }
-  if (state.dither.enabled) {
-    auto b = blob(4); write_at(b, 0, state.dither.dither_type);
-    emit_hist("dither", true, 2, hexz(b), 0, "", "");
-  }
-
-
-  // Opaque round-trip pass-through entries
-  for (const auto& oe : state.opaque_entries) {
-    emit_hist(oe.operation, oe.enabled, oe.modversion, oe.params_blob,
-              oe.multi_priority, oe.multi_name, oe.blendop_params_blob, true);
-  }
-
-  // Check if multi-instance requires custom iop_order_version="0" + complete v50/v50_jpg iop_order_list
-  bool has_multi = (state.exposure_instances.size() > 1 ||
-                    state.colorbalancergb_instances.size() > 1 ||
-                    state.toneequal_instances.size() > 1 ||
-                    state.rasterfiles.size() > 1);
-  int32_t out_order_ver = has_multi ? 0 : (is_rgb_input ? 5 : state.iop_order_version);
-
-  std::string full_order_list;
-  if (out_order_ver == 0) {
-    static const char* kV50Raw[] = {
-        "rawprepare", "invert", "temperature", "rasterfile", "highlights",
-        "cacorrect", "hotpixels", "rawdenoise", "demosaic", "denoiseprofile",
-        "bilateral", "rotatepixels", "scalepixels", "lens", "cacorrectrgb",
-        "hazeremoval", "ashift", "flip", "enlargecanvas", "overlay", "clipping",
-        "liquify", "spots", "retouch", "exposure", "mask_manager", "tonemap",
-        "toneequal", "crop", "graduatednd", "profile_gamma", "equalizer",
-        "colorin", "channelmixerrgb", "diffuse", "censorize", "negadoctor",
-        "blurs", "primaries", "nlmeans", "colorchecker", "defringe", "atrous",
-        "lowpass", "highpass", "sharpen", "colortransfer", "colormapping",
-        "channelmixer", "basicadj", "colorbalance", "colorequal", "colorbalancergb",
-        "rgbcurve", "rgblevels", "basecurve", "filmic", "sigmoid", "agx",
-        "filmicrgb", "lut3d", "colisa", "tonecurve", "levels", "shadhi",
-        "zonesystem", "globaltonemap", "relight", "bilat", "colorcorrection",
-        "colorcontrast", "velvia", "vibrance", "colorzones", "bloom", "colorize",
-        "lowlight", "monochrome", "grain", "soften", "splittoning", "vignette",
-        "colorreconstruct", "colorout", "clahe", "finalscale", "overexposed",
-        "rawoverexposed", "dither", "borders", "watermark", "gamma"
-    };
-    static const char* kV50Jpg[] = {
-        "rawprepare", "invert", "temperature", "rasterfile", "highlights",
-        "cacorrect", "hotpixels", "rawdenoise", "demosaic",
-        "colorin",
-        "denoiseprofile", "bilateral", "rotatepixels", "scalepixels", "lens",
-        "cacorrectrgb", "hazeremoval", "ashift", "flip", "enlargecanvas",
-        "overlay", "clipping", "liquify", "spots", "retouch", "exposure",
-        "mask_manager", "tonemap", "toneequal", "crop", "graduatednd",
-        "profile_gamma", "equalizer",
-        "channelmixerrgb", "diffuse", "censorize", "negadoctor",
-        "blurs", "primaries", "nlmeans", "colorchecker", "defringe", "atrous",
-        "lowpass", "highpass", "sharpen", "colortransfer", "colormapping",
-        "channelmixer", "basicadj", "colorbalance", "colorequal", "colorbalancergb",
-        "rgbcurve", "rgblevels", "basecurve", "filmic", "sigmoid", "agx",
-        "filmicrgb", "lut3d", "colisa", "tonecurve", "levels", "shadhi",
-        "zonesystem", "globaltonemap", "relight", "bilat", "colorcorrection",
-        "colorcontrast", "velvia", "vibrance", "colorzones", "bloom", "colorize",
-        "lowlight", "monochrome", "grain", "soften", "splittoning", "vignette",
-        "colorreconstruct", "colorout", "clahe", "finalscale", "overexposed",
-        "rawoverexposed", "dither", "borders", "watermark", "gamma"
-    };
-    const char* const* base_arr = is_rgb_input ? kV50Jpg : kV50Raw;
-    const size_t base_len = is_rgb_input ? (sizeof(kV50Jpg) / sizeof(kV50Jpg[0]))
-                                         : (sizeof(kV50Raw) / sizeof(kV50Raw[0]));
-    std::ostringstream ol;
-    bool first_o = true;
-    auto push_o = [&](const std::string& s) {
-      if (!first_o) ol << ",";
-      first_o = false;
-      ol << s;
-    };
-    for (size_t idx = 0; idx < base_len; ++idx) {
-      std::string op(base_arr[idx]);
-      if (op == "exposure" && !state.exposure_instances.empty()) {
-        for (const auto& ep : state.exposure_instances) {
-          push_o("exposure," + std::to_string(ep.multi_priority));
-        }
-      } else if (op == "colorbalancergb" && !state.colorbalancergb_instances.empty()) {
-        for (const auto& cb : state.colorbalancergb_instances) {
-          push_o("colorbalancergb," + std::to_string(cb.multi_priority));
-        }
-      } else if (op == "toneequal" && !state.toneequal_instances.empty()) {
-        for (const auto& te : state.toneequal_instances) {
-          push_o("toneequal," + std::to_string(te.multi_priority));
-        }
-      } else if (op == "rasterfile" && !state.rasterfiles.empty()) {
-        for (const auto& rf : state.rasterfiles) {
-          push_o("rasterfile," + std::to_string(rf.multi_priority));
-        }
-      } else {
-        push_o(op + ",0");
-      }
-    }
-    full_order_list = ol.str();
-  }
-
-  std::ostringstream doc;
-  doc << std::setprecision(std::numeric_limits<float>::max_digits10);
-  doc << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Blazingtable 0.4.0\">\n"
-      << " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
-      << "  <rdf:Description rdf:about=\"\"\n"
-      << "    xmlns:darktable=\"http://darktable.sf.net/\"\n"
-      << "    xmlns:blazingtable=\"https://github.com/HiggsBoson97/blazingtable/ns/1.0/\"\n"
-      << "    darktable:xmp_version=\"5\"\n"
-      << "    darktable:history_end=\"" << next_hist_num << "\"\n"
-      << "    darktable:iop_order_version=\"" << out_order_ver << "\"";
-  if (state.ane.raw_denoise.enabled) {
-    doc << "\n    blazingtable:ai_raw_denoise_strength=\"" << state.ane.raw_denoise.strength << "\""
-        << "\n    blazingtable:ai_raw_denoise_blend=\"" << state.ane.raw_denoise.blend << "\"";
-  }
-  if (state.ane.rgb_denoise.enabled) {
-    doc << "\n    blazingtable:ai_denoise_strength=\"" << state.ane.rgb_denoise.strength << "\""
-        << "\n    blazingtable:ai_denoise_detail=\"" << state.ane.rgb_denoise.detail_recovery << "\""
-        << "\n    blazingtable:ai_denoise_chroma=\"" << state.ane.rgb_denoise.chroma_strength << "\"";
-  }
-  if (state.ane.upscale.enabled) {
-    doc << "\n    blazingtable:ai_upscale_scale=\"" << state.ane.upscale.scale << "\""
-        << "\n    blazingtable:ai_upscale_sharpness=\"" << state.ane.upscale.sharpness << "\"";
-  }
-  if (state.ane.mask.enabled && !state.ane.mask.mode.empty()) {
-    doc << "\n    blazingtable:ai_mask_mode=\"" << state.ane.mask.mode << "\""
-        << "\n    blazingtable:ai_mask_feather=\"" << state.ane.mask.feather << "\""
-        << "\n    blazingtable:ai_mask_invert=\"" << (state.ane.mask.invert ? 1 : 0) << "\"";
-    if (!state.ane.mask.export_png_path.empty())
-      doc << "\n    blazingtable:ai_mask_export_png=\"" << xml_escape(state.ane.mask.export_png_path) << "\"";
-    if (!state.ane.mask.points.empty()) {
-      doc << "\n    blazingtable:ai_mask_points=\"";
-      for (size_t i = 0; i < state.ane.mask.points.size(); ++i) {
-        const auto& pt = state.ane.mask.points[i];
-        if (i) doc << ";";
-        doc << pt.x << "," << pt.y << "," << pt.label;
-      }
-      doc << "\"";
-    }
-    if (state.ane.mask.has_box) {
-      doc << "\n    blazingtable:ai_mask_box=\"" << state.ane.mask.box[0] << "," << state.ane.mask.box[1]
-          << "," << state.ane.mask.box[2] << "," << state.ane.mask.box[3] << "\"";
-    }
-  }
-  if (out_order_ver == 0 && !full_order_list.empty()) {
-    doc << "\n    darktable:iop_order_list=\"" << full_order_list << "\"";
-  }
-  doc << ">\n";
-  if (!masks_xml.str().empty()) {
-    doc << "   <darktable:masks_history>\n    <rdf:Seq>\n"
-        << masks_xml.str()
-        << "    </rdf:Seq>\n   </darktable:masks_history>\n";
-  }
-  doc << "   <darktable:history>\n    <rdf:Seq>\n"
-      << hist_xml.str()
-      << "    </rdf:Seq>\n   </darktable:history>\n"
-      << "  </rdf:Description>\n"
-      << " </rdf:RDF>\n"
-      << "</x:xmpmeta>\n";
-  return doc.str();
-}
-
-// -----------------------------------------------------------------------------
-// Byte-fidelity gate: never rewrite a module you cannot reproduce.
-//
-// The declarative op contract packs a module's parameter block itself, and a few
-// blocks are not fully covered yet (the complete `denoiseprofile`, `ashift` and
-// `diffuse` structs, for instance). Importing such a row as declarative params and
-// re-emitting it produces a *shorter* block, which is the worst possible outcome:
-// the graph claims the edit is losslessly preserved while darktable would then
-// apply a truncated module. A truncated module is strictly worse than an opaque
-// one, because an opaque row keeps darktable's own bytes and the engine still
-// applies it natively (see replay_opaque_entries).
-//
-// So every enabled row whose re-packed blob does not match the bytes darktable
-// actually wrote is demoted to a verbatim opaque entry. The check is a measurement,
-// not a hand-maintained list: it compares against what the encoder really emits.
-//
-// Two deliberate exceptions:
-//  * a row with a drawn mask keeps its declarative form (masks_history entries
-//    would otherwise be lost) and reports XMP_PARTIAL_MODULE instead;
-//  * the multi-instance custom ops (exposure / toneequal / colorbalancergb /
-//    colorequal) stay declarative because a verbatim row cannot be merged with
-//    their declarative siblings.
-static void demote_unreproducible_rows(PipeState& st) {
-  if (st.history_rows.empty()) return;
-
-  std::map<std::string, std::string> emitted;
-  emit_darktable_xmp(st, "5.6", false, &emitted);
-
-  std::map<std::string, const OpaqueHistoryEntry*> source;
-  for (const auto& hr : st.history_rows) {
-    if (!hr.enabled) continue;
-    source[hr.operation + "#" + std::to_string(hr.multi_priority)] = &hr;
-  }
-  std::set<std::string> already_opaque;
-  for (const auto& oe : st.opaque_entries) {
-    already_opaque.insert(oe.operation + "#" + std::to_string(oe.multi_priority));
-  }
-  static const std::set<std::string> kMultiInstance = {"exposure", "toneequal", "colorbalancergb",
-                                                       "colorequal", "filmicrgb", "sigmoid"};
-
-  for (const auto& [key, row] : source) {
-    if (already_opaque.count(key) != 0) continue;
-    const auto eit = emitted.find(key);
-    if (eit != emitted.end() && eit->second == row->params_blob) continue;
-
-    DiagnosticIssue d;
-    d.severity = "warning";
-    d.operation = row->operation;
-    d.instance = row->multi_priority;
-    d.multi_name = row->multi_name;
-    d.modversion = row->modversion;
-    d.json_pointer = "/ops";
-
-    // Drawn mask: masks_history is only produced on the declarative path.
-    const ModuleMask* mask = nullptr;
-    if (const OpSpec* spec = find_op_spec(row->operation)) mask = spec->mask ? spec->mask(st) : nullptr;
-    if (mask != nullptr && (mask->blend.mask_mode & 2u) != 0) {
-      d.code = "XMP_PARTIAL_MODULE";
-      d.message = "operation '" + row->operation +
-                  "' has a drawn mask, so it stays declarative; the encoder does not "
-                  "reproduce its full parameter block yet";
-      st.diagnostics.push_back(std::move(d));
-      continue;
-    }
-    if (kMultiInstance.count(row->operation) != 0) {
-      d.code = "XMP_PARTIAL_MODULE";
-      d.message = "operation '" + row->operation +
-                  "' is multi-instance, so it stays declarative; the encoder does not "
-                  "reproduce its full parameter block yet";
-      st.diagnostics.push_back(std::move(d));
-      continue;
-    }
-
-    d.code = "XMP_VERBATIM_PASSTHROUGH";
-    d.message = "operation '" + row->operation + "' is preserved verbatim: the encoder "
-                "cannot reproduce its " + std::to_string(row->params_blob.size()) +
-                "-byte parameter block yet, so darktable's own blob is kept untouched "
-                "(the engine still applies the module on render)";
-    st.diagnostics.push_back(std::move(d));
-
-    // Drop the declarative representation so the serializer emits only the
-    // verbatim row, and record the row for the .xmp re-emit.
-    if (const OpSpec* spec = find_op_spec(row->operation)) {
-      *spec->enabled(st) = false;
-    } else if (row->operation == "temperature") {
-      st.temperature.enabled = false;
-    } else if (row->operation == "flip") {
-      st.flip.enabled = false;
-    } else if (row->operation == "crop") {
-      st.crop.enabled = false;
-    } else {
-      // No declarative slot at all: nothing to disable.
-    }
-    OpaqueHistoryEntry oe = *row;
-    oe.num = row->num;
-    st.opaque_entries.push_back(std::move(oe));
-  }
-}
-
-std::string serialize_pipestate_to_json(const PipeState& in_state,
-                                        const std::string& source_xmp,
-                                        bool include_xmp_only) {
+std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_native_only) {
   PipeState st = in_state;
   g_emit_nonfinite_seen = false;
   g_emit_nonfinite_detail.clear();
-  demote_unreproducible_rows(st);
 
   std::ostringstream os;
   os << std::setprecision(std::numeric_limits<float>::max_digits10);
   os << "{\n";
-  os << "  \"schema_version\": \"0.5.0\",\n";
-  if (!source_xmp.empty()) {
-    os << "  \"source_xmp\": \"" << json_escape(source_xmp) << "\",\n";
-  }
-  os << "  \"history_end\": " << st.history_end << ",\n";
-  os << "  \"iop_order_version\": " << st.iop_order_version << ",\n";
+  os << "  \"schema_version\": \"1.0.0\",\n";
   os << "  \"ops\": [\n";
   bool first = true;
   auto sep = [&]() { if (!first) os << ",\n"; first = false; };
@@ -2258,7 +1123,7 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     const OpSpec* spec = find_op_spec(op);
     if (!spec || !*spec->enabled(st)) return;
     sep();
-    emit_op_spec_json(os, *spec, st, include_xmp_only);
+    emit_op_spec_json(os, *spec, st, include_native_only);
   };
   // Shared mask tail so the hand-written emit paths below use the exact same
   // contract as emit_op_spec_json().
@@ -2267,9 +1132,9 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     os << ",\"mask\":";
     emit_mask_json(os, m);
   };
-  // toneequal is multi-instance in darktable (each instance carries its own
-  // curve + mask), so it gets the same explicit instance emit as exposure and
-  // colorbalancergb instead of collapsing onto the single-instance slot.
+  // toneequal is multi-instance (each instance carries its own curve + mask), so
+  // it gets the same explicit instance emit as exposure and colorbalancergb
+  // instead of collapsing onto the single-instance slot.
   auto emit_te = [&](const ToneEqualParams& te, bool with_instance) {
     const OpSpec* spec = find_op_spec("toneequal");
     if (!spec) return;
@@ -2280,7 +1145,7 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     if (with_instance)
       os << ",\"instance\":" << te.multi_priority << ",\"multi_name\":\"" << json_escape(te.multi_name) << "\"";
     os << ",";
-    emit_spec_params(os, *spec, one, include_xmp_only);
+    emit_spec_params(os, *spec, one, include_native_only);
     emit_mask_tail(te.mask);
     os << "}";
   };
@@ -2502,42 +1367,8 @@ std::string serialize_pipestate_to_json(const PipeState& in_state,
     os << "}}";
   }
   emit_spec("ai_upscale");
-  for (const auto& oe : st.opaque_entries) {
-    sep();
-    os << "    {\"op\":\"" << json_escape(oe.operation) << "\",\"enabled\":" << (oe.enabled ? "true" : "false")
-       << ",\"instance\":" << oe.multi_priority
-       << ",\"multi_name\":\"" << json_escape(oe.multi_name) << "\""
-       << ",\"modversion\":" << oe.modversion
-       << ",\"opaque\":true"
-       << ",\"params_blob\":\"" << json_escape(oe.params_blob) << "\""
-       << ",\"blendop_params_blob\":\"" << json_escape(oe.blendop_params_blob) << "\"}";
-  }
   os << "\n  ]\n}\n";
   return os.str();
-}
-
-bool dump_xmp_to_json(const std::string& xmp_path,
-                      std::string& out_json,
-                      std::string& err,
-                      const XmpParseOptions& opts) {
-  PipeState st;
-  XmpParseOptions dump_opts = opts;
-  // During dump, preserve unknown ops as opaque instead of aborting
-  dump_opts.unsupported_policy = UnsupportedPolicy::Warn;
-  parse_darktable_xmp(xmp_path, st, err, dump_opts);
-  if (st.diagnostics.size() == 1 && st.diagnostics[0].code == "XMP_XML_PARSE") {
-    return false;
-  }
-  out_json = serialize_pipestate_to_json(st, xmp_path);
-  if (g_emit_nonfinite_seen) {
-    DiagnosticIssue d;
-    d.severity = "warning";
-    d.code = "NONFINITE_COERCED";
-    d.message = "Canonical JSON cannot represent non-finite numbers; coerced " +
-                g_emit_nonfinite_detail + " to 0";
-    st.diagnostics.push_back(std::move(d));
-  }
-  return true;
 }
 
 namespace {
@@ -2599,91 +1430,63 @@ DeclarativeParam declarative_param_from_json(const EngineOpMeta* meta, const std
 
 }  // namespace
 
-bool dump_xmp_to_edit_ops(const std::string& xmp_path,
-                          std::vector<DeclarativeOp>& out_ops,
-                          std::vector<DiagnosticIssue>& out_diags,
-                          std::string& err,
-                          const XmpParseOptions& opts) {
+bool parse_ops_to_declarative(const JsonVal& ops_array,
+                              int32_t exif_orientation,
+                              std::vector<DeclarativeOp>& out_ops,
+                              std::vector<DiagnosticIssue>& out_diags,
+                              std::string& err) {
   out_ops.clear();
-  out_diags.clear();
-  PipeState st;
-  XmpParseOptions dump_opts = opts;
-  dump_opts.unsupported_policy = UnsupportedPolicy::Warn;
-  parse_darktable_xmp(xmp_path, st, err, dump_opts);
-  if (st.diagnostics.size() == 1 && st.diagnostics[0].code == "XMP_XML_PARSE") return false;
-  // Studio import path: keep the xmp_only struct fields (toneequal's feathering/
-  // contrast_boost, agx's look/rotation/outset tail, ...) so the GradeGraph can
-  // hand them back to the .xmp writer unchanged. The public `--dump-xmp-json`
-  // surface keeps them out of the published rendered contract.
-  std::string json = serialize_pipestate_to_json(st, xmp_path, /*include_xmp_only=*/true);
-  if (g_emit_nonfinite_seen) {
-    DiagnosticIssue d;
-    d.severity = "warning";
-    d.code = "NONFINITE_COERCED";
-    d.message = "Canonical JSON cannot represent non-finite numbers; coerced " +
-                g_emit_nonfinite_detail + " to 0";
-    st.diagnostics.push_back(std::move(d));
-  }
-  out_diags = st.diagnostics;
-
-  JsonVal root;
-  JsonParser parser(json);
-  if (!parser.parse(root, err)) {
-    err = "canonical op dump is not valid JSON: " + err;
+  if (!ops_array.is_arr()) {
+    err = "Grade document 'ops' must be an array";
     return false;
   }
-  const JsonVal* ops = root.get("ops");
-  if (!ops || !ops->is_arr()) {
-    err = "canonical op dump has no ops array";
-    return false;
-  }
-  out_ops.reserve(ops->arr.size());
-  for (const auto& o : ops->arr) {
-    if (!o.is_obj()) continue;
+  for (size_t i = 0; i < ops_array.arr.size(); ++i) {
+    const JsonVal& jo = ops_array.arr[i];
+    if (!jo.is_obj()) {
+      err = "Grade op at index " + std::to_string(i) + " must be an object";
+      return false;
+    }
     DeclarativeOp op;
-    op.op = o.get_s("op", "");
-    if (op.op.empty()) continue;
-    op.enabled = o.get_b("enabled", true);
-    op.instance = o.get_i("instance", 0);
-    op.multi_name = o.get_s("multi_name", "");
+    op.op = jo.get_s("op", "");
+    if (op.op.empty()) {
+      err = "Grade op at index " + std::to_string(i) + " is missing 'op'";
+      return false;
+    }
     const EngineOpMeta* meta = find_engine_op(op.op);
-    // Opaque pass-through entries carry their binary blobs at the operation
-    // level (the compiler's canonical dump shape).
-    op.opaque = o.get_b("opaque", false);
-    op.params_blob = o.get_s("params_blob", "");
-    op.blendop_params_blob = o.get_s("blendop_params_blob", "");
-    op.modversion = o.get_i("modversion", 1);
-    if (const JsonVal* params = o.get("params"); params && params->is_obj()) {
-      for (const auto& [key, v] : params->obj) {
-        if (key == "opaque") {
-          op.opaque = true;
-          op.params_blob = v.is_str() ? v.str : std::string();
+    if (meta == nullptr) {
+      err = "GRADE_UNSUPPORTED_OP: unknown operation '" + op.op + "' at /ops/" + std::to_string(i);
+      return false;
+    }
+    op.op = meta->op;
+    op.enabled = jo.get_b("enabled", true);
+    op.instance = jo.get_i("instance", 0);
+    op.multi_name = jo.get_s("multi_name", "");
+    if (const JsonVal* params = jo.get("params"); params && params->is_obj()) {
+      for (const auto& [key, value] : params->obj) {
+        const EngineParamMeta* pm = find_engine_op_param(*meta, key);
+        if (pm == nullptr) {
+          DiagnosticIssue d{"error", "UNKNOWN_PARAM", op.op, op.instance, op.multi_name, 0,
+                            "/ops/" + std::to_string(i) + "/params/" + key,
+                            "Unknown parameter '" + key + "' for operation '" + op.op + "'"};
+          out_diags.push_back(std::move(d));
           continue;
         }
-        if (key == "blendop_params_blob") {
-          op.blendop_params_blob = v.is_str() ? v.str : std::string();
-          continue;
-        }
-        if (key == "modversion") {
-          op.modversion = v.is_num() ? int32_t(std::llround(v.num)) : 1;
-          continue;
-        }
-        op.params.emplace_back(key, declarative_param_from_json(meta, key, v));
+        op.params.emplace_back(key, declarative_param_from_json(meta, key, value));
       }
     }
-    if (const JsonVal* m = o.get("mask"); m && m->is_obj()) {
-      std::vector<DiagnosticIssue> mdiags;
-      parse_json_mask(*m, 1, op.mask, mdiags, "/mask");
-      op.has_mask = mask_is_meaningful(op.mask);
-      for (auto& d : mdiags) {
-        d.operation = op.op;
-        d.instance = op.instance;
-        out_diags.push_back(std::move(d));
-      }
+    if (const JsonVal* mask = jo.get("mask"); mask && mask->is_obj()) {
+      op.has_mask = true;
+      parse_json_mask(*mask, exif_orientation, op.mask, out_diags,
+                      "/ops/" + std::to_string(i) + "/mask");
     }
     out_ops.push_back(std::move(op));
   }
-
+  for (const auto& d : out_diags) {
+    if (d.severity == "error") {
+      err = "[" + d.code + "] " + d.message;
+      return false;
+    }
+  }
   return true;
 }
 
@@ -2811,7 +1614,7 @@ static void validate_custom_params(const std::string& op,
     }
   }
 
-  // Alias conflicts: an alias and its target are the same darktable field, so
+  // Alias conflicts: an alias and its target are the same field, so
   // supplying both with different values is ambiguous and must be rejected.
   for (const auto& c : keys) {
     if (c.alias.empty()) continue;
@@ -2845,125 +1648,10 @@ static void validate_custom_params(const std::string& op,
   }
 }
 
-// Opaque pass-through rows reach the compiler as verbatim blobs (unknown modules
-// such as darktable's `spots`, baseline modules like `demosaic`, and modules whose
-// parameter block the declarative encoder cannot reproduce). The rendered pipe
-// still needs whatever the engine can apply, so those rows are replayed through
-// the canonical .xmp reader: exactly one author of the native decode, shared by
-// the direct-parse and the graph paths, with the blobs left untouched for the
-// byte-exact re-emit.
-static void replay_opaque_entries(PipeState& st) {
-  if (st.opaque_entries.empty()) return;
-
-  std::ostringstream xml;
-  xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      << "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Blazingtable opaque replay\">\n"
-      << " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
-      << "  <rdf:Description rdf:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\"\n"
-      << "    darktable:history_end=\"" << st.opaque_entries.size() << "\">\n"
-      << "   <darktable:history>\n    <rdf:Seq>\n";
-  int32_t num = 0;
-  for (const auto& oe : st.opaque_entries) {
-    xml << "     <rdf:li darktable:num=\"" << num++ << "\" darktable:operation=\"" << oe.operation
-        << "\" darktable:enabled=\"" << (oe.enabled ? 1 : 0) << "\" darktable:modversion=\""
-        << oe.modversion << "\" darktable:params=\"" << xml_escape(oe.params_blob)
-        << "\" darktable:multi_name=\"" << xml_escape(oe.multi_name) << "\" darktable:multi_priority=\""
-        << oe.multi_priority << "\"/>\n";
-  }
-  xml << "    </rdf:Seq>\n   </darktable:history>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n";
-
-  PipeState replay;
-  XmpParseOptions replay_opts;
-  replay_opts.unsupported_policy = UnsupportedPolicy::Ignore;
-  std::string replay_err;
-  if (!parse_darktable_xmp_string(xml.str(), replay, replay_err, replay_opts)) {
-    std::fprintf(stderr,
-                 "blazingtable: internal: opaque history replay failed to parse its own "
-                 "canonical .xmp (%s); %zu verbatim row(s) are preserved in the sidecar but "
-                 "not applied on render\n",
-                 replay_err.c_str(), st.opaque_entries.size());
-    return;
-  }
-
-  for (const auto& oe : st.opaque_entries) {
-    const std::string& op = oe.operation;
-    if (op == "rawprepare") st.rawprepare = replay.rawprepare;
-    else if (op == "demosaic") st.demosaic = replay.demosaic;
-    else if (op == "highlights") st.highlights = replay.highlights;
-    else if (op == "colorout") st.colorout = replay.colorout;
-    else if (op == "denoiseprofile") st.denoiseprofile = replay.denoiseprofile;
-    else if (op == "ashift") st.ashift = replay.ashift;
-    else if (op == "diffuse") { st.diffuse = replay.diffuse; st.diffuse.enabled = oe.enabled; }
-    else if (op == "temperature") st.temperature = replay.temperature;
-    else if (op == "flip") st.flip = replay.flip;
-    else if (op == "crop") st.crop = replay.crop;
-  }
-
-  // Anything the table above does not name is replayed through the declarative
-  // catalog instead of a hand-maintained list. `demote_unreproducible_rows()`
-  // demotes rows whose blob the encoder cannot reproduce byte-for-byte (agx,
-  // channelmixerrgb, lens, cacorrectrgb, sigmoid, colorbalancergb, ...) while the
-  // comment promises "the engine still applies the module on render" — that was
-  // only true for the ten ops hardcoded above, so a `.dtstyle` lost exactly the
-  // recent modules photographers tune most. Emitting the canonical op object from
-  // the re-parsed state and running it through the SAME spec application the
-  // compiler uses makes the contract hold for every catalogued op, automatically.
-  const size_t diag_mark = st.diagnostics.size();
-  // The re-emitted mask JSON is always in sensor space (`emit_mask_json` writes
-  // space:"sensor"), so the orientation is never consulted on this path.
-  const int32_t exif_orient = 1;
-  for (const auto& oe : st.opaque_entries) {
-    const std::string& op = oe.operation;
-    const OpSpec* spec = find_op_spec(op);
-    if (spec == nullptr || multi_instance_op(op)) continue;
-    if (op == "rawprepare" || op == "demosaic" || op == "highlights" || op == "colorout" ||
-        op == "denoiseprofile" || op == "ashift" || op == "diffuse" || op == "temperature" ||
-        op == "flip" || op == "crop") {
-      continue;  // already replayed above
-    }
-    std::ostringstream ojs;
-    ojs << "{";
-    emit_spec_params(ojs, *spec, replay, /*include_xmp_only=*/true);
-    emit_mask_for(ojs, *spec, replay);
-    ojs << "}";
-    // JsonParser keeps a *reference* to the text it parses, so the string must
-    // outlive the parser. Binding it to the temporary returned by ojs.str() left
-    // it dangling and made the parse fail nondeterministically ("Unexpected EOF"),
-    // which silently dropped every catalogued opaque row (agx, lens,
-    // cacorrectrgb, channelmixerrgb, ...) from the rendered pipe.
-    const std::string ojs_text = ojs.str();
-    JsonVal opv;
-    JsonParser jp(ojs_text);
-    std::string perr;
-    if (!jp.parse(opv, perr) || !opv.is_obj()) {
-      std::fprintf(stderr,
-                   "blazingtable: internal: opaque history row '%s' re-emitted invalid JSON "
-                   "(%s); the row stays verbatim in the sidecar but is not applied on "
-                   "render\n",
-                   op.c_str(), perr.c_str());
-      continue;
-    }
-    *spec->enabled(st) = oe.enabled;
-    apply_op_spec(*spec, st, opv.get("params"), oe.multi_priority, "opaque/" + op);
-    if (const JsonVal* jmask = opv.get("mask"); jmask && spec->mask) {
-      parse_json_mask(*jmask, exif_orient, *spec->mask(st), st.diagnostics,
-                      "opaque/" + op + "/mask");
-    }
-  }
-  // Replay diagnostics describe the re-parse of bytes that already passed the
-  // .xmp reader. They are never user-facing: drop them so a verbatim row cannot
-  // surface a phantom warning about parameters the caller never supplied.
-  if (st.diagnostics.size() > diag_mark) st.diagnostics.resize(diag_mark);
-}
-
-bool compile_edit_json(const std::string& json_text,
-                       const std::string& base_dir,
-                       const RawImageInfo* raw_info_opt,
-                       PipeState& out_state,
-                       std::string& out_xmp_xml,
-                       std::string& out_write_xmp_path,
-                       std::string& err,
-                       const XmpParseOptions& opts) {
+bool lower_edit_spec(const std::string& json_text,
+                     const RawImageInfo* raw_info_opt,
+                     PipeState& out_state,
+                     std::string& err) {
   JsonVal root;
   JsonParser parser(json_text);
   if (!parser.parse(root, err) || !root.is_obj()) {
@@ -2975,21 +1663,6 @@ bool compile_edit_json(const std::string& json_text,
 
   const int32_t exif_orient = raw_info_opt ? raw_info_opt->exif_orientation
                                            : root.get_i("exif_orientation", 1);
-  const std::string dt_target = root.get_s("dt_target", "5.6");
-  out_write_xmp_path = root.get_s("write_xmp", "");
-
-  // Optional base_xmp inheritance
-  const std::string base_xmp = root.get_s("base_xmp", "");
-  if (!base_xmp.empty()) {
-    namespace fs = std::filesystem;
-    fs::path p(base_xmp);
-    if (p.is_relative() && !base_dir.empty()) p = fs::path(base_dir) / p;
-    std::string berr;
-    if (!parse_darktable_xmp(p.string(), out_state, berr, opts)) {
-      err = "base_xmp error: " + berr;
-      return false;
-    }
-  }
 
   auto apply_op_obj = [&](const JsonVal& jo, const std::string& ptr) {
     const std::string op = jo.get_s("op", "");
@@ -2999,7 +1672,7 @@ bool compile_edit_json(const std::string& json_text,
     const JsonVal* params = jo.get("params");
     const JsonVal* mask = jo.get("mask");
 
-    if (params && params->is_obj() && !jo.get_b("opaque", false)) {
+    if (params && params->is_obj()) {
       for (const auto& [key, value] : params->obj) {
         (void)value;
         if (!op_accepts_key(op, key)) {
@@ -3014,15 +1687,9 @@ bool compile_edit_json(const std::string& json_text,
     }
 
     if (jo.get_b("opaque", false)) {
-      OpaqueHistoryEntry oe;
-      oe.operation = op;
-      oe.enabled = enabled;
-      oe.modversion = jo.get_i("modversion", 1);
-      oe.multi_priority = inst;
-      oe.multi_name = mname;
-      oe.params_blob = jo.get_s("params_blob", "");
-      oe.blendop_params_blob = jo.get_s("blendop_params_blob", "");
-      out_state.opaque_entries.push_back(std::move(oe));
+      add_param_diag(out_state.diagnostics, "OPAQUE_OP_UNSUPPORTED", op, inst, ptr,
+                     "Blazingtable grade documents are fully declarative; opaque '" + op +
+                         "' pass-through rows are not accepted");
       return;
     }
 
@@ -3213,7 +1880,7 @@ bool compile_edit_json(const std::string& json_text,
       if (mask) parse_json_mask(*mask, exif_orient, out_state.rgblevels.mask, out_state.diagnostics, ptr + "/mask");
     } else if (enabled) {
       DiagnosticIssue d;
-      d.severity = (opts.unsupported_policy == UnsupportedPolicy::Error) ? "error" : "warning";
+      d.severity = "error";
       d.code = "UNSUPPORTED_OP";
       d.operation = op;
       d.instance = inst;
@@ -3264,8 +1931,6 @@ bool compile_edit_json(const std::string& json_text,
     }
   }
 
-  replay_opaque_entries(out_state);
-
   for (const auto& d : out_state.diagnostics) {
     if (d.severity == "error") {
       err = "[" + d.code + "] " + d.message;
@@ -3273,7 +1938,6 @@ bool compile_edit_json(const std::string& json_text,
     }
   }
 
-  out_xmp_xml = emit_darktable_xmp(out_state, dt_target, raw_info_opt ? raw_info_opt->is_rgb_input : false);
   return true;
 }
 
@@ -3300,15 +1964,21 @@ std::string format_diagnostics_json(const std::vector<DiagnosticIssue>& diags,
   return os.str();
 }
 
-std::string get_edit_json_schema() {
+std::string get_edit_spec_schema() {
   std::string schema = R"JSON({
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Blazingtable Declarative Edit Spec v0.4.0",
+  "title": "Blazingtable Declarative Edit Spec v1.0.0",
   "type": "object",
   "properties": {
-    "base_xmp": { "type": "string", "description": "Optional darktable .xmp sidecar to inherit before applying ops/patches" },
-    "write_xmp": { "type": "string", "description": "Optional path to emit compiled binary darktable .xmp sidecar" },
-    "dt_target": { "type": "string", "enum": ["5.6", "5.7"], "default": "5.6" },
+    "source": {
+      "type": "object",
+      "description": "Optional content identity of the image the edit was authored on",
+      "properties": {
+        "sha256": { "type": "string" },
+        "path_hint": { "type": "string", "description": "File name only, never an absolute path" },
+        "backend": { "type": "string", "enum": ["libraw", "cira", "imageio-rgb"] }
+      }
+    },
     "exif_orientation": { "type": "integer", "enum": [1, 3, 6, 8], "default": 1 },
     "ops": {
       "type": "array",
@@ -3320,10 +1990,9 @@ std::string get_edit_json_schema() {
           "enabled": { "type": "boolean", "default": true },
           "instance": { "type": "integer", "default": 0 },
           "multi_name": { "type": "string" },
-          "opaque": { "type": "boolean", "description": "Preserve raw params_blob verbatim on round-trip" },
           "params": {
             "type": "object",
-            "description": "Exact darktable introspection field names. Units: exposure/black=EV, rotation_deg/hue/hue_shift=degrees, display_white_target/opacity=percent, cx/cy/cw/ch/rx/ry/feather=normalized_0_1"
+            "description": "Canonical parameter keys from x-blazingtable-ops. Units: exposure/black=EV, rotation_deg/hue/hue_shift=degrees, opacity/display_white_target=percent, cx/cy/cw/ch/rx/ry/feather=normalized_0_1"
           },
           "mask": {
             "type": "object",
@@ -3334,22 +2003,28 @@ std::string get_edit_json_schema() {
               "blend_mode": { "type": "string", "enum": ["normal", "multiply", "luminance", "chroma"], "default": "normal" },
               "shapes": { "type": "array" },
               "parametric": { "type": "object", "description": "Channels: Jz, Cz, hz, gray, red, green, blue with {min, low, high, max, boost}" },
-              "raster": { "type": "object", "description": "{source, instance, id, invert}" }
+              "raster": { "type": "object", "description": "{source, instance, id, invert}" },
+              "ai": { "type": "object", "description": "{mode, feather, invert}" }
             }
           }
         }
       }
     },
-    "patches": { "type": "array" }
+    "patches": { "type": "array", "description": "Incremental edits: {action: set|add_instance|enable|disable|remove, op, instance, params, mask}" }
   },
-  "x-blazingtable-ops": @CONTRACT@
+  "x-blazingtable-ops": @CONTRACT@,
+  "x-blazingtable-mask": @MASK@
 }
 )JSON";
   std::string ops = "[";
   for (const auto& m : engine_op_catalog()) ops += std::string(ops.size() > 1 ? "," : "") + "\"" + m.op + "\"";
   ops += "]";
-  schema.replace(schema.find("@OPS@"), 5, ops);
-  schema.replace(schema.find("@CONTRACT@"), 10, engine_op_catalog_json());
+  const size_t o = schema.find("@OPS@");
+  if (o != std::string::npos) schema.replace(o, 5, ops);
+  const size_t c = schema.find("@CONTRACT@");
+  if (c != std::string::npos) schema.replace(c, 10, engine_op_catalog_json());
+  const size_t mk = schema.find("@MASK@");
+  if (mk != std::string::npos) schema.replace(mk, 6, engine_mask_schema_json());
   return schema;
 }
 

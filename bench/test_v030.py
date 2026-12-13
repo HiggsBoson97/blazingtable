@@ -7,7 +7,7 @@ Proves all 4 native AI features end-to-end (0 ONNX Runtime, 0 forbidden libs):
   A3. ai_denoise + DWT detail recovery: reduces flat noise (>40%) while DWT preserves fine texture
   A4. ai_mask: promptable point/box/subject ANE mask + 16-bit PNG export + selective exposure isolation
   A5. ai_upscale: native Apple MetalFX hardware spatial scaler 2x and 4x exact dimensions & crisp edges
-  A6. Non-destructive .xmp persistence round-trip for AI ops
+  A6. Non-destructive .btgrade persistence round-trip for AI ops
 """
 
 import json
@@ -22,11 +22,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-BT_CLI = BUILD / "blazingtable-cli"
+BT_CLI = BUILD / "blazingtable"
 GEN_DNG = BUILD / "gen_torture_dng"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_v020 as t20
+import btio
 
 
 def write_png16_rgb_rows(path: Path, w: int, h: int, rows_rgb16):
@@ -43,7 +43,7 @@ def write_png16_rgb_rows(path: Path, w: int, h: int, rows_rgb16):
 
 
 def region_stats(png_path: Path, x0: int, y0: int, x1: int, y1: int):
-    w, h, bd, ch, raw = t20.read_png16_rgb(png_path)
+    w, h, bd, ch, raw = btio.read_png16_rgb(png_path)
     vals = []
     for y in range(max(0, y0), min(h, y1)):
         for x in range(max(0, x0), min(w, x1)):
@@ -86,7 +86,7 @@ def main():
         # ---------------------------------------------------------------------
         # A1: --list-ai-models discovery
         # ---------------------------------------------------------------------
-        rc, out, err, _ = t20.run([str(BT_CLI), "--list-ai-models"])
+        rc, out, err, _ = btio.run([str(BT_CLI), "--list-ai-models"])
         jm = json.loads(out)
         tasks = {t["task"]: t["active_backend"] for t in jm.get("tasks", [])}
         check("A1_list_ai_models",
@@ -98,20 +98,20 @@ def main():
         # ---------------------------------------------------------------------
         clean_dng = tmp / "clean_600x400.dng"
         noisy_dng = tmp / "noisy_600x400.dng"
-        assert t20.run([str(GEN_DNG), str(clean_dng), "600", "400"])[0] == 0
+        assert btio.run([str(GEN_DNG), str(clean_dng), "600", "400"])[0] == 0
         inject_dng_bayer_noise(clean_dng, noisy_dng, sigma_u16=520.0)
 
         raw_off = tmp / "raw_off.png"
         raw_on = tmp / "raw_on.png"
-        assert t20.run([str(BT_CLI), str(noisy_dng), str(raw_off)])[0] == 0
-        rc_rd, out_rd, _, ms_rd = t20.run([
+        assert btio.run([str(BT_CLI), str(noisy_dng), str(raw_off)])[0] == 0
+        rc_rd, out_rd, _, ms_rd = btio.run([
             str(BT_CLI), str(noisy_dng), str(raw_on),
             "--ai-raw-denoise", "0.85", "--log-json"
         ])
         j_rd = json.loads(out_rd)
         # Measure high-frequency local noise residual (pixel - 3x3 mean, gradient-invariant!)
         def hf_noise_std(png_path, x0, y0, x1, y1):
-            w, h, _, ch, raw = t20.read_png16_rgb(png_path)
+            w, h, _, ch, raw = btio.read_png16_rgb(png_path)
             def lum(x, y):
                 r, g, b = struct.unpack_from(">HHH", raw, (y * w + x) * ch * 2)
                 return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 65535.0
@@ -159,12 +159,12 @@ def main():
         rgb_off = tmp / "rgb_off.png"
         rgb_d0 = tmp / "rgb_d0.png"
         rgb_d7 = tmp / "rgb_d7.png"
-        assert t20.run([str(BT_CLI), str(noisy_rgb), str(rgb_off)])[0] == 0
-        rc_d0, out_d0, _, _ = t20.run([
+        assert btio.run([str(BT_CLI), str(noisy_rgb), str(rgb_off)])[0] == 0
+        rc_d0, out_d0, _, _ = btio.run([
             str(BT_CLI), str(noisy_rgb), str(rgb_d0),
             "--ai-denoise", "0.85", "--ai-detail", "0.0", "--log-json"
         ])
-        rc_d7, out_d7, _, _ = t20.run([
+        rc_d7, out_d7, _, _ = btio.run([
             str(BT_CLI), str(noisy_rgb), str(rgb_d7),
             "--ai-denoise", "0.85", "--ai-detail", "0.75", "--log-json"
         ])
@@ -218,13 +218,13 @@ def main():
         }))
         scene_base = tmp / "scene_base.png"
         scene_masked = tmp / "scene_masked.png"
-        assert t20.run([str(BT_CLI), str(scene_png), str(scene_base)])[0] == 0
-        rc_am, out_am, _, ms_am = t20.run([
+        assert btio.run([str(BT_CLI), str(scene_png), str(scene_base)])[0] == 0
+        rc_am, out_am, _, ms_am = btio.run([
             str(BT_CLI), str(scene_png), str(scene_masked),
             "--edit-json", str(ai_spec), "--log-json"
         ])
         jam = json.loads(out_am)
-        mw, mh, mbd, _, _ = t20.read_png16_rgb(mask_png)
+        mw, mh, mbd, _, _ = btio.read_png16_rgb(mask_png)
         fg_base, _ = region_stats(scene_base, 160, 140, 200, 180)
         fg_mask, _ = region_stats(scene_masked, 160, 140, 200, 180)
         bg_base, _ = region_stats(scene_base, 480, 310, 560, 370)
@@ -252,12 +252,12 @@ def main():
 
         up_2x = tmp / "up_2x.png"
         up_4x = tmp / "up_4x.png"
-        rc_u2, out_u2, _, ms_u2 = t20.run([str(BT_CLI), str(up_in), str(up_2x), "--ai-upscale", "2", "--log-json"])
-        rc_u4, out_u4, _, ms_u4 = t20.run([str(BT_CLI), str(up_in), str(up_4x), "--ai-upscale", "4", "--log-json"])
+        rc_u2, out_u2, _, ms_u2 = btio.run([str(BT_CLI), str(up_in), str(up_2x), "--ai-upscale", "2", "--log-json"])
+        rc_u4, out_u4, _, ms_u4 = btio.run([str(BT_CLI), str(up_in), str(up_4x), "--ai-upscale", "4", "--log-json"])
         ju2 = json.loads(out_u2)
         ju4 = json.loads(out_u4)
-        w2, h2, _, _, _ = t20.read_png16_rgb(up_2x)
-        w4, h4, _, _, _ = t20.read_png16_rgb(up_4x)
+        w2, h2, _, _, _ = btio.read_png16_rgb(up_2x)
+        w4, h4, _, _, _ = btio.read_png16_rgb(up_4x)
         in_mean, _ = region_stats(up_2x, 280, 200, 360, 280)
         out_mean, _ = region_stats(up_2x, 20, 20, 100, 100)
         check("A5_metalfx_hardware_upscale_2x_and_4x",
@@ -269,12 +269,11 @@ def main():
               f"2x={w2}x{h2} ({ms_u2:.1f}ms), 4x={w4}x{h4} ({ms_u4:.1f}ms), edge_contrast={in_mean - out_mean:.3f}")
 
         # ---------------------------------------------------------------------
-        # A6: Non-Destructive .xmp Persistence Round-Trip for All AI Ops
+        # A6: Non-Destructive .btgrade Persistence Round-Trip for All AI Ops
         # ---------------------------------------------------------------------
-        ai_xmp = tmp / "ai_persist.xmp"
+        ai_grade = tmp / "ai_persist.btgrade"
         ai_rt_spec = tmp / "ai_rt.json"
         ai_rt_spec.write_text(json.dumps({
-            "write_xmp": str(ai_xmp),
             "ops": [
                 {"op": "ai_raw_denoise", "params": {"strength": 0.7, "blend": 0.9}},
                 {"op": "ai_denoise", "params": {"strength": 0.6, "detail_recovery": 0.4}},
@@ -283,13 +282,14 @@ def main():
         }))
         out_rt1 = tmp / "rt1.png"
         out_rt2 = tmp / "rt2.png"
-        rc_rt1, _, _, _ = t20.run([str(BT_CLI), str(clean_dng), str(out_rt1), "--edit-json", str(ai_rt_spec)])
-        rc_dmp, out_dmp, _, _ = t20.run([str(BT_CLI), "--dump-xmp-json", str(ai_xmp)])
+        rc_rt1, _, _, _ = btio.run([str(BT_CLI), str(clean_dng), str(out_rt1),
+                                     "--edit-json", str(ai_rt_spec), "--write-grade", str(ai_grade)])
+        rc_dmp, out_dmp, _, _ = btio.run([str(BT_CLI), "--dump-grade-json", str(ai_grade)])
         jdmp = json.loads(out_dmp)
         op_names = {o["op"] for o in jdmp["ops"]}
-        rc_rt2, out_rt2_j, _, _ = t20.run([str(BT_CLI), str(clean_dng), str(ai_xmp), str(out_rt2), "--log-json"])
+        rc_rt2, out_rt2_j, _, _ = btio.run([str(BT_CLI), str(clean_dng), str(ai_grade), str(out_rt2), "--log-json"])
         jrt2 = json.loads(out_rt2_j)
-        check("A6_ai_xmp_persistence_roundtrip",
+        check("A6_ai_grade_persistence_roundtrip",
               rc_rt1 == 0 and rc_dmp == 0 and rc_rt2 == 0
               and {"ai_raw_denoise", "ai_denoise", "ai_upscale"}.issubset(op_names)
               and jrt2["geometry"]["out_width"] == 1200 and jrt2["geometry"]["out_height"] == 800

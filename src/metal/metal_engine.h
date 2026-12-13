@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/lut_style_loader.h"
+#include "core/lut_loader.h"
 #include "core/raw_loader.h"
 #include "core/types.h"
 #include "metal/shader_fuser.h"
@@ -35,6 +35,9 @@ class MetalEngine {
   bool load_raw(const std::string& path, std::string& err);
   void set_preloaded_raw(LoadedRaw&& raw);
   const RawImageInfo& raw_info() const { return raw_.info; }
+  // Typed decode telemetry (winning backend, compression tag, attempts) for the
+  // last load_raw() call, valid on success AND on failure.
+  const DecodeDiagnostic& raw_diagnostic() const { return raw_.diag; }
   bool has_raw() const { return raw_.raw_buffer != nil; }
 
   bool submit_async(const PipeState& state,
@@ -224,7 +227,7 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_ai_upscale_chroma_ = nil;
   id<MTLComputePipelineState> pso_ai_upscale_merge_ = nil;
 
-  // v0.4.0 Complete Modern Darktable 5.7 FP32 Spatial/Geo/LUT Compute Pipelines
+  // v0.4.0 Complete Modern FP32 Spatial/Geo/LUT Compute Pipelines (5.7 parameter ABI)
   id<MTLComputePipelineState> pso_hotpixels_u16_ = nil;
   id<MTLComputePipelineState> pso_cacorrect_rgb_f4_ = nil;
   id<MTLComputePipelineState> pso_ashift_lens_f4_ = nil;

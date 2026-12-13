@@ -1,6 +1,6 @@
 // Studio Kernel C ABI probe — proves the ABI is linkable from plain C++ (no
 // Objective-C types leak through studio_capi.h) and that the ABI is a thin
-// pass-through to the same kernel the CLI/MCP use.
+// pass-through to the same kernel the CLI and the app use.
 //
 // Usage: test_studio_capi <store_dir> <raw_path>
 
@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
   if (!s) return 1;
 
   char* desc = bt_studio_describe(s);
-  check("CAPI_2_describe", desc && std::strstr(desc, "blazingtable-studio") != nullptr,
+  check("CAPI_2_describe", desc && std::strstr(desc, "blazingtable-agent") != nullptr && std::strstr(desc, "\"op_count\"") != nullptr,
         desc ? std::string(desc).substr(0, 80) : "");
   if (desc) bt_studio_free_string(desc);
 

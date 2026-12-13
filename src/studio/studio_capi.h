@@ -4,7 +4,7 @@
 //
 //   bt_studio_create()             one kernel = one MTLDevice/queue + one store
 //   bt_studio_rpc()                full JSON-RPC 2.0 dispatcher (same methods as
-//                                  blazingtable-studio --rpc and the MCP server)
+//                                  `blazingtable agent`)
 //   bt_studio_render_to_texture()  zero-copy live viewport render into an
 //                                  MTKView/CAMetalLayer MTLTexture. ViewOptions
 //                                  are display-only and never touch the grade.
@@ -71,7 +71,7 @@ bool bt_studio_render_to_texture(bt_studio_t* studio,
 // Same zero-copy drawable render, but of the unedited camera-normal baseline:
 // identical source, geometry and display options, neutral 0 EV + AgX instead of
 // the graded stack. This is what hold-to-compare and the split wipe draw, and
-// it can never mutate the grade, the ledger, an .xmp or an export.
+// it can never mutate the grade, the ledger, a .btgrade or an export.
 bool bt_studio_render_original_to_texture(bt_studio_t* studio,
                                          const char* doc_id,
                                          void* mtl_texture,

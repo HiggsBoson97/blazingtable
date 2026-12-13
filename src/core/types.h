@@ -28,7 +28,7 @@ enum class MaskShapeKind : uint32_t {
   Path = 4,
 };
 
-// Matches darktable dt_masks_state_t bitflags
+// Mask-state bitflags (5.7 parameter ABI layout)
 enum MaskStateFlags : uint32_t {
   MASK_STATE_NONE = 0,
   MASK_STATE_USE = 1u << 0,
@@ -55,9 +55,9 @@ struct MaskShape {
   std::vector<float> points;  // packed (x, y) normalized vertices for Path/Brush
 };
 
-// Matches darktable dt_develop_blend_params_t (v14, 420 bytes)
+// Blend vector v14 parameter block (420 bytes, 5.7 ABI)
 struct BlendOpParams {
-  // darktable v14 defaults, byte-verified against src/develop/blend.c
+  // v14 defaults, byte-verified against the reference blend implementation
   // `_default_blendop_params` (upstream 5.7). Getting these wrong is not cosmetic:
   // blend_mode 3 is DEVELOP_BLEND_DARKEN upstream, so a wrong default makes every
   // re-imported module composite with the wrong operator.
@@ -65,7 +65,7 @@ struct BlendOpParams {
   int32_t blend_cst = 4;           // 4 = DEVELOP_BLEND_CS_RGB_SCENE
   uint32_t blend_mode = 0x18;      // 0x18 = DEVELOP_BLEND_NORMAL2
   float blend_parameter = 0.0f;
-  float opacity = 100.0f;          // 0..100 (darktable percent scale)
+  float opacity = 100.0f;          // 0..100 (percent scale)
   uint32_t mask_combine = 4;       // DEVELOP_COMBINE_NORM_EXCL (0x00 | 0x04)
   int32_t mask_id = 0;
   uint32_t blendif = 0;            // bitmask of active channels (bit31 = active)
@@ -86,7 +86,7 @@ struct BlendOpParams {
   bool raster_mask_invert = false;
 
   BlendOpParams() {
-    // True darktable neutral blendif defaults: [0, 0, 1, 1] per channel
+    // True neutral blendif defaults: [0, 0, 1, 1] per channel
     for (size_t c = 0; c < 16; ++c) {
       blendif_parameters[c * 4 + 0] = 0.0f;
       blendif_parameters[c * 4 + 1] = 0.0f;
@@ -184,7 +184,7 @@ struct DemosaicParams {
 
 struct FlipParams {
   bool enabled = true;
-  // -1 = ORIENTATION_AUTO (use EXIF), 0 = NONE, 1..7 = darktable dt_image_orientation_t
+  // -1 = ORIENTATION_AUTO (use EXIF), 0 = NONE, 1..7 = 5.7 image orientation enum
   int32_t orientation = -1;
 };
 
@@ -209,7 +209,7 @@ struct DenoiseProfileParams {
 
 struct ToneEqualParams {
   bool enabled = false;
-  // 9 EV bands from -8 EV to 0 EV matching darktable toneequalizer
+  // 9 EV bands from -8 EV to 0 EV (tone equalizer layout)
   float ev[9] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float smoothing = 1.41421356f;
   float feathering = 1.0f;
@@ -278,7 +278,7 @@ struct AtrousParams {
   ModuleMask mask;
 };
 
-// Matches darktable dt_iop_colorequal_params_t (v4)
+// Color equalizer parameter layout (v4)
 struct ColorEqualParams {
   bool enabled = false;
   int32_t multi_priority = 0;
@@ -298,7 +298,7 @@ struct ColorEqualParams {
   ModuleMask mask;
 };
 
-// Matches darktable dt_iop_colorbalancergb_params_t (v5)
+// Color balance RGB parameter layout (v5)
 struct ColorBalanceRGBParams {
   bool enabled = false;
   int32_t multi_priority = 0;
@@ -344,7 +344,7 @@ struct FilmicRGBParams {
   float output_power = 4.0f;
 };
 
-// Matches darktable dt_iop_sigmoid_params_t (v3 & v4)
+// Sigmoid parameter layout (v3 & v4)
 struct SigmoidParams {
   bool enabled = false;
   float middle_grey_contrast = 1.5f;
@@ -361,7 +361,7 @@ struct SigmoidParams {
   bool white_target_from_output = false;
 };
 
-// Matches darktable dt_iop_agx_params_t (v7 & v8)
+// AgX parameter layout (v7 & v8)
 struct AgXParams {
   bool enabled = false;
   float look_lift = 0.0f;
@@ -430,9 +430,6 @@ struct AneAiParams {
   bool ai_subject_mask = false;
   float ai_mask_exposure_boost = 0.35f;
   float ai_mask_strength = 0.85f;
-  bool ai_denoise = false;
-  float ai_denoise_strength = 0.5f;
-
   // v0.3.0 Full Native Apple Silicon AI Suite (all 4 features)
   AiMaskSpec mask;
   AiRawDenoiseParams raw_denoise;
@@ -461,7 +458,7 @@ struct ColorOutParams {
 };
 
 // =============================================================================
-// v0.4.0 Complete Modern Darktable 5.7 IOP Suite Structs (Native Metal 4 FP32)
+// v0.4.0 Complete Modern IOP Suite Structs (5.7 parameter ABI, native Metal 4 FP32)
 // =============================================================================
 
 struct HotPixelsParams {
@@ -674,11 +671,11 @@ struct GrainParams {
 
 struct BilatParams {
   bool enabled = false;
-  int32_t mode = 1;            // 1=local laplacian
+  int32_t mode = 1;            // 1=fulcrum-weighted bilateral detail, 2=plain bilateral detail
   float sigma_r = 0.5f;
   float sigma_s = 0.5f;
   float detail = 0.25f;
-  float midtone = 0.5f;
+  float midtone = 0.2f;
   ModuleMask mask;
 };
 
@@ -786,23 +783,6 @@ struct WatermarkParams {
   float opacity = 100.0f;
 };
 
-struct IopOrderEntry {
-  std::string operation;
-  int32_t instance = 0;
-};
-
-struct OpaqueHistoryEntry {
-  int32_t num = 0;
-  std::string operation;
-  bool enabled = false;
-  int32_t modversion = 0;
-  std::string params_blob;
-  std::string multi_name;
-  int32_t multi_priority = 0;
-  std::string blendop_params_blob;
-  int32_t blendop_version = 14;
-};
-
 struct DiagnosticIssue {
   std::string severity;      // "error" | "warning" | "info"
   std::string code;          // e.g. "UNSUPPORTED_OP", "MISSING_MASK_ID", "RASTER_DIM_MISMATCH"
@@ -835,7 +815,7 @@ struct PipeState {
   AneAiParams ane;
   ColorOutParams colorout;
 
-  // v0.4.0 Complete Modern Darktable 5.7 IOP Suite
+  // v0.4.0 Complete Modern IOP Suite (5.7 parameter ABI)
   HotPixelsParams hotpixels;
   RawDenoiseParams rawdenoise;
   CaCorrectParams cacorrect;
@@ -878,7 +858,7 @@ struct PipeState {
   OverlayParams overlay;
   WatermarkParams watermark;
 
-  // darktable-cli --export_masks support
+  // `render --export-masks` support
   bool export_masks = false;
   std::string export_masks_prefix;
 
@@ -888,16 +868,9 @@ struct PipeState {
   std::vector<ColorBalanceRGBParams> colorbalancergb_instances;
   std::vector<ToneEqualParams> toneequal_instances;
 
-  // XMP history & iop_order metadata (for strict validation + bidirectional JSON<->XMP)
-  int32_t history_end = -1;
-  int32_t iop_order_version = 4;  // 4=v50 RAW, 5=v50 JPEG, 0=custom
-  std::vector<IopOrderEntry> iop_order_list;
-  std::vector<OpaqueHistoryEntry> opaque_entries;
-  // Every darktable:history row exactly as it was read (params + blendop blobs).
-  // Import uses it to verify that the declarative encoder really reproduces each
-  // module byte-for-byte; rows it cannot reproduce are preserved verbatim instead
-  // of being silently rewritten into a truncated parameter block.
-  std::vector<OpaqueHistoryEntry> history_rows;
+  // Op order is the declarative array order (see module_catalog.h); there is no
+  // separate order table and no verbatim pass-through rows, so nothing here can
+  // carry a construct the native encoder cannot reproduce.
   std::vector<DiagnosticIssue> diagnostics;
 
   bool enable_fusion = true;
@@ -952,6 +925,8 @@ struct RawImageInfo {
   float auto_lens_tca_b = 1.0f;
   float auto_lens_vig = 0.0f;
   float auto_lens_sharpness = 0.0f;
+  // Which decoder produced this buffer: "libraw" | "ciraw" | "imageio-rgb".
+  std::string decoder_backend = "libraw";
   double load_ms = 0.0;
 };
 

@@ -4,7 +4,7 @@ using namespace metal;
 // =============================================================================
 // Blazingtable Apple Silicon Metal 4 Spatial Kernels (v6)
 // - Full RGBA16F (half4 = 8 B/px) working buffers -> 2x M4 unified RAM bandwidth
-// - Exact darktable RCD demosaic with half-precision directional maps & inline border
+// - Exact RCD demosaic with half-precision directional maps & inline border
 // - 1/4-res edge-preserving Tone Equalizer (applied inside fused ShaderGraphFuser!)
 // - 32KB Threadgroup-SRAM Temporal Blocking: 4-iter Diffuse PDE in 1 RAM pass!
 // - Dual-scale Threadgroup-SRAM Denoise Profiled & A-Trous wavelets
@@ -80,7 +80,7 @@ static inline float fsq(float x) { return x * x; }
 // -----------------------------------------------------------------------------
 // 1+2. ULTRA-FUSED SINGLE-PASS SRAM EXACT RCD DEMOSAIC (v6 Silicon-Limit!)
 //      40x32 tile -> 24x16 core (384 threads = 12x32 Apple M4 SIMD groups, 17.9 KB SRAM).
-//      Tight interior loops (no wasted halo work) + exact darktable odd-col PQ_dir.
+//      Tight interior loops (no wasted halo work) + exact RCD odd-col PQ_dir.
 // -----------------------------------------------------------------------------
 kernel void rawprepare_rcd_singlepass_sram_h4(device const ushort* raw_in [[buffer(0)]],
                                               device half4* rgb_out [[buffer(1)]],
@@ -351,7 +351,7 @@ kernel void rawprepare_rcd_populate(device const ushort* raw_in [[buffer(0)]],
 }
 
 // -----------------------------------------------------------------------------
-// 2. Exact Darktable RCD Demosaic — Fused & Half-Precision Directional Maps
+// 2. Exact RCD Demosaic — Fused & Half-Precision Directional Maps
 //    - vh_dir & pq_dir stored as half (2x less bandwidth!)
 //    - Step 1 (VH_dir) + Step 2 (LPF) FUSED into ONE 24x24 SRAM tile pass!
 // -----------------------------------------------------------------------------

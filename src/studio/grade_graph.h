@@ -14,8 +14,8 @@
 //   * OutputSpec (render target) and ViewOptions (display-only) are NOT part of
 //     the grade graph or commit hashes. They are hashed on their own so a
 //     viewport setting can never invalidate a render cache or a grade identity.
-//   * This header/impl MUST NOT depend on darktable XMP parser or codec headers.
-//     darktable's .xmp format lives strictly at the boundary (xmp_boundary.h).
+//   * This header/impl MUST NOT depend on the .btgrade codec or the module
+//     catalog. Serialization lives strictly at the boundary (btgrade_boundary.h).
 
 #include <array>
 #include <cstdint>
@@ -68,7 +68,7 @@ struct GradeParamValue {
 };
 
 // ---------------------------------------------------------------------------
-// Masks (drawn shapes are stored in SENSOR space, like darktable's blob)
+// Masks (drawn shapes are stored in SENSOR space, like the serialized blob)
 // ---------------------------------------------------------------------------
 enum class MaskShapeKind : uint8_t {
   Ellipse = 0,
@@ -99,7 +99,7 @@ struct GradeParametricMask {
   uint32_t blendif = 0;
   std::array<float, 64> channels{};  // 16 * (min, low, high, max)
   std::array<float, 16> boost{};
-  // darktable blendop v14 `feathering_radius` / `blur_radius`, in pixels. They
+  // blend vector v14 `feathering_radius` / `blur_radius`, in pixels. They
   // are the only spatial refinement a parametric (blendif) mask has: without them
   // a narrow luminance ramp posterizes into hard bands instead of feathering.
   float feather = 0.0f;
@@ -127,7 +127,7 @@ struct GradeAiMask {
 
 struct GradeMask {
   bool enabled = false;
-  float opacity = 100.0f;  // percent, darktable scale
+  float opacity = 100.0f;  // percent scale
   bool invert = false;
   std::string combine = "exclusive";  // exclusive | inclusive
   std::string blend_mode = "normal";
@@ -137,7 +137,7 @@ struct GradeMask {
   GradeAiMask ai;
 };
 
-// Blend parameters for a node (darktable blendop subset used by Studio).
+// Blend parameters for a node (the blend-vector subset the kernel evaluates).
 struct GradeBlend {
   bool enabled = false;
   float opacity = 100.0f;
@@ -151,7 +151,7 @@ struct GradeBlend {
 // Node / graph
 // ---------------------------------------------------------------------------
 struct GradeNode {
-  std::string op;  // darktable operation name (exposure, agx, ...)
+  std::string op;  // catalog operation name (exposure, agx, ...)
   int32_t instance = 0;
   std::string multi_name;
   bool enabled = true;
@@ -159,7 +159,7 @@ struct GradeNode {
   std::optional<GradeMask> mask;
   GradeBlend blend;
 
-  // Studio-only nodes (op prefix "studio_") are never representable in .xmp.
+  // Studio-only nodes (op prefix "studio_") are never representable in .btgrade.
   bool is_studio_only() const { return op.rfind("studio_", 0) == 0; }
 };
 
@@ -257,6 +257,12 @@ bool validate_graph(const GradeGraph& graph, std::string& err);
 
 // Applies the float32 normalization rule (-0.0f -> +0.0f) in place.
 GradeGraph normalize_graph(GradeGraph graph);
+
+// Canonical parameter order for a node: sorted by key, insertion order kept on
+// ties. Shared by the binary hash encoder and every JSON emitter (edit-spec and
+// `.btgrade`), so hashing a graph never depends on the order parameters were
+// pushed in and a document round-trip is byte-stable.
+std::vector<const GradeParamValue*> canonical_params(const GradeNode& node);
 
 // Sorted list of changed operation names between two graphs ("exposure#0" form).
 std::vector<std::string> changed_ops(const GradeGraph& before, const GradeGraph& after);

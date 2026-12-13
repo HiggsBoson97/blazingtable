@@ -2,7 +2,7 @@
 //
 // Nothing lives here except argument marshalling: no pixel math, no state, no
 // duplicated document model. The SwiftUI app therefore drives exactly the same
-// kernel the CLI and the MCP server use.
+// kernel `blazingtable agent` uses.
 
 #include "studio/studio_capi.h"
 
@@ -72,7 +72,7 @@ bt_studio_t* bt_studio_create(const char* metallib_path, const char* store_dir) 
   std::string err;
   if (!s->kernel.init(metallib_path ? std::string(metallib_path) : std::string(),
                       store_dir ? std::string(store_dir) : std::string("./studio-store"), err)) {
-    std::fprintf(stderr, "[blazingtable-studio] init error: %s\n", err.c_str());
+    std::fprintf(stderr, "[blazingtable-agent] init error: %s\n", err.c_str());
     delete s;
     return nullptr;
   }

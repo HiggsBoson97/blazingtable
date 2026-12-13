@@ -1,5 +1,5 @@
 class Blazingtable < Formula
-  desc "Native Apple Silicon (Metal 4 + ANE + Media Engine) RAW processor for darktable .xmp"
+  desc "Native Apple Silicon (Metal 4 + ANE + Media Engine) RAW renderer with .btgrade sidecars"
   homepage "https://github.com/HiggsBoson97/blazingtable"
   url "https://github.com/HiggsBoson97/blazingtable/archive/refs/tags/v0.7.1.tar.gz"
   sha256 "6f24b93d57725658fcec03dd0f45ee8878544ea95baec3e528f744c40671f7e6"
@@ -27,8 +27,8 @@ class Blazingtable < Formula
 
   def caveats
     <<~EOS
-      Blazingtable installs completely side-by-side with stock darktable.app
-      (zero shared config, cache, or SQLite files).
+      Blazingtable is a self-contained engine: one binary, one .btgrade sidecar
+      format, no catalog database and no shared configuration directory.
 
       To install the native macOS desktop app into /Applications:
         cp -R #{opt_pkgshare}/Blazingtable.app /Applications/

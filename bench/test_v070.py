@@ -18,8 +18,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-CLI = BUILD / "blazingtable-cli"
+CLI = BUILD / "blazingtable"
 GEN = BUILD / "gen_torture_dng"
+
+import btio  # noqa: E402  (single-binary CLI funnel + stdlib PNG IO)
 
 failures = []
 
@@ -32,8 +34,8 @@ def check(name: str, ok: bool, detail: str):
 
 
 def run(cmd, timeout=60):
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    return p.returncode, p.stdout, p.stderr
+    rc, out, err, _ = btio.run(cmd, timeout=timeout)
+    return rc, out, err
 
 
 def read_png16_rgb(path: Path):

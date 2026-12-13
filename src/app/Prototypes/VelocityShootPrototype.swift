@@ -362,7 +362,7 @@ public struct VelocityShootPrototype: View {
             )
         }
         .buttonStyle(.plain)
-        .help("Write the current edits as .xmp sidecars for every picked photo")
+        .help("Write the current edits as .btgrade sidecars for every picked photo")
     }
 
     private var pickCount: Int { doc.photos.filter { $0.pickFlag == "pick" }.count }
@@ -948,12 +948,12 @@ public struct VelocityShootPrototype: View {
 
                 VStack(spacing: BTSpace.sm) {
                     VelocityExportCard(
-                        title: "Darktable .xmp Sidecar",
-                        subtitle: "Round-trips with darktable 5.x",
+                        title: ".btgrade Grade Sidecar",
+                        subtitle: "Round-trips through .btgrade",
                         symbol: "doc.text",
                         action: { saveSidecar() }
                     )
-                    VelocityPillButton("Batch Sync .xmp to All Picks", systemImage: "arrow.triangle.2.circlepath", isActive: pickCount > 0, accent: BTTheme.pickGreen) {
+                    VelocityPillButton("Batch Sync .btgrade to All Picks", systemImage: "arrow.triangle.2.circlepath", isActive: pickCount > 0, accent: BTTheme.pickGreen) {
                         doc.syncEditsToPicks()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1032,8 +1032,8 @@ public struct VelocityShootPrototype: View {
     }
 
     private func saveSidecar() {
-        guard let url = saveURL(extension: "xmp", suffix: "") else { return }
-        _ = doc.saveXmp(to: url)
+        guard let url = saveURL(extension: "btgrade", suffix: "") else { return }
+        _ = doc.saveGrade(to: url)
     }
 
     private func saveURL(extension ext: String, suffix: String) -> URL? {

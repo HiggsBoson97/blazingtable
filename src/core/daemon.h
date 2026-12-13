@@ -15,8 +15,9 @@ class MetalEngine;
 //   /tmp/blazingtable_<uid>_<sanitized_session>.sock
 std::string daemon_socket_path(const std::string& session_name);
 
-// Sends a single JSON-RPC line to the named session daemon and reads one JSON response line.
-// If auto_spawn is true and the daemon is not running, spawns `blazingtabled` transparently.
+// Sends a single JSON-RPC line to the named warm session and reads one JSON response line.
+// If auto_spawn is true and the session is not running, re-executes this binary as
+// `blazingtable agent --serve --session <name>` transparently.
 bool daemon_request(const std::string& session_name,
                     const std::string& request_json_line,
                     std::string& response_json_line,
@@ -24,7 +25,7 @@ bool daemon_request(const std::string& session_name,
                     bool auto_spawn = true);
 
 // Persistent Unix-socket Metal 4 server.
-// Runs either standalone (in `blazingtabled`) OR embedded inside `Blazingtable.app`
+// Runs either standalone (`blazingtable agent --serve`) OR embedded inside `Blazingtable.app`
 // sharing the live MetalEngine + PipeState for 120 Hz CLI <-> Desktop co-editing.
 class DaemonServer {
  public:
@@ -37,7 +38,7 @@ class DaemonServer {
 
   bool start(const std::string& session_name, std::string& err);
   void stop();
-  void run_blocking();  // For standalone `blazingtabled`
+  void run_blocking();  // For the standalone warm-session server
   bool is_running() const { return running_.load(); }
   std::string socket_path() const { return sock_path_; }
 

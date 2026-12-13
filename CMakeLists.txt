@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.7.2 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.8.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,7 +30,7 @@ if(NOT HOMEBREW_PREFIX)
 endif()
 
 # Locate individual keg prefixes (Homebrew builds sandboxed formulas cleanly with these)
-foreach(_pkg libraw pugixml jpeg-turbo libpng)
+foreach(_pkg libraw jpeg-turbo)
   execute_process(
     COMMAND brew --prefix ${_pkg}
     OUTPUT_VARIABLE _pkg_prefix
@@ -111,15 +111,16 @@ add_custom_target(metal_shaders ALL DEPENDS ${METAL_LIB})
 # Core Apple Silicon engine static library
 add_library(blazingtable_core STATIC
   src/core/raw_loader.mm
-  src/core/xmp_parser.cpp
-  src/core/xmp_codec.cpp
-  src/core/lut_style_loader.cpp
+  src/core/module_catalog.cpp
+  src/core/btgrade_codec.cpp
+  src/core/json.h
+  src/core/lut_loader.cpp
   src/core/daemon.mm
   src/core/scene_intel.mm
   src/studio/grade_graph.cpp
   src/studio/edit_ledger.cpp
   src/studio/studio_store.cpp
-  src/studio/xmp_boundary.cpp
+  src/studio/btgrade_boundary.cpp
   src/studio/studio_kernel.mm
   src/studio/studio_capi.mm
   src/metal/shader_fuser.mm
@@ -129,7 +130,9 @@ add_library(blazingtable_core STATIC
   src/bridge/bt_capi.mm
 )
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
-target_compile_definitions(blazingtable_core PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
+# PUBLIC: every target that links the core (CLIs, app, tests) must report the SAME
+# version, so the macro travels with the library.
+target_compile_definitions(blazingtable_core PUBLIC BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
 add_dependencies(blazingtable_core metal_shaders)
 
 set(APPLE_FRAMEWORKS
@@ -152,61 +155,39 @@ set(APPLE_FRAMEWORKS
 
 target_link_libraries(blazingtable_core PUBLIC
   raw
-  pugixml
   turbojpeg
   z
   ${APPLE_FRAMEWORKS}
 )
 
-# Headless CLI executable (drop-in darktable-cli compatible + native Blazingtable flags)
-add_executable(blazingtable-cli src/cli/main.mm)
-target_compile_options(blazingtable-cli PRIVATE ${COMMON_FLAGS})
-target_compile_definitions(blazingtable-cli PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(blazingtable-cli PRIVATE blazingtable_core)
+# ONE binary: `blazingtable` dispatches to render / batch / agent / cull / bench /
+# schema / docs. Every adapter links the same core, so there is no second
+# executable to install, ship or keep in sync.
+add_executable(blazingtable
+  src/cli/main.mm
+  src/cli/render_cli.mm
+  src/cli/batch_cli.mm
+  src/cli/agent_cli.mm
+  src/cli/bench_cli.mm
+)
+target_compile_options(blazingtable PRIVATE ${COMMON_FLAGS})
+target_link_libraries(blazingtable PRIVATE blazingtable_core)
 
-# Persistent Metal 4 warm-session daemon (v0.5.0)
-add_executable(blazingtabled src/cli/daemon_main.mm)
-target_compile_options(blazingtabled PRIVATE ${COMMON_FLAGS})
-target_compile_definitions(blazingtabled PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(blazingtabled PRIVATE blazingtable_core)
-
-# Dedicated 100-RAW pipelined batch throughput runner
-add_executable(blazingtable-batch src/cli/batch_runner.mm)
-target_compile_options(blazingtable-batch PRIVATE ${COMMON_FLAGS})
-target_compile_definitions(blazingtable-batch PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(blazingtable-batch PRIVATE blazingtable_core)
-
-# Unified Studio Kernel CLI + in-process MCP server (Stage 2)
-add_executable(blazingtable-studio src/cli/studio_main.mm)
-target_compile_options(blazingtable-studio PRIVATE ${COMMON_FLAGS})
-target_compile_definitions(blazingtable-studio PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(blazingtable-studio PRIVATE blazingtable_core)
-
-# Slider-scrub benchmark executable
-add_executable(blazingtable-bench src/cli/bench_slider.mm)
-target_compile_options(blazingtable-bench PRIVATE ${COMMON_FLAGS})
-target_compile_definitions(blazingtable-bench PRIVATE BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(blazingtable-bench PRIVATE blazingtable_core)
-
-# Synthetic torture DNG generator & CIEDE2000 parity checker
+# Synthetic torture DNG generator (regression fixture for the decode/render gate)
 add_executable(gen_torture_dng bench/gen_torture_dng.cpp)
 target_compile_options(gen_torture_dng PRIVATE -O3)
-
-add_executable(parity_check bench/parity_check.cpp)
-target_compile_options(parity_check PRIVATE -O3)
-target_link_libraries(parity_check PRIVATE png z)
 
 add_executable(p1_bridge_probe bench/p1_bridge_probe.mm)
 target_compile_options(p1_bridge_probe PRIVATE ${COMMON_FLAGS})
 target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
 
-# Studio Kernel Stage 1 core proofs (hashes, ledger, store CAS, .xmp boundary)
+# Studio Kernel core proofs (hashes, ledger, store CAS, .btgrade boundary)
 add_executable(test_studio_core bench/test_studio_core.cpp)
 target_compile_options(test_studio_core PRIVATE ${COMMON_FLAGS})
 target_link_libraries(test_studio_core PRIVATE blazingtable_core)
 
 # Studio Kernel C ABI probe (proves the header is plain C/C++, and the ABI is a
-# thin pass-through to the same kernel the CLI/MCP use)
+# thin pass-through to the same kernel `blazingtable agent` uses)
 add_executable(test_studio_capi bench/test_studio_capi.cpp)
 target_compile_options(test_studio_capi PRIVATE ${COMMON_FLAGS})
 target_link_libraries(test_studio_capi PRIVATE blazingtable_core)
@@ -235,7 +216,7 @@ add_custom_command(
     -import-objc-header ${APP_BRIDGING_HEADER}
     ${APP_SWIFT_SOURCES}
     ${CMAKE_BINARY_DIR}/libblazingtable_core.a
-    -L${HOMEBREW_PREFIX}/lib -lraw -lpugixml -lturbojpeg -lz -lc++
+    -L${HOMEBREW_PREFIX}/lib -lraw -lturbojpeg -lz -lc++
     -framework Foundation -framework Metal -framework MetalFX -framework MetalPerformanceShaders
     -framework MetalKit -framework CoreGraphics -framework ImageIO
     -framework CoreImage -framework CoreVideo -framework CoreML
@@ -253,7 +234,7 @@ add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/C
 
 # Standard install layout (Homebrew & tarball ready)
 include(GNUInstallDirs)
-install(TARGETS blazingtable-cli blazingtabled blazingtable-batch blazingtable-bench blazingtable-studio
+install(TARGETS blazingtable
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(PROGRAMS ${APP_BIN}

@@ -672,7 +672,7 @@ bool MetalEngine::ensure_rasters(const PipeState& state, std::string& err) {
     std::string full_path = !dir.empty() ? (fs::path(dir) / rf.file).string() : rf.file;
     std::error_code ec;
     uint64_t fsz = fs::file_size(full_path, ec);
-    // Keyed by exact multi_priority + path + file size (100% immune to darktable Bug #2 hash collision!)
+    // Keyed by exact multi_priority + path + file size (immune to path-hash collisions)
     auto it = raster_cache_.find(rf.multi_priority);
     if (it != raster_cache_.end() && it->second.path == full_path && it->second.file_size == fsz) continue;
     LoadedRaster lr;
@@ -789,9 +789,9 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
   mask_passes += 1;
 
   // Parametric mask spatial refinement (blendop v14 feathering_radius/
-  // blur_radius). Both radii are 0 in every darktable default and in every mask
+  // blur_radius). Both radii are 0 in every catalog default and in every mask
   // this engine authors today, so the fast path stays BIT-EXACT: nothing below
-  // runs unless the .xmp actually asked for feathering or blur.
+  // runs unless the grade actually asked for feathering or blur.
   const float feather_px = std::clamp(mask.blend.feathering_radius, 0.0f, 64.0f);
   const float blur_px = std::clamp(mask.blend.blur_radius, 0.0f, 64.0f);
   if (feather_px > 0.0f || blur_px > 0.0f) {
@@ -816,7 +816,7 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
       bu.inv_sigma_s = 1.0f / sigma_s;
       bu.inv_sigma_r = 1.0f / sigma_r;
       // Pass 1: horizontal, pass 2: vertical. `guided` only for feathering: a
-      // plain `blur_radius` is darktable's non-edge-aware blur of the mask.
+      // plain `blur_radius` is the non-edge-aware blur of the mask.
       bu.guided = feather_px > 0.0f ? 1u : 0u;
       bu.dir = 0;
       [enc setBuffer:dst_mask_buf offset:0 atIndex:0];
@@ -1138,13 +1138,13 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
     u.vig_brightness = state.vignette.brightness; u.vig_sat = state.vignette.saturation;
     u.vig_cx = state.vignette.cx; u.vig_cy = state.vignette.cy; u.vig_ratio = state.vignette.ratio;
   }
-  // darktable runs sigmoid (iop_order 45.3), agx (45.5), filmicrgb (46.5) and
+  // the canonical order runs sigmoid (45.3), agx (45.5), filmicrgb (46.5) and
   // spektrafilm (46.7) as *independent* modules: enabling two of them runs both,
   // in that order. These used to be an else-if chain, so a style that carried
   // both a sigmoid and an agx row executed only the sigmoid and silently
   // dropped the agx stage (a rendered no-op). Each enabled display transform now
   // contributes its own stage bit, and kPointwiseStageOrder applies them in
-  // darktable's own order on both the fused and the unfused tail.
+  // the canonical order on both the fused and the unfused tail.
   if (state.sigmoid.enabled) {
     sb |= STAGE_SIGMOID;
     u.sig_color_proc = uint32_t(state.sigmoid.color_processing);
@@ -1304,7 +1304,12 @@ bool MetalEngine::execute(const PipeState& state,
   sh = fnv_val(sh, hash_mask(state.diffuse.mask, work_w, work_h, flip_mode, state.crop));
   sh = fnv_val(sh, state.contrastntexture.enabled); sh = fnv_val(sh, state.contrastntexture.gain_coarse);
   sh = fnv_val(sh, state.contrastntexture.gain_medium); sh = fnv_val(sh, state.contrastntexture.gain_fine);
-  sh = fnv_val(sh, state.bilat.enabled); sh = fnv_val(sh, state.bilat.detail); sh = fnv_val(sh, state.bilat.midtone);
+  // bilat fingerprint: mode, detail, midtone fulcrum, bilateral range/spatial
+  // sigmas. A cached spatial snapshot must never be reused across two grades that
+  // differ only in sigma_r/sigma_s.
+  sh = fnv_val(sh, state.bilat.enabled); sh = fnv_val(sh, state.bilat.mode);
+  sh = fnv_val(sh, state.bilat.detail); sh = fnv_val(sh, state.bilat.midtone);
+  sh = fnv_val(sh, state.bilat.sigma_r); sh = fnv_val(sh, state.bilat.sigma_s);
   sh = fnv_val(sh, state.nlmeans.enabled); sh = fnv_val(sh, state.nlmeans.strength);
   sh = fnv_val(sh, state.blurs.enabled); sh = fnv_val(sh, state.blurs.type); sh = fnv_val(sh, state.blurs.radius); sh = fnv_val(sh, state.blurs.angle);
   sh = fnv_val(sh, state.sharpen.enabled); sh = fnv_val(sh, state.sharpen.radius); sh = fnv_val(sh, state.sharpen.amount); sh = fnv_val(sh, state.sharpen.threshold);
@@ -1321,6 +1326,30 @@ bool MetalEngine::execute(const PipeState& state,
     sh = fnv_val(sh, te.enabled); sh = fnv_val(sh, te.smoothing); sh = fnv_val(sh, te.exposure_boost);
     for (int i = 0; i < 9; ++i) sh = fnv_val(sh, te.ev[i]);
   }
+  // Multi-instance colorbalancergb: hash EVERY instance (all 22 tone params plus
+  // the mask), otherwise instance #2 changing highlights_C reused the cached
+  // snapshot of instance #1.
+  for (const auto& cb : state.colorbalancergb_instances) {
+    sh = fnv_val(sh, cb.enabled); sh = fnv_val(sh, cb.multi_priority);
+    sh = fnv_val(sh, cb.shadows_Y); sh = fnv_val(sh, cb.shadows_C); sh = fnv_val(sh, cb.shadows_H); sh = fnv_val(sh, cb.shadows_weight);
+    sh = fnv_val(sh, cb.midtones_Y); sh = fnv_val(sh, cb.midtones_C); sh = fnv_val(sh, cb.midtones_H);
+    sh = fnv_val(sh, cb.highlights_Y); sh = fnv_val(sh, cb.highlights_C); sh = fnv_val(sh, cb.highlights_H); sh = fnv_val(sh, cb.highlights_weight);
+    sh = fnv_val(sh, cb.global_Y); sh = fnv_val(sh, cb.global_C); sh = fnv_val(sh, cb.global_H);
+    sh = fnv_val(sh, cb.chroma_shadows); sh = fnv_val(sh, cb.chroma_midtones);
+    sh = fnv_val(sh, cb.chroma_highlights); sh = fnv_val(sh, cb.chroma_global);
+    sh = fnv_val(sh, cb.saturation_shadows); sh = fnv_val(sh, cb.saturation_midtones);
+    sh = fnv_val(sh, cb.saturation_highlights); sh = fnv_val(sh, cb.saturation_global);
+    sh = fnv_val(sh, cb.brilliance_shadows); sh = fnv_val(sh, cb.brilliance_midtones);
+    sh = fnv_val(sh, cb.brilliance_highlights); sh = fnv_val(sh, cb.brilliance_global);
+    sh = fnv_val(sh, cb.white_fulcrum); sh = fnv_val(sh, cb.mask_grey_fulcrum);
+    sh = fnv_val(sh, cb.vibrance); sh = fnv_val(sh, cb.grey_fulcrum); sh = fnv_val(sh, cb.contrast);
+    sh = fnv_val(sh, cb.hue_angle);
+    sh = fnv_val(sh, hash_mask(cb.mask, work_w, work_h, flip_mode, state.crop));
+  }
+  // AI RGB denoise canonical route (strength/detail/chroma), never a legacy
+  // strength-only fallback.
+  sh = fnv_val(sh, state.ane.rgb_denoise.enabled); sh = fnv_val(sh, state.ane.rgb_denoise.strength);
+  sh = fnv_val(sh, state.ane.rgb_denoise.detail_recovery); sh = fnv_val(sh, state.ane.rgb_denoise.chroma_strength);
 
   // Check if we can take the ULTRA-FAST 1-DISPATCH FUSED FP32 PATH!
   const bool has_multi_exp = state.exposure_instances.size() > 1;
@@ -1329,7 +1358,7 @@ bool MetalEngine::execute(const PipeState& state,
   const ExposureParams& exp0 = state.exposure_instances.empty() ? state.exposure : state.exposure_instances.front();
   const ColorBalanceRGBParams& cb0 = state.colorbalancergb_instances.empty() ? state.colorbalancergb : state.colorbalancergb_instances.front();
   const bool has_ai_ops = state.ane.mask.enabled || state.ane.ai_subject_mask ||
-                          state.ane.rgb_denoise.enabled || state.ane.ai_denoise ||
+                          state.ane.rgb_denoise.enabled ||
                           state.ane.upscale.enabled || exp0.mask.ai.enabled || cb0.mask.ai.enabled;
   const bool has_post_spatial = state.grain.enabled || state.dither.enabled ||
                                 state.borders.enabled || state.enlargecanvas.enabled ||
@@ -1677,7 +1706,13 @@ bool MetalEngine::execute(const PipeState& state,
         stats.dispatch_count += 1; stats.spatial_passes += 1;
       };
       if (state.contrastntexture.enabled) run_lc(0, 4, state.contrastntexture.gain_coarse, state.contrastntexture.gain_medium, state.contrastntexture.gain_fine, 0.04f);
-      if (state.bilat.enabled) run_lc(1, 4, state.bilat.detail, state.bilat.midtone, 0, 0.05f);
+      // bilat: f0=detail, f1=midtone fulcrum, f2=sigma_r (range), f3=sigma_s (spatial).
+      // The `rad` slot carries the bilat sub-mode (1 = fulcrum detail return,
+      // 2 = plain bilateral detail boost); the laplacian radius is meaningless
+      // for a bilateral base, so the slot would otherwise be dead.
+      if (state.bilat.enabled)
+        run_lc(1, uint32_t(std::clamp(state.bilat.mode, 1, 2)), state.bilat.detail,
+               state.bilat.midtone, state.bilat.sigma_r, state.bilat.sigma_s);
       if (state.sharpen.enabled) run_lc(2, uint32_t(std::max(1.0f, state.sharpen.radius)), state.sharpen.amount, state.sharpen.threshold, 0, 0.08f);
       if (state.highpass.enabled) run_lc(3, 3, state.highpass.contrast * 0.02f, 0, 0, 0.08f);
       if (state.lowpass.enabled) run_lc(4, uint32_t(std::clamp(state.lowpass.radius * 0.4f, 1.0f, 6.0f)), state.lowpass.contrast, state.lowpass.brightness, 0, 0.25f);
@@ -1971,7 +2006,7 @@ bool MetalEngine::execute(const PipeState& state,
       }
 
       // ToneEqualizer — every instance of the stack, in multi_priority order. A
-      // darktable .xmp routinely carries several masked toneequal rows; executing
+      // A grade routinely carries several masked toneequal rows; executing
       // only the first one silently dropped the rest of the grade.
       const auto apply_toneequal = [&](const ToneEqualParams& te, int32_t inst) {
         // The general path always rebuilds tex_te_q4_ with a different filter
@@ -2190,13 +2225,12 @@ bool MetalEngine::execute(const PipeState& state,
       // `strength: 0` is a documented bit-exact identity, so the stage must not
       // run at all: the VST/opponent round-trip (and the DWT stage's gamut-map
       // round-trip) can move a channel by an ULP even with a zero range sigma.
-      const float rgb_denoise_strength =
-          state.ane.rgb_denoise.enabled ? state.ane.rgb_denoise.strength : state.ane.ai_denoise_strength;
-      if ((state.ane.rgb_denoise.enabled || state.ane.ai_denoise) &&
+      const float rgb_denoise_strength = state.ane.rgb_denoise.strength;
+      if (state.ane.rgb_denoise.enabled &&
           std::clamp(rgb_denoise_strength, 0.0f, 1.0f) > 1e-6f) {
         const float str = rgb_denoise_strength;
-        const float det = state.ane.rgb_denoise.enabled ? state.ane.rgb_denoise.detail_recovery : 0.35f;
-        const float cstr = state.ane.rgb_denoise.enabled ? state.ane.rgb_denoise.chroma_strength : 0.85f;
+        const float det = state.ane.rgb_denoise.detail_recovery;
+        const float cstr = state.ane.rgb_denoise.chroma_strength;
         id<MTLBuffer> pre_denoise = buf_orig_f4_;
         [enc endEncoding];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];

@@ -10,10 +10,10 @@
 //                             This is the ONLY place the Desktop app may ask
 //                             for a full-res export.
 //   * studio/studio_capi.h    the Studio Kernel: documents, branches, commits,
-//                             the AI Edit Ledger, .xmp boundary and the
+//                             the AI Edit Ledger, .btgrade boundary and the
 //                             zero-copy viewport render. Zero duplicated state:
-//                             the Desktop app, blazingtable-studio, the MCP
-//                             server and the CLI all drive this same kernel.
+//                             the Desktop app, `blazingtable agent` and
+//                             `blazingtable render` drive the same kernel.
 //
 // Nothing Objective-C/C++-only leaks through: both headers are plain C, so
 // Swift imports them directly with no shim types.
