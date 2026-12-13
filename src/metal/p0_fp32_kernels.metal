@@ -102,6 +102,22 @@ struct ExposureInstUniforms {
   float _pad;
 };
 
+struct ColorInUniforms {
+  uint width;
+  uint height;
+  uint has_tc;
+  uint _pad0;
+  float4 row0;
+  float4 row1;
+  float4 row2;
+  uint4 hsm_dims;
+  uint4 look_dims;
+  float flare_k;
+  float flare_s;
+  float flare_a;
+  float _pad2;
+};
+
 struct Mat3Uniforms {
   uint width;
   uint height;
@@ -718,16 +734,148 @@ kernel void mask_blur_sep_f4(device const float* src [[buffer(0)]],
 }
 
 // =============================================================================
-// 4. COLORIN (Camera -> Rec2020 FP32, NO early clamp!)
+// 4. COLORIN (Camera -> Rec2020 FP32 + DNG 1.4 Profile Tables & Flare Toe!)
 // =============================================================================
+constant float3 kR20ToPro0 = float3(0.8352061551f, 0.0487913259f, 0.1160025190f);
+constant float3 kR20ToPro1 = float3(0.0540191931f, 0.9289232394f, 0.0170575675f);
+constant float3 kR20ToPro2 = float3(-0.0023383386f, 0.0363207111f, 0.9660176275f);
+constant float3 kProToR200 = float3(1.2006250671f, -0.0574648202f, -0.1431602469f);
+constant float3 kProToR201 = float3(-0.0699209695f, 1.0806055504f, -0.0106845809f);
+constant float3 kProToR202 = float3(0.0055351446f, -0.0407681321f, 1.0352329875f);
+
+static inline float dng_srgb_oetf_1(float x) {
+  if (x <= 0.0f) return 0.0f;
+  if (x <= 0.0031308f) return 12.92f * x;
+  if (x <= 1.0f) return 1.055f * pow(x, 1.0f / 2.4f) - 0.055f;
+  return 1.0f + (1.055f / 2.4f) * (x - 1.0f);
+}
+
+static inline float dng_srgb_eotf_1(float e) {
+  if (e <= 0.0f) return 0.0f;
+  if (e <= 0.04045f) return e / 12.92f;
+  if (e <= 1.0f) return pow((e + 0.055f) / 1.055f, 2.4f);
+  return 1.0f + (2.4f / 1.055f) * (e - 1.0f);
+}
+
+static inline float3 dng_rgb_to_hsv(float3 rgb) {
+  float r = rgb.r, g = rgb.g, b = rgb.b;
+  float mx = max(r, max(g, b));
+  float mn = min(r, min(g, b));
+  float d = mx - mn;
+  float h = 0.0f;
+  if (d > 1e-7f) {
+    if (mx == r) h = (g - b) / d;
+    else if (mx == g) h = 2.0f + (b - r) / d;
+    else h = 4.0f + (r - g) / d;
+    if (h < 0.0f) h += 6.0f;
+  }
+  float s = (mx > 1e-7f) ? (d / mx) : 0.0f;
+  return float3(h, clamp(s, 0.0f, 1.0f), mx);
+}
+
+static inline float3 dng_hsv_to_rgb(float3 hsv) {
+  float h = hsv.x - 6.0f * floor(hsv.x / 6.0f);
+  float s = clamp(hsv.y, 0.0f, 1.0f);
+  float v = max(hsv.z, 0.0f);
+  int sector = int(floor(h));
+  float f = h - float(sector);
+  float p = v * (1.0f - s);
+  float q = v * (1.0f - s * f);
+  float t = v * (1.0f - s * (1.0f - f));
+  if (sector == 0) return float3(v, t, p);
+  if (sector == 1) return float3(q, v, p);
+  if (sector == 2) return float3(p, v, t);
+  if (sector == 3) return float3(p, q, v);
+  if (sector == 4) return float3(t, p, v);
+  return float3(v, p, q);
+}
+
+static inline float3 dng_apply_hsv_lut(device const float4* lut, uint4 dims, float3 rgb) {
+  if (dims.x == 0u || dims.y == 0u || dims.z == 0u) return rgb;
+  float3 c = max(rgb, 0.0f);
+  if (dims.w == 1u) c = float3(dng_srgb_oetf_1(c.r), dng_srgb_oetf_1(c.g), dng_srgb_oetf_1(c.b));
+  float3 hsv = dng_rgb_to_hsv(c);
+  float h_scaled = (hsv.x / 6.0f) * float(dims.x);
+  uint h0 = uint(floor(h_scaled)) % dims.x;
+  uint h1 = (h0 + 1u) % dims.x;
+  float hf = h_scaled - floor(h_scaled);
+  float s_scaled = clamp(hsv.y, 0.0f, 1.0f) * float(dims.y > 1u ? dims.y - 1u : 0u);
+  uint s0 = min(uint(floor(s_scaled)), dims.y > 1u ? dims.y - 1u : 0u);
+  uint s1 = min(s0 + 1u, dims.y > 1u ? dims.y - 1u : 0u);
+  float sf = s_scaled - float(s0);
+  float v_clamped = clamp(hsv.z, 0.0f, 1.0f);
+  float v_scaled = v_clamped * float(dims.z > 1u ? dims.z - 1u : 0u);
+  uint v0 = min(uint(floor(v_scaled)), dims.z > 1u ? dims.z - 1u : 0u);
+  uint v1 = min(v0 + 1u, dims.z > 1u ? dims.z - 1u : 0u);
+  float vf = v_scaled - float(v0);
+  auto fetch = [&](uint vv, uint hh, uint ss) -> float3 {
+    return lut[(vv * dims.x + hh) * dims.y + ss].xyz;
+  };
+  float3 c000 = fetch(v0, h0, s0), c001 = fetch(v0, h0, s1);
+  float3 c010 = fetch(v0, h1, s0), c011 = fetch(v0, h1, s1);
+  float3 c100 = fetch(v1, h0, s0), c101 = fetch(v1, h0, s1);
+  float3 c110 = fetch(v1, h1, s0), c111 = fetch(v1, h1, s1);
+  float3 c0 = mix(mix(c000, c001, sf), mix(c010, c011, sf), hf);
+  float3 c1 = mix(mix(c100, c101, sf), mix(c110, c111, sf), hf);
+  float3 delta = mix(c0, c1, vf);
+  hsv.x += delta.x / 60.0f;
+  hsv.y = clamp(hsv.y * delta.y, 0.0f, 1.0f);
+  hsv.z = max(hsv.z * delta.z, 0.0f);
+  float3 out = dng_hsv_to_rgb(hsv);
+  if (dims.w == 1u) out = float3(dng_srgb_eotf_1(out.r), dng_srgb_eotf_1(out.g), dng_srgb_eotf_1(out.b));
+  return out;
+}
+
+static inline float dng_eval_tc_1(device const float* tc, float lin) {
+  float e = dng_srgb_oetf_1(max(lin, 0.0f));
+  float y;
+  if (e <= 0.0f) {
+    y = tc[0];
+  } else if (e >= 1.0f) {
+    float slope = max(0.0f, 256.0f * (tc[256] - tc[255]));
+    y = tc[256] + slope * (e - 1.0f);
+  } else {
+    float f = e * 256.0f;
+    uint i0 = min(uint(floor(f)), 255u);
+    float t = f - float(i0);
+    y = mix(tc[i0], tc[i0 + 1u], t);
+  }
+  return dng_srgb_eotf_1(max(y, 0.0f));
+}
+
+static inline float3 dng_apply_profile_colorin(float3 rgb,
+                                               device const float4* hsm, uint4 hsm_dims,
+                                               device const float4* look, uint4 look_dims,
+                                               device const float* tc, uint has_tc,
+                                               float flare_k, float flare_s, float flare_a) {
+  if (hsm_dims.x > 0u || look_dims.x > 0u) {
+    float3 pro = float3(dot(kR20ToPro0, rgb), dot(kR20ToPro1, rgb), dot(kR20ToPro2, rgb));
+    if (hsm_dims.x > 0u) pro = dng_apply_hsv_lut(hsm, hsm_dims, pro);
+    if (look_dims.x > 0u) pro = dng_apply_hsv_lut(look, look_dims, pro);
+    rgb = float3(dot(kProToR200, pro), dot(kProToR201, pro), dot(kProToR202, pro));
+  }
+  if (has_tc != 0u) {
+    rgb = float3(dng_eval_tc_1(tc, rgb.r), dng_eval_tc_1(tc, rgb.g), dng_eval_tc_1(tc, rgb.b));
+  } else if (flare_k > 0.0f) {
+    float3 p = max(rgb, 0.0f);
+    float3 toe = flare_s * p * (p + float3(flare_a)) / (p + float3(flare_k));
+    rgb = mix(toe, p, smoothstep(0.18f, 0.55f, p));
+  }
+  return rgb;
+}
+
 kernel void colorin_f4(device const float4* src [[buffer(0)]],
                        device float4* dst [[buffer(1)]],
-                       constant Mat3Uniforms& u [[buffer(2)]],
+                       constant ColorInUniforms& u [[buffer(2)]],
+                       device const float4* dng_hsm [[buffer(3)]],
+                       device const float4* dng_look [[buffer(4)]],
+                       device const float* dng_tc [[buffer(5)]],
                        uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
   float3 rgb = src[idx].rgb;
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  out = dng_apply_profile_colorin(out, dng_hsm, u.hsm_dims, dng_look, u.look_dims, dng_tc, u.has_tc, u.flare_k, u.flare_s, u.flare_a);
   dst[idx] = float4(out, 1.0f);
 }
 
@@ -809,11 +957,13 @@ static inline float3 linear_from_oklab(float3 lab) {
   return float3(dot(kOklabL2R0, lms), dot(kOklabL2R1, lms), dot(kOklabL2R2, lms));
 }
 
-// Restores the *pre-curve* Oklab hue (`look_original_hue_mix_ratio`) and ceilings
-// the chroma the tonal curve may add over that same pre-curve signal. Chroma is
-// preserved through the hue blend (only the angle moves), and the ceiling uses an
-// exponential knee so the gain never exceeds `gain_limit` of the pre-curve chroma.
-static inline float3 restore_hue_chroma(float3 pre, float3 post, float hue_mix, float gain_limit) {
+// Restores the *pre-inset* Oklab hue (`look_original_hue_mix_ratio`), ceilings
+// excess chroma gain above the pre-inset scene chroma via a smooth exponential
+// knee (`look_chroma_gain_limit`), and prevents shadow/midtone chroma collapse
+// below luminance-proportional input while fading smoothly to 0 in highlights
+// (L_oklab 0.68..0.86) so AgX highlight desaturation remains intact.
+static inline float3 restore_hue_chroma(float3 pre, float3 post, float hue_mix,
+                                        float gain_limit, float sat_floor) {
   float3 lab_pre = oklab_from_linear(max(pre, 1e-9f));
   float3 lab_post = oklab_from_linear(max(post, 1e-9f));
   float c_pre = length(lab_pre.yz), c_post = length(lab_post.yz);
@@ -826,6 +976,9 @@ static inline float3 restore_hue_chroma(float3 pre, float3 post, float hue_mix, 
   float head = base_c * max(gain_limit, 0.0f);
   float over = c_post - base_c;
   if (over > 0.0f) c = (head > 1e-9f) ? (base_c + head * (1.0f - exp(-over / head))) : base_c;
+  float w_mid = 1.0f - smoothstep(0.68f, 0.86f, lab_pre.x);
+  float target_c = c_pre * (lab_post.x / max(lab_pre.x, 1e-4f)) * clamp(sat_floor, 0.0f, 1.0f);
+  if (c < target_c) c = mix(c, target_c, w_mid * gate);
   return max(linear_from_oklab(float3(lab_post.x, c * cos(h_out), c * sin(h_out))), 0.0f);
 }
 
@@ -1130,9 +1283,8 @@ kernel void agx_f4(device const float4* src [[buffer(0)]],
   float3 out = max(float3(dot(u.outset_row0.xyz, lin),
                           dot(u.outset_row1.xyz, lin),
                           dot(u.outset_row2.xyz, lin)), 0.0f);
-  // Perceptual hue restoration + chroma ceiling, referenced to the post-inset
-  // scene signal the curve actually saw.
-  out = restore_hue_chroma(ins, out, u.look_hue_mix, u.chroma_gain);
+  // Perceptual hue restoration + chroma guard, referenced to the pre-inset scene RGB.
+  out = restore_hue_chroma(rgb, out, u.look_hue_mix, u.chroma_gain, u.look_saturation);
   dst[idx] = float4(out, 1.0f);
 }
 

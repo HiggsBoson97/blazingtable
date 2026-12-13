@@ -404,7 +404,7 @@ struct AgXParams {
   float look_slope = 1.0f;
   float look_brightness = 1.0f;
   float look_saturation = 1.0f;
-  float look_original_hue_mix_ratio = 0.6f;
+  float look_original_hue_mix_ratio = 0.70f;
 
   float range_black_relative_ev = -10.0f;
   float range_white_relative_ev = 6.5f;
@@ -412,10 +412,10 @@ struct AgXParams {
 
   float curve_pivot_x = 0.606060606061f;
   float curve_pivot_y_linear_output = 0.18f;
-  float curve_contrast_around_pivot = 3.0f;
+  float curve_contrast_around_pivot = 2.65f;
   float curve_linear_ratio_below_pivot = 0.0f;
   float curve_linear_ratio_above_pivot = 0.0f;
-  float curve_toe_power = 1.5f;
+  float curve_toe_power = 1.15f;
   float curve_shoulder_power = 3.3f;
   float curve_gamma = 2.2f;
   bool auto_gamma = false;

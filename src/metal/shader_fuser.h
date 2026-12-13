@@ -117,6 +117,13 @@ struct FusedPointwiseUniforms {
   // colorbalancergb chroma engine: 0 = linear Rec2020, 1 = Oklab
   uint32_t cb_sat_formula;
   uint32_t _pad_cb[3];
+  // DNG 1.4 color profile tables + DefaultBlackRender optical viewing-flare toe
+  uint32_t dng_hsm_dims[4];   // hueDivs, satDivs, valDivs, encoding (0=lin, 1=sRGB)
+  uint32_t dng_look_dims[4];  // hueDivs, satDivs, valDivs, encoding (0=lin, 1=sRGB)
+  uint32_t dng_has_tc;        // 1 = apply 257-knot ProfileToneCurve LUT
+  float dng_flare_k;          // >0 = apply smooth optical flare toe s*x*(x+a)/(x+k)
+  float dng_flare_s;          // (0.18 + k) / (0.18 + a)
+  float dng_flare_a;          // positive shadow slope floor (prevents deep-shadow crush)
 };
 
 enum FusedStageBits : uint32_t {

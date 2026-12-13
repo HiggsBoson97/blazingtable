@@ -1,8 +1,9 @@
 #include "dng_color.h"
 
-#include <array>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <vector>
 
@@ -16,6 +17,60 @@ namespace {
 // ---------------------------------------------------------------------------
 using Mat3 = std::array<double, 9>;
 using Vec3 = std::array<double, 3>;
+
+// Bit-level IEEE-754 finiteness checks (belt-and-suspenders alongside
+// -fno-fast-math so NaN/Inf exponent patterns are rejected even before float
+// conversion or memcpy).
+inline bool f32_bits_finite(uint32_t bits) {
+  return ((bits >> 23) & 0xFFu) != 0xFFu;
+}
+
+inline bool f64_bits_finite(uint64_t bits) {
+  return ((bits >> 52) & 0x7FFull) != 0x7FFull;
+}
+
+inline bool f32_is_finite(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return f32_bits_finite(bits) && std::isfinite(v);
+}
+
+inline bool f64_is_finite(double v) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return f64_bits_finite(bits) && std::isfinite(v);
+}
+
+// Safe bounds for baked DNG 1.4 3D HSV LUT entries so extreme finite values
+// (e.g. 1e38f) cannot overflow to Inf/NaN in GPU trilinear interpolation or
+// HSV/matrix math while preserving every valid DNG profile with wide headroom.
+constexpr float kMaxLutDeltaHueDeg = 360.0f;
+constexpr float kMaxLutSatScale = 64.0f;
+constexpr float kMaxLutValScale = 64.0f;
+
+inline void sanitize_hsv_entry(float dh_in, float ss_in, float vs_in,
+                               float& dh_out, float& ss_out, float& vs_out) {
+  dh_out = f32_is_finite(dh_in) ? std::clamp(dh_in, -kMaxLutDeltaHueDeg, kMaxLutDeltaHueDeg) : 0.0f;
+  ss_out = (f32_is_finite(ss_in) && ss_in >= 0.0f) ? std::clamp(ss_in, 0.0f, kMaxLutSatScale) : 1.0f;
+  vs_out = (f32_is_finite(vs_in) && vs_in >= 0.0f) ? std::clamp(vs_in, 0.0f, kMaxLutValScale) : 1.0f;
+}
+
+bool valid_tone_curve_knots(const std::vector<float>& xy) {
+  if (xy.size() < 4 || (xy.size() & 1u) != 0u) return false;
+  const size_t n = xy.size() / 2;
+  double prev_x = -1.0;
+  for (size_t i = 0; i < n; ++i) {
+    const float fx = xy[i * 2 + 0];
+    const float fy = xy[i * 2 + 1];
+    if (!f32_is_finite(fx) || !f32_is_finite(fy)) return false;
+    const double x = double(fx);
+    const double y = double(fy);
+    if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) return false;
+    if (i > 0 && !(x > prev_x + 1e-7)) return false;
+    prev_x = x;
+  }
+  return true;
+}
 
 Mat3 load_mat(const float* m) {
   Mat3 r{};
@@ -385,12 +440,22 @@ enum : uint16_t {
   kTagBaselineExposure = 50730,
   kTagCalibrationIlluminant1 = 50778,
   kTagCalibrationIlluminant2 = 50779,
+  kTagProfileHueSatMapDims = 50937,
+  kTagProfileHueSatMapData1 = 50938,
+  kTagProfileHueSatMapData2 = 50939,
+  kTagProfileToneCurve = 50940,
   kTagForwardMatrix1 = 50964,
   kTagForwardMatrix2 = 50965,
+  kTagProfileLookTableDims = 50981,
+  kTagProfileLookTableData = 50982,
+  kTagProfileHueSatMapEncoding = 51107,
+  kTagProfileLookTableEncoding = 51108,
+  kTagBaselineExposureOffset = 51109,
+  kTagDefaultBlackRender = 51110,
 };
 
 enum : uint16_t { kTypeShort = 3, kTypeLong = 4, kTypeRational = 5, kTypeSShort = 8,
-                  kTypeSLong = 9, kTypeSRational = 10 };
+                  kTypeSLong = 9, kTypeSRational = 10, kTypeFloat = 11, kTypeDouble = 12 };
 
 size_t type_size(uint16_t type) {
   switch (type) {
@@ -440,11 +505,148 @@ float dng_illuminant_cct(int32_t light_source) {
 }
 
 float dng_baseline_scale(const DngColorProfile& profile) {
-  if (!profile.has_baseline_exposure) return 1.0f;
-  const double ev = double(profile.baseline_exposure);
-  if (!std::isfinite(ev)) return 1.0f;
+  if (!profile.has_baseline_exposure && !profile.has_baseline_exposure_offset) return 1.0f;
+  double ev = 0.0;
+  if (profile.has_baseline_exposure && f32_is_finite(profile.baseline_exposure))
+    ev += double(profile.baseline_exposure);
+  if (profile.has_baseline_exposure_offset && f32_is_finite(profile.baseline_exposure_offset))
+    ev += double(profile.baseline_exposure_offset);
+  if (!f64_is_finite(ev)) return 1.0f;
   const double scale = std::exp2(std::min(8.0, std::max(-8.0, ev)));
-  return float(scale);
+  return f64_is_finite(scale) ? float(scale) : 1.0f;
+}
+
+bool dng_bake_hue_sat_map_f4(const DngColorProfile& profile, float weight1,
+                             std::vector<float>& out_rgba) {
+  out_rgba.clear();
+  if (!profile.has_hue_sat_map) return false;
+  const size_t n = size_t(profile.hsm_dims[0]) * profile.hsm_dims[1] * profile.hsm_dims[2];
+  if (n == 0 || profile.hsm_data1.size() < n * 3) return false;
+  const bool dual = profile.has_hue_sat_map_dual && profile.hsm_data2.size() >= n * 3;
+  // When illuminants were swapped in interpolate() (t1 > t2), weight1 still refers
+  // to the lower-CCT illuminant; align with the profile's stored data1/data2 order.
+  float w1 = f32_is_finite(weight1) ? std::clamp(weight1, 0.0f, 1.0f) : 1.0f;
+  if (dual && profile.has_dual && profile.cct1 > 0.0f && profile.cct2 > 0.0f &&
+      profile.cct1 > profile.cct2) {
+    w1 = 1.0f - w1;
+  }
+  const float w2 = 1.0f - w1;
+  out_rgba.resize(n * 4);
+  for (size_t i = 0; i < n; ++i) {
+    float dh1 = 0.0f, ss1 = 1.0f, vs1 = 1.0f;
+    sanitize_hsv_entry(profile.hsm_data1[i * 3 + 0],
+                       profile.hsm_data1[i * 3 + 1],
+                       profile.hsm_data1[i * 3 + 2], dh1, ss1, vs1);
+    float dh = dh1, ss = ss1, vs = vs1;
+    if (dual) {
+      float dh2 = 0.0f, ss2 = 1.0f, vs2 = 1.0f;
+      sanitize_hsv_entry(profile.hsm_data2[i * 3 + 0],
+                         profile.hsm_data2[i * 3 + 1],
+                         profile.hsm_data2[i * 3 + 2], dh2, ss2, vs2);
+      dh = w1 * dh1 + w2 * dh2;
+      ss = w1 * ss1 + w2 * ss2;
+      vs = w1 * vs1 + w2 * vs2;
+      sanitize_hsv_entry(dh, ss, vs, dh, ss, vs);
+    }
+    out_rgba[i * 4 + 0] = dh;
+    out_rgba[i * 4 + 1] = ss;
+    out_rgba[i * 4 + 2] = vs;
+    out_rgba[i * 4 + 3] = 0.0f;
+  }
+  return true;
+}
+
+bool dng_bake_look_table_f4(const DngColorProfile& profile,
+                            std::vector<float>& out_rgba) {
+  out_rgba.clear();
+  if (!profile.has_look_table) return false;
+  const size_t n = size_t(profile.look_dims[0]) * profile.look_dims[1] * profile.look_dims[2];
+  if (n == 0 || profile.look_data.size() < n * 3) return false;
+  out_rgba.resize(n * 4);
+  for (size_t i = 0; i < n; ++i) {
+    float dh = 0.0f, ss = 1.0f, vs = 1.0f;
+    sanitize_hsv_entry(profile.look_data[i * 3 + 0],
+                       profile.look_data[i * 3 + 1],
+                       profile.look_data[i * 3 + 2], dh, ss, vs);
+    out_rgba[i * 4 + 0] = dh;
+    out_rgba[i * 4 + 1] = ss;
+    out_rgba[i * 4 + 2] = vs;
+    out_rgba[i * 4 + 3] = 0.0f;
+  }
+  return true;
+}
+
+bool dng_bake_tone_curve_lut(const DngColorProfile& profile, float out_lut[257]) {
+  if (!profile.has_tone_curve || !valid_tone_curve_knots(profile.tone_curve_xy)) {
+    return false;
+  }
+  const size_t n = profile.tone_curve_xy.size() / 2;
+  std::vector<double> xs(n), ys(n);
+  for (size_t i = 0; i < n; ++i) {
+    xs[i] = double(profile.tone_curve_xy[i * 2 + 0]);
+    ys[i] = double(profile.tone_curve_xy[i * 2 + 1]);
+  }
+  // Fritsch-Carlson monotonic cubic Hermite tangents (matches DNG SDK spline).
+  std::vector<double> d(n - 1), m(n, 0.0);
+  for (size_t i = 0; i + 1 < n; ++i) {
+    d[i] = (ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]);
+    if (!f64_is_finite(d[i])) return false;
+  }
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (size_t i = 1; i + 1 < n; ++i) {
+    if (d[i - 1] * d[i] <= 0.0 || std::fabs(d[i - 1]) < 1e-12 || std::fabs(d[i]) < 1e-12) {
+      m[i] = 0.0;
+    } else {
+      const double h0 = xs[i] - xs[i - 1];
+      const double h1 = xs[i + 1] - xs[i];
+      const double w1 = 2.0 * h1 + h0;
+      const double w2 = h1 + 2.0 * h0;
+      m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+      if (!f64_is_finite(m[i])) return false;
+    }
+  }
+  for (size_t i = 0; i + 1 < n; ++i) {
+    if (std::fabs(d[i]) < 1e-12) {
+      m[i] = 0.0;
+      m[i + 1] = 0.0;
+    } else {
+      const double a = m[i] / d[i];
+      const double b = m[i + 1] / d[i];
+      const double r = std::hypot(a, b);
+      if (!f64_is_finite(r)) return false;
+      if (r > 3.0) {
+        const double tau = 3.0 / r;
+        m[i] = tau * a * d[i];
+        m[i + 1] = tau * b * d[i];
+      }
+    }
+  }
+  float tmp_lut[257];
+  for (int k = 0; k < 257; ++k) {
+    const double x = double(k) / 256.0;
+    double y = x;
+    if (x <= xs.front()) {
+      y = ys.front();
+    } else if (x >= xs.back()) {
+      y = ys.back();
+    } else {
+      size_t seg = 0;
+      while (seg + 1 < n && xs[seg + 1] < x) ++seg;
+      const double h = xs[seg + 1] - xs[seg];
+      const double t = (x - xs[seg]) / h;
+      const double t2 = t * t, t3 = t2 * t;
+      const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+      const double h10 = t3 - 2.0 * t2 + t;
+      const double h01 = -2.0 * t3 + 3.0 * t2;
+      const double h11 = t3 - t2;
+      y = h00 * ys[seg] + h10 * h * m[seg] + h01 * ys[seg + 1] + h11 * h * m[seg + 1];
+    }
+    if (!f64_is_finite(y)) return false;
+    tmp_lut[k] = float(std::clamp(y, 0.0, 1.0));
+  }
+  std::memcpy(out_lut, tmp_lut, sizeof(tmp_lut));
+  return true;
 }
 
 bool dng_frame_solve(const DngColorProfile& profile, const float neutral_in[3],
@@ -559,7 +761,12 @@ bool dng_read_tiff_color(const std::string& path, DngColorProfile& out) {
     t.type = rd16(e + 2);
     t.count = rd32(e + 4);
     const size_t esize = type_size(t.type);
-    if (esize == 0 || t.count > 4096) continue;
+    const bool is_lut_tag = (t.tag == kTagProfileHueSatMapData1 ||
+                             t.tag == kTagProfileHueSatMapData2 ||
+                             t.tag == kTagProfileLookTableData ||
+                             t.tag == kTagProfileToneCurve);
+    const uint32_t max_count = is_lut_tag ? (4u << 20) : 4096u;
+    if (esize == 0 || t.count > max_count) continue;
     const uint64_t total = uint64_t(esize) * t.count;
     if (total <= 4) {
       t.is_inline = true;
@@ -621,9 +828,32 @@ bool dng_read_tiff_color(const std::string& path, DngColorProfile& out) {
           v = (std::fabs(d) > 1e-12) ? n / d : 0.0;
           break;
         }
+        case kTypeFloat: {
+          uint32_t bits = little
+              ? (uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24))
+              : ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]));
+          if (!f32_bits_finite(bits)) return false;
+          float fv = 0.0f;
+          std::memcpy(&fv, &bits, sizeof(fv));
+          v = double(fv);
+          break;
+        }
+        case kTypeDouble: {
+          uint64_t bits = 0;
+          if (little) {
+            for (int b = 0; b < 8; ++b) bits |= (uint64_t(p[b]) << (8 * b));
+          } else {
+            for (int b = 0; b < 8; ++b) bits |= (uint64_t(p[b]) << (8 * (7 - b)));
+          }
+          if (!f64_bits_finite(bits)) return false;
+          double dv = 0.0;
+          std::memcpy(&dv, &bits, sizeof(dv));
+          v = dv;
+          break;
+        }
         default: return false;
       }
-      if (!std::isfinite(v)) return false;
+      if (!f64_is_finite(v)) return false;
       // Inline payloads were already byte-swapped into big-endian order above.
       dst[i] = v;
     }
@@ -635,7 +865,12 @@ bool dng_read_tiff_color(const std::string& path, DngColorProfile& out) {
     if (!t) return false;
     double vals[9] = {0};
     if (!read_numbers(*t, 9, vals)) return false;
-    for (int i = 0; i < 9; ++i) dst9[i] = float(vals[i]);
+    float fvals[9];
+    for (int i = 0; i < 9; ++i) {
+      fvals[i] = float(vals[i]);
+      if (!f32_is_finite(fvals[i])) return false;
+    }
+    for (int i = 0; i < 9; ++i) dst9[i] = fvals[i];
     any = true;
     return true;
   };
@@ -666,31 +901,126 @@ bool dng_read_tiff_color(const std::string& path, DngColorProfile& out) {
 
   if (const TiffTag* t = find_tag(kTagAnalogBalance)) {
     double v[3] = {1, 1, 1};
-    if (read_numbers(*t, 3, v) && v[0] > 0.0 && v[1] > 0.0 && v[2] > 0.0) {
+    if (read_numbers(*t, 3, v) && v[0] > 0.0 && v[1] > 0.0 && v[2] > 0.0 &&
+        f32_is_finite(float(v[0])) && f32_is_finite(float(v[1])) && f32_is_finite(float(v[2]))) {
       for (int i = 0; i < 3; ++i) prof.analog_balance[i] = float(v[i]);
     }
   }
   if (const TiffTag* t = find_tag(kTagAsShotNeutral)) {
     double v[3] = {1, 1, 1};
-    if (read_numbers(*t, 3, v) && v[0] > 0.0 && v[1] > 0.0 && v[2] > 0.0) {
+    if (read_numbers(*t, 3, v) && v[0] > 0.0 && v[1] > 0.0 && v[2] > 0.0 &&
+        f32_is_finite(float(v[0])) && f32_is_finite(float(v[1])) && f32_is_finite(float(v[2]))) {
       for (int i = 0; i < 3; ++i) prof.as_shot_neutral[i] = float(v[i]);
       prof.has_as_shot_neutral = true;
     }
   }
   if (const TiffTag* t = find_tag(kTagBaselineExposure)) {
     double v = 0.0;
-    if (read_numbers(*t, 1, &v)) {
+    if (read_numbers(*t, 1, &v) && f32_is_finite(float(v))) {
       prof.baseline_exposure = float(v);
       prof.has_baseline_exposure = true;
     }
   }
+  if (const TiffTag* t = find_tag(kTagBaselineExposureOffset)) {
+    double v = 0.0;
+    if (read_numbers(*t, 1, &v) && f32_is_finite(float(v))) {
+      prof.baseline_exposure_offset = float(v);
+      prof.has_baseline_exposure_offset = true;
+    }
+  }
+  if (const TiffTag* t = find_tag(kTagDefaultBlackRender)) {
+    double v = 0.0;
+    if (read_numbers(*t, 1, &v) && v >= -1e9 && v <= 1e9) {
+      prof.default_black_render = int32_t(v);
+      prof.has_default_black_render = true;
+    }
+  }
+
+  // Helper to read float arrays for ProfileHueSatMapData / ProfileLookTableData / ProfileToneCurve.
+  auto read_float_vec = [&](const TiffTag& t, size_t want, std::vector<float>& dst) -> bool {
+    if (t.type != kTypeFloat || t.count < want || want == 0 || want > (4u << 20)) return false;
+    std::vector<uint8_t> payload;
+    const uint8_t* base = t.inline_raw;
+    if (!t.is_inline) {
+      if (!read_at(t.offset, uint64_t(want) * 4u, payload)) return false;
+      base = payload.data();
+    }
+    std::vector<float> tmp(want);
+    for (size_t i = 0; i < want; ++i) {
+      const uint8_t* p = base + i * 4u;
+      uint32_t bits = little
+          ? (uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24))
+          : ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]));
+      if (!f32_bits_finite(bits)) return false;
+      float fv = 0.0f;
+      std::memcpy(&fv, &bits, sizeof(fv));
+      if (!std::isfinite(fv)) return false;
+      tmp[i] = fv;
+    }
+    dst = std::move(tmp);
+    return true;
+  };
+
+  // DNG 1.4 ProfileHueSatMap (3D HSV LUT, optional dual illuminant)
+  if (const TiffTag* td = find_tag(kTagProfileHueSatMapDims)) {
+    double dims[3] = {0, 0, 0};
+    if (read_numbers(*td, 3, dims) && dims[0] >= 1.0 && dims[1] >= 1.0 && dims[2] >= 1.0 &&
+        dims[0] <= 360.0 && dims[1] <= 128.0 && dims[2] <= 128.0) {
+      const uint32_t hd = uint32_t(dims[0]), sd = uint32_t(dims[1]), vd = uint32_t(dims[2]);
+      const size_t want = size_t(hd) * sd * vd * 3u;
+      if (const TiffTag* t1 = find_tag(kTagProfileHueSatMapData1)) {
+        if (read_float_vec(*t1, want, prof.hsm_data1)) {
+          prof.hsm_dims[0] = hd; prof.hsm_dims[1] = sd; prof.hsm_dims[2] = vd;
+          prof.has_hue_sat_map = true;
+          if (const TiffTag* t2 = find_tag(kTagProfileHueSatMapData2)) {
+            if (read_float_vec(*t2, want, prof.hsm_data2)) prof.has_hue_sat_map_dual = true;
+          }
+          if (const TiffTag* te = find_tag(kTagProfileHueSatMapEncoding)) {
+            double enc = 0.0;
+            if (read_numbers(*te, 1, &enc)) prof.hsm_encoding = (int32_t(enc) == 1) ? 1u : 0u;
+          }
+        }
+      }
+    }
+  }
+
+  // DNG 1.4 ProfileLookTable (3D HSV LUT)
+  if (const TiffTag* td = find_tag(kTagProfileLookTableDims)) {
+    double dims[3] = {0, 0, 0};
+    if (read_numbers(*td, 3, dims) && dims[0] >= 1.0 && dims[1] >= 1.0 && dims[2] >= 1.0 &&
+        dims[0] <= 360.0 && dims[1] <= 128.0 && dims[2] <= 128.0) {
+      const uint32_t hd = uint32_t(dims[0]), sd = uint32_t(dims[1]), vd = uint32_t(dims[2]);
+      const size_t want = size_t(hd) * sd * vd * 3u;
+      if (const TiffTag* t1 = find_tag(kTagProfileLookTableData)) {
+        if (read_float_vec(*t1, want, prof.look_data)) {
+          prof.look_dims[0] = hd; prof.look_dims[1] = sd; prof.look_dims[2] = vd;
+          prof.has_look_table = true;
+          if (const TiffTag* te = find_tag(kTagProfileLookTableEncoding)) {
+            double enc = 0.0;
+            if (read_numbers(*te, 1, &enc)) prof.look_encoding = (int32_t(enc) == 1) ? 1u : 0u;
+          }
+        }
+      }
+    }
+  }
+
+  // DNG 1.4 ProfileToneCurve (pairs of float x, y in [0, 1], strictly increasing x)
+  if (const TiffTag* tc = find_tag(kTagProfileToneCurve)) {
+    if (tc->count >= 4 && (tc->count & 1u) == 0u && tc->count <= 4096u) {
+      std::vector<float> tc_tmp;
+      if (read_float_vec(*tc, tc->count, tc_tmp) && valid_tone_curve_knots(tc_tmp)) {
+        prof.tone_curve_xy = std::move(tc_tmp);
+        prof.has_tone_curve = true;
+      }
+    }
+  }
   if (const TiffTag* t = find_tag(kTagCalibrationIlluminant1)) {
     double v = 0.0;
-    if (read_numbers(*t, 1, &v)) prof.illuminant1 = int32_t(v);
+    if (read_numbers(*t, 1, &v) && v >= -1e9 && v <= 1e9) prof.illuminant1 = int32_t(v);
   }
   if (const TiffTag* t = find_tag(kTagCalibrationIlluminant2)) {
     double v = 0.0;
-    if (read_numbers(*t, 1, &v)) prof.illuminant2 = int32_t(v);
+    if (read_numbers(*t, 1, &v) && v >= -1e9 && v <= 1e9) prof.illuminant2 = int32_t(v);
   } else {
     prof.illuminant2 = prof.illuminant1;
   }

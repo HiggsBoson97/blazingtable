@@ -534,15 +534,15 @@ static const std::vector<OpSpec>& op_specs() {
        // loaded .btgrade keeps them verbatim without promising a pixel change
        // nothing implements.
        {BT_F(agx, look_lift, 0.0), BT_F(agx, look_slope, 1.0), BT_F(agx, look_brightness, 1.0),
-        BT_F(agx, look_saturation, 1.0), BT_F(agx, look_original_hue_mix_ratio, 0.6),
+        BT_F(agx, look_saturation, 1.0), BT_F(agx, look_original_hue_mix_ratio, 0.70),
         BT_F(agx, look_chroma_gain_limit, 0.25),
         BT_F(agx, range_black_relative_ev, -10.0),
         BT_F(agx, range_white_relative_ev, 6.5), BT_X_F(agx, dynamic_range_scaling, 0.1),
         BT_F(agx, curve_pivot_x, 0.606060606061),
-        BT_F(agx, curve_pivot_y_linear_output, 0.18), BT_F(agx, curve_contrast_around_pivot, 3.0),
+        BT_F(agx, curve_pivot_y_linear_output, 0.18), BT_F(agx, curve_contrast_around_pivot, 2.65),
         BT_X_F(agx, curve_linear_ratio_below_pivot, 0.0),
         BT_X_F(agx, curve_linear_ratio_above_pivot, 0.0),
-        BT_F(agx, curve_toe_power, 1.5), BT_F(agx, curve_shoulder_power, 3.3), BT_F(agx, curve_gamma, 2.2),
+        BT_F(agx, curve_toe_power, 1.15), BT_F(agx, curve_shoulder_power, 3.3), BT_F(agx, curve_gamma, 2.2),
         BT_X_B(agx, auto_gamma, 0.0),
         BT_F(agx, curve_target_display_black_ratio, 0.0), BT_F(agx, curve_target_display_white_ratio, 1.0),
         BT_I(agx, base_primaries, 1, 0, 1, 2),
