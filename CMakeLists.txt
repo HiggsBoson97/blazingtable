@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.8.0 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.8.1 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -111,6 +111,7 @@ add_custom_target(metal_shaders ALL DEPENDS ${METAL_LIB})
 # Core Apple Silicon engine static library
 add_library(blazingtable_core STATIC
   src/core/raw_loader.mm
+  src/core/dng_color.cpp
   src/core/module_catalog.cpp
   src/core/btgrade_codec.cpp
   src/core/json.h

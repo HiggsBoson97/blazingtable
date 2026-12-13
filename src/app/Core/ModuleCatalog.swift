@@ -351,6 +351,8 @@ public enum ModuleCatalog {
                 ParamSpec(id: "curve_toe_power", label: "Shadow Toe", min: 0.5, max: 4.0, defaultValue: 1.5, precision: 2),
                 ParamSpec(id: "curve_shoulder_power", label: "Highlight Shoulder", min: 1.0, max: 6.0, defaultValue: 3.3, precision: 2),
                 ParamSpec(id: "look_original_hue_mix_ratio", label: "Hue Preservation", min: 0.0, max: 1.0, defaultValue: 0.6, precision: 2),
+                ParamSpec(id: "look_chroma_gain_limit", label: "Chroma Ceiling", min: 0.0, max: 2.0, defaultValue: 0.25, precision: 2),
+                ParamSpec(id: "base_primaries", label: "Base Primaries", min: 0, max: 2, defaultValue: 1, precision: 0, kind: .choice([("Rec2020 (AgX)", 1), ("Rec709 / sRGB", 2)])),
                 ParamSpec(id: "curve_gamma", label: "Curve Gamma", min: 1.5, max: 3.0, defaultValue: 2.2, precision: 2)
             ],
             presets: [

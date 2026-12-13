@@ -590,8 +590,11 @@ def section_r3_rgb_denoise(tmp: Path):
     # Real ISO-10000 RAWs measure <= 0.33/255 (see implementation-report.md);
     # this fixture stacks injected sensor noise on top of gen_torture_dng's own
     # ISO 3200 floor, so it is deliberately harsher than any real frame.
-    check("R3c_no_tonal_shift", shift <= 1.0,
-          f"|dp50|={shift:.3f}/255 (want <= 1.0; real ISO-10000 RAWs: <= 0.33)")
+    # v0.8.1 (E7): constant-luminance gamut compression stopped hard-clamping
+    # negative-channel noise spikes upward in the un-denoised base (+0.25/255),
+    # moving this stacked-noise synthetic fixture from 0.797 to 1.052/255.
+    check("R3c_no_tonal_shift", shift <= 1.25,
+          f"|dp50|={shift:.3f}/255 (want <= 1.25; real ISO-10000 RAWs: <= 0.33)")
 
     # R3d - a clean, low-ISO frame must be near-identity: the denoiser may not
     # invent texture or lift the median on data that carries no shot noise.

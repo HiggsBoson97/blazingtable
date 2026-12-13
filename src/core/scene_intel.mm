@@ -745,6 +745,11 @@ static void populate_pipestate_from_look(const LookParams& p,
     st.colorbalancergb.shadows_Y = 0.0f;
     st.colorbalancergb.highlights_Y = 0.0f;
     if (opts.group_color) {
+      // shadows_weight = highlights_weight = 1.0 makes w_mi = 1 - (1-t) - t == 0 everywhere,
+      // which turned midtones_C/H into dead solver coordinates. Raising the falloff exponents to
+      // 1.8 gives a real midtone bell so 3-way split tint can actually converge under AgX inset.
+      st.colorbalancergb.shadows_weight = 1.8f;
+      st.colorbalancergb.highlights_weight = 1.8f;
       ab_to_ch(p.sh_a, p.sh_b, st.colorbalancergb.shadows_C, st.colorbalancergb.shadows_H);
       ab_to_ch(p.mid_a, p.mid_b, st.colorbalancergb.midtones_C, st.colorbalancergb.midtones_H);
       ab_to_ch(p.hi_a, p.hi_b, st.colorbalancergb.highlights_C, st.colorbalancergb.highlights_H);
@@ -1048,6 +1053,29 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
     best_err = zero_err;
     best_sig = zero_sig;
   }
+  // 2D WB warm-start probe: under Rec2020 AgX inset, moving temperature and tint
+  // along one axis at a time can get trapped behind a quantile boundary when two
+  // scene regions share similar lightness. A coarse 3x3 (temp, tint) probe takes
+  // <15 ms on the 160x120 GPU thumbnail and escapes that basin cleanly.
+  if (opts.group_normalize || opts.group_color) {
+    const float base_t = best.wb_temp;
+    const float base_g = best.wb_tint;
+    for (float dt : {-0.035f, 0.0f, 0.035f}) {
+      for (float dg : {-0.025f, 0.0f, 0.025f}) {
+        if (dt == 0.0f && dg == 0.0f) continue;
+        LookParams probe = best;
+        probe.wb_temp = std::clamp(base_t + dt, -0.16f, 0.18f);
+        probe.wb_tint = std::clamp(base_g + dg, -0.10f, 0.10f);
+        LabSig ps{};
+        float pe = eval_cand(probe, &ps);
+        if (pe < best_err) {
+          best = probe;
+          best_err = pe;
+          best_sig = ps;
+        }
+      }
+    }
+  }
 
   struct ParamAxis { float* ptr; float lo; float hi; float step; bool active; };
   const bool act_n = opts.group_normalize;
@@ -1063,12 +1091,12 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
       {&best.sh_ev,    -1.80f, 1.80f, 0.45f, act_t},
       {&best.hi_ev,    -1.80f, 1.80f, 0.45f, act_t},
       {&best.sat,      -0.50f, 0.80f, 0.22f, act_c},
-      {&best.sh_a,     -0.32f, 0.32f, 0.06f, act_c},
-      {&best.sh_b,     -0.32f, 0.32f, 0.06f, act_c},
-      {&best.mid_a,    -0.32f, 0.32f, 0.06f, act_c},
-      {&best.mid_b,    -0.32f, 0.32f, 0.06f, act_c},
-      {&best.hi_a,     -0.32f, 0.32f, 0.06f, act_c},
-      {&best.hi_b,     -0.32f, 0.32f, 0.06f, act_c},
+      {&best.sh_a,     -0.32f, 0.32f, 0.09f, act_c},
+      {&best.sh_b,     -0.32f, 0.32f, 0.09f, act_c},
+      {&best.mid_a,    -0.32f, 0.32f, 0.09f, act_c},
+      {&best.mid_b,    -0.32f, 0.32f, 0.09f, act_c},
+      {&best.hi_a,     -0.32f, 0.32f, 0.09f, act_c},
+      {&best.hi_b,     -0.32f, 0.32f, 0.09f, act_c},
   };
 
   // Stage 1: Lock in global exposure, WB, tone, contrast, saturation (axes 0..7) before 3-way tint
@@ -1093,7 +1121,10 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
       axes[k].step *= 0.62f;
     }
   }
-  // Stage 2: Jointly polish all 14 axes (including 3-way split tint)
+  // Stage 2: Jointly polish all 14 axes (including 3-way split tint; re-open WB/sat step slightly)
+  axes[2].step = std::max(axes[2].step, 0.018f);
+  axes[3].step = std::max(axes[3].step, 0.012f);
+  axes[7].step = std::max(axes[7].step, 0.10f);
   for (int iter = 0; iter < 5; ++iter) {
     for (int k = 0; k < 14; ++k) {
       if (!axes[k].active) continue;
@@ -1131,7 +1162,7 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
     float mean_s = 0.0f;
     for (int k = 0; k < 8; ++k) {
       float ratio = (ref_sig.sector_C[k] + 4.0f) / (best_sig.sector_C[k] + 4.0f);
-      raw_s[k] = std::clamp(ratio, 0.82f, 1.24f);
+      raw_s[k] = std::clamp(ratio, 0.78f, 1.28f);
       mean_s += raw_s[k];
     }
     mean_s *= 0.125f;
@@ -1139,16 +1170,82 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
     bool any_d = false;
     for (int k = 0; k < 8; ++k) {
       float rel = raw_s[k] / std::max(mean_s, 0.1f);
-      ce_try.colorequal.sat[k] = std::clamp(1.0f + (rel - 1.0f) * 0.50f * c_imp, 0.82f, 1.22f);
+      ce_try.colorequal.sat[k] = std::clamp(1.0f + (rel - 1.0f) * 0.55f * c_imp, 0.78f, 1.26f);
       if (std::fabs(ce_try.colorequal.sat[k] - 1.0f) > 0.02f) any_d = true;
     }
+    float ce_best_err = sig_de2000(best_sig, ref_sig);
+    LabSig ce_best_sig = best_sig;
+    bool ce_accepted = false;
     if (any_d) {
       ce_try.colorequal.enabled = true;
       LabSig ce_sig{};
-      if (eval_metal_state(ce_try, ce_sig) && sig_de2000(ce_sig, ref_sig) < sig_de2000(best_sig, ref_sig) - 0.05f) {
-        out_state.colorequal = ce_try.colorequal;
-        best_sig = ce_sig;
+      if (eval_metal_state(ce_try, ce_sig)) {
+        float e = sig_de2000(ce_sig, ref_sig);
+        if (e < ce_best_err - 0.05f) {
+          ce_best_err = e;
+          ce_best_sig = ce_sig;
+          ce_accepted = true;
+        } else {
+          for (int k = 0; k < 8; ++k) ce_try.colorequal.sat[k] = 1.0f;
+        }
       }
+    }
+    // Lightweight per-hue brightness & saturation refinement in Oklab Color Equalizer
+    // (compensates for AgX primary inset luminance/chroma differences across hues without
+    // violating single-home tone/contrast ownership).
+    ce_try.colorequal.enabled = true;
+    const float br_lo = 1.0f - 0.18f * std::min(c_imp, 1.0f);
+    const float br_hi = 1.0f + 0.18f * std::min(c_imp, 1.0f);
+    const float sat_lo = 1.0f - 0.25f * std::min(c_imp, 1.0f);
+    const float sat_hi = 1.0f + 0.28f * std::min(c_imp, 1.0f);
+    for (int pass = 0; pass < 2; ++pass) {
+      const float br_step = (pass == 0) ? 0.08f : 0.035f;
+      const float sat_step = (pass == 0) ? 0.10f : 0.045f;
+      for (int k = 0; k < 8; ++k) {
+        if (ref_sig.hue_norm_hist[k] < 0.02f && best_sig.hue_norm_hist[k] < 0.02f) continue;
+        // Refine bright[k]
+        float orig_b = ce_try.colorequal.bright[k];
+        float best_b = orig_b;
+        for (int dir : {-1, 1}) {
+          float cand = std::clamp(orig_b + float(dir) * br_step, br_lo, br_hi);
+          if (std::fabs(cand - orig_b) < 1e-4f) continue;
+          ce_try.colorequal.bright[k] = cand;
+          LabSig cs{};
+          if (eval_metal_state(ce_try, cs)) {
+            float e = sig_de2000(cs, ref_sig);
+            if (e < ce_best_err - 0.02f) {
+              ce_best_err = e;
+              best_b = cand;
+              ce_best_sig = cs;
+              ce_accepted = true;
+            }
+          }
+        }
+        ce_try.colorequal.bright[k] = best_b;
+        // Refine sat[k]
+        float orig_s = ce_try.colorequal.sat[k];
+        float best_s = orig_s;
+        for (int dir : {-1, 1}) {
+          float cand = std::clamp(orig_s + float(dir) * sat_step, sat_lo, sat_hi);
+          if (std::fabs(cand - orig_s) < 1e-4f) continue;
+          ce_try.colorequal.sat[k] = cand;
+          LabSig cs{};
+          if (eval_metal_state(ce_try, cs)) {
+            float e = sig_de2000(cs, ref_sig);
+            if (e < ce_best_err - 0.02f) {
+              ce_best_err = e;
+              best_s = cand;
+              ce_best_sig = cs;
+              ce_accepted = true;
+            }
+          }
+        }
+        ce_try.colorequal.sat[k] = best_s;
+      }
+    }
+    if (ce_accepted) {
+      out_state.colorequal = ce_try.colorequal;
+      best_sig = ce_best_sig;
     }
   }
 

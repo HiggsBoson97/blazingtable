@@ -169,10 +169,21 @@ static void parse_json_mask(const JsonVal& jmask,
     bp.raster_mask_invert = rast->get_b("invert", false);
   }
 
-  // v0.3.0 Native Apple Silicon AI mask (subject / point / box)
+  // v0.3.0 Native Apple Silicon AI mask (subject / point / box) — v0.8.1 adds the
+  // full semantic ladder. `kSupportedAiModes` is the one list; an unknown mode is
+  // a typed error here instead of a silent fall-back to `subject`.
   if (const auto* ai = jmask.get("ai"); ai && ai->is_obj()) {
     out.ai.enabled = true;
     out.ai.mode = ai->get_s("mode", "subject");
+    if (!is_supported_ai_mode(out.ai.mode)) {
+      DiagnosticIssue d;
+      d.severity = "error";
+      d.code = "UNKNOWN_AI_MODE";
+      d.json_pointer = ptr + "/ai/mode";
+      d.message = "Unsupported AI mask mode '" + out.ai.mode + "'; supported modes: " +
+                  kSupportedAiModesList;
+      diags.push_back(std::move(d));
+    }
     out.ai.feather = std::clamp(ai->get_f("feather", 0.02f), 0.002f, 0.5f);
     out.ai.invert = ai->get_b("invert", false);
     out.ai.export_png_path = ai->get_s("export_png", "");
@@ -511,16 +522,20 @@ static const std::vector<OpSpec>& op_specs() {
         BT_I(sigmoid, color_processing, 0, 0, 1), BT_F(sigmoid, hue_preservation, 100.0),
         BT_F(sigmoid, red_inset, 0.0), BT_F(sigmoid, green_inset, 0.0), BT_F(sigmoid, blue_inset, 0.0)}},
       {"agx", BT_EN(agx.enabled), nullptr,
-       // Canonical agx parameter order. The
-       // fields the Metal agx kernel consumes (look, relative-EV range, curve,
-       // inset primaries, primaries kill switch) are the published rendered
-       // contract; the remaining struct fields (hue-mix ratio, dynamic-range
-       // scaling, linear pivot ratios, auto gamma, base primaries,
-       // rotations / outsets / unrotations, hdr purity) are carried native_only so
-       // a loaded .btgrade keeps its look and its primaries verbatim without
-       // promising a pixel change the shader does not implement yet.
+       // Canonical agx parameter order. Everything the AgX stage consumes is a
+       // published rendered knob: the look (lift/slope/brightness/saturation/
+       // original-hue mix/chroma-gain ceiling), the relative-EV range, the curve,
+       // the primaries ladder (inset fractions, per-primary rotations, outsets,
+       // unrotations, master ratios, base primaries) and the primaries kill
+       // switch. The remaining struct fields (dynamic-range scaling, the linear
+       // pivot ratios, auto gamma, completely reverse primaries, white target
+       // from output, hdr purity and master_unrotation_ratio, which can only move
+       // a pixel once a `*_unrotation` is non-zero) stay carried native_only so a
+       // loaded .btgrade keeps them verbatim without promising a pixel change
+       // nothing implements.
        {BT_F(agx, look_lift, 0.0), BT_F(agx, look_slope, 1.0), BT_F(agx, look_brightness, 1.0),
-        BT_F(agx, look_saturation, 1.0), BT_X_F(agx, look_original_hue_mix_ratio, 0.6),
+        BT_F(agx, look_saturation, 1.0), BT_F(agx, look_original_hue_mix_ratio, 0.6),
+        BT_F(agx, look_chroma_gain_limit, 0.25),
         BT_F(agx, range_black_relative_ev, -10.0),
         BT_F(agx, range_white_relative_ev, 6.5), BT_X_F(agx, dynamic_range_scaling, 0.1),
         BT_F(agx, curve_pivot_x, 0.606060606061),
@@ -530,15 +545,15 @@ static const std::vector<OpSpec>& op_specs() {
         BT_F(agx, curve_toe_power, 1.5), BT_F(agx, curve_shoulder_power, 3.3), BT_F(agx, curve_gamma, 2.2),
         BT_X_B(agx, auto_gamma, 0.0),
         BT_F(agx, curve_target_display_black_ratio, 0.0), BT_F(agx, curve_target_display_white_ratio, 1.0),
-        BT_X_I(agx, base_primaries, 1),
+        BT_I(agx, base_primaries, 1, 0, 1, 2),
         ParamSpec{"disable_primaries_adjustments", ParamKind::Bool, 1, 0.0, BT_AT(agx.disable_primaries_adjustments)},
-        BT_F(agx, red_inset, 0.0), BT_X_F(agx, red_rotation, 0.0),
-        BT_F(agx, green_inset, 0.0), BT_X_F(agx, green_rotation, 0.0),
-        BT_F(agx, blue_inset, 0.0), BT_X_F(agx, blue_rotation, 0.0),
-        BT_X_F(agx, master_outset_ratio, 1.0), BT_X_F(agx, master_unrotation_ratio, 1.0),
-        BT_X_F(agx, red_outset, 0.0), BT_X_F(agx, red_unrotation, 0.0),
-        BT_X_F(agx, green_outset, 0.0), BT_X_F(agx, green_unrotation, 0.0),
-        BT_X_F(agx, blue_outset, 0.0), BT_X_F(agx, blue_unrotation, 0.0),
+        BT_F(agx, red_inset, 0.7054), BT_F(agx, red_rotation, -2.256),
+        BT_F(agx, green_inset, 0.4212), BT_F(agx, green_rotation, 1.110),
+        BT_F(agx, blue_inset, 0.2346), BT_F(agx, blue_rotation, 3.186),
+        BT_F(agx, master_outset_ratio, 1.0), BT_X_F(agx, master_unrotation_ratio, 1.0),
+        BT_F(agx, red_outset, 0.0), BT_F(agx, red_unrotation, 0.0),
+        BT_F(agx, green_outset, 0.0), BT_F(agx, green_unrotation, 0.0),
+        BT_F(agx, blue_outset, 0.0), BT_F(agx, blue_unrotation, 0.0),
         BT_X_B(agx, completely_reverse_primaries, 0.0),
         BT_X_B(agx, target_white_from_output, 0.0),
         BT_X_F(agx, hdr_purity, 0.5)}},
@@ -579,7 +594,19 @@ struct CustomKey {
   std::string alias = {};
   bool optional = false;
   const char* effect = "pixels";
+  // Closed string enum (e.g. ai_mask.mode). Empty == any string. Published in the
+  // op catalog as `"allowed":[...]` so introspection and validation cannot
+  // disagree about which values the renderer can actually execute.
+  std::vector<std::string> allowed = {};
 };
+
+// The canonical `ai.mode` closed enum as a vector, for the custom-op key table.
+static std::vector<std::string> ai_mode_enum() {
+  std::vector<std::string> v;
+  v.reserve(kSupportedAiModeCount);
+  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) v.emplace_back(kSupportedAiModes[i]);
+  return v;
+}
 
 static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
   static const std::map<std::string, std::vector<CustomKey>> keys = [] {
@@ -595,7 +622,9 @@ static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
         {"crop", nums({"cx", "cy", "cw", "ch"})},
         {"rgblevels", nums({"black", "gray", "white"})},
         {"rasterfile", {{"mode", "integer"}, {"path", "string"}, {"file", "string"}}},
-        {"ai_mask", {{"mode", "string"}, {"feather", "number"}, {"invert", "boolean"}, {"export_png", "string", 1, "", true, "writes_file"},
+        {"ai_mask", {{std::string("mode"), "string", 1, "", false, "pixels", ai_mode_enum()},
+                     {"feather", "number"}, {"invert", "boolean"},
+                     {"export_png", "string", 1, "", true, "writes_file"},
                      {"points", "points", 1, "", true}, {"box", "number", 4, "", true}}},
         {"colorbalancergb",
          nums({"shadows_Y", "shadows_C", "shadows_H", "midtones_Y", "midtones_C", "midtones_H", "highlights_Y",
@@ -603,10 +632,11 @@ static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
                "highlights_weight", "chroma_shadows", "chroma_midtones", "chroma_highlights", "chroma_global",
                "saturation_shadows", "saturation_midtones", "saturation_highlights", "saturation_global",
                "brilliance_shadows", "brilliance_midtones", "brilliance_highlights", "brilliance_global",
-               "mask_grey_fulcrum", "vibrance", "contrast", "grey_fulcrum"})},
+               "mask_grey_fulcrum", "vibrance", "contrast", "grey_fulcrum", "hue_angle"})},
         {"colorequal", {{"hue_shift", "number"}, {"smoothing_hue", "number"}, {"threshold", "number"},
                         {"sat", "number", 8}, {"hue", "number", 8}, {"bright", "number", 8}}},
     };
+    k["colorbalancergb"].push_back({"saturation_formula", "integer"});
     for (int i = 0; i < 8; ++i)
       for (const char* p : {"sat", "hue", "bright"})
         k["colorequal"].push_back({std::string(p) + "_" + kColorEqualNames[i], "number", 1,
@@ -896,6 +926,7 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
         if (!k.alias.empty()) pm.alias_of = k.alias;
         pm.optional = k.optional;
         pm.effect = k.effect;
+        pm.allowed = k.allowed;
         m.params.push_back(std::move(pm));
       }
       out.push_back(std::move(m));
@@ -988,6 +1019,12 @@ std::string engine_op_catalog_json() {
         for (size_t k = 0; k < p.values.size(); ++k) os << (k ? "," : "") << p.values[k];
         os << "]";
       }
+      if (!p.allowed.empty()) {
+        os << ",\"allowed\":[";
+        for (size_t k = 0; k < p.allowed.size(); ++k)
+          os << (k ? "," : "") << "\"" << json_escape(p.allowed[k]) << "\"";
+        os << "]";
+      }
       if (!p.alias_of.empty()) os << ",\"alias_of\":\"" << json_escape(p.alias_of) << "\"";
       if (p.optional) os << ",\"optional\":true";
       if (p.effect != "pixels") os << ",\"effect\":\"" << json_escape(p.effect) << "\"";
@@ -1001,6 +1038,16 @@ std::string engine_op_catalog_json() {
 
 std::string engine_mask_schema_json() {
   std::ostringstream os;
+  // The AI mode list is generated from `kSupportedAiModes`, never retyped: this
+  // is the same table `parse_json_mask()`, the `ai_mask` op validator and
+  // `grade.validate` consult, so the advertised contract cannot drift from what
+  // the ANE engine can segment.
+  std::string ai_modes;
+  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) {
+    ai_modes += (i ? ",\"" : "\"");
+    ai_modes += kSupportedAiModes[i];
+    ai_modes += "\"";
+  }
   os << "{\"space\":[\"upright\",\"sensor\"],\"default_space\":\"upright\""
      << ",\"shapes\":[\"ellipse\",\"circle\",\"gradient\",\"brush\",\"path\"]"
      << ",\"shape_ops\":[\"union\",\"intersect\",\"diff\"],"
@@ -1010,7 +1057,7 @@ std::string engine_mask_schema_json() {
      << "\"parametric_fields\":[\"min\",\"low\",\"high\",\"max\",\"boost\",\"feather\",\"blur\"],"
      << "\"raster\":{\"fields\":[\"source\",\"instance\",\"id\",\"invert\"],"
      << "\"sources\":[\"rasterfile\"]},"
-     << "\"ai\":{\"modes\":[\"subject\",\"point\",\"box\"],"
+     << "\"ai\":{\"modes\":[" << ai_modes << "],"
      << "\"fields\":[\"mode\",\"feather\",\"invert\",\"points\",\"box\"]},"
      << "\"blend_modes\":[\"normal\",\"multiply\",\"luminance\",\"chroma\"],"
      << "\"combine\":[\"exclusive\",\"inclusive\"]}";
@@ -1214,6 +1261,9 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
     emit_json_number(os, cb.contrast, "contrast");
     os << ",\"grey_fulcrum\":";
     emit_json_number(os, cb.grey_fulcrum, "grey_fulcrum");
+    os << ",\"hue_angle\":";
+    emit_json_number(os, cb.hue_angle, "hue_angle");
+    os << ",\"saturation_formula\":" << cb.saturation_formula;
     os << "}";
     emit_mask_tail(cb.mask);
     os << "}";
@@ -1539,6 +1589,18 @@ static void validate_custom_params(const std::string& op,
       if (!value.is_str()) {
         add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
                        "Parameter '" + key + "' for operation '" + op + "' must be a string");
+        continue;
+      }
+      if (!ck->allowed.empty() &&
+          std::find(ck->allowed.begin(), ck->allowed.end(), value.str) == ck->allowed.end()) {
+        std::string allowed_list;
+        for (const auto& a : ck->allowed) allowed_list += (allowed_list.empty() ? "" : ", ") + a;
+        // `ai.mode` has its own boundary code so an agent can branch on it
+        // instead of pattern-matching a message.
+        add_param_diag(diags, op == "ai_mask" && key == "mode" ? "UNKNOWN_AI_MODE" : "INVALID_PARAM_VALUE",
+                       op, inst, kp,
+                       "Unsupported value '" + value.str + "' for '" + key + "'; supported values: " +
+                           allowed_list);
       }
       continue;
     }
@@ -1829,6 +1891,8 @@ bool lower_edit_spec(const std::string& json_text,
         cb.shadows_weight = params->get_f("shadows_weight", 1.0f);
         cb.highlights_weight = params->get_f("highlights_weight", 1.0f);
         cb.mask_grey_fulcrum = params->get_f("mask_grey_fulcrum", 0.1845f);
+        cb.hue_angle = params->get_f("hue_angle", 0.0f);
+        cb.saturation_formula = params->get_i("saturation_formula", 1);
       }
       if (mask) parse_json_mask(*mask, exif_orient, cb.mask, out_state.diagnostics, ptr + "/mask");
       bool replaced = false;

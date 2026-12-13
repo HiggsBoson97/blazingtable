@@ -8,5 +8,5 @@
 // string. The fallback below only exists so a standalone `clang++ -fsyntax-only`
 // of a single file still compiles.
 #ifndef BLAZINGTABLE_VERSION
-#define BLAZINGTABLE_VERSION "0.8.0"
+#define BLAZINGTABLE_VERSION "0.8.1"
 #endif

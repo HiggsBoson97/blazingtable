@@ -1,6 +1,9 @@
 #pragma once
 
+#include "core/dng_color.h"
+
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -107,6 +110,39 @@ struct ParametricMask {
   bool invert = false;
 };
 
+// =============================================================================
+// THE ONE canonical `ai.mode` list.
+//
+// Every surface that advertises or accepts an AI mask mode resolves membership
+// through this table and nothing else:
+//   * `engine_mask_schema_json()`      (`schema masks` / `schema all`)
+//   * `engine_op_catalog_json()`       (`schema ops`, the `ai_mask` op entry)
+//   * `parse_json_mask()`              (an `ai` mask object on any op)
+//   * `validate_custom_params()`       (the standalone `ai_mask` op)
+//   * `bt::studio::check_mask()`       (`grade.validate` on a `.btgrade` graph)
+//   * the ANE engine's mode switch      (`src/silicon/ane_engine.mm`)
+// The eight semantic prompts are Apple Vision / CoreML mattes; `point` and `box`
+// are the interactive seed modes. Anything else is a typed error
+// (`UNKNOWN_AI_MODE`) instead of a silent fall-through to `subject`, which is
+// what let `ai: {mode: "skin"}` pass `grade.validate` while the engine mask
+// schema never advertised it.
+// =============================================================================
+inline constexpr const char* kSupportedAiModes[] = {
+    "subject", "background", "sky",    "skin",    "hair",
+    "eyes",    "teeth",      "clothes", "point",   "box"};
+inline constexpr std::size_t kSupportedAiModeCount =
+    sizeof(kSupportedAiModes) / sizeof(kSupportedAiModes[0]);
+// Comma-separated form for human-facing diagnostics ("subject, background, ...").
+inline const char* const kSupportedAiModesList =
+    "subject, background, sky, skin, hair, eyes, teeth, clothes, point, box";
+
+inline bool is_supported_ai_mode(const std::string& mode) {
+  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) {
+    if (mode == kSupportedAiModes[i]) return true;
+  }
+  return false;
+}
+
 struct AiMaskPoint {
   float x = 0.5f;   // normalized [0..1]
   float y = 0.5f;
@@ -115,7 +151,7 @@ struct AiMaskPoint {
 
 struct AiMaskSpec {
   bool enabled = false;
-  std::string mode = "subject";  // "subject" | "point" | "box"
+  std::string mode = "subject";  // one of kSupportedAiModes
   std::vector<AiMaskPoint> points;
   bool has_box = false;
   float box[4] = {0.0f, 0.0f, 1.0f, 1.0f};  // x0, y0, x1, y1
@@ -388,17 +424,39 @@ struct AgXParams {
 
   int32_t base_primaries = 1;  // DT_AGX_REC2020
   bool disable_primaries_adjustments = false;
-  float red_inset = 0.0f, red_rotation = 0.0f;
-  float green_inset = 0.0f, green_rotation = 0.0f;
-  float blue_inset = 0.0f, blue_rotation = 0.0f;
+  // Physically grounded inset: these fractions/rotations reproduce the reference
+  // AgX "Base Inset" matrix (Rec2020 -> inset) to ~2e-16, i.e. the chroma
+  // compression Troy Sobotka's AgX actually applies before the sigmoid. The
+  // previous defaults (all zero = identity) shipped no inset at all, which is
+  // what let the daylight midtones drift +34..46% in a* on DSC01081/1134/1322/
+  // 1340: an uninjured sigmoid stretches the red primary's chroma instead of
+  // compressing it. Every fraction keeps the white-point row sums at 1, so
+  // neutral grey stays exactly neutral.
+  float red_inset = 0.7054f, red_rotation = -2.256f;
+  float green_inset = 0.4212f, green_rotation = 1.110f;
+  float blue_inset = 0.2346f, blue_rotation = 3.186f;
   float master_outset_ratio = 1.0f;
   float master_unrotation_ratio = 1.0f;
+  // `*_outset` adds to the corresponding inset depth of the inverse transform and
+  // `*_unrotation` adds to its rotation, so 0/0 keeps the outset the exact
+  // inverse of the inset (the shipped behaviour, and the only setting that fully
+  // cancels the chroma shear). master_unrotation_ratio scales the unrotation
+  // angles, so on its own (all unrotations 0) it moves no pixel.
   float red_outset = 0.0f, red_unrotation = 0.0f;
   float green_outset = 0.0f, green_unrotation = 0.0f;
   float blue_outset = 0.0f, blue_unrotation = 0.0f;
   bool completely_reverse_primaries = false;
   bool target_white_from_output = false;
   float hdr_purity = 0.5f;
+  // Perceptual ceiling on the chroma the tonal curve may *add* over the pre-curve
+  // (post-inset) signal, expressed as a fraction of that signal's Oklab chroma
+  // and applied with a smooth exponential knee. The generalized sigmoid alone
+  // boosts midtone chroma ~30% (dark skin a*) and then desaturates highlights
+  // ~50%, so every render rolled the daylight midtones red; 0.25 keeps the
+  // midtone imbalance inside +-15% of a* while leaving the highlight rolloff
+  // intact. 0 pins chroma exactly to the pre-curve signal, 1+ effectively
+  // disables the ceiling.
+  float look_chroma_gain_limit = 0.25f;
 
   // Legacy convenience aliases (for GUI/C-API compatibility)
   float exposure = 0.0f;
@@ -905,6 +963,12 @@ struct RawImageInfo {
   float cam_to_rec2020[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   // 3x3 row-major camera RGB -> linear sRGB
   float cam_to_srgb[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  // DNG 1.4 dual-illuminant calibration kept verbatim so the engine can rebuild
+  // `cam_to_rec2020` for the frame's own illuminant (and for a WB override)
+  // instead of baking a single D65 matrix for every frame of a camera.
+  // `cam_to_rec2020` above already includes 2^BaselineExposure on the LibRaw
+  // path; `dng.has_baseline_exposure` records the raw tag either way.
+  DngColorProfile dng;
   std::string make;
   std::string model;
   std::string lens_name;
@@ -951,6 +1015,7 @@ struct PipeStats {
   double ai_mask_ms = 0.0;
   double ai_rgb_denoise_ms = 0.0;
   double ai_upscale_ms = 0.0;
+  float ai_preview_exposure = 1.0f;  // scene-linear lift applied to the shared ANE/Vision preview (1.0 == untouched)
   std::string ai_mask_backend;
   std::string ai_raw_denoise_backend;
   float ai_raw_denoise_sigma_q = 0.0f;  // effective normalized-domain noise sigma used by the Bayer VST denoiser

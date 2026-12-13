@@ -95,7 +95,7 @@ struct FusedPointwiseUniforms {
   float agx_lift, agx_slope, agx_brightness, agx_sat;
   float agx_black_ev, agx_white_ev, agx_pivot_x, agx_pivot_y;
   float agx_contrast, agx_toe_p, agx_sh_p, agx_gamma;
-  float agx_target_black, agx_target_white, _pad_agx0, _pad_agx1;
+  float agx_target_black, agx_target_white, agx_hue_mix, agx_chroma_gain;
   float agx_inset[12];
   float agx_outset[12];
 
@@ -111,6 +111,12 @@ struct FusedPointwiseUniforms {
 
   // ColorOut (Rec2020 -> Output Space) as 3 float4 rows
   float work_to_out[12];
+  // ColorOut primaries <-> XYZ (D65) for the constant-hue gamut roll-off
+  float out_oxyz[12];
+  float out_ixyz[12];
+  // colorbalancergb chroma engine: 0 = linear Rec2020, 1 = Oklab
+  uint32_t cb_sat_formula;
+  uint32_t _pad_cb[3];
 };
 
 enum FusedStageBits : uint32_t {

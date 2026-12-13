@@ -31,6 +31,10 @@ struct AiPreviewUniforms {
   uint src_h;
   uint dst_w;
   uint dst_h;
+  float exposure;
+  float _pad0;
+  float _pad1;
+  float _pad2;
 };
 
 struct AiMaskRefineUniforms {
@@ -246,6 +250,19 @@ struct AiMaskPreviewSampleUniforms {
   uint _pad1;
   uint _pad2;
   float4 crop;   // upright crop box (x0, y0, x1, y1), identity when disabled
+  // The render's OWN `colorin` matrix (camera primaries -> linear Rec2020). The
+  // demosaiced sensor frame is un-converted camera RGB, so skipping this handed
+  // Vision an out-of-gamut image: floodlit ISO-4000 portraits then produced zero
+  // face detections and `ai.skin` fell through to a whole-frame Lab locus.
+  float4 row0;
+  float4 row1;
+  float4 row2;
+  // Host-computed scene-linear auto-exposure (>= 1.0, highlight-capped) so a
+  // dark frame lands in the display range Vision/CoreML expect.
+  float exposure;
+  float _pad3;
+  float _pad4;
+  float _pad5;
 };
 
 kernel void ai_mask_preview_sample_f4(device const float4* src [[buffer(0)]],
@@ -273,7 +290,12 @@ kernel void ai_mask_preview_sample_f4(device const float4* src [[buffer(0)]],
   const float4 c10 = src[uint(y0) * u.src_w + uint(x1)];
   const float4 c01 = src[uint(y1) * u.src_w + uint(x0)];
   const float4 c11 = src[uint(y1) * u.src_w + uint(x1)];
-  dst[gid.y * u.dst_w + gid.x] = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+  const float3 cam = mix(mix(c00.rgb, c10.rgb, fx), mix(c01.rgb, c11.rgb, fx), fy);
+  // Same conversion the pipeline's `colorin` performs (identity for already-Rec2020
+  // RGB input), then the auto-exposure lift. Both are cached with the preview, so
+  // every AI mask in a render and the `export_png` matte share identical bytes.
+  const float3 rec2020 = float3(dot(u.row0.xyz, cam), dot(u.row1.xyz, cam), dot(u.row2.xyz, cam));
+  dst[gid.y * u.dst_w + gid.x] = float4(max(rec2020 * u.exposure, 0.0f), 1.0f);
 }
 
 kernel void ai_preview_bgra8_from_f4(device const float4* src [[buffer(0)]],
@@ -283,7 +305,7 @@ kernel void ai_preview_bgra8_from_f4(device const float4* src [[buffer(0)]],
   if (gid.x >= u.dst_w || gid.y >= u.dst_h) return;
   uint sx = min(uint((float(gid.x) + 0.5f) * (float(u.src_w) / float(u.dst_w))), u.src_w - 1u);
   uint sy = min(uint((float(gid.y) + 0.5f) * (float(u.src_h) / float(u.dst_h))), u.src_h - 1u);
-  float3 rgb = max(src[sy * u.src_w + sx].rgb, 0.0f);
+  float3 rgb = max(src[sy * u.src_w + sx].rgb * u.exposure, 0.0f);
   // Mild Reinhard tone-compress so HDR highlights stay visible to Vision/SAM
   rgb = rgb / (1.0f + rgb * 0.5f);
   float3 srgb = rec2020_to_srgb_approx(rgb);

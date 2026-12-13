@@ -161,6 +161,12 @@ class MetalEngine {
                                 uint32_t sensor_src_h = 0,
                                 uint32_t flip_mode = 1,
                                 const CropParams& crop = CropParams{});
+  // Rebuilds the camera -> Rec2020 matrix for the WB the render will actually
+  // apply. On a DNG with two calibrations an overridden white balance must move
+  // the matrix to the illuminant that override implies, not stay pinned at the
+  // shot illuminant (a fixed matrix turns a tungsten frame into yellow-green
+  // skin the moment the user nudges temperature).
+  void update_active_color_matrix(const PipeState& state);
   void fill_fused_fp32_uniforms(const PipeState& state,
                                 uint32_t w,
                                 uint32_t h,
@@ -212,6 +218,7 @@ class MetalEngine {
   id<MTLBuffer> buf_ai_preview_f4_ = nil;
   uint32_t ai_preview_w_ = 0, ai_preview_h_ = 0;
   bool ai_preview_valid_ = false;
+  float ai_preview_exposure_ = 1.0f;
   id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_sensor_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_rgb_denoise_ = nil;
@@ -293,6 +300,8 @@ class MetalEngine {
   uint64_t cached_mask_exp_hash_ = 0;
   uint64_t cached_mask_cb_hash_ = 0;
   float cached_wb_[3] = {0, 0, 0};
+  // camera -> Rec2020 actually bound for this render (see update_active_color_matrix).
+  float cam_to_rec2020_active_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   bool cached_hl_ = true;
   bool cached_raw_denoise_ = false;
   float cached_raw_denoise_str_ = 0.0f;

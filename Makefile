@@ -26,6 +26,7 @@ PY_SUITES := \
 	bench/test_v060.py \
 	bench/test_v070.py \
 	bench/test_v071_visual_invariants.py \
+	bench/test_skin_color_truth.py \
 	tests/test_p6_independent_blazingtable.py
 
 .PHONY: all build install install-app install-skill forbidden-libs privacy audit test bench-smoke package clean
