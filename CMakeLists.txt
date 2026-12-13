@@ -111,6 +111,7 @@ add_custom_target(metal_shaders ALL DEPENDS ${METAL_LIB})
 # Core Apple Silicon engine static library
 add_library(blazingtable_core STATIC
   src/core/raw_loader.mm
+  src/core/dng_color.cpp
   src/core/module_catalog.cpp
   src/core/btgrade_codec.cpp
   src/core/json.h

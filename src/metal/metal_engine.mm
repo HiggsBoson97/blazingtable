@@ -1010,6 +1010,22 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
   return true;
 }
 
+void MetalEngine::update_active_color_matrix(const PipeState& state) {
+  std::memcpy(cam_to_rec2020_active_, raw_.info.cam_to_rec2020, sizeof(cam_to_rec2020_active_));
+  const DngColorProfile& prof = raw_.info.dng;
+  // Dual-illuminant DNGs only: a single calibration has nothing to interpolate,
+  // and the decoder's matrix is the one the as-shot path uses.
+  if (!prof.valid || !prof.has_dual || !state.temperature.override_wb) return;
+  float neutral[3];
+  for (int i = 0; i < 3; ++i) {
+    const float gain = state.temperature.mul[i];
+    if (!(gain > 1e-6f) || !std::isfinite(gain)) return;
+    neutral[i] = 1.0f / gain;
+  }
+  float m[9];
+  if (dng_camera_to_rec2020(prof, neutral, m)) std::memcpy(cam_to_rec2020_active_, m, sizeof(m));
+}
+
 void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
                                            uint32_t w,
                                            uint32_t h,
@@ -1026,7 +1042,7 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
 
   if (include_colorin) {
     sb |= STAGE_COLORIN;
-    set_mat3_packed12(u.cam_to_rec2020, raw_.info.cam_to_rec2020);
+    set_mat3_packed12(u.cam_to_rec2020, cam_to_rec2020_active_);
   }
   const ExposureParams& ep = state.exposure_instances.empty() ? state.exposure : state.exposure_instances.front();
   if (ep.enabled) {
@@ -1268,6 +1284,8 @@ bool MetalEngine::execute(const PipeState& state,
   stats = PipeStats{};
   stats.out_width = work_w; stats.out_height = work_h;
   stats.fp32_pipeline = true; stats.used_fusion = state.enable_fusion;
+
+  update_active_color_matrix(state);
 
   // Compute DAG hash of ALL upstream spatial/sensor/geometry stages!
   uint64_t sh = 14695981039346656037ULL;
@@ -1942,7 +1960,7 @@ bool MetalEngine::execute(const PipeState& state,
       // ColorIn (RAW -> linear Rec2020)
       if (!raw_.info.is_rgb_input) {
         Mat3UniformsGPU cu{}; cu.width = work_w; cu.height = work_h;
-        set_mat3_rows(cu.row0, cu.row1, cu.row2, raw_.info.cam_to_rec2020);
+        set_mat3_rows(cu.row0, cu.row1, cu.row2, cam_to_rec2020_active_);
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setBytes:&cu length:sizeof(cu) atIndex:2];
         dispatch_2d(enc, pso_colorin_f4_, work_w, work_h);

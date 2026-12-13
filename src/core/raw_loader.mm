@@ -766,6 +766,9 @@ static bool parse_pfm_header(FILE* fp, uint32_t& w, uint32_t& h, bool& is_rgb, f
 // ZERO-COPY: the FP32 image is rendered straight into an MTLBuffer-backed
 // RGBA32Float texture in extended linear Rec.2020, never through a CPU loop.
 // =============================================================================
+static bool fill_dng_color_profile(const std::string& path, const libraw_dng_color_t* lr_color,
+                                   const libraw_dng_levels_t* lr_levels, DngColorProfile& out);
+
 static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path, LoadedRaw& out,
                                 double t0, std::string& err) {
   if (@available(macOS 12.0, *)) {
@@ -855,6 +858,10 @@ static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path, L
       out.info.has_auto_lens = true;
       out.info.auto_lens_source = "ciraw_native";
       out.info.auto_lens_sharpness = 0.45f;
+      // Record the DNG calibration for provenance/tests, but do NOT rebuild the
+      // matrix here: CIRAWFilter already applies its own DNG colour pipeline
+      // (including BaselineExposure), so overriding either would double-count.
+      fill_dng_color_profile(path, nullptr, nullptr, out.info.dng);
       const float eye[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
       std::memcpy(out.info.cam_to_rec2020, eye, sizeof(eye));
       std::memcpy(out.info.cam_to_srgb, eye, sizeof(eye));
@@ -864,6 +871,88 @@ static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path, L
   }
   err = "CIRAWFilter requires macOS 12 or newer";
   return false;
+}
+
+// DNG 1.4 colour calibration. The direct, bounds-checked TIFF IFD0 read is
+// authoritative (LibRaw does not always surface profile 2's forward matrix or
+// the analog balance); LibRaw's already-parsed copy is the fallback for files
+// whose IFD0 the walker cannot reach. `colour_authoritative` reports which
+// source won so a diagnostic can say whether the frame matrix came from the
+// file tags or from the decoder.
+static bool fill_dng_color_profile(const std::string& path, const libraw_dng_color_t* lr_color,
+                                   const libraw_dng_levels_t* lr_levels, DngColorProfile& out) {
+  out = DngColorProfile{};
+  if (dng_read_tiff_color(path, out)) return true;
+  out = DngColorProfile{};
+  if (!lr_color) return false;
+  const bool has1 = std::fabs(lr_color[0].colormatrix[0][0]) + std::fabs(lr_color[0].colormatrix[0][1]) +
+                        std::fabs(lr_color[0].colormatrix[0][2]) + std::fabs(lr_color[0].colormatrix[1][1]) > 1e-4f;
+  if (!has1) return false;
+  auto read_cm = [](const float src[4][3], float dst[9]) {
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) dst[r * 3 + c] = src[r][c];
+  };
+  auto read_cc = [](const float src[4][4], float dst[9]) {
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) dst[r * 3 + c] = src[r][c];
+  };
+  auto read_fm = [](const float src[3][4], float dst[9]) {
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) dst[r * 3 + c] = src[r][c];
+  };
+  auto any9 = [](const float m[9]) {
+    float s = 0.0f;
+    for (int i = 0; i < 9; ++i) s += std::fabs(m[i]);
+    return s > 1e-4f;
+  };
+  read_cm(lr_color[0].colormatrix, out.color_matrix1);
+  read_cc(lr_color[0].calibration, out.calibration1);
+  read_fm(lr_color[0].forwardmatrix, out.forward_matrix1);
+  out.illuminant1 = int32_t(lr_color[0].illuminant);
+  read_cm(lr_color[1].colormatrix, out.color_matrix2);
+  out.has_dual = any9(out.color_matrix2);
+  if (out.has_dual) {
+    read_cc(lr_color[1].calibration, out.calibration2);
+    read_fm(lr_color[1].forwardmatrix, out.forward_matrix2);
+    out.illuminant2 = int32_t(lr_color[1].illuminant);
+  } else {
+    for (int i = 0; i < 9; ++i) {
+      out.color_matrix2[i] = out.color_matrix1[i];
+      out.calibration2[i] = out.calibration1[i];
+      out.forward_matrix2[i] = out.forward_matrix1[i];
+    }
+    out.illuminant2 = out.illuminant1;
+  }
+  out.has_forward = any9(out.forward_matrix1);
+  out.has_forward_dual = out.has_forward && any9(out.forward_matrix2);
+  out.has_calibration = any9(out.calibration1);
+  if (!out.has_calibration) {
+    const float eye[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    for (int i = 0; i < 9; ++i) {
+      out.calibration1[i] = eye[i];
+      out.calibration2[i] = eye[i];
+    }
+  }
+  out.cct1 = dng_illuminant_cct(out.illuminant1);
+  out.cct2 = dng_illuminant_cct(out.illuminant2);
+  if (lr_levels) {
+    if (lr_levels->asshotneutral[0] > 0.0f && lr_levels->asshotneutral[1] > 0.0f &&
+        lr_levels->asshotneutral[2] > 0.0f) {
+      for (int i = 0; i < 3; ++i) out.as_shot_neutral[i] = lr_levels->asshotneutral[i];
+      out.has_as_shot_neutral = true;
+    }
+    if (lr_levels->analogbalance[0] > 0.0f && lr_levels->analogbalance[1] > 0.0f &&
+        lr_levels->analogbalance[2] > 0.0f) {
+      for (int i = 0; i < 3; ++i) out.analog_balance[i] = lr_levels->analogbalance[i];
+    }
+    if (lr_levels->baseline_exposure > -100.0f && lr_levels->baseline_exposure < 100.0f) {
+      out.baseline_exposure = lr_levels->baseline_exposure;
+      out.has_baseline_exposure = true;
+    }
+  }
+  out.valid = true;
+  out.from_tiff = false;
+  return true;
 }
 
 static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path, LoadedRaw& out,
@@ -1026,6 +1115,41 @@ static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path, 
   }
   std::memcpy(out.info.cam_to_srgb, cam_to_srgb, sizeof(cam_to_srgb));
   mat3_mul(kSrgbToRec2020, cam_to_srgb, out.info.cam_to_rec2020);
+
+  // ---- DNG 1.4 dual-illuminant colour calibration -------------------------
+  // LibRaw's `rgb_cam` is a single per-camera-model matrix: it cannot know that
+  // two calibrations were shipped with two illuminants, so a warm (tungsten /
+  // floodlight) frame gets the same matrix as a daylight frame and its skin
+  // tones drift yellow-green. Rebuild camera -> Rec2020 from the file's own
+  // calibration pair, interpolated for the illuminant this frame actually saw,
+  // adapted with Bradford D50 -> D65, and folded through 2^BaselineExposure so
+  // the DNG reference exposure is honoured in scene-linear FP32 (it applies
+  // whether or not an `exposure` op exists, and identically with/without
+  // fusion because it is baked into the ColorIn stage matrix).
+  if (fill_dng_color_profile(path, &col.dng_color[0], &col.dng_levels, out.info.dng) &&
+      out.info.dng.valid) {
+    DngColorProfile& prof = out.info.dng;
+    float neutral[3];
+    if (prof.has_as_shot_neutral) {
+      neutral[0] = prof.as_shot_neutral[0];
+      neutral[1] = prof.as_shot_neutral[1];
+      neutral[2] = prof.as_shot_neutral[2];
+    } else {
+      neutral[0] = (out.info.wb_mul[0] > 1e-6f) ? 1.0f / out.info.wb_mul[0] : 1.0f;
+      neutral[1] = 1.0f;
+      neutral[2] = (out.info.wb_mul[2] > 1e-6f) ? 1.0f / out.info.wb_mul[2] : 1.0f;
+    }
+    float cct = 0.0f, tint = 0.0f, weight1 = 0.0f;
+    if (dng_frame_solve(prof, neutral, cct, tint, weight1)) {
+      prof.frame_cct = cct;
+      prof.frame_tint = tint;
+      prof.frame_weight1 = weight1;
+    }
+    float dng_matrix[9];
+    if (dng_camera_to_rec2020(prof, neutral, dng_matrix)) {
+      std::memcpy(out.info.cam_to_rec2020, dng_matrix, sizeof(dng_matrix));
+    }
+  }
 
   const size_t nbytes = size_t(sz.raw_width) * sz.raw_height * sizeof(uint16_t);
   out.raw_buffer = [device newBufferWithLength:nbytes options:MTLResourceStorageModeShared];

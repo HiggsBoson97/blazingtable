@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/dng_color.h"
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -905,6 +907,12 @@ struct RawImageInfo {
   float cam_to_rec2020[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   // 3x3 row-major camera RGB -> linear sRGB
   float cam_to_srgb[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  // DNG 1.4 dual-illuminant calibration kept verbatim so the engine can rebuild
+  // `cam_to_rec2020` for the frame's own illuminant (and for a WB override)
+  // instead of baking a single D65 matrix for every frame of a camera.
+  // `cam_to_rec2020` above already includes 2^BaselineExposure on the LibRaw
+  // path; `dng.has_baseline_exposure` records the raw tag either way.
+  DngColorProfile dng;
   std::string make;
   std::string model;
   std::string lens_name;
