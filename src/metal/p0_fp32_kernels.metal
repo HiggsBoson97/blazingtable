@@ -151,7 +151,7 @@ struct ColorBalanceRGBUniforms {
   float grey_fulcrum;
   float contrast;
   float hue_angle_rad;
-  float _pad0;
+  uint sat_formula;   // 0 = linear Rec2020, 1 = Oklab (default)
 };
 
 struct AgXUniforms {
@@ -219,6 +219,13 @@ struct ColorOutUniforms {
   float4 row0;
   float4 row1;
   float4 row2;
+  // Output primaries <-> XYZ (D65), used by the constant-hue gamut roll-off.
+  float4 ox0;
+  float4 ox1;
+  float4 ox2;
+  float4 ix0;
+  float4 ix1;
+  float4 ix2;
 };
 
 struct SpatialF32Uniforms {
@@ -768,7 +775,182 @@ kernel void channelmixerrgb_f4(device const float4* src [[buffer(0)]],
 }
 
 // =============================================================================
-// 7. COLOREQUAL v4 (8-Node Periodic Smooth Hue/Sat/Brightness Equalizer, FP32!)
+// 0. SHARED PERCEPTUAL COLOR SCIENCE
+// =============================================================================
+// Every helper in this block is emitted *verbatim* into the fused ShaderGraph
+// fuser (src/metal/shader_fuser.mm) as well, so the unfused `--no-fusion` walk
+// and the fused walk evaluate identical literals in an identical order. Any
+// edit here must be mirrored bit-for-bit in shader_fuser.mm or the fused/unfused
+// pixel diff stops being exactly 0 and `make test` fails.
+
+// --- Oklab on the Rec2020-linear working space -------------------------------
+// Oklab M1 (XYZ -> LMS) composed with Rec2020 -> XYZ, printed from one
+// double-precision fit; the two matrices are mutual inverses to <1.3e-10.
+constant float3 kOklabR2L0 = float3(0.6166884418f, 0.3601590705f, 0.0230432935f);
+constant float3 kOklabR2L1 = float3(0.2651401962f, 0.6358564847f, 0.0990302336f);
+constant float3 kOklabR2L2 = float3(0.1001506451f, 0.2040043234f, 0.6963246774f);
+constant float3 kOklabL2R0 = float3(2.1401404110f, -1.2463559505f, 0.1064317259f);
+constant float3 kOklabL2R1 = float3(-0.8848324528f, 2.1631727207f, -0.2783615921f);
+constant float3 kOklabL2R2 = float3(-0.0485790580f, -0.4544909080f, 1.5023562946f);
+
+static inline float3 oklab_from_linear(float3 c) {
+  float3 lms = float3(dot(kOklabR2L0, c), dot(kOklabR2L1, c), dot(kOklabR2L2, c));
+  float3 p = sign(lms) * pow(abs(lms), float3(1.0f / 3.0f));
+  return float3(0.2104542553f * p.x + 0.7936177850f * p.y - 0.0040720468f * p.z,
+                1.9779984951f * p.x - 2.4285922050f * p.y + 0.4505937099f * p.z,
+                0.0259040371f * p.x + 0.7827717662f * p.y - 0.8086757660f * p.z);
+}
+
+static inline float3 linear_from_oklab(float3 lab) {
+  float3 p = float3(0.9999999985f * lab.x + 0.3963377922f * lab.y + 0.2158037581f * lab.z,
+                    1.0000000089f * lab.x - 0.1055613423f * lab.y - 0.0638541748f * lab.z,
+                    1.0000000547f * lab.x - 0.0894841821f * lab.y - 1.2914855379f * lab.z);
+  float3 lms = p * p * p;
+  return float3(dot(kOklabL2R0, lms), dot(kOklabL2R1, lms), dot(kOklabL2R2, lms));
+}
+
+// Restores the *pre-curve* Oklab hue (`look_original_hue_mix_ratio`) and ceilings
+// the chroma the tonal curve may add over that same pre-curve signal. Chroma is
+// preserved through the hue blend (only the angle moves), and the ceiling uses an
+// exponential knee so the gain never exceeds `gain_limit` of the pre-curve chroma.
+static inline float3 restore_hue_chroma(float3 pre, float3 post, float hue_mix, float gain_limit) {
+  float3 lab_pre = oklab_from_linear(max(pre, 1e-9f));
+  float3 lab_post = oklab_from_linear(max(post, 1e-9f));
+  float c_pre = length(lab_pre.yz), c_post = length(lab_post.yz);
+  float gate = clamp(c_pre / 0.02f, 0.0f, 1.0f) * clamp(c_post / 0.02f, 0.0f, 1.0f);
+  float h_pre = atan2(lab_pre.z, lab_pre.y), h_post = atan2(lab_post.z, lab_post.y);
+  float dh = atan2(sin(h_pre - h_post), cos(h_pre - h_post));
+  float h_out = h_post + clamp(hue_mix, 0.0f, 1.0f) * gate * dh;
+  float c = c_post;
+  float base_c = max(c_pre, 1e-6f);
+  float head = base_c * max(gain_limit, 0.0f);
+  float over = c_post - base_c;
+  if (over > 0.0f) c = (head > 1e-9f) ? (base_c + head * (1.0f - exp(-over / head))) : base_c;
+  return max(linear_from_oklab(float3(lab_post.x, c * cos(h_out), c * sin(h_out))), 0.0f);
+}
+
+// --- Rec2020 luma-null plane -------------------------------------------------
+// Chroma/tint offsets must never change luminance. Both basis vectors below are
+// the achromatic opponent basis projected onto the plane orthogonal to the
+// Rec2020 luma vector, so dot(P, (0.2627, 0.6780, 0.0593)) is 0 up to the fp32
+// rounding of the literals (|.| < 3e-8, i.e. below one 16-bit code value).
+constant float3 kLumaPlaneP1 = float3(1.0522970f, -0.3650272f, -0.4881949f);
+constant float3 kLumaPlaneP2 = float3(-0.2644760f, 0.1834416f, -0.9257263f);
+// Orthonormal basis of that same plane (the legacy linear-chroma hue rotation
+// turns inside it, so a rotation can never leak into Y).
+constant float3 kLumaPlaneE1 = float3(0.8653021f, -0.3001613f, -0.4014419f);
+constant float3 kLumaPlaneE2 = float3(-0.3486883f, 0.2148938f, -0.9122703f);
+
+static inline float3 cb_tint_vec(float C, float H_deg) {
+  float h = H_deg * 0.0174532925f;
+  return C * (cos(h) * kLumaPlaneP1 + sin(h) * kLumaPlaneP2);
+}
+
+// --- colorbalancergb chroma engine (saturation_formula 0 / 1) ----------------
+// formula 1 (default): radical Oklab chroma scaling. The Oklab hue angle is
+// preserved *exactly*, so skin cannot slide toward yellow-green when saturation
+// is pushed; identity at gain == 1 && hue_rad == 0 is short-circuited.
+static inline float3 cb_chroma_oklab(float3 rgb, float gain, float hue_rad) {
+  float3 lab = oklab_from_linear(max(rgb, 1e-8f));
+  float C = length(lab.yz);
+  if (C < 1e-7f) return rgb;
+  float h = atan2(lab.z, lab.y) + hue_rad;
+  float g = max(gain, 0.0f), ch = cos(h), sh = sin(h);
+  float3 out = linear_from_oklab(float3(lab.x, C * g * ch, C * g * sh));
+  if (min(out.r, min(out.g, out.b)) >= 0.0f) return out;
+  // The push leaves the Rec2020 hull: roll the chroma *down* along the same hue
+  // instead of clipping a channel. A per-channel clamp is exactly what used to
+  // rotate saturated skin green under a hard saturation push.
+  float lo = 0.0f, hi = g;
+  for (int i = 0; i < 10; ++i) {
+    float mid = 0.5f * (lo + hi);
+    float3 t = linear_from_oklab(float3(lab.x, C * mid * ch, C * mid * sh));
+    bool inside = min(t.r, min(t.g, t.b)) >= 0.0f;
+    lo = inside ? mid : lo;
+    hi = inside ? hi : mid;
+  }
+  return max(linear_from_oklab(float3(lab.x, C * lo * ch, C * lo * sh)), 0.0f);
+}
+
+// formula 0: legacy radial chroma scaling in linear Rec2020. `diff = rgb - Y` is
+// orthogonal to the luma vector by construction, so the gain is luminance exact;
+// the optional hue rotation happens inside the luma-null plane for the same
+// reason.
+static inline float3 cb_chroma_linear(float3 rgb, float gain, float hue_rad) {
+  float Y = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
+  float3 diff = rgb - float3(Y);
+  if (hue_rad == 0.0f) return max(float3(Y) + diff * max(gain, 0.0f), 0.0f);
+  float a = dot(diff, kLumaPlaneE1), b = dot(diff, kLumaPlaneE2);
+  float ca = cos(hue_rad), sa = sin(hue_rad);
+  float3 rot = (a * ca - b * sa) * kLumaPlaneE1 + (a * sa + b * ca) * kLumaPlaneE2;
+  return max(float3(Y) + rot * max(gain, 0.0f), 0.0f);
+}
+
+// --- Output gamut roll-off ---------------------------------------------------
+// XYZ <-> Rec2020 (row major), the bridge used to enter Oklab from *any* output
+// primaries, and the Rec2020 luma row (identical to the Y row of Rec2020->XYZ).
+constant float3 kXyzToR2020A = float3(1.7166512f, -0.3556708f, -0.2533663f);
+constant float3 kXyzToR2020B = float3(-0.6666844f, 1.6164812f, 0.0157685f);
+constant float3 kXyzToR2020C = float3(0.0176399f, -0.0427706f, 0.9421031f);
+constant float3 kR2020ToXyzA = float3(0.6369580f, 0.1446169f, 0.1688810f);
+constant float3 kR2020ToXyzB = float3(0.2627002f, 0.6779981f, 0.0593017f);
+constant float3 kR2020ToXyzC = float3(0.0000000f, 0.0280727f, 1.0609851f);
+
+static inline bool in_unit_cube(float3 v) {
+  return all(v >= 0.0f) && all(v <= 1.0f);
+}
+
+// One roll-off candidate: Oklab chroma `Ck` at the pixel's own Oklab lightness
+// and hue, re-normalised so its luminance is exactly `Yl` again. The
+// re-normalisation is a uniform linear gain, which moves neither the Rec2020 hue
+// nor the Oklab hue angle, so both stay *exactly* where they were.
+static inline float3 out_rolloff_candidate(float L, float Ck, float ch, float sh, float Yl,
+                                           float3 ix0, float3 ix1, float3 ix2) {
+  float3 w = linear_from_oklab(float3(L, Ck * ch, Ck * sh));
+  float Y1 = dot(w, float3(0.2627f, 0.6780f, 0.0593f));
+  if (Y1 > 1e-12f) w *= Yl / Y1;
+  float3 xyz = float3(dot(kR2020ToXyzA, w), dot(kR2020ToXyzB, w), dot(kR2020ToXyzC, w));
+  return float3(dot(ix0, xyz), dot(ix1, xyz), dot(ix2, xyz));
+}
+
+// Smooth, luminance-preserving soft-knee gamut compression, run *before* the OETF.
+//   * in-gamut pixels are returned untouched, bit for bit - no knee, no epsilon,
+//     no matrix round trip;
+//   * out-of-gamut pixels are desaturated in Oklab: L and the hue angle are held
+//     fixed and the chroma is bisected down to the largest value whose
+//     output-space rendering still lands inside the [0,1] cube. That is the
+//     "roll along constant luminance toward (Y,Y,Y)" the brief asks for, and it
+//     cannot rotate a hue (dH = 0) nor move the luminance (dY = 0), unlike the
+//     per-channel clamp it replaces - which is what turned skin fluorescent when
+//     a warm highlight left the gamut. The value returned is the very candidate
+//     the last bisection step accepted, so no clamp or epsilon band-aid is needed;
+//   * Y <= 0 collapses to black, and because the bisection drives the chroma to 0
+//     as Y -> 1 the same code desaturates smoothly to white for Y >= 1. Every
+//     path is NaN/Inf free.
+static inline float3 gamut_compress_out(float3 c, float3 ox0, float3 ox1, float3 ox2,
+                                        float3 ix0, float3 ix1, float3 ix2) {
+  if (in_unit_cube(c)) return c;
+  float3 xyz = float3(dot(ox0, c), dot(ox1, c), dot(ox2, c));
+  float Y = xyz.y;
+  if (!(Y > 1e-6f)) return float3(0.0f);
+  if (Y >= 1.0f) return float3(1.0f);
+  float3 w = float3(dot(kXyzToR2020A, xyz), dot(kXyzToR2020B, xyz), dot(kXyzToR2020C, xyz));
+  float3 lab = oklab_from_linear(w);
+  float C = length(lab.yz);
+  if (C < 1e-7f) return clamp(c, 0.0f, 1.0f);
+  float ch = lab.y / C, sh = lab.z / C;
+  float lo = 0.0f, hi = 1.0f;
+  for (int i = 0; i < 12; ++i) {
+    float mid = 0.5f * (lo + hi);
+    bool inside = in_unit_cube(out_rolloff_candidate(lab.x, C * mid, ch, sh, Y, ix0, ix1, ix2));
+    lo = inside ? mid : lo;
+    hi = inside ? hi : mid;
+  }
+  return clamp(out_rolloff_candidate(lab.x, C * lo, ch, sh, Y, ix0, ix1, ix2), 0.0f, 1.0f);
+}
+
+// =============================================================================
+// 7. COLOREQUAL v5 (8-Node Periodic Smooth Hue/Sat/Brightness Equalizer, FP32!)
 // =============================================================================
 kernel void colorequal_f4(device const float4* src [[buffer(0)]],
                           device float4* dst [[buffer(1)]],
@@ -780,24 +962,30 @@ kernel void colorequal_f4(device const float4* src [[buffer(0)]],
   float3 orig = src[idx].rgb;
   float3 rgb = max(orig, 0.0f);
 
-  // Convert linear Rec2020 -> opponent polar (Y, C, H)
-  float Y = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
-  float a = rgb.r - 0.5f * (rgb.g + rgb.b);
-  float b = 0.8660254f * (rgb.g - rgb.b);
-  float C = sqrt(a * a + b * b);
-  float H = atan2(b, a) - u.hue_shift_rad;
-  if (H < 0.0f) H += 6.2831853f;
+  // Perceptual Oklab polar (L, C, h). The 8 equalizer nodes sit on the *Oklab*
+  // hue circle, where the skin band is wide and well separated from yellow, so
+  // a warm/floodlit face is equalised as orange instead of bleeding into red.
+  float3 lab = oklab_from_linear(max(rgb, 1e-8f));
+  float C = length(lab.yz);
+  float H = atan2(lab.z, lab.y);
 
-  // 8 Color Equalizer canonical hue centers (radians around opponent wheel)
+  // Canonical node hue centers (radians), measured in Oklab from the sRGB
+  // primaries/secondaries pushed through the Rec2020 working space:
+  // red 29.23, orange 52.77, yellow 109.79, green 142.51,
+  // cyan 194.81, blue 264.06, lavender 295.93, magenta 328.35 deg.
   constexpr float kNodeH[8] = {
-      0.00f, 0.55f, 1.10f, 2.09f, 3.14f, 4.19f, 4.95f, 5.65f
+      0.5101100f, 0.9210495f, 1.9161565f, 2.4872907f,
+      3.4001002f, 4.6086865f, 5.1650161f, 5.7307210f
   };
-  float sigma = max(0.35f * u.smoothing_hue, 0.12f);
+  // Periodic Gaussian weighting: 16 deg base width, scaled by smoothing_hue.
+  float sigma = max(0.2792527f * u.smoothing_hue, 0.0698132f);
   float inv2s2 = 0.5f / (sigma * sigma);
+  float Hsel = H - u.hue_shift_rad;
+  Hsel -= 6.2831853f * floor(Hsel * 0.15915494f);
   float wsum = 1e-6f;
   float sat_m = 0.0f, hue_d = 0.0f, br_m = 0.0f;
   for (int i = 0; i < 8; ++i) {
-    float dh = fabs(H - kNodeH[i]);
+    float dh = fabs(Hsel - kNodeH[i]);
     dh = min(dh, 6.2831853f - dh);
     float wi = exp(-dh * dh * inv2s2);
     wsum += wi;
@@ -809,20 +997,18 @@ kernel void colorequal_f4(device const float4* src [[buffer(0)]],
   hue_d /= wsum;
   br_m /= wsum;
 
-  float sat_gate = smoothstep(0.0f, max(u.threshold, 1e-4f), C / max(Y + 1e-4f, 1e-4f));
-  float new_C = C * mix(1.0f, sat_m, sat_gate);
-  float new_H = H + u.hue_shift_rad + hue_d * sat_gate;
-  float new_Y = Y * mix(1.0f, br_m, sat_gate);
-  float na = new_C * cos(new_H);
-  float nb = new_C * sin(new_H);
-
-  // Invert opponent (Y, a, b) -> linear Rec2020 (exact inverse of above linear system)
-  // a = r - 0.5g - 0.5b, b = sqrt(3)/2*(g - b), Y = 0.2627r + 0.6780g + 0.0593b
-  float dg_mb = nb * 1.1547005f;
-  float r = new_Y + 0.7373f * na - 0.30935f * dg_mb;
-  float g = new_Y - 0.2627f * na + 0.19065f * dg_mb;
-  float bl = new_Y - 0.2627f * na - 0.80935f * dg_mb;
-  float3 mod = max(float3(r, g, bl), 0.0f);
+  // Neutral gate on Oklab chroma: a grey has no hue to equalise, so grey stays
+  // grey even when every node is pushed. Neutral parameters are an exact no-op.
+  if (fabs(sat_m - 1.0f) < 1e-6f && fabs(hue_d) < 1e-6f && fabs(br_m - 1.0f) < 1e-6f) {
+    float w0 = u.has_mask ? mask_buf[idx] : u.opacity;
+    dst[idx] = float4(mix(orig, orig, w0), 1.0f);
+    return;
+  }
+  float gate = smoothstep(0.0f, max(u.threshold * 0.25f, 1e-4f), C);
+  float nC = C * mix(1.0f, sat_m, gate);
+  float nH = H + hue_d * gate;
+  float nL = lab.x * mix(1.0f, br_m, gate);
+  float3 mod = max(linear_from_oklab(float3(nL, nC * cos(nH), nC * sin(nH))), 0.0f);
   float w = u.has_mask ? mask_buf[idx] : u.opacity;
   dst[idx] = float4(mix(orig, mod, w), 1.0f);
 }
@@ -830,13 +1016,6 @@ kernel void colorequal_f4(device const float4* src [[buffer(0)]],
 // =============================================================================
 // 8. MULTI-INSTANCE COLORBALANCERGB v5 (4-Ways Y/C/H + Chroma/Sat/Brill + Contrast, FP32!)
 // =============================================================================
-static inline float3 cb_tint_vec(float C, float H_deg) {
-  float h = H_deg * 0.0174532925f;
-  float a = C * cos(h);
-  float b = C * sin(h);
-  return float3(a, -0.5f * a + 0.8660254f * b, -0.5f * a - 0.8660254f * b);
-}
-
 kernel void colorbalancergb_inst_f4(device const float4* src [[buffer(0)]],
                                     device float4* dst [[buffer(1)]],
                                     device const float* mask_buf [[buffer(2)]],
@@ -879,7 +1058,15 @@ kernel void colorbalancergb_inst_f4(device const float4* src [[buffer(0)]],
   float ch_gain = 1.0f + u.chroma_global + w_sh * u.chroma_shadows + w_mi * u.chroma_midtones + w_hi * u.chroma_highlights
                 + u.sat_global + w_sh * u.sat_shadows + w_mi * u.sat_midtones + w_hi * u.sat_highlights
                 + u.vibrance * (1.0f - clamp(c_mag, 0.0f, 1.0f));
-  float3 mod = max(float3(Y2) + diff * max(ch_gain, 0.0f), 0.0f);
+  // Perceptual chroma engine. 1 = Oklab (hue exact, so skin cannot slide toward
+  // yellow-green); 0 = legacy linear Rec2020 radial scaling. Neutral settings are
+  // a bit-exact no-op in both modes. `hue_angle` rotates the Oklab hue in mode 1
+  // and turns inside the Rec2020 luma-null plane in mode 0.
+  float3 mod = rgb;
+  if (!(ch_gain == 1.0f && u.hue_angle_rad == 0.0f)) {
+    mod = (u.sat_formula == 1u) ? cb_chroma_oklab(rgb, ch_gain, u.hue_angle_rad)
+                                : cb_chroma_linear(rgb, ch_gain, u.hue_angle_rad);
+  }
 
   float w = u.has_mask ? mask_buf[idx] : u.opacity;
   dst[idx] = float4(mix(orig, mod, w), 1.0f);
@@ -903,54 +1090,6 @@ static inline float agx_sigmoid(float x, float px, float py, float slope, float 
     float denom = pow(1.0f + pow(max(s * t, 0.0f), max(sh_p, 0.1f)), 1.0f / max(sh_p, 0.1f));
     return py + span_y * ((s * t) / max(denom, 1e-6f));
   }
-}
-
-// --- Oklab on the Rec2020-linear working space -------------------------------
-// Emitted verbatim by the fused ShaderGraph fuser (shader_fuser.mm) as well, so
-// the unfused kernel and the fused kernel can never drift: identical literals,
-// identical order of operations. The matrices are the Oklab M1 (XYZ -> LMS)
-// composed with Rec2020 -> XYZ, printed from one double-precision fit.
-constant float3 kAgxR2L0 = float3(0.6166884418f, 0.3601590705f, 0.0230432935f);
-constant float3 kAgxR2L1 = float3(0.2651401962f, 0.6358564847f, 0.0990302336f);
-constant float3 kAgxR2L2 = float3(0.1001506451f, 0.2040043234f, 0.6963246774f);
-constant float3 kAgxL2R0 = float3(2.1401404110f, -1.2463559505f, 0.1064317259f);
-constant float3 kAgxL2R1 = float3(-0.8848324528f, 2.1631727207f, -0.2783615921f);
-constant float3 kAgxL2R2 = float3(-0.0485790580f, -0.4544909080f, 1.5023562946f);
-
-static inline float3 agx_oklab_from_linear(float3 c) {
-  float3 lms = float3(dot(kAgxR2L0, c), dot(kAgxR2L1, c), dot(kAgxR2L2, c));
-  float3 p = sign(lms) * pow(abs(lms), float3(1.0f / 3.0f));
-  return float3(0.2104542553f * p.x + 0.7936177850f * p.y - 0.0040720468f * p.z,
-                1.9779984951f * p.x - 2.4285922050f * p.y + 0.4505937099f * p.z,
-                0.0259040371f * p.x + 0.7827717662f * p.y - 0.8086757660f * p.z);
-}
-
-static inline float3 agx_linear_from_oklab(float3 lab) {
-  float3 p = float3(0.9999999985f * lab.x + 0.3963377922f * lab.y + 0.2158037581f * lab.z,
-                    1.0000000089f * lab.x - 0.1055613423f * lab.y - 0.0638541748f * lab.z,
-                    1.0000000547f * lab.x - 0.0894841821f * lab.y - 1.2914855379f * lab.z);
-  float3 lms = p * p * p;
-  return float3(dot(kAgxL2R0, lms), dot(kAgxL2R1, lms), dot(kAgxL2R2, lms));
-}
-
-// Restores the *pre-curve* Oklab hue (`look_original_hue_mix_ratio`) and ceilings
-// the chroma the tonal curve may add over that same pre-curve signal. Chroma is
-// preserved through the hue blend (only the angle moves), and the ceiling uses an
-// exponential knee so the gain never exceeds `gain_limit` of the pre-curve chroma.
-static inline float3 agx_restore_hue_chroma(float3 pre, float3 post, float hue_mix, float gain_limit) {
-  float3 lab_pre = agx_oklab_from_linear(max(pre, 1e-9f));
-  float3 lab_post = agx_oklab_from_linear(max(post, 1e-9f));
-  float c_pre = length(lab_pre.yz), c_post = length(lab_post.yz);
-  float gate = clamp(c_pre / 0.02f, 0.0f, 1.0f) * clamp(c_post / 0.02f, 0.0f, 1.0f);
-  float h_pre = atan2(lab_pre.z, lab_pre.y), h_post = atan2(lab_post.z, lab_post.y);
-  float dh = atan2(sin(h_pre - h_post), cos(h_pre - h_post));
-  float h_out = h_post + clamp(hue_mix, 0.0f, 1.0f) * gate * dh;
-  float c = c_post;
-  float base_c = max(c_pre, 1e-6f);
-  float head = base_c * max(gain_limit, 0.0f);
-  float over = c_post - base_c;
-  if (over > 0.0f) c = (head > 1e-9f) ? (base_c + head * (1.0f - exp(-over / head))) : base_c;
-  return max(agx_linear_from_oklab(float3(lab_post.x, c * cos(h_out), c * sin(h_out))), 0.0f);
 }
 
 kernel void agx_f4(device const float4* src [[buffer(0)]],
@@ -993,7 +1132,7 @@ kernel void agx_f4(device const float4* src [[buffer(0)]],
                           dot(u.outset_row2.xyz, lin)), 0.0f);
   // Perceptual hue restoration + chroma ceiling, referenced to the post-inset
   // scene signal the curve actually saw.
-  out = agx_restore_hue_chroma(ins, out, u.look_hue_mix, u.chroma_gain);
+  out = restore_hue_chroma(ins, out, u.look_hue_mix, u.chroma_gain);
   dst[idx] = float4(out, 1.0f);
 }
 
@@ -1242,6 +1381,8 @@ kernel void colorout_pack16_f4(device const float4* src [[buffer(0)]],
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  if (u.transfer_mode < 4u) out = gamut_compress_out(out, u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
+                                                     u.ix0.xyz, u.ix1.xyz, u.ix2.xyz);
   out = apply_oetf(out, u.transfer_mode);
   // Fail-safe pack clamp: HDR/sharpen overshoot must never wrap modulo 65536
   // (which would invert a clipped highlight into a dark, colour-fringed pixel).
@@ -1263,6 +1404,8 @@ kernel void colorout_pack8_f4(device const float4* src [[buffer(0)]],
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  if (u.transfer_mode < 4u) out = gamut_compress_out(out, u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
+                                                     u.ix0.xyz, u.ix1.xyz, u.ix2.xyz);
   out = apply_oetf(out, u.transfer_mode);
   // Fail-safe pack clamp: HDR/sharpen overshoot must never wrap modulo 256
   // (which would invert a clipped highlight into a dark, colour-fringed pixel).
@@ -1297,6 +1440,8 @@ kernel void colorout_blit_f4(device const float4* src [[buffer(0)]],
   const bool hi_clip = (u.transfer_mode == 4u) ? (max(out.r, max(out.g, out.b)) > headroom)
                                                : (max(out.r, max(out.g, out.b)) > 0.998f);
   const bool lo_clip = (min(out.r, min(out.g, out.b)) < 0.0005f);
+  if (u.transfer_mode < 4u) out = gamut_compress_out(out, u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
+                                                     u.ix0.xyz, u.ix1.xyz, u.ix2.xyz);
   out = apply_oetf(out, u.transfer_mode);
   if ((u.flags & 1u) != 0u) {
     bool stripe = (((gid.x + gid.y) >> 2u) & 1u) == 0u;
@@ -1317,6 +1462,7 @@ kernel void compute_scopes_f4(device const float4* src [[buffer(0)]],
   if (x >= u.width || y >= u.height) return;
   float3 rgb = src[y * u.width + x].rgb;
   float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
+  out = gamut_compress_out(out, u.ox0.xyz, u.ox1.xyz, u.ox2.xyz, u.ix0.xyz, u.ix1.xyz, u.ix2.xyz);
   float3 s = apply_oetf(out, 0u);
   float luma = 0.2126f * s.r + 0.7152f * s.g + 0.0722f * s.b;
   uint br = uint(clamp(s.r * 255.0f, 0.0f, 255.0f));

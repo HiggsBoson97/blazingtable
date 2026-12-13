@@ -111,6 +111,12 @@ struct FusedPointwiseUniforms {
 
   // ColorOut (Rec2020 -> Output Space) as 3 float4 rows
   float work_to_out[12];
+  // ColorOut primaries <-> XYZ (D65) for the constant-hue gamut roll-off
+  float out_oxyz[12];
+  float out_ixyz[12];
+  // colorbalancergb chroma engine: 0 = linear Rec2020, 1 = Oklab
+  uint32_t cb_sat_formula;
+  uint32_t _pad_cb[3];
 };
 
 enum FusedStageBits : uint32_t {

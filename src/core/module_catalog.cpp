@@ -607,10 +607,11 @@ static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
                "highlights_weight", "chroma_shadows", "chroma_midtones", "chroma_highlights", "chroma_global",
                "saturation_shadows", "saturation_midtones", "saturation_highlights", "saturation_global",
                "brilliance_shadows", "brilliance_midtones", "brilliance_highlights", "brilliance_global",
-               "mask_grey_fulcrum", "vibrance", "contrast", "grey_fulcrum"})},
+               "mask_grey_fulcrum", "vibrance", "contrast", "grey_fulcrum", "hue_angle"})},
         {"colorequal", {{"hue_shift", "number"}, {"smoothing_hue", "number"}, {"threshold", "number"},
                         {"sat", "number", 8}, {"hue", "number", 8}, {"bright", "number", 8}}},
     };
+    k["colorbalancergb"].push_back({"saturation_formula", "integer"});
     for (int i = 0; i < 8; ++i)
       for (const char* p : {"sat", "hue", "bright"})
         k["colorequal"].push_back({std::string(p) + "_" + kColorEqualNames[i], "number", 1,
@@ -1218,6 +1219,9 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
     emit_json_number(os, cb.contrast, "contrast");
     os << ",\"grey_fulcrum\":";
     emit_json_number(os, cb.grey_fulcrum, "grey_fulcrum");
+    os << ",\"hue_angle\":";
+    emit_json_number(os, cb.hue_angle, "hue_angle");
+    os << ",\"saturation_formula\":" << cb.saturation_formula;
     os << "}";
     emit_mask_tail(cb.mask);
     os << "}";
@@ -1833,6 +1837,8 @@ bool lower_edit_spec(const std::string& json_text,
         cb.shadows_weight = params->get_f("shadows_weight", 1.0f);
         cb.highlights_weight = params->get_f("highlights_weight", 1.0f);
         cb.mask_grey_fulcrum = params->get_f("mask_grey_fulcrum", 0.1845f);
+        cb.hue_angle = params->get_f("hue_angle", 0.0f);
+        cb.saturation_formula = params->get_i("saturation_formula", 1);
       }
       if (mask) parse_json_mask(*mask, exif_orient, cb.mask, out_state.diagnostics, ptr + "/mask");
       bool replaced = false;

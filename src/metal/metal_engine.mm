@@ -181,7 +181,8 @@ struct ColorBalanceRGBUniformsGPU {
   float chroma_shadows, chroma_midtones, chroma_highlights, chroma_global;
   float sat_shadows, sat_midtones, sat_highlights, sat_global;
   float brill_shadows, brill_midtones, brill_highlights, brill_global;
-  float mask_grey_fulcrum, vibrance, grey_fulcrum, contrast, hue_angle_rad, _pad0;
+  float mask_grey_fulcrum, vibrance, grey_fulcrum, contrast, hue_angle_rad;
+  uint32_t sat_formula;
 };
 
 struct AgXUniformsGPU {
@@ -208,6 +209,9 @@ struct FilmicUniformsGPU {
 struct ColorOutUniformsGPU {
   uint32_t width, height, transfer_mode, _pad0;
   float row0[4], row1[4], row2[4];
+  // Output primaries <-> XYZ (D65) for the constant-hue gamut roll-off:
+  // ox = out-linear -> XYZ, ix = XYZ -> out-linear (its exact inverse).
+  float ox[12], ix[12];
 };
 
 struct HdrGainMapUniformsGPU {
@@ -565,6 +569,30 @@ static void set_mat3_packed12(float dst[12], const float m[9]) {
   dst[0] = m[0]; dst[1] = m[1]; dst[2] = m[2]; dst[3] = 0.0f;
   dst[4] = m[3]; dst[5] = m[4]; dst[6] = m[5]; dst[7] = 0.0f;
   dst[8] = m[6]; dst[9] = m[7]; dst[10] = m[8]; dst[11] = 0.0f;
+}
+
+// Output primaries <-> XYZ (D65) rows for the constant-hue output gamut roll-off.
+// `omat` is Rec2020-linear -> output-linear, so xyz -> out is `omat * kXYZToRec2020`
+// and its exact inverse is out -> xyz. Both are well conditioned for every output
+// space we ship (sRGB, Display P3, Adobe RGB, Rec2020), so one inverse per frame is
+// safe; on the impossible failure we fall back to identity (roll-off becomes a
+// plain clamp) instead of emitting garbage.
+static void set_gamut_xyz_rows(float ox[12], float ix[12], const float omat[9]) {
+  float xyz_to_out[9];
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      double acc = 0.0;
+      for (int k = 0; k < 3; ++k) acc += double(omat[r * 3 + k]) * double(kXYZToRec2020[k * 3 + c]);
+      xyz_to_out[r * 3 + c] = float(acc);
+    }
+  }
+  float out_to_xyz[9];
+  if (!mat3_inv(xyz_to_out, out_to_xyz)) {
+    std::memcpy(xyz_to_out, kIdentity3, sizeof(xyz_to_out));
+    std::memcpy(out_to_xyz, kIdentity3, sizeof(out_to_xyz));
+  }
+  set_mat3_packed12(ox, out_to_xyz);
+  set_mat3_packed12(ix, xyz_to_out);
 }
 
 // Canonical pointwise stage order. The fused kernel, the --no-fusion reference
@@ -1268,6 +1296,7 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
     u.cb_brill_sh = cb.brilliance_shadows; u.cb_brill_mi = cb.brilliance_midtones; u.cb_brill_hi = cb.brilliance_highlights; u.cb_brill_gl = cb.brilliance_global;
     u.cb_vibrance = cb.vibrance; u.cb_grey_fulcrum = cb.grey_fulcrum; u.cb_contrast = cb.contrast;
     u.cb_hue_rad = cb.hue_angle * 3.14159265f / 180.0f;
+    u.cb_sat_formula = (cb.saturation_formula != 0) ? 1u : 0u;
     if (has_cb_mask) mb |= 2u;
   }
   if (state.colorharmonizer.enabled) {
@@ -1356,6 +1385,7 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
   else if (ocs == OutputColorSpace::AdobeRGB) { omat = kRec2020ToAdobeRGB; u.transfer_mode = 1u; }
   else if (ocs == OutputColorSpace::Rec2020) { omat = kIdentity3; }
   set_mat3_packed12(u.work_to_out, omat);
+  set_gamut_xyz_rows(u.out_oxyz, u.out_ixyz, omat);
 
   u.flags = sb; u.mask_flags = mb;
   out_stage_bits = sb; out_mask_bits = mb;
@@ -1507,6 +1537,7 @@ bool MetalEngine::execute(const PipeState& state,
     sh = fnv_val(sh, cb.white_fulcrum); sh = fnv_val(sh, cb.mask_grey_fulcrum);
     sh = fnv_val(sh, cb.vibrance); sh = fnv_val(sh, cb.grey_fulcrum); sh = fnv_val(sh, cb.contrast);
     sh = fnv_val(sh, cb.hue_angle);
+    sh = fnv_val(sh, cb.saturation_formula);
     sh = fnv_val(sh, hash_mask(cb.mask, work_w, work_h, flip_mode, state.crop));
   }
   // AI RGB denoise canonical route (strength/detail/chroma), never a legacy
@@ -2308,6 +2339,7 @@ bool MetalEngine::execute(const PipeState& state,
         cbu.brill_shadows = cb_p.brilliance_shadows; cbu.brill_midtones = cb_p.brilliance_midtones; cbu.brill_highlights = cb_p.brilliance_highlights; cbu.brill_global = cb_p.brilliance_global;
         cbu.mask_grey_fulcrum = cb_p.mask_grey_fulcrum; cbu.vibrance = cb_p.vibrance; cbu.grey_fulcrum = cb_p.grey_fulcrum;
         cbu.contrast = cb_p.contrast; cbu.hue_angle_rad = cb_p.hue_angle * 3.14159265f / 180.0f;
+        cbu.sat_formula = (cb_p.saturation_formula != 0) ? 1u : 0u;
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setBuffer:(needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2];
         [enc setBytes:&cbu length:sizeof(cbu) atIndex:3];
@@ -2675,6 +2707,7 @@ bool MetalEngine::execute(const PipeState& state,
       else if (ocs == OutputColorSpace::AdobeRGB) { omat = kRec2020ToAdobeRGB; if (!state.colorout.edr_linear) cou.transfer_mode = 1u; }
       else if (ocs == OutputColorSpace::Rec2020) { omat = kIdentity3; }
       set_mat3_rows(cou.row0, cou.row1, cou.row2, omat);
+      set_gamut_xyz_rows(cou.ox, cou.ix, omat);
 
       if (drawable_tex != nil) {
         std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
