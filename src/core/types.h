@@ -390,17 +390,39 @@ struct AgXParams {
 
   int32_t base_primaries = 1;  // DT_AGX_REC2020
   bool disable_primaries_adjustments = false;
-  float red_inset = 0.0f, red_rotation = 0.0f;
-  float green_inset = 0.0f, green_rotation = 0.0f;
-  float blue_inset = 0.0f, blue_rotation = 0.0f;
+  // Physically grounded inset: these fractions/rotations reproduce the reference
+  // AgX "Base Inset" matrix (Rec2020 -> inset) to ~2e-16, i.e. the chroma
+  // compression Troy Sobotka's AgX actually applies before the sigmoid. The
+  // previous defaults (all zero = identity) shipped no inset at all, which is
+  // what let the daylight midtones drift +34..46% in a* on DSC01081/1134/1322/
+  // 1340: an uninjured sigmoid stretches the red primary's chroma instead of
+  // compressing it. Every fraction keeps the white-point row sums at 1, so
+  // neutral grey stays exactly neutral.
+  float red_inset = 0.7054f, red_rotation = -2.256f;
+  float green_inset = 0.4212f, green_rotation = 1.110f;
+  float blue_inset = 0.2346f, blue_rotation = 3.186f;
   float master_outset_ratio = 1.0f;
   float master_unrotation_ratio = 1.0f;
+  // `*_outset` adds to the corresponding inset depth of the inverse transform and
+  // `*_unrotation` adds to its rotation, so 0/0 keeps the outset the exact
+  // inverse of the inset (the shipped behaviour, and the only setting that fully
+  // cancels the chroma shear). master_unrotation_ratio scales the unrotation
+  // angles, so on its own (all unrotations 0) it moves no pixel.
   float red_outset = 0.0f, red_unrotation = 0.0f;
   float green_outset = 0.0f, green_unrotation = 0.0f;
   float blue_outset = 0.0f, blue_unrotation = 0.0f;
   bool completely_reverse_primaries = false;
   bool target_white_from_output = false;
   float hdr_purity = 0.5f;
+  // Perceptual ceiling on the chroma the tonal curve may *add* over the pre-curve
+  // (post-inset) signal, expressed as a fraction of that signal's Oklab chroma
+  // and applied with a smooth exponential knee. The generalized sigmoid alone
+  // boosts midtone chroma ~30% (dark skin a*) and then desaturates highlights
+  // ~50%, so every render rolled the daylight midtones red; 0.25 keeps the
+  // midtone imbalance inside +-15% of a* while leaving the highlight rolloff
+  // intact. 0 pins chroma exactly to the pre-curve signal, 1+ effectively
+  // disables the ceiling.
+  float look_chroma_gain_limit = 0.25f;
 
   // Legacy convenience aliases (for GUI/C-API compatibility)
   float exposure = 0.0f;

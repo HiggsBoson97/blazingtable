@@ -511,16 +511,20 @@ static const std::vector<OpSpec>& op_specs() {
         BT_I(sigmoid, color_processing, 0, 0, 1), BT_F(sigmoid, hue_preservation, 100.0),
         BT_F(sigmoid, red_inset, 0.0), BT_F(sigmoid, green_inset, 0.0), BT_F(sigmoid, blue_inset, 0.0)}},
       {"agx", BT_EN(agx.enabled), nullptr,
-       // Canonical agx parameter order. The
-       // fields the Metal agx kernel consumes (look, relative-EV range, curve,
-       // inset primaries, primaries kill switch) are the published rendered
-       // contract; the remaining struct fields (hue-mix ratio, dynamic-range
-       // scaling, linear pivot ratios, auto gamma, base primaries,
-       // rotations / outsets / unrotations, hdr purity) are carried native_only so
-       // a loaded .btgrade keeps its look and its primaries verbatim without
-       // promising a pixel change the shader does not implement yet.
+       // Canonical agx parameter order. Everything the AgX stage consumes is a
+       // published rendered knob: the look (lift/slope/brightness/saturation/
+       // original-hue mix/chroma-gain ceiling), the relative-EV range, the curve,
+       // the primaries ladder (inset fractions, per-primary rotations, outsets,
+       // unrotations, master ratios, base primaries) and the primaries kill
+       // switch. The remaining struct fields (dynamic-range scaling, the linear
+       // pivot ratios, auto gamma, completely reverse primaries, white target
+       // from output, hdr purity and master_unrotation_ratio, which can only move
+       // a pixel once a `*_unrotation` is non-zero) stay carried native_only so a
+       // loaded .btgrade keeps them verbatim without promising a pixel change
+       // nothing implements.
        {BT_F(agx, look_lift, 0.0), BT_F(agx, look_slope, 1.0), BT_F(agx, look_brightness, 1.0),
-        BT_F(agx, look_saturation, 1.0), BT_X_F(agx, look_original_hue_mix_ratio, 0.6),
+        BT_F(agx, look_saturation, 1.0), BT_F(agx, look_original_hue_mix_ratio, 0.6),
+        BT_F(agx, look_chroma_gain_limit, 0.25),
         BT_F(agx, range_black_relative_ev, -10.0),
         BT_F(agx, range_white_relative_ev, 6.5), BT_X_F(agx, dynamic_range_scaling, 0.1),
         BT_F(agx, curve_pivot_x, 0.606060606061),
@@ -530,15 +534,15 @@ static const std::vector<OpSpec>& op_specs() {
         BT_F(agx, curve_toe_power, 1.5), BT_F(agx, curve_shoulder_power, 3.3), BT_F(agx, curve_gamma, 2.2),
         BT_X_B(agx, auto_gamma, 0.0),
         BT_F(agx, curve_target_display_black_ratio, 0.0), BT_F(agx, curve_target_display_white_ratio, 1.0),
-        BT_X_I(agx, base_primaries, 1),
+        BT_I(agx, base_primaries, 1, 0, 1, 2),
         ParamSpec{"disable_primaries_adjustments", ParamKind::Bool, 1, 0.0, BT_AT(agx.disable_primaries_adjustments)},
-        BT_F(agx, red_inset, 0.0), BT_X_F(agx, red_rotation, 0.0),
-        BT_F(agx, green_inset, 0.0), BT_X_F(agx, green_rotation, 0.0),
-        BT_F(agx, blue_inset, 0.0), BT_X_F(agx, blue_rotation, 0.0),
-        BT_X_F(agx, master_outset_ratio, 1.0), BT_X_F(agx, master_unrotation_ratio, 1.0),
-        BT_X_F(agx, red_outset, 0.0), BT_X_F(agx, red_unrotation, 0.0),
-        BT_X_F(agx, green_outset, 0.0), BT_X_F(agx, green_unrotation, 0.0),
-        BT_X_F(agx, blue_outset, 0.0), BT_X_F(agx, blue_unrotation, 0.0),
+        BT_F(agx, red_inset, 0.7054), BT_F(agx, red_rotation, -2.256),
+        BT_F(agx, green_inset, 0.4212), BT_F(agx, green_rotation, 1.110),
+        BT_F(agx, blue_inset, 0.2346), BT_F(agx, blue_rotation, 3.186),
+        BT_F(agx, master_outset_ratio, 1.0), BT_X_F(agx, master_unrotation_ratio, 1.0),
+        BT_F(agx, red_outset, 0.0), BT_F(agx, red_unrotation, 0.0),
+        BT_F(agx, green_outset, 0.0), BT_F(agx, green_unrotation, 0.0),
+        BT_F(agx, blue_outset, 0.0), BT_F(agx, blue_unrotation, 0.0),
         BT_X_B(agx, completely_reverse_primaries, 0.0),
         BT_X_B(agx, target_white_from_output, 0.0),
         BT_X_F(agx, hdr_purity, 0.5)}},

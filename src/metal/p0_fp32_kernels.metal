@@ -172,7 +172,7 @@ struct AgXUniforms {
   float gamma;
   float target_black;
   float target_white;
-  float _pad0;
+  float chroma_gain;
   float _pad1;
   float _pad2;
   float4 inset_row0;
@@ -905,6 +905,54 @@ static inline float agx_sigmoid(float x, float px, float py, float slope, float 
   }
 }
 
+// --- Oklab on the Rec2020-linear working space -------------------------------
+// Emitted verbatim by the fused ShaderGraph fuser (shader_fuser.mm) as well, so
+// the unfused kernel and the fused kernel can never drift: identical literals,
+// identical order of operations. The matrices are the Oklab M1 (XYZ -> LMS)
+// composed with Rec2020 -> XYZ, printed from one double-precision fit.
+constant float3 kAgxR2L0 = float3(0.6166884418f, 0.3601590705f, 0.0230432935f);
+constant float3 kAgxR2L1 = float3(0.2651401962f, 0.6358564847f, 0.0990302336f);
+constant float3 kAgxR2L2 = float3(0.1001506451f, 0.2040043234f, 0.6963246774f);
+constant float3 kAgxL2R0 = float3(2.1401404110f, -1.2463559505f, 0.1064317259f);
+constant float3 kAgxL2R1 = float3(-0.8848324528f, 2.1631727207f, -0.2783615921f);
+constant float3 kAgxL2R2 = float3(-0.0485790580f, -0.4544909080f, 1.5023562946f);
+
+static inline float3 agx_oklab_from_linear(float3 c) {
+  float3 lms = float3(dot(kAgxR2L0, c), dot(kAgxR2L1, c), dot(kAgxR2L2, c));
+  float3 p = sign(lms) * pow(abs(lms), float3(1.0f / 3.0f));
+  return float3(0.2104542553f * p.x + 0.7936177850f * p.y - 0.0040720468f * p.z,
+                1.9779984951f * p.x - 2.4285922050f * p.y + 0.4505937099f * p.z,
+                0.0259040371f * p.x + 0.7827717662f * p.y - 0.8086757660f * p.z);
+}
+
+static inline float3 agx_linear_from_oklab(float3 lab) {
+  float3 p = float3(0.9999999985f * lab.x + 0.3963377922f * lab.y + 0.2158037581f * lab.z,
+                    1.0000000089f * lab.x - 0.1055613423f * lab.y - 0.0638541748f * lab.z,
+                    1.0000000547f * lab.x - 0.0894841821f * lab.y - 1.2914855379f * lab.z);
+  float3 lms = p * p * p;
+  return float3(dot(kAgxL2R0, lms), dot(kAgxL2R1, lms), dot(kAgxL2R2, lms));
+}
+
+// Restores the *pre-curve* Oklab hue (`look_original_hue_mix_ratio`) and ceilings
+// the chroma the tonal curve may add over that same pre-curve signal. Chroma is
+// preserved through the hue blend (only the angle moves), and the ceiling uses an
+// exponential knee so the gain never exceeds `gain_limit` of the pre-curve chroma.
+static inline float3 agx_restore_hue_chroma(float3 pre, float3 post, float hue_mix, float gain_limit) {
+  float3 lab_pre = agx_oklab_from_linear(max(pre, 1e-9f));
+  float3 lab_post = agx_oklab_from_linear(max(post, 1e-9f));
+  float c_pre = length(lab_pre.yz), c_post = length(lab_post.yz);
+  float gate = clamp(c_pre / 0.02f, 0.0f, 1.0f) * clamp(c_post / 0.02f, 0.0f, 1.0f);
+  float h_pre = atan2(lab_pre.z, lab_pre.y), h_post = atan2(lab_post.z, lab_post.y);
+  float dh = atan2(sin(h_pre - h_post), cos(h_pre - h_post));
+  float h_out = h_post + clamp(hue_mix, 0.0f, 1.0f) * gate * dh;
+  float c = c_post;
+  float base_c = max(c_pre, 1e-6f);
+  float head = base_c * max(gain_limit, 0.0f);
+  float over = c_post - base_c;
+  if (over > 0.0f) c = (head > 1e-9f) ? (base_c + head * (1.0f - exp(-over / head))) : base_c;
+  return max(agx_linear_from_oklab(float3(lab_post.x, c * cos(h_out), c * sin(h_out))), 0.0f);
+}
+
 kernel void agx_f4(device const float4* src [[buffer(0)]],
                    device float4* dst [[buffer(1)]],
                    constant AgXUniforms& u [[buffer(2)]],
@@ -943,6 +991,9 @@ kernel void agx_f4(device const float4* src [[buffer(0)]],
   float3 out = max(float3(dot(u.outset_row0.xyz, lin),
                           dot(u.outset_row1.xyz, lin),
                           dot(u.outset_row2.xyz, lin)), 0.0f);
+  // Perceptual hue restoration + chroma ceiling, referenced to the post-inset
+  // scene signal the curve actually saw.
+  out = agx_restore_hue_chroma(ins, out, u.look_hue_mix, u.chroma_gain);
   dst[idx] = float4(out, 1.0f);
 }
 

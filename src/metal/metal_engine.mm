@@ -188,7 +188,7 @@ struct AgXUniformsGPU {
   uint32_t width, height;
   float look_lift, look_slope, look_brightness, look_saturation, look_hue_mix;
   float black_ev, white_ev, pivot_x, pivot_y, contrast, toe_power, shoulder_power, gamma;
-  float target_black, target_white, _pad0, _pad1, _pad2;
+  float target_black, target_white, chroma_gain, _pad1, _pad2;
   float inset_row0[4], inset_row1[4], inset_row2[4];
   float outset_row0[4], outset_row1[4], outset_row2[4];
 };
@@ -368,6 +368,26 @@ static void mat3_vec(const float M[9], const float v[3], float o[3]) {
   o[2] = M[6] * v[0] + M[7] * v[1] + M[8] * v[2];
 }
 
+// Double-precision companions used by the AgX primaries ladder: the inset/outset
+// pair has to be an exact numerical inverse of one another, which the float-only
+// helpers cannot guarantee once two 3x3 products are chained.
+static void mat3_mul_d(const double A[9], const double B[9], double C[9]) {
+  for (int r = 0; r < 3; ++r)
+    for (int c = 0; c < 3; ++c)
+      C[r * 3 + c] = A[r * 3 + 0] * B[c] + A[r * 3 + 1] * B[3 + c] + A[r * 3 + 2] * B[6 + c];
+}
+
+static bool mat3_inv_d(const double m[9], double inv[9]) {
+  const double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+  const double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+  if (std::fabs(det) < 1e-14) return false;
+  const double id = 1.0 / det;
+  inv[0] = (e * i - f * h) * id; inv[1] = (c * h - b * i) * id; inv[2] = (b * f - c * e) * id;
+  inv[3] = (f * g - d * i) * id; inv[4] = (a * i - c * g) * id; inv[5] = (c * d - a * f) * id;
+  inv[6] = (d * h - e * g) * id; inv[7] = (b * g - a * h) * id; inv[8] = (a * e - b * d) * id;
+  return true;
+}
+
 static void compute_channelmixerrgb_matrix(const ChannelMixerRGBParams& p, float out_m[9]) {
   float user_m[9];
   std::memcpy(user_m, p.matrix, sizeof(user_m));
@@ -390,6 +410,133 @@ static void compute_channelmixerrgb_matrix(const ChannelMixerRGBParams& p, float
     mat3_mul(user_m, cat_rec2020, out_m);
   } else {
     std::memcpy(out_m, user_m, sizeof(user_m));
+  }
+}
+
+// --- AgX primaries ladder ----------------------------------------------------
+// AgX manipulates chromaticity *displacements from the white point*, not the
+// primaries themselves: the inset pulls every primary toward white (that is the
+// chroma compression), each primary may then be rotated in the xy plane, and the
+// outset is the inverse transform that pushes the tonal curve's result back onto
+// the original primaries.  The previous implementation only built a hard-coded
+// linear stand-in (`build_inset_matrix`) plus its exact inverse, so
+// `*_rotation`, `*_outset`, `*_unrotation`, `master_*_ratio` and
+// `base_primaries` were accepted, stored and re-emitted but never applied: the
+// shipped transform sat up to 2.3 degrees away from the fitted AgX inset and
+// every rotated primary pair was silently ignored.  The ladder below builds both
+// matrices from the modified chromaticities, in double precision, on the CPU.
+static constexpr double kAgXWhiteXY[2] = {0.3127, 0.3290};  // D65
+
+// Base primary chromaticities for `base_primaries` (0=WORK_PROFILE, 1=REC2020,
+// 2=SRGB).  The engine's working space is Rec2020 linear, so WORK_PROFILE and
+// REC2020 share the same primaries; both enum values stay addressable so the
+// contract and the `.btgrade` dump never change meaning.
+static void agx_base_primaries_xy(int32_t base_primaries, double xy[3][2]) {
+  if (base_primaries == 2) {  // SRGB / Rec709
+    xy[0][0] = 0.640; xy[0][1] = 0.330;
+    xy[1][0] = 0.300; xy[1][1] = 0.600;
+    xy[2][0] = 0.150; xy[2][1] = 0.060;
+    return;
+  }
+  // REC2020 (and WORK_PROFILE, which *is* Rec2020 in this engine)
+  xy[0][0] = 0.708; xy[0][1] = 0.292;
+  xy[1][0] = 0.170; xy[1][1] = 0.797;
+  xy[2][0] = 0.131; xy[2][1] = 0.046;
+}
+
+// RGB -> XYZ for a set of chromaticities, normalised so that [1,1,1] lands on
+// the D65 white point (row sums are exactly the white XYZ).
+static void agx_primaries_to_xyz(const double xy[3][2], double m[9]) {
+  double P[9] = {xy[0][0] / xy[0][1], xy[1][0] / xy[1][1], xy[2][0] / xy[2][1],
+                 1.0, 1.0, 1.0,
+                 (1.0 - xy[0][0] - xy[0][1]) / xy[0][1],
+                 (1.0 - xy[1][0] - xy[1][1]) / xy[1][1],
+                 (1.0 - xy[2][0] - xy[2][1]) / xy[2][1]};
+  const double wx = kAgXWhiteXY[0], wy = kAgXWhiteXY[1];
+  const double w[3] = {wx / wy, 1.0, (1.0 - wx - wy) / wy};
+  // Cramer's rule: P * s = w
+  const double c0[3] = {P[0], P[3], P[6]}, c1[3] = {P[1], P[4], P[7]}, c2[3] = {P[2], P[5], P[8]};
+  const double det = c0[0] * (c1[1] * c2[2] - c2[1] * c1[2]) -
+                     c1[0] * (c0[1] * c2[2] - c2[1] * c0[2]) +
+                     c2[0] * (c0[1] * c1[2] - c1[1] * c0[2]);
+  if (std::fabs(det) < 1e-12) {
+    for (int i = 0; i < 9; ++i) m[i] = (i % 4 == 0) ? 1.0 : 0.0;
+    return;
+  }
+  auto det3 = [&](const double a[3], const double b[3], const double c[3]) {
+    return a[0] * (b[1] * c[2] - c[1] * b[2]) - b[0] * (a[1] * c[2] - c[1] * a[2]) +
+           c[0] * (a[1] * b[2] - b[1] * a[2]);
+  };
+  const double s[3] = {det3(w, c1, c2) / det, det3(c0, w, c2) / det, det3(c0, c1, w) / det};
+  for (int r = 0; r < 3; ++r)
+    for (int c = 0; c < 3; ++c) m[r * 3 + c] = P[r * 3 + c] * s[c];
+}
+
+// Widen each base primary by `1 + widen` (positive pushes it AWAY from the white
+// point, which is what makes the base->inset change of primaries a channel
+// *mixing* matrix, i.e. chroma compression before the curve), then rotate that
+// displacement by `rot_deg` around the white point (AgX's per-primary rotation).
+// Row sums stay exactly the white XYZ for any widen/rot, so a neutral input stays
+// exactly neutral.
+static void agx_shifted_xy(const double base_xy[3][2], const double widen[3],
+                           const double rot_deg[3], double out_xy[3][2]) {
+  for (int i = 0; i < 3; ++i) {
+    const double dx = (base_xy[i][0] - kAgXWhiteXY[0]) * (1.0 + widen[i]);
+    const double dy = (base_xy[i][1] - kAgXWhiteXY[1]) * (1.0 + widen[i]);
+    const double th = rot_deg[i] * 3.14159265358979323846 / 180.0;
+    const double c = std::cos(th), s = std::sin(th);
+    out_xy[i][0] = kAgXWhiteXY[0] + (c * dx - s * dy);
+    out_xy[i][1] = kAgXWhiteXY[1] + (s * dx + c * dy);
+  }
+}
+
+// Builds the pair of change-of-primaries matrices the AgX stage consumes.
+//   inset  : base RGB -> inset RGB  (chroma compression before the curve)
+//   outset : inset RGB -> base RGB (the inverse, applied after the curve)
+// `*_outset` adds to the corresponding inset depth and `*_unrotation` adds to the
+// rotation *of the inverse transform*, so the defaults (0/0) make the outset the
+// exact inverse of the inset — the only setting that fully cancels the inset's
+// chroma shear.  `master_outset_ratio` blends the outset toward identity and
+// `master_unrotation_ratio` scales the unrotation angles.
+static void build_agx_matrices(const AgXParams& p, float inset[9], float outset[9]) {
+  if (p.disable_primaries_adjustments) {
+    std::memcpy(inset, kIdentity3, sizeof(kIdentity3));
+    std::memcpy(outset, kIdentity3, sizeof(kIdentity3));
+    return;
+  }
+  double base_xy[3][2];
+  agx_base_primaries_xy(p.base_primaries, base_xy);
+  double Pbase[9];
+  agx_primaries_to_xyz(base_xy, Pbase);
+
+  const double unrot_scale = static_cast<double>(p.master_unrotation_ratio);
+  const double widen_in[3] = {p.red_inset, p.green_inset, p.blue_inset};
+  const double widen_out[3] = {p.red_inset + p.red_outset, p.green_inset + p.green_outset,
+                               p.blue_inset + p.blue_outset};
+  const double rot_in[3] = {p.red_rotation, p.green_rotation, p.blue_rotation};
+  const double rot_out[3] = {p.red_rotation + p.red_unrotation * unrot_scale,
+                             p.green_rotation + p.green_unrotation * unrot_scale,
+                             p.blue_rotation + p.blue_unrotation * unrot_scale};
+
+  double xy_in[3][2], xy_out[3][2], Pin[9], Pout[9], Pinv[9], Pbase_inv[9];
+  agx_shifted_xy(base_xy, widen_in, rot_in, xy_in);
+  agx_shifted_xy(base_xy, widen_out, rot_out, xy_out);
+  agx_primaries_to_xyz(xy_in, Pin);
+  agx_primaries_to_xyz(xy_out, Pout);
+  if (!mat3_inv_d(Pin, Pinv) || !mat3_inv_d(Pbase, Pbase_inv)) {
+    std::memcpy(inset, kIdentity3, sizeof(kIdentity3));
+    std::memcpy(outset, kIdentity3, sizeof(kIdentity3));
+    return;
+  }
+  double M_in[9], M_out[9];
+  mat3_mul_d(Pinv, Pbase, M_in);        // base RGB -> inset RGB (chroma compression)
+  mat3_mul_d(Pbase_inv, Pout, M_out);   // outset RGB -> base RGB (its exact inverse at defaults)
+
+  const float ratio = std::clamp(p.master_outset_ratio, 0.0f, 1.0f);
+  for (int i = 0; i < 9; ++i) {
+    const double id = (i % 4 == 0) ? 1.0 : 0.0;
+    inset[i] = static_cast<float>(M_in[i]);
+    outset[i] = static_cast<float>(id + ratio * (M_out[i] - id));
   }
 }
 
@@ -1182,13 +1329,11 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
     u.agx_contrast = state.agx.curve_contrast_around_pivot; u.agx_toe_p = state.agx.curve_toe_power;
     u.agx_sh_p = state.agx.curve_shoulder_power; u.agx_gamma = state.agx.curve_gamma;
     u.agx_target_black = state.agx.curve_target_display_black_ratio; u.agx_target_white = state.agx.curve_target_display_white_ratio;
+    // Oklab hue restoration + chroma-gain ceiling (applied after the outset).
+    u.agx_hue_mix = std::clamp(state.agx.look_original_hue_mix_ratio, 0.0f, 1.0f);
+    u.agx_chroma_gain = std::max(state.agx.look_chroma_gain_limit, 0.0f);
     float ins[9], outs[9];
-    if (state.agx.disable_primaries_adjustments) {
-      std::memcpy(ins, kIdentity3, sizeof(ins)); std::memcpy(outs, kIdentity3, sizeof(outs));
-    } else {
-      build_inset_matrix(state.agx.red_inset, state.agx.green_inset, state.agx.blue_inset, ins);
-      if (!mat3_inv(ins, outs)) std::memcpy(outs, kIdentity3, sizeof(outs));
-    }
+    build_agx_matrices(state.agx, ins, outs);
     set_mat3_packed12(u.agx_inset, ins); set_mat3_packed12(u.agx_outset, outs);
   }
   if (state.filmicrgb.enabled) {

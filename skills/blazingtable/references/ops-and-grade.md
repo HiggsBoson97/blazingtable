@@ -42,7 +42,7 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `enlargecanvas` | `percent_left`, `percent_right`, `percent_top`, `percent_bottom` | no | no |
 | `dither` |  | no | no |
 | `sigmoid` | `middle_grey_contrast`, `contrast_skewness`, `display_white_target`, `display_black_target`, `color_processing`, `hue_preservation`, `red_inset`, `green_inset`, `blue_inset` | no | no |
-| `agx` | `look_lift`, `look_slope`, `look_brightness`, `look_saturation`, `look_original_hue_mix_ratio`, `range_black_relative_ev`, `range_white_relative_ev`, `dynamic_range_scaling`, `curve_pivot_x`, `curve_pivot_y_linear_output`, `curve_contrast_around_pivot`, `curve_linear_ratio_below_pivot`, `curve_linear_ratio_above_pivot`, `curve_toe_power`, `curve_shoulder_power`, `curve_gamma`, `auto_gamma`, `curve_target_display_black_ratio`, `curve_target_display_white_ratio`, `base_primaries`, `disable_primaries_adjustments`, `red_inset`, `red_rotation`, `green_inset`, `green_rotation`, `blue_inset`, `blue_rotation`, `master_outset_ratio`, `master_unrotation_ratio`, `red_outset`, `red_unrotation`, `green_outset`, `green_unrotation`, `blue_outset`, `blue_unrotation`, `completely_reverse_primaries`, `target_white_from_output`, `hdr_purity` | no | no |
+| `agx` | `look_lift`, `look_slope`, `look_brightness`, `look_saturation`, `look_original_hue_mix_ratio`, `look_chroma_gain_limit`, `range_black_relative_ev`, `range_white_relative_ev`, `dynamic_range_scaling`, `curve_pivot_x`, `curve_pivot_y_linear_output`, `curve_contrast_around_pivot`, `curve_linear_ratio_below_pivot`, `curve_linear_ratio_above_pivot`, `curve_toe_power`, `curve_shoulder_power`, `curve_gamma`, `auto_gamma`, `curve_target_display_black_ratio`, `curve_target_display_white_ratio`, `base_primaries`, `disable_primaries_adjustments`, `red_inset`, `red_rotation`, `green_inset`, `green_rotation`, `blue_inset`, `blue_rotation`, `master_outset_ratio`, `master_unrotation_ratio`, `red_outset`, `red_unrotation`, `green_outset`, `green_unrotation`, `blue_outset`, `blue_unrotation`, `completely_reverse_primaries`, `target_white_from_output`, `hdr_purity` | no | no |
 | `filmicrgb` | `grey_source`, `gray`, `black_ev`, `white_ev`, `contrast`, `saturation` | no | no |
 | `ai_raw_denoise` | `strength`, `blend` | no | no |
 | `ai_denoise` | `strength`, `detail_recovery`, `chroma_strength` | no | no |
@@ -66,12 +66,42 @@ field is published with `"effect": "carried"`: the validator accepts it, a
 `.btgrade` stores it and `render --dump-grade-json` re-emits it verbatim
 field-for-field, but no Metal uniform consumes it yet, so it never promises a
 pixel change. The carried set is `toneequal.feathering`,
-`toneequal.contrast_boost` and the `agx` primaries/curve extras
-(`look_original_hue_mix_ratio`, `dynamic_range_scaling`,
-`curve_linear_ratio_*`, `auto_gamma`, `base_primaries`, `*_rotation`,
-`master_*`, `*_outset`, `*_unrotation`, `completely_reverse_primaries`,
-`target_white_from_output`, `hdr_purity`). `bench/edit_contract.py` asserts each
-of them survives the round trip exactly.
+`toneequal.contrast_boost` and the `agx` extras that no uniform consumes:
+`dynamic_range_scaling`, `curve_linear_ratio_below_pivot`,
+`curve_linear_ratio_above_pivot`, `auto_gamma`, `master_unrotation_ratio`,
+`completely_reverse_primaries`, `target_white_from_output`, `hdr_purity`.
+`bench/edit_contract.py` asserts each of them survives the round trip exactly.
+
+### `agx` primaries, hue and chroma
+
+Every `agx` knob that reaches pixels is in the rendered set, including the whole
+primary block: `base_primaries` (`0`/`1` = Rec2020, `2` = sRGB/Rec709),
+`red_inset`/`green_inset`/`blue_inset`, `red_rotation`/`green_rotation`/
+`blue_rotation`, `red_outset`/`green_outset`/`blue_outset`,
+`red_unrotation`/`green_unrotation`/`blue_unrotation` and
+`master_outset_ratio`. The inset/outset matrices are built on the CPU
+(`build_agx_matrices`) and shipped as two 3x3 uniforms.
+
+The shipped defaults reproduce Troy Sobotka's AgX Base Inset
+(`red 0.7054 / green 0.4212 / blue 0.2346`, rotations
+`-2.256° / +1.110° / +3.186°`): a positive `*_inset` widens that primary away
+from the white point, which is what makes the base -> inset change of primaries a
+channel-mixing (chroma-compressing) matrix before the sigmoid. Row sums are
+exactly the white point for any inset/rotation, so a neutral input stays
+exactly neutral. The outset is the exact inverse unless
+`master_outset_ratio` < 1, which blends the un-inset back toward identity.
+
+Two perceptual guards then run in Oklab, so `agx` never invents a hue it did not
+receive and never lets the sigmoid amplify chroma:
+
+* `look_original_hue_mix_ratio` (default `0.6`) blends the post-curve hue back
+  toward the pre-curve hue of the inset signal, keeping post-curve `L` and `C`.
+  `0` = AgX default behaviour, `1` = full hue restoration. Near-neutral pixels
+  are gated out so grey stays grey.
+* `look_chroma_gain_limit` (default `0.25`) is an exponential-knee ceiling on
+  post-curve chroma relative to the pre-curve chroma: `0` pins chroma at the
+  pre-curve value, `1` allows +100%, values >= 4 effectively disable the guard.
+  It is what stops the sigmoid from adding a midtone red surge on dark skin.
 
 `bilat.mode` selects the response: `1` (default) is a fulcrum-weighted bilateral
 detail return that protects shadows, `2` is a plain bilateral detail boost with
