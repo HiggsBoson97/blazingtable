@@ -750,6 +750,54 @@ def section_1_dual_illuminant_dng(tmp: Path):
     else:
         check("V082_dng_profile_look_table_and_tone_curve", False, f"{er1} {er2} {er3}")
 
+    # (e) B1 Torture Regression: corrupt NaN/Inf/non-monotonic/extreme DNG 1.4 profile tables
+    # Reproduces the exact R1 cold review exploit (NaN ProfileHueSatMapData1 + DefaultBlackRender=1
+    # previously produced nan_count=49152/49152 on -ffast-math builds) across fused & --no-fusion.
+    base_bayer = build_skin_bayer(w, h, ILCE_FM2, n_d65, 0.35)
+    p_base_dn = read_png_rgb_norm(out_dbr_none) if out_dbr_none.exists() else None
+    nan_lut = make_hsv_table(float("nan"), 1.0, 1.0)
+    inf_lut = make_hsv_table(0.0, float("inf"), float("nan"))
+    extreme_lut = make_hsv_table(1e38, 1e38, 1e38)
+    nan_tc = [0.0, 0.0, float("nan"), 0.5, 1.0, 1.0]
+    bad_mono_tc = [0.0, 0.0, 0.7, 0.7, 0.4, 0.8, 1.0, 1.0]
+
+    torture_cases = [
+        ("nan_hsm", {"hsm_dims": (6, 2, 1), "hsm_data1": nan_lut, "hsm_encoding": 0}, True),
+        ("nan_look", {"look_dims": (6, 2, 1), "look_data": inf_lut, "look_encoding": 0}, True),
+        ("nan_tc", {"tone_curve_xy": nan_tc}, True),
+        ("nonmono_tc", {"tone_curve_xy": bad_mono_tc}, True),
+        ("extreme_hsm", {"hsm_dims": (6, 2, 1), "hsm_data1": extreme_lut, "hsm_encoding": 0}, False),
+    ]
+    for tname, kwargs, expect_baseline_match in torture_cases:
+        tdng = tmp / f"torture_{tname}.dng"
+        write_dual_illuminant_dng(tdng, w, h, base_bayer, n_d65, 0.35, default_black_render=1, **kwargs)
+        of = tmp / f"torture_{tname}_f.png"
+        ou = tmp / f"torture_{tname}_u.png"
+        rf, out_f, err_f = run([BT, "render", tdng, of, "--no-grade-autoload", "--bpp", "16", "--log-json"])
+        ru, out_u, err_u = run([BT, "render", tdng, ou, "--no-grade-autoload", "--bpp", "16", "--log-json", "--no-fusion"])
+        if rf != 0 or ru != 0:
+            check(f"V082_b1_torture_{tname}", False, f"rc=({rf},{ru}) {err_f} {err_u}")
+            continue
+        jf = json.loads(out_f.strip().splitlines()[-1])
+        ju = json.loads(out_u.strip().splitlines()[-1])
+        nan_f, inf_f = jf["audit"]["nan_count"], jf["audit"]["inf_count"]
+        nan_u, inf_u = ju["audit"]["nan_count"], ju["audit"]["inf_count"]
+        pf = read_png_rgb_norm(of)
+        pu = read_png_rgb_norm(ou)
+        ls_f = patch_mean_rgb(pf, 32, 80, 96, 160)
+        non_black = (ls_f[0] + ls_f[1] + ls_f[2]) / 3.0 > 0.25
+        md_fu = max_png_diff_lsb(pf, pu)
+        md_base = max_png_diff_lsb(pf, p_base_dn) if (expect_baseline_match and p_base_dn is not None) else 0
+        ok = (nan_f == 0 and inf_f == 0 and nan_u == 0 and inf_u == 0 and
+              non_black and md_fu <= 1 and (not expect_baseline_match or md_base <= 1))
+        check(
+            f"V082_b1_torture_{tname}",
+            ok,
+            f"fused(nan={nan_f},inf={inf_f}) unfused(nan={nan_u},inf={inf_u}) "
+            f"LS_rgb=({ls_f[0]:.3f},{ls_f[1]:.3f},{ls_f[2]:.3f}) fuse_u_LSB={md_fu}"
+            + (f" base_LSB={md_base}" if expect_baseline_match else ""),
+        )
+
 
 # ---------------------------------------------------------------------------
 # Section 2: AgX Exposure Sweep (-1.0..+1.5 EV, E3)

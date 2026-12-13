@@ -1320,6 +1320,10 @@ void MetalEngine::update_active_color_matrix(const PipeState& state) {
         dng_has_hsm_ = true;
         cached_dng_hsm_weight_ = active_w1;
       }
+    } else {
+      dng_has_hsm_ = false;
+      buf_dng_hsm_f4_ = nil;
+      cached_dng_hsm_weight_ = -1.0f;
     }
   }
 }

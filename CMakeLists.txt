@@ -131,6 +131,10 @@ add_library(blazingtable_core STATIC
   src/bridge/bt_capi.mm
 )
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
+# DNG color calibration & profile LUT parser/bakers run once per frame on CPU
+# and rely on IEEE-754 NaN/Inf detection (`std::isfinite`, spline validation).
+# Disable -ffast-math on this TU so -ffinite-math-only cannot strip guards.
+set_source_files_properties(src/core/dng_color.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 # PUBLIC: every target that links the core (CLIs, app, tests) must report the SAME
 # version, so the macro travels with the library.
 target_compile_definitions(blazingtable_core PUBLIC BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
@@ -185,6 +189,7 @@ target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
 # Studio Kernel core proofs (hashes, ledger, store CAS, .btgrade boundary)
 add_executable(test_studio_core bench/test_studio_core.cpp)
 target_compile_options(test_studio_core PRIVATE ${COMMON_FLAGS})
+set_source_files_properties(bench/test_studio_core.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 target_link_libraries(test_studio_core PRIVATE blazingtable_core)
 
 # Studio Kernel C ABI probe (proves the header is plain C/C++, and the ABI is a

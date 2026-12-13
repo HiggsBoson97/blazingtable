@@ -13,6 +13,7 @@
 // Scratch files go to $BT_STUDIO_EVIDENCE (or the system temp dir).
 
 #include "core/btgrade_codec.h"
+#include "core/dng_color.h"
 #include "core/module_catalog.h"
 #include "studio/btgrade_boundary.h"
 #include "studio/edit_ledger.h"
@@ -840,6 +841,325 @@ int main(int argc, char** argv) {
       int status = 0;
       ::waitpid(child, &status, 0);
       check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "lock-holding child exited cleanly");
+    }
+  }
+
+  std::cout << "\n[8] DNG 1.4 NaN/Inf/extreme-value rejection & sanitization (B1)\n";
+  {
+    auto f32_from_bits = [](uint32_t bits) -> float {
+      float v = 0.0f;
+      std::memcpy(&v, &bits, sizeof(v));
+      return v;
+    };
+    auto f32_bits_finite = [](float v) -> bool {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &v, sizeof(bits));
+      return ((bits >> 23) & 0xFFu) != 0xFFu;
+    };
+    const float qnan_bits = f32_from_bits(0x7FC00000u);
+    const float pinf_bits = f32_from_bits(0x7F800000u);
+    const float ninf_bits = f32_from_bits(0xFF800000u);
+
+    // Minimal little-endian TIFF IFD0 writer for testing dng_read_tiff_color()
+    struct TagEntry {
+      uint16_t tag;
+      uint16_t type;
+      uint32_t count;
+      std::vector<uint8_t> bytes;
+    };
+    auto pack_u32 = [](const std::vector<uint32_t>& vals) {
+      std::vector<uint8_t> b(vals.size() * 4);
+      for (size_t i = 0; i < vals.size(); ++i) std::memcpy(b.data() + i * 4, &vals[i], 4);
+      return b;
+    };
+    auto pack_f32 = [](const std::vector<float>& vals) {
+      std::vector<uint8_t> b(vals.size() * 4);
+      for (size_t i = 0; i < vals.size(); ++i) std::memcpy(b.data() + i * 4, &vals[i], 4);
+      return b;
+    };
+    auto pack_f64 = [](const std::vector<double>& vals) {
+      std::vector<uint8_t> b(vals.size() * 8);
+      for (size_t i = 0; i < vals.size(); ++i) std::memcpy(b.data() + i * 8, &vals[i], 8);
+      return b;
+    };
+    auto write_dng_tags = [&](const std::string& name, std::vector<TagEntry> entries) -> std::string {
+      std::sort(entries.begin(), entries.end(),
+                [](const TagEntry& a, const TagEntry& b) { return a.tag < b.tag; });
+      const uint32_t ifd_off = 8;
+      const uint32_t ifd_size = 2u + uint32_t(entries.size()) * 12u + 4u;
+      uint32_t cursor = ifd_off + ifd_size;
+      if (cursor % 4u) cursor += 4u - (cursor % 4u);
+      std::vector<uint32_t> offsets(entries.size(), 0);
+      std::vector<uint8_t> extra;
+      for (size_t i = 0; i < entries.size(); ++i) {
+        if (entries[i].bytes.size() > 4) {
+          offsets[i] = cursor + uint32_t(extra.size());
+          extra.insert(extra.end(), entries[i].bytes.begin(), entries[i].bytes.end());
+          if (extra.size() % 2u) extra.push_back(0);
+        }
+      }
+      std::vector<uint8_t> buf;
+      auto push16 = [&](uint16_t v) { buf.push_back(uint8_t(v & 0xFF)); buf.push_back(uint8_t(v >> 8)); };
+      auto push32 = [&](uint32_t v) {
+        buf.push_back(uint8_t(v & 0xFF)); buf.push_back(uint8_t((v >> 8) & 0xFF));
+        buf.push_back(uint8_t((v >> 16) & 0xFF)); buf.push_back(uint8_t((v >> 24) & 0xFF));
+      };
+      buf.push_back('I'); buf.push_back('I'); push16(42); push32(ifd_off);
+      push16(uint16_t(entries.size()));
+      for (size_t i = 0; i < entries.size(); ++i) {
+        push16(entries[i].tag);
+        push16(entries[i].type);
+        push32(entries[i].count);
+        if (entries[i].bytes.size() <= 4) {
+          for (size_t j = 0; j < 4; ++j) buf.push_back(j < entries[i].bytes.size() ? entries[i].bytes[j] : 0);
+        } else {
+          push32(offsets[i]);
+        }
+      }
+      push32(0);
+      while (buf.size() < cursor) buf.push_back(0);
+      buf.insert(buf.end(), extra.begin(), extra.end());
+      const std::string p = (scratch / name).string();
+      std::ofstream out(p, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+      out.close();
+      return p;
+    };
+
+    const std::vector<float> valid_cm = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const std::vector<float> valid_lut = {0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1};  // 2x2x1 * 3
+    const std::vector<float> valid_tc = {0.0f, 0.0f, 0.5f, 0.55f, 1.0f, 1.0f};
+
+    // (a) Valid baseline DNG parses all tags cleanly
+    {
+      const std::string p = write_dng_tags("dng_valid.dng", {
+          {50721, 11, 9, pack_f32(valid_cm)},
+          {50937, 4, 3, pack_u32({2, 2, 1})},
+          {50938, 11, 12, pack_f32(valid_lut)},
+          {50939, 11, 12, pack_f32(valid_lut)},
+          {50981, 4, 3, pack_u32({2, 2, 1})},
+          {50982, 11, 12, pack_f32(valid_lut)},
+          {50940, 11, 6, pack_f32(valid_tc)},
+          {51109, 11, 1, pack_f32({0.25f})},
+      });
+      DngColorProfile prof;
+      check(dng_read_tiff_color(p, prof) && prof.has_hue_sat_map && prof.has_hue_sat_map_dual &&
+                prof.has_look_table && prof.has_tone_curve && prof.has_baseline_exposure_offset,
+            "valid DNG 1.4 tags all parse cleanly");
+    }
+
+    // (b) NaN and Inf in ProfileHueSatMapData1 rejected
+    for (int k = 0; k < 2; ++k) {
+      auto bad = valid_lut;
+      bad[3] = (k == 0) ? qnan_bits : pinf_bits;
+      const std::string p = write_dng_tags(k == 0 ? "dng_hsm1_nan.dng" : "dng_hsm1_inf.dng", {
+          {50721, 11, 9, pack_f32(valid_cm)},
+          {50937, 4, 3, pack_u32({2, 2, 1})},
+          {50938, 11, 12, pack_f32(bad)},
+      });
+      DngColorProfile prof;
+      check(dng_read_tiff_color(p, prof) && !prof.has_hue_sat_map && prof.hsm_data1.empty(),
+            k == 0 ? "dng_read_tiff_color rejects NaN ProfileHueSatMapData1"
+                   : "dng_read_tiff_color rejects Inf ProfileHueSatMapData1");
+    }
+
+    // (c) NaN and Inf in ProfileHueSatMapData2 rejected (while Data1 stays valid)
+    for (int k = 0; k < 2; ++k) {
+      auto bad = valid_lut;
+      bad[7] = (k == 0) ? qnan_bits : ninf_bits;
+      const std::string p = write_dng_tags(k == 0 ? "dng_hsm2_nan.dng" : "dng_hsm2_inf.dng", {
+          {50721, 11, 9, pack_f32(valid_cm)},
+          {50937, 4, 3, pack_u32({2, 2, 1})},
+          {50938, 11, 12, pack_f32(valid_lut)},
+          {50939, 11, 12, pack_f32(bad)},
+      });
+      DngColorProfile prof;
+      check(dng_read_tiff_color(p, prof) && prof.has_hue_sat_map && !prof.has_hue_sat_map_dual &&
+                prof.hsm_data2.empty(),
+            k == 0 ? "dng_read_tiff_color rejects NaN ProfileHueSatMapData2"
+                   : "dng_read_tiff_color rejects Inf ProfileHueSatMapData2");
+    }
+
+    // (d) NaN and Inf in ProfileLookTableData rejected
+    for (int k = 0; k < 2; ++k) {
+      auto bad = valid_lut;
+      bad[5] = (k == 0) ? qnan_bits : pinf_bits;
+      const std::string p = write_dng_tags(k == 0 ? "dng_look_nan.dng" : "dng_look_inf.dng", {
+          {50721, 11, 9, pack_f32(valid_cm)},
+          {50981, 4, 3, pack_u32({2, 2, 1})},
+          {50982, 11, 12, pack_f32(bad)},
+      });
+      DngColorProfile prof;
+      check(dng_read_tiff_color(p, prof) && !prof.has_look_table && prof.look_data.empty(),
+            k == 0 ? "dng_read_tiff_color rejects NaN ProfileLookTableData"
+                   : "dng_read_tiff_color rejects Inf ProfileLookTableData");
+    }
+
+    // (e) NaN, Inf, non-monotonic, and out-of-range ProfileToneCurve rejected
+    {
+      const std::vector<std::pair<std::string, std::vector<float>>> bad_tcs = {
+          {"NaN", {0.0f, 0.0f, qnan_bits, 0.5f, 1.0f, 1.0f}},
+          {"Inf", {0.0f, 0.0f, 0.5f, pinf_bits, 1.0f, 1.0f}},
+          {"non-monotonic", {0.0f, 0.0f, 0.6f, 0.6f, 0.4f, 0.7f, 1.0f, 1.0f}},
+          {"out-of-range", {0.0f, 0.0f, 0.5f, 1.5f, 1.0f, 1.0f}},
+      };
+      for (const auto& [label, tc] : bad_tcs) {
+        const std::string p = write_dng_tags("dng_tc_" + label + ".dng", {
+            {50721, 11, 9, pack_f32(valid_cm)},
+            {50940, 11, uint32_t(tc.size()), pack_f32(tc)},
+        });
+        DngColorProfile prof;
+        check(dng_read_tiff_color(p, prof) && !prof.has_tone_curve && prof.tone_curve_xy.empty(),
+              "dng_read_tiff_color rejects " + label + " ProfileToneCurve");
+      }
+    }
+
+    // (f) NaN, Inf, and float-overflowing double in BaselineExposureOffset rejected
+    {
+      const std::string p_nan = write_dng_tags("dng_beo_nan.dng", {
+          {50721, 11, 9, pack_f32(valid_cm)},
+          {51109, 11, 1, pack_f32({qnan_bits})},
+      });
+      const std::string p_inf = write_dng_tags("dng_beo_inf.dng", {
+          {50721, 11, 9, pack_f32(valid_cm)},
+          {51109, 11, 1, pack_f32({pinf_bits})},
+      });
+      const std::string p_dbl = write_dng_tags("dng_beo_dbl_ovf.dng", {
+          {50721, 11, 9, pack_f32(valid_cm)},
+          {51109, 12, 1, pack_f64({1e300})},
+      });
+      DngColorProfile pn, pi, pd;
+      check(dng_read_tiff_color(p_nan, pn) && !pn.has_baseline_exposure_offset &&
+                pn.baseline_exposure_offset == 0.0f,
+            "dng_read_tiff_color rejects NaN BaselineExposureOffset");
+      check(dng_read_tiff_color(p_inf, pi) && !pi.has_baseline_exposure_offset &&
+                pi.baseline_exposure_offset == 0.0f,
+            "dng_read_tiff_color rejects Inf BaselineExposureOffset");
+      check(dng_read_tiff_color(p_dbl, pd) && !pd.has_baseline_exposure_offset &&
+                pd.baseline_exposure_offset == 0.0f,
+            "dng_read_tiff_color rejects float-overflowing double BaselineExposureOffset");
+    }
+
+    // (g) NaN and Inf in ColorMatrix1 cause dng_read_tiff_color to reject the profile
+    for (int k = 0; k < 2; ++k) {
+      auto bad_cm = valid_cm;
+      bad_cm[4] = (k == 0) ? qnan_bits : pinf_bits;
+      const std::string p = write_dng_tags(k == 0 ? "dng_cm1_nan.dng" : "dng_cm1_inf.dng", {
+          {50721, 11, 9, pack_f32(bad_cm)},
+      });
+      DngColorProfile prof;
+      check(!dng_read_tiff_color(p, prof) && !prof.valid,
+            k == 0 ? "dng_read_tiff_color rejects NaN ColorMatrix1"
+                   : "dng_read_tiff_color rejects Inf ColorMatrix1");
+    }
+
+    // (h) Direct struct baking / scaling with quiet_NaN(), infinity(), and extreme 1e38f values
+    {
+      const float nl_nan = std::numeric_limits<float>::quiet_NaN();
+      const float nl_inf = std::numeric_limits<float>::infinity();
+      check(!f32_bits_finite(nl_nan) && !f32_bits_finite(nl_inf),
+            "test harness passes genuine IEEE-754 NaN/Inf bit patterns");
+
+      // dng_bake_hue_sat_map_f4: NaN, Inf, negative, and extreme finite entries
+      DngColorProfile hp;
+      hp.has_hue_sat_map = true;
+      hp.has_hue_sat_map_dual = true;
+      hp.hsm_dims[0] = 2; hp.hsm_dims[1] = 2; hp.hsm_dims[2] = 1;
+      hp.hsm_data1 = {
+          nl_nan, nl_inf, -nl_inf,
+          1e38f, 1e38f, 1e38f,
+          -1e38f, -5.0f, -2.0f,
+          12.0f, 1.1f, 0.9f,
+      };
+      hp.hsm_data2 = {
+          qnan_bits, pinf_bits, ninf_bits,
+          -1e38f, 1e38f, 1e38f,
+          1e38f, 1.0f, 1.0f,
+          -12.0f, 0.9f, 1.1f,
+      };
+      std::vector<float> hsm_out;
+      const bool hsm_ok = dng_bake_hue_sat_map_f4(hp, 0.5f, hsm_out);
+      bool hsm_all_finite_bounded = hsm_ok && hsm_out.size() == 16;
+      for (size_t i = 0; i < hsm_out.size() && hsm_all_finite_bounded; i += 4) {
+        if (!f32_bits_finite(hsm_out[i]) || !f32_bits_finite(hsm_out[i + 1]) ||
+            !f32_bits_finite(hsm_out[i + 2]) || !f32_bits_finite(hsm_out[i + 3])) {
+          hsm_all_finite_bounded = false;
+        }
+        if (hsm_out[i] < -360.0f || hsm_out[i] > 360.0f ||
+            hsm_out[i + 1] < 0.0f || hsm_out[i + 1] > 64.0f ||
+            hsm_out[i + 2] < 0.0f || hsm_out[i + 2] > 64.0f) {
+          hsm_all_finite_bounded = false;
+        }
+      }
+      check(hsm_all_finite_bounded && hsm_out[0] == 0.0f && hsm_out[1] == 1.0f && hsm_out[2] == 1.0f,
+            "dng_bake_hue_sat_map_f4 sanitizes NaN/Inf/extreme entries into bounded finite LUT");
+
+      // dng_bake_hue_sat_map_f4 with NaN weight1 also produces finite LUT
+      std::vector<float> hsm_nanw;
+      const bool hsm_nanw_ok = dng_bake_hue_sat_map_f4(hp, nl_nan, hsm_nanw);
+      bool nanw_all_finite = hsm_nanw_ok && hsm_nanw.size() == 16;
+      for (float v : hsm_nanw) if (!f32_bits_finite(v)) nanw_all_finite = false;
+      check(nanw_all_finite, "dng_bake_hue_sat_map_f4 handles NaN weight1 cleanly");
+
+      // dng_bake_look_table_f4: NaN, Inf, negative, and extreme finite entries
+      DngColorProfile lp;
+      lp.has_look_table = true;
+      lp.look_dims[0] = 2; lp.look_dims[1] = 2; lp.look_dims[2] = 1;
+      lp.look_data = {
+          nl_nan, nl_inf, -nl_inf,
+          1e38f, 1e38f, 1e38f,
+          -1e38f, -1.0f, -1.0f,
+          5.0f, 1.2f, 0.8f,
+      };
+      std::vector<float> look_out;
+      const bool look_ok = dng_bake_look_table_f4(lp, look_out);
+      bool look_all_finite_bounded = look_ok && look_out.size() == 16;
+      for (size_t i = 0; i < look_out.size() && look_all_finite_bounded; i += 4) {
+        if (!f32_bits_finite(look_out[i]) || !f32_bits_finite(look_out[i + 1]) ||
+            !f32_bits_finite(look_out[i + 2]) || !f32_bits_finite(look_out[i + 3])) {
+          look_all_finite_bounded = false;
+        }
+        if (look_out[i] < -360.0f || look_out[i] > 360.0f ||
+            look_out[i + 1] < 0.0f || look_out[i + 1] > 64.0f ||
+            look_out[i + 2] < 0.0f || look_out[i + 2] > 64.0f) {
+          look_all_finite_bounded = false;
+        }
+      }
+      check(look_all_finite_bounded && look_out[0] == 0.0f && look_out[1] == 1.0f && look_out[2] == 1.0f,
+            "dng_bake_look_table_f4 sanitizes NaN/Inf/extreme entries into bounded finite LUT");
+
+      // dng_bake_tone_curve_lut: rejects NaN, Inf, non-monotonic, out-of-range without clobbering out_lut
+      float tc_lut[257];
+      std::fill(std::begin(tc_lut), std::end(tc_lut), -42.0f);
+      DngColorProfile tcp;
+      tcp.has_tone_curve = true;
+      tcp.tone_curve_xy = {0.0f, 0.0f, nl_nan, 0.5f, 1.0f, 1.0f};
+      check(!dng_bake_tone_curve_lut(tcp, tc_lut) && tc_lut[0] == -42.0f,
+            "dng_bake_tone_curve_lut rejects NaN knots");
+      tcp.tone_curve_xy = {0.0f, 0.0f, 0.5f, nl_inf, 1.0f, 1.0f};
+      check(!dng_bake_tone_curve_lut(tcp, tc_lut) && tc_lut[0] == -42.0f,
+            "dng_bake_tone_curve_lut rejects Inf knots");
+      tcp.tone_curve_xy = {0.0f, 0.0f, 0.7f, 0.7f, 0.3f, 0.8f, 1.0f, 1.0f};
+      check(!dng_bake_tone_curve_lut(tcp, tc_lut) && tc_lut[0] == -42.0f,
+            "dng_bake_tone_curve_lut rejects non-monotonic knots");
+      tcp.tone_curve_xy = {0.0f, 0.0f, 0.5f, 2.0f, 1.0f, 1.0f};
+      check(!dng_bake_tone_curve_lut(tcp, tc_lut) && tc_lut[0] == -42.0f,
+            "dng_bake_tone_curve_lut rejects out-of-range knots");
+
+      // dng_baseline_scale: sanitizes NaN/Inf in baseline_exposure and baseline_exposure_offset
+      DngColorProfile bp;
+      bp.has_baseline_exposure = true;
+      bp.has_baseline_exposure_offset = true;
+      bp.baseline_exposure = nl_nan;
+      bp.baseline_exposure_offset = nl_inf;
+      const float bs_both_bad = dng_baseline_scale(bp);
+      check(f32_bits_finite(bs_both_bad) && std::fabs(bs_both_bad - 1.0f) < 1e-6f,
+            "dng_baseline_scale returns 1.0f when BE and BEO are NaN/Inf");
+      bp.baseline_exposure = 1.0f;
+      bp.baseline_exposure_offset = nl_nan;
+      const float bs_one_good = dng_baseline_scale(bp);
+      check(f32_bits_finite(bs_one_good) && std::fabs(bs_one_good - 2.0f) < 1e-5f,
+            "dng_baseline_scale ignores NaN BEO and preserves finite BE");
     }
   }
 
