@@ -68,7 +68,7 @@ struct GradeParamValue {
 };
 
 // ---------------------------------------------------------------------------
-// Masks (drawn shapes are stored in SENSOR space, like darktable's blob)
+// Masks (drawn shapes are stored in SENSOR space, like the serialized blob)
 // ---------------------------------------------------------------------------
 enum class MaskShapeKind : uint8_t {
   Ellipse = 0,
@@ -99,7 +99,7 @@ struct GradeParametricMask {
   uint32_t blendif = 0;
   std::array<float, 64> channels{};  // 16 * (min, low, high, max)
   std::array<float, 16> boost{};
-  // darktable blendop v14 `feathering_radius` / `blur_radius`, in pixels. They
+  // blend vector v14 `feathering_radius` / `blur_radius`, in pixels. They
   // are the only spatial refinement a parametric (blendif) mask has: without them
   // a narrow luminance ramp posterizes into hard bands instead of feathering.
   float feather = 0.0f;
@@ -127,7 +127,7 @@ struct GradeAiMask {
 
 struct GradeMask {
   bool enabled = false;
-  float opacity = 100.0f;  // percent, darktable scale
+  float opacity = 100.0f;  // percent scale
   bool invert = false;
   std::string combine = "exclusive";  // exclusive | inclusive
   std::string blend_mode = "normal";
@@ -137,7 +137,7 @@ struct GradeMask {
   GradeAiMask ai;
 };
 
-// Blend parameters for a node (darktable blendop subset used by Studio).
+// Blend parameters for a node (the blend-vector subset the kernel evaluates).
 struct GradeBlend {
   bool enabled = false;
   float opacity = 100.0f;
@@ -151,7 +151,7 @@ struct GradeBlend {
 // Node / graph
 // ---------------------------------------------------------------------------
 struct GradeNode {
-  std::string op;  // darktable operation name (exposure, agx, ...)
+  std::string op;  // catalog operation name (exposure, agx, ...)
   int32_t instance = 0;
   std::string multi_name;
   bool enabled = true;

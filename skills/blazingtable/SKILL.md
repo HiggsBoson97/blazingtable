@@ -1,0 +1,119 @@
+---
+name: blazingtable
+description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's native Apple
+  Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
+  kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
+  agent-driven editing sessions, and cull ranking.
+version: 0.8.0
+---
+
+# blazingtable
+
+One binary. One sidecar format (`.btgrade`, JSON). One op catalog shared with the engine, so the
+docs and the renderer cannot disagree.
+
+```bash
+blazingtable render  <input> [<grade.btgrade>] <output> [flags]
+blazingtable batch   <input...> <output_dir> [flags]
+blazingtable agent   --rpc '<json>' | --rpc-file <path> | --serve | --describe
+blazingtable cull    <dir|file...> [--json]
+blazingtable bench   [--frames N] [--json] [--out-dir DIR]
+blazingtable schema  [edit-spec|grade|masks|ops|all]
+blazingtable docs    [--skill] [--reference <name>]
+blazingtable list-ai-models
+blazingtable version | help [grade|icc-type|icc-intent]
+```
+
+Exit codes: `0` ok · `1` IO/decode/render/export failure · `2` bad command line · `3` grade or edit
+spec rejected · `4` Metal/AI backend unavailable. Add `--log-json` to any render for a machine-readable
+report (`ok`, `code`, `geometry`, `audit.nan_count`, `timing_ms`, `warnings`).
+
+**Full op table, defaults, `.btgrade` envelope and mask contract:** `references/ops-and-grade.md`.
+Machine-readable truth: `blazingtable schema ops|grade|edit-spec|masks` (never parse help text).
+
+## Render
+
+```bash
+blazingtable render shot.dng out.jpg                        # camera baseline
+blazingtable render shot.dng shot.btgrade out.tiff          # explicit grade
+blazingtable render shot.dng out.png                        # auto-loads shot.dng.btgrade
+blazingtable render --edit-json draft.json shot.dng out.png # unsaved draft
+blazingtable render shot.dng out.jpg --write-grade shot.btgrade
+blazingtable render --validate shot.btgrade                 # no Metal init, exit 3 on error
+blazingtable render --dump-grade-json shot.btgrade          # resolved params incl. defaults
+```
+
+- `<input>.btgrade` is auto-loaded when present; disable with `--no-grade-autoload`.
+- Sizing: `--width`/`--height`/`--vp WxH` (aspect-fit, never upscale unless `--upscale`).
+- Export: `--out-ext jpg|png|tiff|heic`, `--quality 1..100`, `--bpp 8|16`,
+  `--icc-type SRGB|DISPLAYP3|ADOBERGB|REC2020|LIN_REC2020`, `--icc-file <icc>`,
+  `--icc-intent PERCEPTUAL|RELATIVE_COLORIMETRIC|SATURATION|ABSOLUTE_COLORIMETRIC`,
+  `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom <n>`.
+- AI: `--ai-raw-denoise [s]`, `--ai-raw-blend [b]`, `--ai-denoise [s]`, `--ai-detail [d]`,
+  `--ai-upscale 2|4`, `--ai-upscale-sharpness [s]`, `--ai-mask subject|point|box`,
+  `--ai-mask-out <png>`, `--ai-mask-overlay`, `--ane`. Prefer defaults.
+- Optics/look: `--auto-lens` (needs EXIF), `--auto-grade`, `--match-look <ref...>`,
+  `--match-groups`, `--impact`, `--force-match`.
+- Diagnostics: `--log-json`, `--verbose`, `--no-fusion`, `--no-disk-write`.
+
+## `.btgrade` sidecars
+
+JSON, `format: "blazingtable-grade"`, `version: 1`. `ops[]` is the same declarative array
+`--edit-json` accepts: `{"op": "...", "instance": 0, "enabled": true, "params": {...}, "mask": {...}}`.
+Multi-instance ops: `exposure`, `colorbalancergb`, `toneequal`, `rasterfile`.
+
+Workflow: `render --write-grade` (or `grade.apply`/`grade.patch` over RPC) → edit JSON → replay with
+`render input.btgrade out` → `--dump-grade-json` to inspect resolved defaults. Writes are atomic.
+Boundary codes: `GRADE_COERCED` (value clamped), `GRADE_DROPPED` (unknown op dropped),
+`GRADE_UNSUPPORTED_OP`, `GRADE_UNSUPPORTED_CONSTRUCT` (strict export refuses).
+
+## Agent (persistent JSONL RPC)
+
+```bash
+blazingtable agent --store ./store --describe
+echo '{"jsonrpc":"2.0","id":1,"method":"doc.open","params":{"doc":"a","path":"shot.dng"}}' \
+  | blazingtable agent --store ./store --rpc-file -
+```
+
+Methods: `studio.describe|status`, `doc.open|close|get|log|diff|inspect`,
+`branch.create|list|checkout|delete`, `grade.apply|patch|validate|undo|redo|import|export`,
+`batch.apply`, `shoot.cull`, `render`, `render.compare`, `ledger.list|verify`.
+
+Rules an agent must respect:
+
+- `doc.open` before anything doc-scoped, else `DOC_NOT_FOUND`.
+- A freshly opened doc's branch is **unborn**: `doc.inspect` works (returns `unborn: true` plus the
+  neutral baseline) but `render` fails with `COMMIT_NOT_FOUND` until `grade.apply` lands the first
+  commit. Use `expect_head: "*"` for the first commit, then the returned `commit` hash.
+- `grade.patch` entries need `action`: `set|add_instance|remove|enable|disable`.
+- `render.compare` takes two refs (`a`, `b`) and reports `identical` plus both `pixels_sha256`.
+- `doc.close` releases the doc and its unreferenced decoded source.
+- `--max-cached-sources N` (0 = unlimited) and `--cache-mb N` bound memory for big shoots.
+
+## Batch and cull
+
+```bash
+blazingtable batch shots/*.dng ./out --out-ext jpg --quality 92 --parallel 4 --width 3000 --json
+blazingtable cull shots/ --json
+```
+
+`batch` uses each `<input>.btgrade` when present, validates every grade before Metal init, and names
+every failure in its JSON report (exit 1 if any input failed). `cull` is read-only and ranks by ANE
+face/eye + focus + exposure/WB telemetry; undecodable files appear with `ok: false` and a typed
+`error`, never a crash.
+
+## Verification habits
+
+```bash
+blazingtable schema ops | grep bilat          # bilat params: mode, sigma_r, sigma_s, detail, midtone
+blazingtable render --validate g.btgrade      # before a long batch
+blazingtable list-ai-models                   # which AI backend actually executes
+```
+
+Defaults are read from the engine, never guessed: write a grade with an op and empty `params`, then
+`render --dump-grade-json` shows the resolved values (e.g. `bilat` → `mode 1`, `sigma_r 0.5`,
+`sigma_s 0.5`, `detail 0.25`, `midtone 0.2`).
+
+Never trust a render you did not check: `--log-json` for `audit.nan_count == 0`, and re-load the
+written `.btgrade` (or `doc.inspect` for `metrics.p01..p99`, `shadow_clip_pct`, `sharpness`) before
+declaring a grade correct.

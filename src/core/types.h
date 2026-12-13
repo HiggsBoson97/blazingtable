@@ -28,7 +28,7 @@ enum class MaskShapeKind : uint32_t {
   Path = 4,
 };
 
-// Matches darktable dt_masks_state_t bitflags
+// Mask-state bitflags (5.7 parameter ABI layout)
 enum MaskStateFlags : uint32_t {
   MASK_STATE_NONE = 0,
   MASK_STATE_USE = 1u << 0,
@@ -55,9 +55,9 @@ struct MaskShape {
   std::vector<float> points;  // packed (x, y) normalized vertices for Path/Brush
 };
 
-// Matches darktable dt_develop_blend_params_t (v14, 420 bytes)
+// Blend vector v14 parameter block (420 bytes, 5.7 ABI)
 struct BlendOpParams {
-  // darktable v14 defaults, byte-verified against src/develop/blend.c
+  // v14 defaults, byte-verified against the reference blend implementation
   // `_default_blendop_params` (upstream 5.7). Getting these wrong is not cosmetic:
   // blend_mode 3 is DEVELOP_BLEND_DARKEN upstream, so a wrong default makes every
   // re-imported module composite with the wrong operator.
@@ -65,7 +65,7 @@ struct BlendOpParams {
   int32_t blend_cst = 4;           // 4 = DEVELOP_BLEND_CS_RGB_SCENE
   uint32_t blend_mode = 0x18;      // 0x18 = DEVELOP_BLEND_NORMAL2
   float blend_parameter = 0.0f;
-  float opacity = 100.0f;          // 0..100 (darktable percent scale)
+  float opacity = 100.0f;          // 0..100 (percent scale)
   uint32_t mask_combine = 4;       // DEVELOP_COMBINE_NORM_EXCL (0x00 | 0x04)
   int32_t mask_id = 0;
   uint32_t blendif = 0;            // bitmask of active channels (bit31 = active)
@@ -86,7 +86,7 @@ struct BlendOpParams {
   bool raster_mask_invert = false;
 
   BlendOpParams() {
-    // True darktable neutral blendif defaults: [0, 0, 1, 1] per channel
+    // True neutral blendif defaults: [0, 0, 1, 1] per channel
     for (size_t c = 0; c < 16; ++c) {
       blendif_parameters[c * 4 + 0] = 0.0f;
       blendif_parameters[c * 4 + 1] = 0.0f;
@@ -184,7 +184,7 @@ struct DemosaicParams {
 
 struct FlipParams {
   bool enabled = true;
-  // -1 = ORIENTATION_AUTO (use EXIF), 0 = NONE, 1..7 = darktable dt_image_orientation_t
+  // -1 = ORIENTATION_AUTO (use EXIF), 0 = NONE, 1..7 = 5.7 image orientation enum
   int32_t orientation = -1;
 };
 
@@ -209,7 +209,7 @@ struct DenoiseProfileParams {
 
 struct ToneEqualParams {
   bool enabled = false;
-  // 9 EV bands from -8 EV to 0 EV matching darktable toneequalizer
+  // 9 EV bands from -8 EV to 0 EV (tone equalizer layout)
   float ev[9] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float smoothing = 1.41421356f;
   float feathering = 1.0f;
@@ -278,7 +278,7 @@ struct AtrousParams {
   ModuleMask mask;
 };
 
-// Matches darktable dt_iop_colorequal_params_t (v4)
+// Color equalizer parameter layout (v4)
 struct ColorEqualParams {
   bool enabled = false;
   int32_t multi_priority = 0;
@@ -298,7 +298,7 @@ struct ColorEqualParams {
   ModuleMask mask;
 };
 
-// Matches darktable dt_iop_colorbalancergb_params_t (v5)
+// Color balance RGB parameter layout (v5)
 struct ColorBalanceRGBParams {
   bool enabled = false;
   int32_t multi_priority = 0;
@@ -344,7 +344,7 @@ struct FilmicRGBParams {
   float output_power = 4.0f;
 };
 
-// Matches darktable dt_iop_sigmoid_params_t (v3 & v4)
+// Sigmoid parameter layout (v3 & v4)
 struct SigmoidParams {
   bool enabled = false;
   float middle_grey_contrast = 1.5f;
@@ -361,7 +361,7 @@ struct SigmoidParams {
   bool white_target_from_output = false;
 };
 
-// Matches darktable dt_iop_agx_params_t (v7 & v8)
+// AgX parameter layout (v7 & v8)
 struct AgXParams {
   bool enabled = false;
   float look_lift = 0.0f;
@@ -458,7 +458,7 @@ struct ColorOutParams {
 };
 
 // =============================================================================
-// v0.4.0 Complete Modern Darktable 5.7 IOP Suite Structs (Native Metal 4 FP32)
+// v0.4.0 Complete Modern IOP Suite Structs (5.7 parameter ABI, native Metal 4 FP32)
 // =============================================================================
 
 struct HotPixelsParams {
@@ -671,7 +671,7 @@ struct GrainParams {
 
 struct BilatParams {
   bool enabled = false;
-  int32_t mode = 1;            // 1=local laplacian
+  int32_t mode = 1;            // 1=fulcrum-weighted bilateral detail, 2=plain bilateral detail
   float sigma_r = 0.5f;
   float sigma_s = 0.5f;
   float detail = 0.25f;
@@ -815,7 +815,7 @@ struct PipeState {
   AneAiParams ane;
   ColorOutParams colorout;
 
-  // v0.4.0 Complete Modern Darktable 5.7 IOP Suite
+  // v0.4.0 Complete Modern IOP Suite (5.7 parameter ABI)
   HotPixelsParams hotpixels;
   RawDenoiseParams rawdenoise;
   CaCorrectParams cacorrect;

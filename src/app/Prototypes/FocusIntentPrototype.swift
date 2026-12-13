@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-// MARK: - Inspector Intent Tabs (real tabs, never darktable filter chips)
+// MARK: - Inspector Intent Tabs (real tabs, never chip filters)
 
 /// Four short photographer verbs — every label is 5–6 characters, so nothing ever ellipses.
 fileprivate enum FocusTab: String, CaseIterable, Identifiable {
@@ -1911,7 +1911,7 @@ public struct FocusIntentPrototype: View {
             FocusPaletteItem(
                 id: "action.savegrade",
                 title: "Save .btgrade Grade",
-                subtitle: "Darktable 5.6-compatible sidecar for this photo",
+                subtitle: "Native .btgrade sidecar for this photo",
                 symbol: "square.and.arrow.down",
                 badge: "Action"
             ) {

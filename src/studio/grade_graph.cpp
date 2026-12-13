@@ -3,7 +3,7 @@
 
 #include "studio/grade_graph.h"
 
-#include "core/types.h"  // darktable mask-state bit flags (MASK_STATE_*)
+#include "core/types.h"  // mask-state bit flags (MASK_STATE_*)
 
 #include <CommonCrypto/CommonDigest.h>
 
@@ -789,7 +789,7 @@ GradeGraph normalize_graph(GradeGraph graph) {  for (auto& v : graph.source.cam_
       s.opacity = fold_negative_zero(s.opacity);
       // Exactly one combination bit, always spelled out: a graph authored in code
       // may leave the redundant UNION bit off while the edit-spec parser (like
-      // darktable's blob writer) always sets it. Folding to a single canonical
+      // serialized blob) always sets it. Folding to a single canonical
       // op bit keeps both sides hashing and re-exporting identically.
       constexpr uint32_t kOpBits =
           MASK_STATE_INTERSECTION | MASK_STATE_DIFFERENCE | MASK_STATE_EXCLUSION | MASK_STATE_UNION;

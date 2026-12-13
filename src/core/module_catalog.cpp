@@ -83,7 +83,7 @@ static void parse_json_mask(const JsonVal& jmask,
       s.rx = std::max(0.002f, rx);
       s.ry = std::max(0.002f, ry);
       s.rotation = deg_to_rad(deg);
-      // Defaults match what a legacy (stock darktable) sidecar reconstructs, but
+      // Defaults match what a legacy sidecar reconstructs, but
       // an authored value is preserved exactly: the .btgrade writer stores the
       // full shape in `blazingtable:shape_params` next to the standard mask blob.
       const float feather_default = (s.kind == MaskShapeKind::Path || s.kind == MaskShapeKind::Brush)
@@ -117,16 +117,16 @@ static void parse_json_mask(const JsonVal& jmask,
   if (const auto* param = jmask.get("parametric"); param && param->is_obj()) {
     bp.mask_mode |= 5u;  // DEVELOP_MASK_ENABLED | DEVELOP_MASK_CONDITIONAL
     out.parametric.enabled = true;
-    // The canonical dump publishes darktable's raw channel bitfield next to the
+    // The canonical dump publishes the raw channel bitfield next to the
     // named channel objects. Honouring it keeps a condition-less parametric mask
-    // (`blendif == 0`, where darktable's mask is fully open and only the blend
+    // (`blendif == 0`, where the mask is fully open and only the blend
     // opacity gates the module) round-tripping byte-exactly instead of being
     // rewritten into an EMPTY_PARAMETRIC_MASK export failure.
     const JsonVal* raw_bf = param->get("blendif");
     const bool has_raw_bf = raw_bf && raw_bf->is_num();
     if (has_raw_bf) bp.blendif |= uint32_t(static_cast<uint32_t>(int64_t(raw_bf->num)));
     // Spatial refinement of the parametric mask (blendop v14 feathering_radius /
-    // blur_radius). Accepted under both the darktable field names and the short
+    // blur_radius). Accepted under both the long field names and the short
     // `feather` / `blur` spellings the mask JSON publishes.
     bp.feathering_radius = std::clamp(param->get_f("feathering_radius",
                                                    param->get_f("feather", bp.feathering_radius)),
@@ -784,9 +784,11 @@ static void emit_mask_for(std::ostringstream& os, const OpSpec& spec, PipeState&
 // Emits the `"params":{...}` fragment of an OpSpec exactly once, so every
 // hand-written multi-instance emitter (exposure, colorbalancergb, toneequal) is
 // guaranteed to publish the same contract as the generic single-instance path.
-// `include_native_only` is false for every published surface (canonical dump, agent,
-// --print-schema); the Studio import path sets it so the native_only struct fields
-// reach the GradeGraph and can be re-packaged byte-for-byte.
+// `include_native_only` is false for every *rendered* surface (agent params), and
+// true for the `.btgrade`/canonical dump writer so carried struct fields reach the
+// document (and the GradeGraph) and can be re-packaged byte-for-byte. The op
+// catalog publishes carried keys too, but always with `"effect":"carried"` so no
+// reader mistakes them for a pixel-changing knob.
 static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeState& st,
                              bool include_native_only = false) {
   os << "\"params\":{";
@@ -862,6 +864,7 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
         pm.count = p.count;
         for (int v : p.values) pm.values.push_back(v);
         pm.native_only = p.native_only;
+        if (p.native_only) pm.effect = "carried";
         // A ParamSpec alias ("gray" -> grey_source) is published as its own
         // entry pointing at the canonical key, never as an alias_of on the
         // canonical parameter itself: reverting that direction made
@@ -972,11 +975,11 @@ std::string engine_op_catalog_json() {
     if (m.multi_instance) os << ",\"multi_instance\":true";
     os << ",\"params\":{";
     // One entry per accepted key, emitted once: a canonical parameter first,
-    // then its aliases with `alias_of` pointing back at it. native_only struct
-    // fields are deliberately omitted — see ParamSpec::native_only.
+    // then its aliases with `alias_of` pointing back at it. Carried struct
+    // fields are published with `"effect":"carried"` — accepted, validated and
+    // re-emitted verbatim, but never advertised as a rendered knob.
     bool first_param = true;
     for (const auto& p : m.params) {
-      if (p.native_only) continue;
       os << (first_param ? "" : ",") << "\"" << p.key << "\":{\"type\":\"" << p.type << "\"";
       first_param = false;
       if (p.count > 1) os << ",\"count\":" << p.count;

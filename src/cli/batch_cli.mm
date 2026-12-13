@@ -85,7 +85,7 @@ struct JobMetric {
 // stage for stage, in the same order and with the same clamps/rounding:
 //
 //   1. rawprepare crop  -> full_w/full_h  (skipped for RGB inputs / disabled op)
-//   2. effective flip   -> axis swap for darktable orientations 5/6
+//   2. effective flip   -> axis swap for orientations 5/6
 //   3. crop             -> fractions clamped to [0.01, 1.0]
 //   4. viewport         -> aspect-fit scale, never > 1.0 unless `upscale`
 //   5. borders | enlargecanvas

@@ -672,7 +672,7 @@ bool MetalEngine::ensure_rasters(const PipeState& state, std::string& err) {
     std::string full_path = !dir.empty() ? (fs::path(dir) / rf.file).string() : rf.file;
     std::error_code ec;
     uint64_t fsz = fs::file_size(full_path, ec);
-    // Keyed by exact multi_priority + path + file size (100% immune to darktable Bug #2 hash collision!)
+    // Keyed by exact multi_priority + path + file size (immune to path-hash collisions)
     auto it = raster_cache_.find(rf.multi_priority);
     if (it != raster_cache_.end() && it->second.path == full_path && it->second.file_size == fsz) continue;
     LoadedRaster lr;
@@ -789,7 +789,7 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
   mask_passes += 1;
 
   // Parametric mask spatial refinement (blendop v14 feathering_radius/
-  // blur_radius). Both radii are 0 in every darktable default and in every mask
+  // blur_radius). Both radii are 0 in every catalog default and in every mask
   // this engine authors today, so the fast path stays BIT-EXACT: nothing below
   // runs unless the grade actually asked for feathering or blur.
   const float feather_px = std::clamp(mask.blend.feathering_radius, 0.0f, 64.0f);
@@ -816,7 +816,7 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
       bu.inv_sigma_s = 1.0f / sigma_s;
       bu.inv_sigma_r = 1.0f / sigma_r;
       // Pass 1: horizontal, pass 2: vertical. `guided` only for feathering: a
-      // plain `blur_radius` is darktable's non-edge-aware blur of the mask.
+      // plain `blur_radius` is the non-edge-aware blur of the mask.
       bu.guided = feather_px > 0.0f ? 1u : 0u;
       bu.dir = 0;
       [enc setBuffer:dst_mask_buf offset:0 atIndex:0];
@@ -1138,13 +1138,13 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
     u.vig_brightness = state.vignette.brightness; u.vig_sat = state.vignette.saturation;
     u.vig_cx = state.vignette.cx; u.vig_cy = state.vignette.cy; u.vig_ratio = state.vignette.ratio;
   }
-  // darktable runs sigmoid (iop_order 45.3), agx (45.5), filmicrgb (46.5) and
+  // the canonical order runs sigmoid (45.3), agx (45.5), filmicrgb (46.5) and
   // spektrafilm (46.7) as *independent* modules: enabling two of them runs both,
   // in that order. These used to be an else-if chain, so a style that carried
   // both a sigmoid and an agx row executed only the sigmoid and silently
   // dropped the agx stage (a rendered no-op). Each enabled display transform now
   // contributes its own stage bit, and kPointwiseStageOrder applies them in
-  // darktable's own order on both the fused and the unfused tail.
+  // the canonical order on both the fused and the unfused tail.
   if (state.sigmoid.enabled) {
     sb |= STAGE_SIGMOID;
     u.sig_color_proc = uint32_t(state.sigmoid.color_processing);
@@ -1706,9 +1706,13 @@ bool MetalEngine::execute(const PipeState& state,
         stats.dispatch_count += 1; stats.spatial_passes += 1;
       };
       if (state.contrastntexture.enabled) run_lc(0, 4, state.contrastntexture.gain_coarse, state.contrastntexture.gain_medium, state.contrastntexture.gain_fine, 0.04f);
-      // bilat: f0=detail, f1=midtone fulcrum, f2=sigma_r (range), f3=sigma_s (spatial)
+      // bilat: f0=detail, f1=midtone fulcrum, f2=sigma_r (range), f3=sigma_s (spatial).
+      // The `rad` slot carries the bilat sub-mode (1 = fulcrum detail return,
+      // 2 = plain bilateral detail boost); the laplacian radius is meaningless
+      // for a bilateral base, so the slot would otherwise be dead.
       if (state.bilat.enabled)
-        run_lc(1, 4, state.bilat.detail, state.bilat.midtone, state.bilat.sigma_r, state.bilat.sigma_s);
+        run_lc(1, uint32_t(std::clamp(state.bilat.mode, 1, 2)), state.bilat.detail,
+               state.bilat.midtone, state.bilat.sigma_r, state.bilat.sigma_s);
       if (state.sharpen.enabled) run_lc(2, uint32_t(std::max(1.0f, state.sharpen.radius)), state.sharpen.amount, state.sharpen.threshold, 0, 0.08f);
       if (state.highpass.enabled) run_lc(3, 3, state.highpass.contrast * 0.02f, 0, 0, 0.08f);
       if (state.lowpass.enabled) run_lc(4, uint32_t(std::clamp(state.lowpass.radius * 0.4f, 1.0f, 6.0f)), state.lowpass.contrast, state.lowpass.brightness, 0, 0.25f);

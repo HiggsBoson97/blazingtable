@@ -377,7 +377,7 @@ static inline float3 apply_oetf(float3 v, uint mode) {
        << "    rgb = max(float3(dot(u.sig_out0.xyz, m), dot(u.sig_out1.xyz, m), dot(u.sig_out2.xyz, m)), 0.0f);\n"
        << "  }\n";
   }
-  // Independent display transforms, in darktable iop_order (sigmoid 45.3 ->
+  // Independent display transforms, in canonical module order (sigmoid 45.3 ->
   // agx 45.5 -> filmicrgb 46.5 -> spektrafilm 46.7). An else-if chain here made
   // the second one a rendered no-op.
   if (stage_bits & STAGE_AGX) {

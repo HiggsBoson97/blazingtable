@@ -2,14 +2,14 @@
 
 **Optical Darkroom** is Blazingtable's native macOS design language: calibrated achromatic surfaces borrowed from precision optical hardware and color-grading suites, engineered so **the photograph is the only chromatic object in the room**.
 
-Every rule below answers a documented failure — the darktable pain points in [`RESEARCH_DARKTABLE_VS_COMPETITORS.md`](./RESEARCH_DARKTABLE_VS_COMPETITORS.md) and the 13 baseline defects in [`CURRENT_APP_UI_AUDIT.md`](./CURRENT_APP_UI_AUDIT.md). Tokens are implemented in `blazingtable/src/app/Theme/DesignTokens.swift` (`BTTheme`, `BTSpace`, `BTRadius`); the module catalogue in `src/app/Core/ModuleCatalog.swift`; the document model in `src/app/Core/PipeDocument.swift`; the canvas in `src/app/Canvas/DarkroomMetalCanvas.swift`.
+Every rule below answers a documented failure — the reference pain points in [`RESEARCH_REFERENCE_VS_COMPETITORS.md`](./RESEARCH_REFERENCE_VS_COMPETITORS.md) and the 13 baseline defects in [`CURRENT_APP_UI_AUDIT.md`](./CURRENT_APP_UI_AUDIT.md). Tokens are implemented in `blazingtable/src/app/Theme/DesignTokens.swift` (`BTTheme`, `BTSpace`, `BTRadius`); the module catalogue in `src/app/Core/ModuleCatalog.swift`; the document model in `src/app/Core/PipeDocument.swift`; the canvas in `src/app/Canvas/DarkroomMetalCanvas.swift`.
 
 ---
 
 ## 1. Principles
 
 1. **Chromatic silence around the frame.** Chrome is strictly achromatic (`R=G=B` within ±3/255). Colour only appears where it carries information: safelight amber for *active*, optical cyan for *AI*, green/red for cull flags, and the photograph itself.
-2. **Legibility without glare.** Every essential label clears WCAG 2.1 AA (`≥ 4.5:1`); primary labels clear AAA (`> 12:1`). Never repeat the `1.62:1` failure measured on darktable's redesign.
+2. **Legibility without glare.** Every essential label clears WCAG 2.1 AA (`≥ 4.5:1`); primary labels clear AAA (`> 12:1`). Never repeat the `1.62:1` failure measured on reference's redesign.
 3. **Progressive disclosure, not a kitchen sink.** Core 8 → task intent → the full 46-op catalogue. **0% raw JSON** on every photographic surface.
 4. **Direct manipulation over modal detours.** Crop, straighten, compare, AI mask pins and 1:1 inspection happen on the canvas.
 5. **One 4pt scale, no magic numbers.** Every pad, gap, radius, bar height derives from `BTSpace`/`BTRadius`.
@@ -50,7 +50,7 @@ Contrast ratios computed with the WCAG 2.1 relative-luminance formula against ea
 
 `rejectRed` is the tightest token: it passes AA on `panelSurface` (4.53) and dips just under on `controlSurface` (3.97). Rule: red is never used for text on `controlSurface`; there it appears only as a filled shape with a `textPrimary` glyph inside.
 
-`textMuted`'s honest status: it fails AA at every surface. It exists for non-informational marks only — if a value must be legible, it uses `textSecondary` or brighter. This replaces darktable's habit of dimming real information, without inventing a "muted but accessible" fiction.
+`textMuted`'s honest status: it fails AA at every surface. It exists for non-informational marks only — if a value must be legible, it uses `textSecondary` or brighter. This replaces reference's habit of dimming real information, without inventing a "muted but accessible" fiction.
 
 ### 2.3 Rules of colour use
 
@@ -133,7 +133,7 @@ Every parameter is rendered by these primitives only: `OpticalSlider`, `Toggle`,
 
 ## 6. Progressive disclosure — 3 tiers
 
-Grounded in Andrew Raub's 7-8 module darktable 5.4 AgX walkthrough (Dec 2025). No deprecated nameless-legacy op (`basecurve`, `velvia`, `shadhi`, `zone`, `relight`, `bloom`) appears in any tier.
+Grounded in Andrew Raub's 7-8 module reference 5.4 AgX walkthrough (Dec 2025). No deprecated nameless-legacy op (`basecurve`, `velvia`, `shadhi`, `zone`, `relight`, `bloom`) appears in any tier.
 
 ### Tier 1 — Core 8 (`ModuleSpec.tier == 1`), visible on launch
 
@@ -197,7 +197,7 @@ All three run inside one app over one `PipeDocument`, switchable live (`⌘1` / 
 | Canvas share | **≥ 88%** of the window at all times | ~90% in focus mode | ~65% in Loupe, 100% in Cull |
 | Chrome | Bottom glass dock, 7 intents; one 310pt card at bottom-right; the same intent clicked twice dismisses it for pure canvas | 320pt right inspector, 4 real tabs; collapsible; permanent `⌘K` button | 3-stage switcher (Cull → Loupe → Deliver) + 300pt speed column |
 | Core interaction | Vertical **direct canvas scrub** with a live value pill (`+0.45 EV`) | `⌘K` palette searching actions and all 46 ops | Pinned *Sync Edits to All Picks* |
-| Solves | Photographers who want the photo, not the tool | darktable's 3-clicks-to-Exposure, tab/chip confusion and vocabulary lock | Culling throughput and batch sync |
+| Solves | Photographers who want the photo, not the tool | reference's 3-clicks-to-Exposure, tab/chip confusion and vocabulary lock | Culling throughput and batch sync |
 | File | `src/app/Prototypes/ApertureCanvasPrototype.swift` | `FocusIntentPrototype.swift` | `VelocityShootPrototype.swift` |
 
 ---
@@ -206,7 +206,7 @@ All three run inside one app over one `PipeDocument`, switchable live (`⌘1` / 
 
 Keystroke-Level Model: `K` keystroke, `P` pointer move, `B` button press, `M` mental preparation. Times are wall-clock targets for an experienced operator on a loaded 24 MP DNG.
 
-| # | Task | darktable 5.6 today | Blazingtable baseline (`v0.7.1`) | Aperture | Focus | Velocity |
+| # | Task | reference 5.6 today | Blazingtable baseline (`v0.7.1`) | Aperture | Focus | Velocity |
 |---|---|---|---|---|---|---|
 | T1 | Open a folder, cull 100 RAWs to picks | 180-240 s: catalog import, modal Lighttable | **Blocked**: 120-item cap, no grid, no pick keys | ≤ 35 s (`F` filmstrip, `P`/`X`) | ≤ 40 s | **≤ 25 s** (Cull Grid + `P`/`X`/`U`) |
 | T2 | Global develop: optics, crop, exposure, WB, tone | 90-140 s, 14-22 clicks (3 clicks to Exposure) | **Blocked**: no WB, no crop, no tone-mapper UI | ≤ 22 s, 6 interactions | **≤ 18 s** (Core 8 always present) | ≤ 20 s |

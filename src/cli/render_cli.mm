@@ -369,6 +369,19 @@ int run_render(int argc, char** argv) {
         return fail_fast(kExitUsage, "UNSUPPORTED_SIDECAR",
                          "--validate expects a .btgrade sidecar or a declarative .json edit spec: " + validate_path);
       }
+      // A rejected grade must say WHY. The loader already prefixes its reason with
+      // a GRADE_* code; surface it as a structured diagnostic instead of an empty
+      // array, so `--validate` is actionable without re-running the render.
+      if (!ok && !err.empty() && st.diagnostics.empty()) {
+        std::string code = "GRADE_REJECTED";
+        const size_t colon = err.find(':');
+        if (colon != std::string::npos && colon > 0 && colon < 48) {
+          const std::string head = err.substr(0, colon);
+          if (head.rfind("GRADE_", 0) == 0) code = head;
+        }
+        bt::DiagnosticIssue d{"error", code, "", 0, "", 0, "", err};
+        st.diagnostics.push_back(d);
+      }
       std::cout << bt::format_diagnostics_json(st.diagnostics, ok, validate_path);
       return ok ? kExitOk : kExitGradeRejected;
     }

@@ -949,7 +949,7 @@ public struct VelocityShootPrototype: View {
                 VStack(spacing: BTSpace.sm) {
                     VelocityExportCard(
                         title: ".btgrade Grade Sidecar",
-                        subtitle: "Round-trips with darktable 5.x",
+                        subtitle: "Round-trips through .btgrade",
                         symbol: "doc.text",
                         action: { saveSidecar() }
                     )

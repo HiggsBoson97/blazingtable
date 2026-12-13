@@ -1832,7 +1832,7 @@ public final class PipeDocument {
 // MARK: - Studio Kernel Sync (single source of truth for history, branches & the AI Edit Ledger)
 //
 // Division of labour: the per-image engine (`bt_*`) stays the live 16-bit EDR renderer for the
-// full darktable-5.7 module catalogue; the Studio Kernel owns the *history* of every edit the
+// full 5.7 module catalogue; the Studio Kernel owns the *history* of every edit the
 // kernel's declarative vocabulary can express. Display options (EDR, zebras, soft-proof) are never
 // part of `ops`, so they can never reach a commit, a ledger entry or an export.
 
@@ -2106,7 +2106,7 @@ extension PipeDocument {
 
     // MARK: .btgrade Boundary
 
-    /// Imports a darktable sidecar into the kernel as a new commit and adopts its grade in the editor.
+    /// Imports a .btgrade sidecar into the kernel as a new commit and adopts its grade in the editor.
     @discardableResult
     public func importGradeViaStudio(_ url: URL, branch: String? = nil) -> StudioGradeImportResult? {
         guard let studio, let docID = activeDocId else { return nil }

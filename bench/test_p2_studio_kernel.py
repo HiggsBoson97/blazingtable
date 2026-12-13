@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Stage 2 — Unified Studio Kernel, C ABI & CLI/MCP surface proofs.
+"""Stage 2 — Agent kernel, C ABI & single-binary surface proofs.
 
 Proves, end to end and on real Metal:
   1. One decoded RAW per unique source (decode_count == 1, identical cfa_ptr)
      shared across documents, branches and engines — Bayer and X-Trans.
-  2. Bit-identical pixels across the three entry points (--rpc, --mcp, cold
-     blazingtable-cli) and across a repeated render in the same kernel.
+  2. Bit-identical pixels across every entry point (`agent --rpc`,
+     `agent --rpc` newline-delimited, cold `blazingtable render`) and across a
+     repeated render in the same kernel.
   3. ViewOptions (EDR / zebras / soft-proof) never change grade, render_key,
      pixels or the encoded file.
   4. AI Edit Ledger provenance + expect_head CAS (REVISION_CONFLICT) + undo/redo.
-  5. .xmp round-trip and XMP_LOSSY_EXPORT refusal (no silent data loss).
-  6. `make audit` clean including blazingtable-studio (0 forbidden libraries).
+  5. .btgrade round-trip and GRADE_UNSUPPORTED_CONSTRUCT refusal (no silent loss).
+  6. `make audit` clean on the single `build/blazingtable` + app (0 forbidden libs).
 """
 import hashlib
 import json
@@ -25,8 +26,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 B = ROOT / "build"
-STUDIO = B / "blazingtable-studio"
-CLI = B / "blazingtable-cli"
+STUDIO = B / "blazingtable"
+CLI = B / "blazingtable"
 GEN = B / "gen_torture_dng"
 
 fail = []
@@ -50,7 +51,7 @@ def rpc(store, method, params=None, ident=1, doc=None):
         p["doc"] = doc
     if p:
         req["params"] = p
-    r = run([STUDIO, "--store", store, "--rpc", json.dumps(req)])
+    r = run([STUDIO, "agent", "--store", store, "--rpc", json.dumps(req)])
     out = (r.stdout or "").strip().splitlines()
     if not out:
         return {}, r.stderr
@@ -62,7 +63,7 @@ def rpc(store, method, params=None, ident=1, doc=None):
 
 def rpc_seq(store, reqs, timeout=300):
     body = "\n".join(json.dumps(r) for r in reqs)
-    r = run([STUDIO, "--store", store, "--rpc-file", "-"], timeout=timeout, stdin=body)
+    r = run([STUDIO, "agent", "--store", store, "--rpc-file", "-"], timeout=timeout, stdin=body)
     out = []
     for line in (r.stdout or "").splitlines():
         if line.strip():
@@ -70,10 +71,13 @@ def rpc_seq(store, reqs, timeout=300):
     return out, r.stderr
 
 
-def mcp_seq(store, reqs, timeout=300):
-    body = "\n".join(json.dumps(r) for r in reqs)
-    r = run([STUDIO, "--store", store, "--mcp"], timeout=timeout, stdin=body)
-    return [json.loads(l) for l in (r.stdout or "").splitlines() if l.strip()], r.stderr
+def describe():
+    """The kernel descriptor: identity + the generated method catalogue."""
+    r = run([STUDIO, "agent", "--describe"])
+    try:
+        return json.loads(r.stdout or "{}"), r.stderr
+    except json.JSONDecodeError:
+        return {}, (r.stderr + r.stdout)[-400:]
 
 
 def res(resp):
@@ -231,7 +235,7 @@ def main():
               str(rx.get("audit")))
 
         # ---------------------------------------------------------------
-        # 2. Bit-identical pixels: --rpc vs --mcp vs cold blazingtable-cli
+        # 2. Bit-identical pixels: agent --rpc, agent stream, cold render
         # ---------------------------------------------------------------
         st2 = td / "store2"
         png_rpc = td / "rpc.png"
@@ -251,56 +255,60 @@ def main():
         check("P2_2b_rpc_geometry", (w_rpc, h_rpc) == (rrpc.get("width"), rrpc.get("height")),
               f"{w_rpc}x{h_rpc} vs {rrpc.get('width')}x{rrpc.get('height')}")
 
-        # MCP: identical grade, identical pixels.
-        st3 = td / "store3"
-        png_mcp = td / "mcp.png"
-        m_out, m_err = mcp_seq(st3, [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-             "params": {"name": "doc.open", "arguments": {"doc": "d1", "path": str(dng)}}},
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-             "params": {"name": "grade.apply",
-                        "arguments": {"doc": "d1", "expect_head": "*", "ops": GRADE_A,
-                                      "actor": {"kind": "human", "id": "u"}, "message": "A"}}},
-            {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-             "params": {"name": "render",
-                        "arguments": {"doc": "d1", "branch": "main", "out_path": str(png_mcp),
-                                      "output": {"bit_depth": 16, "format": "png"}}}},
-        ])
-        check("P2_2c_mcp_no_notification_reply", len(m_out) == 5, f"{len(m_out)} replies; {m_err[-200:]}")
-        init = res(m_out[0])
-        check("P2_2d_mcp_initialize", init.get("protocolVersion") and
-              init.get("serverInfo", {}).get("name") == "blazingtable-studio", str(init)[:200])
-        tools = res(m_out[1]).get("tools", [])
-        names = {t.get("name") for t in tools}
-        need = {"doc.open", "grade.apply", "render", "branch.create", "xmp.export",
+        # Agent descriptor: one generated method catalogue, no second protocol.
+        dj, derr = describe()
+        methods = {m.get("method") for m in dj.get("methods", [])}
+        need = {"doc.open", "grade.apply", "render", "branch.create", "grade.export",
                 "ledger.verify", "render.compare"}
-        check("P2_2e_mcp_tool_catalogue", need.issubset(names) and len(tools) >= 20,
-              f"{len(tools)} tools, missing={sorted(need - names)}")
-        check("P2_2f_mcp_tools_schema", all(
-            t.get("inputSchema", {}).get("type") == "object"
-            and t.get("inputSchema", {}).get("additionalProperties") is False
-            and "additionalProperties" not in t.get("inputSchema", {}).get("properties", {})
-            for t in tools))
-        mcp_render_call = res(m_out[4])
-        check("P2_2g_mcp_render_not_error", not mcp_render_call.get("isError"),
-              str(res(m_out[4]))[:240])
-        inner = json.loads(mcp_render_call["content"][0]["text"])
-        check("P2_2h_mcp_pixels_equal_rpc",
+        check("P2_2c_agent_describe_kernel",
+              dj.get("kernel") == "blazingtable-agent" and
+              dj.get("schema_source") == "blazingtable schema ops",
+              (derr[-200:] or str(dj)[:200]))
+        check("P2_2d_agent_method_catalogue", need.issubset(methods) and len(methods) >= 20,
+              f"{len(methods)} methods, missing={sorted(need - methods)}")
+        check("P2_2e_agent_field_contract", bool(dj.get("methods")) and all(
+            isinstance(m.get("fields"), dict) and m.get("description") and
+            set(m.get("required", [])) <= set(m.get("fields", {}))
+            for m in dj.get("methods", [])),
+              str([m.get("method") for m in dj.get("methods", [])
+                   if set(m.get("required", [])) - set(m.get("fields", {}))])[:200])
+        check("P2_2f_agent_op_catalog_matches_schema",
+              dj.get("op_count") == len(json.loads(
+                  run([CLI, "schema", "ops"]).stdout)),
+              f"describe={dj.get('op_count')} schema_ops={len(json.loads(run([CLI, 'schema', 'ops']).stdout))}")
+
+        # Streaming surface: one process, newline-delimited requests, one kernel
+        # session -> byte-identical pixels to the single-shot --rpc call.
+        st3 = td / "store3"
+        png_agent = td / "agent.png"
+        stream_body = "\n".join(json.dumps(r) for r in [
+            {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+             "params": {"doc": "d1", "path": str(dng)}},
+            {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+             "params": {"doc": "d1", "expect_head": "*", "ops": GRADE_A,
+                        "actor": {"kind": "human", "id": "u"}, "message": "A"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "render",
+             "params": {"doc": "d1", "branch": "main", "out_path": str(png_agent),
+                        "output": {"bit_depth": 16, "format": "png"}}},
+        ])
+        sr = run([STUDIO, "agent", "--store", str(st3), "--rpc", stream_body], timeout=300)
+        m_out = [json.loads(l) for l in (sr.stdout or "").splitlines() if l.strip()]
+        check("P2_2g_agent_stream_replies", len(m_out) == 3,
+              f"{len(m_out)} replies; {sr.stderr[-200:]}")
+        inner = res(m_out[2]) if len(m_out) == 3 else {}
+        check("P2_2h_agent_pixels_equal_rpc",
               inner.get("pixels_sha256") == rrpc.get("pixels_sha256"),
               f"{inner.get('pixels_sha256')} vs {rrpc.get('pixels_sha256')}")
-        check("P2_2i_mcp_render_key_equal", inner.get("render_key") == rrpc.get("render_key"))
-        check("P2_2j_mcp_file_sha_equal", sha256_file(png_mcp) == sha256_file(png_rpc),
-              f"{sha256_file(png_mcp)[:16]} vs {sha256_file(png_rpc)[:16]}")
-        check("P2_2k_mcp_png_bytes_identical", png_pixels(png_mcp) == png_pixels(png_rpc))
+        check("P2_2i_agent_render_key_equal", inner.get("render_key") == rrpc.get("render_key"))
+        check("P2_2j_agent_file_sha_equal", sha256_file(png_agent) == sha256_file(png_rpc),
+              f"{sha256_file(png_agent)[:16]} vs {sha256_file(png_rpc)[:16]}")
+        check("P2_2k_agent_png_bytes_identical", png_pixels(png_agent) == png_pixels(png_rpc))
 
         # Cold blazingtable-cli: same edit-spec, same pixels.
         spec = td / "grade_a.json"
         spec.write_text(json.dumps({"ops": GRADE_A}))
         png_cli = td / "cli.png"
-        rc = run([CLI, dng, png_cli, "--edit-json", spec, "--overwrite", "--width", "640",
+        rc = run([CLI, "render", dng, png_cli, "--edit-json", spec, "--overwrite", "--width", "640",
                   "--height", "480", "--log-json"])
         check("P2_2l_cli_render", rc.returncode == 0 and png_cli.exists(), rc.stderr[-200:])
         cli_px = png_pixels(png_cli)
@@ -529,26 +537,27 @@ def main():
         check("P2_4x_compare_single_decode", same.get("decode_count") == 1)
 
         # ---------------------------------------------------------------
-        # 5. .xmp round-trip + XMP_LOSSY_EXPORT refusal
+        # 5. .btgrade round-trip + GRADE_UNSUPPORTED_CONSTRUCT refusal
         # ---------------------------------------------------------------
         st7 = td / "store7"
-        xmp_out = td / "round.xmp"
+        grade_out = td / "round.btgrade"
         xr, e7 = rpc_seq(st7, [
             {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
              "params": {"doc": "d1", "path": str(dng)}},
             {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
              "params": {"doc": "d1", "expect_head": "*", "ops": GRADE_A,
                         "actor": {"kind": "human", "id": "u"}}},
-            {"jsonrpc": "2.0", "id": 3, "method": "xmp.export",
-             "params": {"doc": "d1", "branch": "main", "path": str(xmp_out)}},
-            {"jsonrpc": "2.0", "id": 4, "method": "xmp.import",
-             "params": {"doc": "d1", "path": str(xmp_out), "branch": "reimported"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "grade.export",
+             "params": {"doc": "d1", "branch": "main", "path": str(grade_out)}},
+            {"jsonrpc": "2.0", "id": 4, "method": "grade.import",
+             "params": {"doc": "d1", "path": str(grade_out), "branch": "reimported"}},
         ])
         exp = res(xr[2])
-        check("P2_5a_xmp_export", exp.get("lossless") is True and xmp_out.exists(),
+        check("P2_5a_grade_export", exp.get("lossless") is True and grade_out.exists()
+              and len(exp.get("grade_sha256", "")) == 64,
               (e7[-200:] + str(exp)[:200]))
         imp = res(xr[3])
-        check("P2_5b_xmp_import", len(imp.get("commit", "")) == 64,
+        check("P2_5b_grade_import", len(imp.get("commit", "")) == 64,
               (e7[-160:] + str(imp)[:200]))
         same_px, e7b = rpc_seq(st7, [
             {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
@@ -559,28 +568,28 @@ def main():
              "params": {"doc": "d1", "branch": "reimported", "cache_only": True}},
         ])
         ar, br2 = res(same_px[1]), res(same_px[2])
-        check("P2_5c_xmp_roundtrip_pixels_identical",
+        check("P2_5c_grade_roundtrip_pixels_identical",
               ar.get("pixels_sha256") == br2.get("pixels_sha256"),
               f"{ar.get('pixels_sha256')} vs {br2.get('pixels_sha256')} {e7b[-120:]}")
-        # The importer materialises darktable's implicit flip entry, so the
-        # imported graph may carry one extra identity `flip`. The guarantee that
+        # The importer materialises the implicit identity `flip` entry, so the
+        # imported graph may carry one extra identity op. The guarantee that
         # matters is idempotency: re-exporting the imported commit must produce
-        # the exact same .xmp bytes (no drift, no accumulated coercion).
-        xmp_again = td / "round2.xmp"
+        # the exact same .btgrade bytes (no drift, no accumulated coercion).
+        grade_again = td / "round2.btgrade"
         again, e7c = rpc_seq(st7, [
             {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
              "params": {"doc": "d1", "path": str(dng)}},
-            {"jsonrpc": "2.0", "id": 2, "method": "xmp.export",
-             "params": {"doc": "d1", "branch": "reimported", "path": str(xmp_again)}},
+            {"jsonrpc": "2.0", "id": 2, "method": "grade.export",
+             "params": {"doc": "d1", "branch": "reimported", "path": str(grade_again)}},
         ])
-        check("P2_5d_xmp_reexport_idempotent",
-              sha256_file(xmp_again) == sha256_file(xmp_out),
-              f"{sha256_file(xmp_again)[:16]} vs {sha256_file(xmp_out)[:16]} {e7c[-120:]}")
+        check("P2_5d_grade_reexport_idempotent",
+              sha256_file(grade_again) == sha256_file(grade_out),
+              f"{sha256_file(grade_again)[:16]} vs {sha256_file(grade_out)[:16]} {e7c[-120:]}")
 
         # A studio-only op cannot be represented losslessly -> typed refusal.
         st8 = td / "store8"
-        lossy_xmp = td / "lossy.xmp"
-        lossy_ok = td / "lossy_allowed.xmp"
+        lossy_grade = td / "lossy.btgrade"
+        lossy_ok = td / "lossy_allowed.btgrade"
         ly, e8 = rpc_seq(st8, [
             {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
              "params": {"doc": "d1", "path": str(dng)}},
@@ -590,14 +599,14 @@ def main():
                         "actor": {"kind": "human", "id": "u"}}},
             {"jsonrpc": "2.0", "id": 3, "method": "grade.validate",
              "params": {"doc": "d1", "branch": "main"}},
-            {"jsonrpc": "2.0", "id": 4, "method": "xmp.export",
-             "params": {"doc": "d1", "branch": "main", "path": str(lossy_xmp)}},
-            {"jsonrpc": "2.0", "id": 5, "method": "xmp.export",
+            {"jsonrpc": "2.0", "id": 4, "method": "grade.export",
+             "params": {"doc": "d1", "branch": "main", "path": str(lossy_grade)}},
+            {"jsonrpc": "2.0", "id": 5, "method": "grade.export",
              "params": {"doc": "d1", "branch": "main", "path": str(lossy_ok),
                         "allow_lossy": True}},
         ])
         val = res(ly[2])
-        # A studio-only op is a valid grade but has no darktable pipe equivalent.
+        # A studio-only op is a valid grade but has no .btgrade representation.
         lv, _ = rpc_seq(st7, [
             {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
              "params": {"doc": "d1", "path": str(dng)}},
@@ -606,16 +615,17 @@ def main():
         ])
         lvv = res(lv[1])
         check("P2_5e0_grade_validate_lowers",
-              lvv.get("lowers_to_pipeline") is True and lvv.get("xmp_lossless") is True,
+              lvv.get("lowers_to_pipeline") is True and lvv.get("grade_lossless") is True,
               str(lvv)[:240])
         check("P2_5e_grade_validate_reports_studio_only",
-              val.get("valid") is True and val.get("xmp_lossless") is False and
-              any("studio_note" in c for c in val.get("lossy_constructs", [])),
+              val.get("valid") is True and val.get("grade_lossless") is False and
+              any("studio_note" in c for c in val.get("unrepresentable_constructs", [])),
               (e8[-200:] + str(val)[:240]))
-        check("P2_5f_xmp_lossy_refusal", err_type(ly[3]) == "XMP_LOSSY_EXPORT",
+        check("P2_5f_unsupported_construct_refusal",
+              err_type(ly[3]) == "GRADE_UNSUPPORTED_CONSTRUCT",
               f"{err_type(ly[3])} {str(ly[3])[:200]}")
-        check("P2_5g_lossy_refusal_wrote_nothing", not lossy_xmp.exists())
-        check("P2_5h_allow_lossy_succeeds", bool(res(ly[4]).get("xmp_sha256")) and
+        check("P2_5g_lossy_refusal_wrote_nothing", not lossy_grade.exists())
+        check("P2_5h_allow_lossy_succeeds", bool(res(ly[4]).get("grade_sha256")) and
               lossy_ok.exists(), str(ly[4])[:200])
         check("P2_5i_lossy_reported_in_warnings",
               bool(res(ly[4]).get("warnings")) or res(ly[4]).get("lossless") is False,
@@ -642,40 +652,41 @@ def main():
               [l for l in dbody.splitlines() if l.startswith("FAIL")][:4])
 
         # ---------------------------------------------------------------
-        # 6. audit: 0 forbidden libraries on every binary incl. studio
+        # 6. audit: 0 forbidden libraries on the single binary + app
         # ---------------------------------------------------------------
         audit = run(["make", "audit"], timeout=600)
         body = (audit.stdout or "") + (audit.stderr or "")
         check("P2_6a_make_audit_pass", audit.returncode == 0, body[-400:])
-        check("P2_6b_audit_covers_studio", "PASS blazingtable-studio" in body,
-              [l for l in body.splitlines() if "studio" in l][:3])
+        check("P2_6b_audit_covers_binary_and_app",
+              "PASS" in body and body.count("PASS") >= 2 and "forbidden" in body,
+              [l for l in body.splitlines() if l.startswith(("PASS", "FAIL"))][:4])
         otool = run(["otool", "-L", str(STUDIO)])
         forb = ("gtk", "gdk", "cairo", "pango", "glib", "X11", "OpenGL", "OpenCL",
                 "onnx", "lensfun", "gphoto", "flickcurl", "colord")
         hits = [l.strip() for l in otool.stdout.splitlines()
                 if any(f.lower() in l.lower() for f in forb)]
-        check("P2_6c_studio_zero_forbidden_libs", not hits, str(hits[:3]))
+        check("P2_6c_binary_zero_forbidden_libs", not hits, str(hits[:3]))
 
-        # Version + exit codes.
+        # Version + exit codes (one binary, one usage screen per surface).
         ver = run([STUDIO, "--version"])
-        check("P2_6d_version", ver.returncode == 0 and "blazingtable-studio" in ver.stdout,
+        check("P2_6d_version", ver.returncode == 0 and ver.stdout.startswith("blazingtable "),
               ver.stdout.strip())
-        bad = run([STUDIO, "--store", str(td / "s9"), "--rpc", "{not json"])
+        bad = run([STUDIO, "agent", "--store", str(td / "s9"), "--rpc", "{not json"])
         lineout = (bad.stdout or "").strip()
         ok_parse_err = (bad.returncode == 0 and '"error"' in lineout)
         check("P2_6e_malformed_request_typed", ok_parse_err, lineout[:240])
-        noargs = run([STUDIO])
+        noargs = run([STUDIO, "agent"])
         check("P2_6f_usage_exit_code", noargs.returncode == 2, str(noargs.returncode))
 
-        # description surface is parseable and self-consistent.
-        desc = run([STUDIO, "--describe"])
-        dj = json.loads(desc.stdout)
+        # The descriptor is the method catalogue: same op count as the schema.
+        dj, derr6 = describe()
         methods = {m.get("method") for m in dj.get("methods", [])}
-        check("P2_6g_describe_methods", len(methods) >= 20, f"{len(methods)} methods")
-        check("P2_6h_describe_matches_tools",
-              all(any(t.get("name") == mn for t in json.loads(
-                  run([STUDIO, "--store", str(td / "s9"), "--describe"]).stdout).get("tools", []))
-                  for mn in methods), "every method has an MCP tool")
+        check("P2_6g_describe_methods", len(methods) >= 20, f"{len(methods)} methods {derr6[-120:]}")
+        check("P2_6h_describe_matches_dispatch",
+              dj.get("op_count") == len(json.loads(run([CLI, "schema", "ops"]).stdout)) and
+              all(len(m.get("required", [])) == len(set(m.get("required", [])))
+                  for m in dj.get("methods", [])),
+              "descriptor op_count must equal `schema ops`")
 
         # ---------------------------------------------------------------
         # 7. Hardening regressions (F1-F7 + CLI UX)
@@ -720,7 +731,8 @@ def main():
         va, vs = res(open8[4]), res(open8[5])
         check("P2_7c_f2_grade_validate_fields",
               va.get("valid") is True and va.get("operable") is True and va.get("errors") == []
-              and vs.get("valid") is True and vs.get("operable") is False and vs.get("xmp_lossless") is False,
+              and vs.get("valid") is True and vs.get("operable") is False
+              and vs.get("grade_lossless") is False,
               f"va={va} vs={vs}")
 
         # F4: 3-byte UTF-8 + 4-byte emoji round-trip through the ledger.
@@ -752,13 +764,13 @@ def main():
               f"wins={len(race_wins)} conflicts={len(race_conflicts)}")
 
         # F3 + F6: tampered ledger is reported cleanly by ledger.verify (result.ok=False,
-        # no bogus top-level RPC error) AND xmp.import propagates ledger append failure.
-        xmp_tmp = td / "h1.xmp"
+        # no bogus top-level RPC error) AND grade.import propagates that failure.
+        grade_tmp = td / "h1.btgrade"
         exp_out, _ = rpc_seq(st8, [
             {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
              "params": {"doc": "h1", "path": str(dng)}},
-            {"jsonrpc": "2.0", "id": 2, "method": "xmp.export",
-             "params": {"doc": "h1", "branch": "main", "path": str(xmp_tmp)}},
+            {"jsonrpc": "2.0", "id": 2, "method": "grade.export",
+             "params": {"doc": "h1", "branch": "main", "path": str(grade_tmp)}},
         ])
         ledger_path = st8 / "docs" / "h1" / "ledger.ndjson"
         orig_ledger = ledger_path.read_text(encoding="utf-8")
@@ -767,8 +779,8 @@ def main():
             {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
              "params": {"doc": "h1", "path": str(dng)}},
             {"jsonrpc": "2.0", "id": 2, "method": "ledger.verify", "params": {"doc": "h1"}},
-            {"jsonrpc": "2.0", "id": 3, "method": "xmp.import",
-             "params": {"doc": "h1", "branch": "imp_fail", "path": str(xmp_tmp),
+            {"jsonrpc": "2.0", "id": 3, "method": "grade.import",
+             "params": {"doc": "h1", "branch": "imp_fail", "path": str(grade_tmp),
                         "actor": {"kind": "agent", "id": "a1", "model": "test-model"},
                         "message": "import"}},
         ])
@@ -776,7 +788,7 @@ def main():
         check("P2_7f_f3_ledger_verify_tamper_envelope",
               "error" not in lv_bad and res(lv_bad).get("ok") is False and bool(res(lv_bad).get("error")),
               str(lv_bad)[:200])
-        check("P2_7g_f6_xmp_import_propagates_ledger_error",
+        check("P2_7g_f6_grade_import_propagates_ledger_error",
               err_type(tamper_out[2]) == "STORE_FAILURE",
               str(tamper_out[2])[:200])
 
@@ -785,7 +797,7 @@ def main():
         mut_dng = td / "mutable.dng"
         shutil.copy2(dng, mut_dng)
         proc = subprocess.Popen(
-            [str(STUDIO), "--store", str(st8_cache), "--rpc-file", "-"],
+            [str(STUDIO), "agent", "--store", str(st8_cache), "--rpc-file", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             def send_one(req):
@@ -813,7 +825,7 @@ def main():
               f"decodes={res(s1).get('decode_count')}->{res(s2).get('decode_count')}")
 
         # F8 / CLI UX: --help exits 0 and writes structured help to stdout.
-        hlp = run([STUDIO, "--help"])
+        hlp = run([STUDIO, "agent", "--help"])
         check("P2_7i_f8_cli_help_stdout",
               hlp.returncode == 0 and "Exit codes:" in hlp.stdout and "Error codes" in hlp.stdout
               and hlp.stderr == "",

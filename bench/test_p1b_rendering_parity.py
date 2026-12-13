@@ -5,14 +5,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 B = ROOT / 'build'
-CLI = B / 'blazingtable-cli'
+CLI = B / "blazingtable"
 GEN = B / 'gen_torture_dng'
 PARITY = B / 'parity_check'
 fail = []
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import btio  # noqa: E402
+
 
 def run(cmd, timeout=90):
-    return subprocess.run([str(x) for x in cmd], capture_output=True, text=True, timeout=timeout)
+    """Run a command; `blazingtable` calls get the subcommand inserted by btio."""
+    return subprocess.run(btio.cli_argv(cmd), capture_output=True, text=True, timeout=timeout)
 
 
 def check(name, ok, detail=''):
@@ -244,7 +248,7 @@ def main():
         (t / 'te_u25.json').write_text(json.dumps(te_spec(25.0, False)))
 
         for name in ('base', 'u50', 'm50', 'u25'):
-            r = cli(dng, t / f'te_{name}.png', '--edit-json', t / f'te_{name}.json', '--core', '--conf', 'png/bpp=16')
+            r = cli(dng, t / f'te_{name}.png', '--edit-json', t / f'te_{name}.json', '--bpp', '16')
             if r.returncode != 0:
                 check(f'P1B_9_render_{name}', False, r.stderr[-160:])
 

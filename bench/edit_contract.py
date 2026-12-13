@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Generic --edit-json <-> .xmp contract regression.
+"""Generic --edit-json <-> .btgrade contract regression.
 
 Every operation and parameter comes from the compiler's own published contract
-(`--print-schema` -> `x-blazingtable-ops`) and from the public IOP reference.
+(`render --print-schema` -> `x-blazingtable-ops`) and from the public op
+reference table (`skills/blazingtable/references/ops-and-grade.md`).
 No operation has hand-written expectations: each one must
   * dump exactly the canonical keys it accepts,
-  * show a pixel effect for every accepted key (or reject the key),
-  * replay pixel-identically from binary XMP and from its dumped canonical JSON,
+  * show a pixel effect for every rendered key (or reject the key),
+  * carry every `effect: "carried"` key verbatim through the canonical dump,
+  * replay pixel-identically from the native `.btgrade` and from its canonical JSON,
   * reject unknown keys,
 and the public reference must document exactly the accepted keys.
 """
@@ -14,12 +16,17 @@ import json, re, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REFERENCE = ROOT / 'skills/blazingtable-cli/references/edit-json-and-iops.md'
+REFERENCE = ROOT / 'skills/blazingtable/references/ops-and-grade.md'
 MASK_SOURCES = {'rasterfile'}
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import btio  # noqa: E402
+
+
 def run(cmd, timeout=120):
-    return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout)
+    """Invoke the single `blazingtable` binary (subcommand inserted by btio)."""
+    return btio.run_proc(cmd, timeout)
 
 
 def png_signature(path):
@@ -82,33 +89,34 @@ class Contract:
         fixtures = {'filepath': [str(c) for c in self.cubes], 'mode': ['subject', 'background', 'point', 'box', 'sky']}
         return fixtures.get(key, [])
 
-    def render(self, ops, xmp=None):
-        key = json.dumps([ops, str(xmp)], sort_keys=True)
-        if key in self.cache and xmp is None: return self.cache[key]
+    def render(self, ops, grade=None):
+        key = json.dumps([ops, str(grade)], sort_keys=True)
+        if key in self.cache and grade is None: return self.cache[key]
         self.n += 1
         out, spec = self.tmp / f'c{self.n}.png', self.tmp / f'c{self.n}.json'
         doc = {'ops': ops}
-        if xmp: doc['write_xmp'] = str(xmp)
         spec.write_text(json.dumps(doc))
         self.side_output.unlink(missing_ok=True)
-        r = run([self.cli, self.image, out, '--edit-json', spec, '--overwrite', '--no-sidecar-autoload'])
+        extra = ['--write-grade', str(grade)] if grade else []
+        r = run([self.cli, self.image, out, '--edit-json', spec, '--overwrite',
+                 '--no-grade-autoload'] + extra)
         res = (r.returncode, self.signature(out) if r.returncode == 0 else None, r.stdout + r.stderr)
         self.cache[key] = res
         return res
 
-    def replay(self, xmp):
+    def replay(self, grade):
         self.n += 1
         out = self.tmp / f'c{self.n}.png'
         self.side_output.unlink(missing_ok=True)
-        r = run([self.cli, self.image, xmp, out, '--overwrite', '--no-sidecar-autoload'])
+        r = run([self.cli, self.image, grade, out, '--overwrite', '--no-grade-autoload'])
         return r.returncode, self.signature(out) if r.returncode == 0 else None
 
     def signature(self, out):
         side = png_signature(self.side_output) if self.side_output.exists() else b''
         return png_signature(out) + b'|' + side
 
-    def dump(self, xmp, op):
-        d = run([self.cli, '--dump-xmp-json', xmp])
+    def dump(self, grade, op):
+        d = run([self.cli, '--dump-grade-json', grade])
         if d.returncode != 0: return None
         return [o for o in json.loads(d.stdout).get('ops', []) if o['op'] == op]
 
@@ -136,11 +144,33 @@ class Contract:
         if a[0] != 0 or b[0] != 0: return None
         return a[1] != b[1]
 
+    def check_carried(self, op, key, p, base, defaults):
+        """A carried parameter must survive a `.btgrade` round trip verbatim.
+
+        The schema marks it `effect: "carried"`: the validator accepts it, the GradeGraph
+        stores it and the `.btgrade` writer re-emits it field-for-field, but no Metal uniform
+        consumes it yet. Demanding a pixel delta from such a key would fail by design, so the
+        contract it must satisfy is exact round-trip fidelity of a non-default value.
+        """
+        d = defaults.get(key, base.get(key))
+        cands = self.string_candidates(key) if p['type'] == 'string' else self.candidates(p, d)
+        cands = [c for c in cands if c != d]
+        if not cands:
+            self.check(f'C_{op}_{key}_carried_verbatim', True)
+            return
+        value = cands[0]
+        grade = self.tmp / f'{op}-{key}-carried.btgrade'
+        rc, _, out = self.render([{'op': op, 'params': {**base, key: value}}], grade)
+        dumped = self.dump(grade, op) if rc == 0 else None
+        got = (dumped[0].get('params', {}) if dumped else {}).get(key)
+        self.check(f'C_{op}_{key}_carried_verbatim', rc == 0 and same_value(value, got),
+                   f'rc={rc} got={got!r} want={value!r} {out[-120:]}')
+
     def check_op(self, op, spec):
         base = self.base_params(spec)
-        xmp = self.tmp / f'{op}-defaults.xmp'
-        rc, _, out = self.render([{'op': op, 'params': base}], xmp)
-        dumped = self.dump(xmp, op) if rc == 0 else None
+        grade = self.tmp / f'{op}-defaults.btgrade'
+        rc, _, out = self.render([{'op': op, 'params': base}], grade)
+        dumped = self.dump(grade, op) if rc == 0 else None
         self.check(f'C_{op}_accepts_defaults', rc == 0 and bool(dumped), out[-160:])
         if not dumped: return None
         defaults = dumped[0].get('params', {})
@@ -164,6 +194,9 @@ class Contract:
             if p.get('effect') == 'writes_file':
                 rc, sig, out = self.render([{'op': op, 'params': base}])
                 self.check(f'C_{op}_{key}_has_effect', rc == 0 and not sig.endswith(b'|'), out[-160:])
+                continue
+            if p.get('effect') == 'carried':
+                self.check_carried(op, key, p, base, defaults)
                 continue
             d = default_of(key, p)
             if 'enum' in p:
@@ -193,23 +226,24 @@ class Contract:
                        'no pixel change for any probed value' if cands else 'no probe value available')
         for key, p in spec['params'].items():
             single = len(p.get('enum', [None, None])) == 1
-            if p.get('effect') != 'writes_file' and not single and all(key != k for k, _, _, _ in pending):
+            if (p.get('effect') != 'writes_file' and p.get('effect') != 'carried' and not single
+                    and all(key != k for k, _, _, _ in pending)):
                 self.check(f'C_{op}_{key}_has_effect', True)
 
-        xmp = self.tmp / f'{op}-active.xmp'
+        grade = self.tmp / f'{op}-active.btgrade'
         recipe = {'op': op, 'params': active}
-        rc, direct, out = self.render([recipe], xmp)
-        rrc, replayed = self.replay(xmp) if rc == 0 else (1, None)
-        self.check(f'C_{op}_binary_xmp_replay_exact', rc == rrc == 0 and direct == replayed, out[-160:])
-        dumped = self.dump(xmp, op) or [{'params': {}}]
+        rc, direct, out = self.render([recipe], grade)
+        rrc, replayed = self.replay(grade) if rc == 0 else (1, None)
+        self.check(f'C_{op}_btgrade_replay_exact', rc == rrc == 0 and direct == replayed, out[-160:])
+        dumped = self.dump(grade, op) or [{'params': {}}]
         got = dumped[0].get('params', {})
         lost = {k: (v, got.get(k)) for k, v in active.items() if not same_value(v, got.get(k))}
         if not spec.get('normalized'):
             self.check(f'C_{op}_dump_preserves_values', not lost, repr(lost)[:200])
-        xmp2 = self.tmp / f'{op}-canonical.xmp'
-        crc, recompiled, cout = self.render(dumped, xmp2)
+        grade2 = self.tmp / f'{op}-canonical.btgrade'
+        crc, recompiled, cout = self.render(dumped, grade2)
         self.check(f'C_{op}_canonical_json_recompile_exact', crc == 0 and recompiled == direct, cout[-160:])
-        again = self.dump(xmp2, op) if crc == 0 else None
+        again = self.dump(grade2, op) if crc == 0 else None
         self.check(f'C_{op}_canonical_json_is_fixpoint', again == dumped, repr(again)[:200])
         return recipe
 
@@ -239,18 +273,18 @@ class Contract:
             if op in MASK_SOURCES: continue
             r = self.check_op(op, spec)
             if r and op not in ('agx', 'sigmoid'): recipes.append(r)
-        xmp = self.tmp / 'all-ops.xmp'
-        rc, direct, out = self.render(recipes, xmp)
-        rrc, replayed = self.replay(xmp) if rc == 0 else (1, None)
-        d = run([self.cli, '--dump-xmp-json', xmp])
+        grade = self.tmp / 'all-ops.btgrade'
+        rc, direct, out = self.render(recipes, grade)
+        rrc, replayed = self.replay(grade) if rc == 0 else (1, None)
+        d = run([self.cli, '--dump-grade-json', grade])
         crc, recompiled, _ = self.render(json.loads(d.stdout)['ops']) if d.returncode == 0 else (1, None, '')
-        self.check('C_all_ops_binary_xmp_replay_exact', rc == rrc == 0 and direct == replayed, out[-160:])
+        self.check('C_all_ops_btgrade_replay_exact', rc == rrc == 0 and direct == replayed, out[-160:])
         self.check('C_all_ops_canonical_json_recompile_exact', crc == 0 and recompiled == direct)
         self.check_reference()
 
 
 def main():
-    cli = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'build/blazingtable-cli'
+    cli = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'build/blazingtable'
     schema_path = sys.argv[2] if len(sys.argv) > 2 else None
     fails = []
 

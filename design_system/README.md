@@ -1,8 +1,14 @@
 # Blazingtable UI Research & Design System
 
+> **Historical research (pre-v0.8.0).** These documents are retained as the design
+> record for the current app. Any mention of an external editor's sidecar format or
+> module order describes the *old* interoperability target and is superseded: the
+> shipped contract is the native `.btgrade` JSON sidecar plus the 48-op catalog
+> returned by `blazingtable schema ops`.
+
 **Optical Darkroom** — a ground-up native Apple Silicon interface for Blazingtable's Metal 4 + Apple Neural Engine RAW pipeline.
 
-Blazingtable's engine is finished: native Metal IOPs across the full darktable scene-referred set, ANE masking and denoise, a bidirectional JSON ↔ `.xmp` compiler, and zero GTK/Cairo/X11/OpenGL/OpenCL/ONNX links in any shipped binary. What was missing is a desktop interface worthy of it. This directory contains the research, the forensic audit of the current prototype, and the design system plus three runnable prototypes built to replace it.
+Blazingtable's engine is finished: native Metal IOPs across the full reference scene-referred set, ANE masking and denoise, a bidirectional JSON ↔ `.xmp` compiler, and zero GTK/Cairo/X11/OpenGL/OpenCL/ONNX links in any shipped binary. What was missing is a desktop interface worthy of it. This directory contains the research, the forensic audit of the current prototype, and the design system plus three runnable prototypes built to replace it.
 
 ---
 
@@ -10,8 +16,8 @@ Blazingtable's engine is finished: native Metal IOPs across the full darktable s
 
 | # | Document | Contents |
 |---|---|---|
-| 1 | [`RESEARCH_DARKTABLE_VS_COMPETITORS.md`](./RESEARCH_DARKTABLE_VS_COMPETITORS.md) | 2025-2026 primary-source synthesis of darktable's UX failures (Becker Wales, PIXLS.us, GitHub #15994/#19596, The Phoblographer, XDA, Andrew Raub), an 8-way competitor matrix (Lightroom, DxO PhotoLab 9/10, Affinity by Canva, AfterShot Pro 3 with its Jan 2021 currency caveat, Capture One, Photomator), and the 10-point pain-point → primitive matrix. |
-| 2 | [`CURRENT_APP_UI_AUDIT.md`](./CURRENT_APP_UI_AUDIT.md) | Forensic audit of the current app: proof that it is **not** darktable's GTK UI but an 883-line single-file AppKit + `MTKView` prototype, the 13 verified defects with `file:line` citations, the systemic diagnosis, and the engine/bridge preconditions (all now met). |
+| 1 | [`RESEARCH_REFERENCE_VS_COMPETITORS.md`](./RESEARCH_REFERENCE_VS_COMPETITORS.md) | 2025-2026 primary-source synthesis of reference's UX failures (Becker Wales, PIXLS.us, GitHub #15994/#19596, The Phoblographer, XDA, Andrew Raub), an 8-way competitor matrix (Lightroom, DxO PhotoLab 9/10, Affinity by Canva, AfterShot Pro 3 with its Jan 2021 currency caveat, Capture One, Photomator), and the 10-point pain-point → primitive matrix. |
+| 2 | [`CURRENT_APP_UI_AUDIT.md`](./CURRENT_APP_UI_AUDIT.md) | Forensic audit of the current app: proof that it is **not** reference's GTK UI but an 883-line single-file AppKit + `MTKView` prototype, the 13 verified defects with `file:line` citations, the systemic diagnosis, and the engine/bridge preconditions (all now met). |
 | 3 | [`DESIGN_SYSTEM.md`](./DESIGN_SYSTEM.md) | The Optical Darkroom system: measured palette and contrast tables, 4pt scale, typography, `OpticalSlider` ergonomics, 3-tier progressive disclosure to all 46 IOPs with 0% raw JSON, the `⌘K` synonym map, the canvas contract, the three prototypes, and KLM targets for six canonical tasks. |
 | 4 | This file | Orientation, invariants, and where each rule lives in code. |
 
@@ -24,7 +30,7 @@ Read in that order. Document 1 explains why the interface must change, document 
 1. **Zero forbidden libraries.** Swift + SwiftUI + AppKit + MetalKit only. The `otool -L` gate (`AGENTS.md:24-26`) applies to the UI too: no GTK, Cairo, Pango, X11, OpenGL, OpenCL, ONNX Runtime.
 2. **One source of truth.** `PipeDocument` projects `bt_get_state_json()` and writes surgical per-op patches. No shadow edit model that overwrites the engine — that is what destroyed Auto-Grade, Match Look, `.xmp` stacks and live CLI edits in the baseline (`BlazingtableApp.swift:161-225, 596-605`).
 3. **Display and optics state survive every edit.** `edr_linear`, `hdr_headroom_ev`, `clipping_zebras`, soft-proof colour space and `lens.auto_lens` are preserved by `preserve_display_options()` across all state-mutating bridge calls (`bt_capi.mm:37`).
-4. **Measured contrast, not asserted.** `textPrimary` 13.2-17.3:1, `textSecondary` 5.6-7.4:1 across every surface. `textMuted` (3.0-4.0:1) is decorative only and never carries a value. Failures like darktable's `1.62:1` cannot ship.
+4. **Measured contrast, not asserted.** `textPrimary` 13.2-17.3:1, `textSecondary` 5.6-7.4:1 across every surface. `textMuted` (3.0-4.0:1) is decorative only and never carries a value. Failures like reference's `1.62:1` cannot ship.
 5. **Progressive disclosure.** Core 8 on launch, task-intent packs next, the full 46-op catalogue behind `⌘K` or *All 46*. **Zero raw JSON** anywhere on a photographic surface.
 6. **A gesture is one undo step.** `beginCoalescedEdit()` / `endCoalescedEdit()` around every drag.
 7. **The canvas is an instrument.** Before/after (hold, split wipe via GPU blit, side-by-side), truthful 1:1 from `bt_get_raw_info`, on-canvas crop and AI mask pins, demand-driven 120 Hz.

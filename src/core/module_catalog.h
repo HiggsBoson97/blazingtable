@@ -29,10 +29,15 @@ struct EngineParamMeta {
   std::vector<int32_t> values;            // enum constraints (empty == unconstrained)
   std::string alias_of;                   // canonical key this alias writes to
   bool optional = false;
-  std::string effect = "pixels";          // pixels | writes_file
-  // Carried through the grade graph and the .btgrade sidecar field-for-field,
-  // but no Metal uniform consumes it yet, so it is omitted from the published
-  // rendered contract (schema / describe).
+  // pixels       -> changing the value changes the rendered pixels
+  // writes_file  -> the value is a path the renderer writes to
+  // carried      -> accepted, validated, stored and re-emitted verbatim by the
+  //                 `.btgrade` dump, but no Metal uniform consumes it yet, so
+  //                 the schema publishes it as carried, never as a rendered knob
+  std::string effect = "pixels";
+  // Internal alias for `effect == "carried"`: keeps the published contract
+  // (which omits carried fields when asked to) and the verbatim `.btgrade`
+  // writer sharing one catalog.
   bool native_only = false;
 };
 

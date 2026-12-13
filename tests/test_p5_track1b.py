@@ -25,9 +25,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 B = ROOT / "build"
-STUDIO = B / "blazingtable-studio"
-CLI = B / "blazingtable-cli"
+CLI = B / "blazingtable"
 GEN = B / "gen_torture_dng"
+sys.path.insert(0, str(ROOT / "bench"))
+import btio  # noqa: E402  (single-binary CLI funnel)
 CORPUS_CANDIDATES = (
     ROOT / "bench" / "corpus" / "sony-a7ii-random-100",
     ROOT.parent.parent / "blazingtable" / "bench" / "corpus" / "sony-a7ii-random-100",
@@ -45,13 +46,13 @@ def check(name, ok, detail=""):
 
 
 def run(cmd, timeout=300, stdin=None):
-    return subprocess.run([str(x) for x in cmd], capture_output=True, text=True,
+    return subprocess.run(btio.cli_argv(cmd), capture_output=True, text=True,
                           timeout=timeout, input=stdin)
 
 
 def studio_rpc(store, reqs, timeout=600):
     body = "\n".join(json.dumps(r) for r in reqs)
-    r = run([STUDIO, "--store", store, "--rpc-file", "-"], timeout=timeout, stdin=body)
+    r = run([CLI, "agent", "--store", store, "--rpc-file", "-"], timeout=timeout, stdin=body)
     out = []
     for line in (r.stdout or "").splitlines():
         if line.strip():
@@ -331,7 +332,7 @@ def main() -> int:
 
     # ---------------------------------------------------------------- B12
     store2 = tmp / "store_close"
-    r1 = run([STUDIO, "--store", store2, "--rpc-file", "-"], stdin="\n".join(json.dumps(x) for x in [
+    r1 = run([CLI, "agent", "--store", store2, "--rpc-file", "-"], stdin="\n".join(json.dumps(x) for x in [
         {"jsonrpc": "2.0", "id": 1, "method": "doc.open",
          "params": {"doc": "a", "path": str(probe)}},
         {"jsonrpc": "2.0", "id": 2, "method": "doc.open",

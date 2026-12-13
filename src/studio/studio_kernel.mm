@@ -102,7 +102,11 @@ const char* rpc_error_hint(RpcError e) {
     case RpcError::RevisionConflict: return "re-read the head with doc.get, then retry grade.apply";
     case RpcError::DocNotFound: return "call doc.open with doc and path first";
     case RpcError::BranchNotFound: return "call branch.list to see the available branches";
-    case RpcError::CommitNotFound: return "call doc.log for the commits reachable from the head";
+    case RpcError::CommitNotFound:
+      // The common cause is an unborn branch: nothing to render yet, and the fix is
+      // `grade.apply` with expect_head "*" (not a doc.log spelunk).
+      return "land the first commit with grade.apply (expect_head \"*\") if the branch "
+             "is unborn, else call doc.log for the commits reachable from the head";
     case RpcError::GradeUnsupportedConstruct:
       return "export with allow_lossy:true, or drop the studio-only constructs";
     case RpcError::DecodeFailed: return "verify the file exists and is a supported RAW/RGB image";
@@ -2033,7 +2037,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   };
 
   // One alias, documented: `agent.describe` is the agent-facing spelling of the
-  // kernel descriptor (there is no separate MCP `tools/list`).
+  // kernel descriptor; `studio.describe` stays the canonical name.
   const std::string canon = (method == "agent.describe") ? std::string("studio.describe") : method;
   bool known = false;
   for (const auto& m : methods()) {
@@ -3463,7 +3467,7 @@ std::string StudioKernel::describe_json() const {
   if (!impl_ || !impl_->device) return "{}";
   std::lock_guard<std::mutex> lk(impl_->mu);
   std::ostringstream os;
-  os << "{\"kernel\":\"blazingtable-studio\",\"version\":" << q(kKernelVersion)
+  os << "{\"kernel\":\"blazingtable-agent\",\"version\":" << q(kKernelVersion)
      << ",\"store\":" << q(impl_->store_dir)
      << ",\"gpu\":" << q(impl_->device ? [[impl_->device name] UTF8String] : "none")
      // The op/param catalog is the engine catalog itself (see

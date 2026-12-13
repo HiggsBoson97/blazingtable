@@ -227,7 +227,7 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_ai_upscale_chroma_ = nil;
   id<MTLComputePipelineState> pso_ai_upscale_merge_ = nil;
 
-  // v0.4.0 Complete Modern Darktable 5.7 FP32 Spatial/Geo/LUT Compute Pipelines
+  // v0.4.0 Complete Modern FP32 Spatial/Geo/LUT Compute Pipelines (5.7 parameter ABI)
   id<MTLComputePipelineState> pso_hotpixels_u16_ = nil;
   id<MTLComputePipelineState> pso_cacorrect_rgb_f4_ = nil;
   id<MTLComputePipelineState> pso_ashift_lens_f4_ = nil;

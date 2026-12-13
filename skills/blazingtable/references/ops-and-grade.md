@@ -1,0 +1,125 @@
+# Ops and the `.btgrade` contract
+
+Generated from `blazingtable schema ops` — the live engine catalog. This table is a
+machine-checked contract: `bench/edit_contract.py` fails when a documented op or
+parameter drifts from the engine, and when an engine op is undocumented.
+
+## Operations
+
+| op | params | mask | multi-instance |
+|---|---|---|---|
+| `toneequal` | `ev`, `smoothing`, `exposure_boost`, `feathering`, `contrast_boost` | yes | yes |
+| `denoiseprofile` | `strength` | no | no |
+| `diffuse` | `iterations`, `sharpness` | yes | no |
+| `hazeremoval` | `strength`, `distance` | no | no |
+| `lens` | `k1`, `k2`, `tca_r`, `tca_b`, `vignette_corr`, `lens_sharpness`, `auto_lens` | no | no |
+| `channelmixerrgb` | `illuminant`, `adaptation`, `x`, `y`, `clip` | yes | no |
+| `hotpixels` | `strength`, `threshold` | no | no |
+| `rawdenoise` |  | no | no |
+| `cacorrectrgb` | `radius`, `strength` | no | no |
+| `ashift` | `rotation`, `lensshift_v`, `lensshift_h`, `shear` | no | no |
+| `primaries` | `achromatic_tint_hue`, `achromatic_tint_purity`, `red_purity`, `green_purity`, `blue_purity` | yes | no |
+| `colorharmonizer` | `anchor_hue`, `pull_strength`, `neutral_protection` | yes | no |
+| `contrastntexture` | `gain_coarse`, `gain_fine` | yes | no |
+| `lut3d` | `filepath`, `colorspace` | yes | no |
+| `negadoctor` | `dmax`, `black`, `gamma`, `dmin`, `wb_high` | no | no |
+| `spektrafilm` | `contrast`, `saturation` | no | no |
+| `monochrome` | `a`, `b` | yes | no |
+| `colorcontrast` | `a_steepness`, `b_steepness` | yes | no |
+| `splittoning` | `shadow_hue`, `shadow_saturation`, `highlight_hue`, `highlight_saturation`, `balance` | yes | no |
+| `graduatednd` | `density`, `hardness`, `rotation`, `offset` | yes | no |
+| `vignette` | `scale`, `falloff_scale`, `brightness`, `cx`, `cy`, `ratio` | yes | no |
+| `blurs` | `type`, `radius`, `angle` | yes | no |
+| `grain` | `strength`, `scale`, `midtones_bias` | yes | no |
+| `bilat` | `mode`, `sigma_r`, `sigma_s`, `detail`, `midtone` | yes | no |
+| `nlmeans` | `strength` | yes | no |
+| `sharpen` | `amount`, `threshold` | yes | no |
+| `highpass` | `contrast` | yes | no |
+| `lowpass` | `radius`, `contrast`, `brightness` | yes | no |
+| `soften` | `amount` | yes | no |
+| `censorize` | `pixelate` | yes | no |
+| `borders` | `size`, `r`, `g`, `b` | no | no |
+| `enlargecanvas` | `percent_left`, `percent_right`, `percent_top`, `percent_bottom` | no | no |
+| `dither` |  | no | no |
+| `sigmoid` | `middle_grey_contrast`, `contrast_skewness`, `display_white_target`, `display_black_target`, `color_processing`, `hue_preservation`, `red_inset`, `green_inset`, `blue_inset` | no | no |
+| `agx` | `look_lift`, `look_slope`, `look_brightness`, `look_saturation`, `look_original_hue_mix_ratio`, `range_black_relative_ev`, `range_white_relative_ev`, `dynamic_range_scaling`, `curve_pivot_x`, `curve_pivot_y_linear_output`, `curve_contrast_around_pivot`, `curve_linear_ratio_below_pivot`, `curve_linear_ratio_above_pivot`, `curve_toe_power`, `curve_shoulder_power`, `curve_gamma`, `auto_gamma`, `curve_target_display_black_ratio`, `curve_target_display_white_ratio`, `base_primaries`, `disable_primaries_adjustments`, `red_inset`, `red_rotation`, `green_inset`, `green_rotation`, `blue_inset`, `blue_rotation`, `master_outset_ratio`, `master_unrotation_ratio`, `red_outset`, `red_unrotation`, `green_outset`, `green_unrotation`, `blue_outset`, `blue_unrotation`, `completely_reverse_primaries`, `target_white_from_output`, `hdr_purity` | no | no |
+| `filmicrgb` | `grey_source`, `gray`, `black_ev`, `white_ev`, `contrast`, `saturation` | no | no |
+| `ai_raw_denoise` | `strength`, `blend` | no | no |
+| `ai_denoise` | `strength`, `detail_recovery`, `chroma_strength` | no | no |
+| `ai_upscale` | `scale`, `sharpness` | no | no |
+| `ai_mask` | `mode`, `feather`, `invert`, `export_png`, `points`, `box` | no | no |
+| `colorbalancergb` | `shadows_Y`, `shadows_C`, `shadows_H`, `midtones_Y`, `midtones_C`, `midtones_H`, `highlights_Y`, `highlights_C`, `highlights_H`, `global_Y`, `global_C`, `global_H`, `shadows_weight`, `highlights_weight`, `chroma_shadows`, `chroma_midtones`, `chroma_highlights`, `chroma_global`, `saturation_shadows`, `saturation_midtones`, `saturation_highlights`, `saturation_global`, `brilliance_shadows`, `brilliance_midtones`, `brilliance_highlights`, `brilliance_global`, `mask_grey_fulcrum`, `vibrance`, `contrast`, `grey_fulcrum` | yes | yes |
+| `colorequal` | `hue_shift`, `smoothing_hue`, `threshold`, `sat`, `hue`, `bright`, `sat_red`, `hue_red`, `bright_red`, `sat_orange`, `hue_orange`, `bright_orange`, `sat_yellow`, `hue_yellow`, `bright_yellow`, `sat_green`, `hue_green`, `bright_green`, `sat_cyan`, `hue_cyan`, `bright_cyan`, `sat_blue`, `hue_blue`, `bright_blue`, `sat_lavender`, `hue_lavender`, `bright_lavender`, `sat_magenta`, `hue_magenta`, `bright_magenta` | yes | no |
+| `crop` | `cx`, `cy`, `cw`, `ch` | no | no |
+| `exposure` | `exposure`, `ev`, `black` | yes | yes |
+| `flip` | `orientation` | no | no |
+| `rasterfile` | `mode`, `path`, `file` | no | yes |
+| `rgblevels` | `black`, `gray`, `white` | no | no |
+| `temperature` | `red`, `green`, `blue` | no | no |
+
+### Carried vs rendered parameters
+
+`schema ops` publishes two kinds of parameter. A **rendered** knob (no `effect`
+key, i.e. `pixels`) changes pixels when its value changes —
+`bench/edit_contract.py` proves that op by op by diffing renders. A **carried**
+field is published with `"effect": "carried"`: the validator accepts it, a
+`.btgrade` stores it and `render --dump-grade-json` re-emits it verbatim
+field-for-field, but no Metal uniform consumes it yet, so it never promises a
+pixel change. The carried set is `toneequal.feathering`,
+`toneequal.contrast_boost` and the `agx` primaries/curve extras
+(`look_original_hue_mix_ratio`, `dynamic_range_scaling`,
+`curve_linear_ratio_*`, `auto_gamma`, `base_primaries`, `*_rotation`,
+`master_*`, `*_outset`, `*_unrotation`, `completely_reverse_primaries`,
+`target_white_from_output`, `hdr_purity`). `bench/edit_contract.py` asserts each
+of them survives the round trip exactly.
+
+`bilat.mode` selects the response: `1` (default) is a fulcrum-weighted bilateral
+detail return that protects shadows, `2` is a plain bilateral detail boost with
+the same range-gated base and no fulcrum gate.
+
+## The `.btgrade` document
+
+```json
+{
+  "format": "blazingtable-grade",
+  "version": 1,
+  "source": {"sha256": "...", "path_hint": "...", "backend": "libraw|imageio",
+             "kind": "raw|rgb", "width": 0, "height": 0,
+             "camera_make": "...", "camera_model": "...", "cam_to_rec2020": []},
+  "graph_hash": "...",
+  "parent": null,
+  "ledger_head": "...",
+  "exif_orientation": 1,
+  "ops": [{"op": "exposure", "instance": 0, "enabled": true, "params": {...}, "mask": {...}}],
+  "output": {"format": "png", "bit_depth": 16, "quality": 95},
+  "view": {...},
+  "metadata": {...}
+}
+```
+
+`ops[]` is byte-identical to the declarative `--edit-json` contract, so a sidecar
+can be fed straight back to `render --edit-json`, `render --validate`,
+`render --dump-grade-json` and `grade.*` RPC methods without translation.
+
+### Mask object
+
+`schema masks` publishes the mask contract: `shapes[]` (ellipse, circle,
+gradient, brush, path with `union|intersect|diff`), `parametric`
+(Jz/Cz/hz/gray/red/green/blue), `raster` (`rasterfile`), `ai`
+(`subject|point|box`) and `blend_mode` (`normal|multiply|luminance|chroma`).
+
+### Instance numbering
+
+`instance` is the multi-instance index of that op inside the graph (0-based).
+Ops without `multi_instance` ignore it. `agent --describe` reports the
+`multi_instance_ops` list and `render --log-json` reports the resulting
+`exposure_instances` / `colorbalancergb_instances` counters.
+
+### Boundary codes
+
+| code | meaning |
+|---|---|
+| `GRADE_COERCED` | a value was clamped/normalised into the engine's legal range |
+| `GRADE_DROPPED` | an unknown op was dropped (lossy import) |
+| `GRADE_UNSUPPORTED_OP` | a known op with no engine pipe equivalent |
+| `GRADE_UNSUPPORTED_CONSTRUCT` | graph has constructs `.btgrade` cannot express (strict export refuses; `allow_lossy` drops) |

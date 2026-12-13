@@ -714,7 +714,7 @@ kernel void ai_rgb_denoise_f4(device const float4* src [[buffer(0)]],
   dst[idx] = float4(opp_gamut_map(rgb_to_opp_linear(out_lin)), 1.0f);
 }
 
-// Exact Wavelet (À-Trous DWT) detail recovery matching darktable restore_rgb.c:
+// Exact Wavelet (À-Trous DWT) detail recovery matching the reference detail-recovery stage:
 // Extracts the high-frequency residual from (orig - denoised) via a 3x3 B3-spline
 // wavelet high-pass. Luminance is re-injected hue-preservingly (multiplicative
 // gain, exactly as before) and CHROMA texture is re-injected additively, so

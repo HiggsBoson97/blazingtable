@@ -77,8 +77,8 @@ struct MaskEvalUniforms {
 
 // Separable spatial refinement of an already-evaluated mask (`mask_blur_sep_f4`
 // below). One dispatch per axis. `guided` = 1 turns it into a joint bilateral
-// pass against the module input, which is how darktable's
-// `feathering_radius` (edge-aware feathering) differs from a plain
+// pass against the module input: that is how the edge-aware
+// `feathering_radius` differs from a plain
 // `blur_radius` box/gauss blur of the mask.
 struct MaskBlurUniforms {
   uint width;
@@ -321,7 +321,7 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 1: Exact darktable LPF on [1..30, 1..22]
+  // Step 1: Exact RCD LPF on [1..30, 1..22]
   for (uint k = ltid; k < 30u * 22u; k += TGS) {
     const int lx = int(k % 30u) + 1;
     const int ly = int(k / 30u) + 1;
@@ -332,7 +332,7 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 2: Exact darktable VH_dir on [4..27, 4..19]
+  // Step 2: Exact RCD VH_dir on [4..27, 4..19]
   constexpr float eps = 1e-5f;
   constexpr float epssq = 1e-10f;
   for (uint k = ltid; k < 24u * 16u; k += TGS) {
@@ -353,7 +353,7 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 3: Exact darktable Green at R/B on [4..27, 4..19]
+  // Step 3: Exact RCD Green at R/B on [4..27, 4..19]
   for (uint k = ltid; k < 24u * 16u; k += TGS) {
     const int lx = int(k % 24u) + 4;
     const int ly = int(k / 24u) + 4;
@@ -380,7 +380,7 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.0: Exact darktable odd-column P/Q diagonal high-pass diff on [3..28, 3..20]
+  // Step 4.0: Exact RCD odd-column P/Q diagonal high-pass diff on [3..28, 3..20]
   for (uint k = ltid; k < 13u * 18u; k += TGS) {
     const int lx = 3 + int((k % 13u) * 2u);
     const int ly = 3 + int(k / 13u);
@@ -393,7 +393,7 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.1: Exact darktable odd-column PQ_dir on [4..27, 4..19] stored into cfa[]
+  // Step 4.1: Exact RCD odd-column PQ_dir on [4..27, 4..19] stored into cfa[]
   for (uint k = ltid; k < 24u * 16u; k += TGS) {
     const int lx = int(k % 24u) + 4;
     const int ly = int(k / 24u) + 4;
@@ -411,7 +411,7 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.2: Opposite R/B at B/R sites on [5..26, 5..18] (exact darktable gradients + pqn sharpening!)
+  // Step 4.2: Opposite R/B at B/R sites on [5..26, 5..18] (exact RCD gradients + pqn sharpening!)
   for (uint k = ltid; k < 22u * 14u; k += TGS) {
     const int lx = int(k % 22u) + 5;
     const int ly = int(k / 22u) + 5;
@@ -523,14 +523,14 @@ static inline float seg_dist_f32(float2 p, float2 a, float2 b) {
 }
 
 static inline float trap_factor(float val, float4 p) {
-  // darktable blendif trapezoidal membership function [p.x, p.y, p.z, p.w]
+  // blendif trapezoidal membership function [p.x, p.y, p.z, p.w]
   if (val < p.x || val > p.w) return 0.0f;
   float up = (p.y > p.x + 1e-6f) ? clamp((val - p.x) / (p.y - p.x), 0.0f, 1.0f) : 1.0f;
   float dn = (p.w > p.z + 1e-6f) ? clamp((p.w - val) / (p.w - p.z), 0.0f, 1.0f) : 1.0f;
   return min(up, dn);
 }
 
-// Exact Safdar 2017 / darktable JzAzBz from linear Rec2020
+// Exact Safdar 2017 JzAzBz from linear Rec2020
 static inline float3 rec2020_to_jzazbz(float3 rgb) {
   // Rec2020 -> XYZ (D65)
   float X = 0.6369580f * rgb.r + 0.1446169f * rgb.g + 0.1688810f * rgb.b;
@@ -788,7 +788,7 @@ kernel void colorequal_f4(device const float4* src [[buffer(0)]],
   float H = atan2(b, a) - u.hue_shift_rad;
   if (H < 0.0f) H += 6.2831853f;
 
-  // 8 darktable Color Equalizer canonical hue centers (radians around opponent wheel)
+  // 8 Color Equalizer canonical hue centers (radians around opponent wheel)
   constexpr float kNodeH[8] = {
       0.00f, 0.55f, 1.10f, 2.09f, 3.14f, 4.19f, 4.95f, 5.65f
   };
@@ -886,7 +886,7 @@ kernel void colorbalancergb_inst_f4(device const float4* src [[buffer(0)]],
 }
 
 // =============================================================================
-// 9. EXACT DARKTABLE AgX v7/v8 (Log-map + Primaries Inset + Generalized Sigmoid + Outset + Look!)
+// 9. EXACT AgX v7/v8 (Log-map + Primaries Inset + Generalized Sigmoid + Outset + Look!)
 // =============================================================================
 static inline float agx_sigmoid(float x, float px, float py, float slope, float toe_p, float sh_p) {
   x = clamp(x, 0.0f, 1.0f);
@@ -947,7 +947,7 @@ kernel void agx_f4(device const float4* src [[buffer(0)]],
 }
 
 // =============================================================================
-// 10. EXACT DARKTABLE SIGMOID v3/v4 (Generalized Log-Logistic, FP32!)
+// 10. EXACT SIGMOID v3/v4 (Generalized Log-Logistic, FP32!)
 // =============================================================================
 static inline float dt_gen_loglogistic(float x, float mag, float power, float offset) {
   float xp = pow(max(x, 0.0f), power);

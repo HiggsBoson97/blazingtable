@@ -1,0 +1,26 @@
+{
+  "x-blazingtable-ops": "edit-spec v1",
+  "exif_orientation": 1,
+  "ops": [
+    {"op": "temperature", "instance": 0,
+     "params": {"red": 1.04, "green": 1.0, "blue": 0.96}},
+    {"op": "exposure", "instance": 0, "params": {"exposure": 0.45}},
+    {"op": "denoiseprofile", "instance": 0, "params": {"strength": 0.35}},
+    {"op": "colorbalancergb", "instance": 0,
+     "params": {"contrast": 0.18, "vibrance": 0.14, "midtones_Y": 0.05},
+     "mask": {"opacity": 100, "blend_mode": "normal",
+              "shapes": [{"type": "ellipse", "cx": 0.45, "cy": 0.5, "rx": 0.34,
+                          "ry": 0.30, "feather": 0.06, "op": "union"}]}},
+    {"op": "toneequal", "instance": 0,
+     "params": {"ev": [-0.4, -0.2, 0.0, 0.0, 0.0, 0.1, 0.2, 0.25, 0.3], "smoothing": 0.1}},
+    {"op": "bilat", "instance": 0,
+     "params": {"detail": 0.6, "sigma_r": 0.25, "sigma_s": 8.0, "midtone": 0.4}},
+    {"op": "colorequal", "instance": 0,
+     "params": {"sat": [0.05, 0.0, -0.05, 0.0, 0.02, 0.0, -0.02, 0.0]}},
+    {"op": "agx", "instance": 0,
+     "params": {"look_slope": 1.1, "look_saturation": 1.05}},
+    {"op": "colorbalancergb", "instance": 1,
+     "params": {"contrast": -0.08, "vibrance": 0.05}},
+    {"op": "grain", "instance": 0, "params": {"strength": 0.12, "scale": 1.5}}
+  ]
+}

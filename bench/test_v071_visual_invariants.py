@@ -23,8 +23,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-CLI = BUILD / "blazingtable-cli"
+CLI = BUILD / "blazingtable"
 GEN = BUILD / "gen_torture_dng"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import btio  # noqa: E402  (single-binary CLI funnel)
 
 failures = []
 
@@ -37,8 +40,8 @@ def check(name: str, ok: bool, detail: str):
 
 
 def run(cmd, timeout=90):
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    return p.returncode, p.stdout, p.stderr
+    rc, out, err, _ = btio.run(cmd, timeout=timeout)
+    return rc, out, err
 
 
 def write_png8_rgb(path: Path, w: int, h: int, rows_rgb_u8: bytes):
@@ -509,14 +512,14 @@ def main():
         write_png8_rgb(ref_same_p, w_ml, h_ml, bytes(same_ref))
         write_png8_rgb(tgt_same_p, w_ml, h_ml, bytes(same_tgt))
 
-        same_xmp = tmp / "same_match.xmp"
+        same_grade = tmp / "same_match.btgrade"
         rc_sm, out_sm, _ = run([
             str(CLI), str(tgt_same_p), str(tmp / "same_out.png"),
-            "--match-look", str(ref_same_p), "--write-xmp", str(same_xmp), "--log-json"
+            "--match-look", str(ref_same_p), "--write-grade", str(same_grade), "--log-json"
         ])
         jsm = json.loads(out_sm)
         ml_sm = jsm["match_look"]
-        _, out_dmp, _ = run([str(CLI), "--dump-xmp-json", str(same_xmp)])
+        _, out_dmp, _ = run([str(CLI), "--dump-grade-json", str(same_grade)])
         dmp_ops = {o["op"]: o["params"] for o in json.loads(out_dmp)["ops"]}
         single_home_ok = (
             abs(dmp_ops.get("agx", {}).get("curve_contrast_around_pivot", 0) - 2.65) < 1e-3
@@ -531,10 +534,10 @@ def main():
               f"drift={ml_sm['solver_renderer_drift_de']:.4f}dE, pre={ml_sm['pre_de2000']:.2f}->post={ml_sm['post_de2000']:.2f}dE, sim={ml_sm['scene_similarity']:.2f}, single_home={single_home_ok}")
 
         # (b) --match-groups tone-only vs color-only isolation
-        tone_xmp = tmp / "tone_only.xmp"
+        tone_grade = tmp / "tone_only.btgrade"
         run([str(CLI), str(tgt_same_p), str(tmp / "tone_out.png"),
-             "--match-look", str(ref_same_p), "--match-groups", "tone", "--write-xmp", str(tone_xmp)])
-        _, dmp_tone, _ = run([str(CLI), "--dump-xmp-json", str(tone_xmp)])
+             "--match-look", str(ref_same_p), "--match-groups", "tone", "--write-grade", str(tone_grade)])
+        _, dmp_tone, _ = run([str(CLI), "--dump-grade-json", str(tone_grade)])
         t_ops = {o["op"]: o["params"] for o in json.loads(dmp_tone)["ops"]}
         check("INV3b_match_groups_tone_isolation",
               abs(t_ops.get("colorbalancergb", {}).get("saturation_global", 1.0)) < 1e-5

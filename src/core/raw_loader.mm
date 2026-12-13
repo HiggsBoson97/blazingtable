@@ -1339,4 +1339,24 @@ const char* raw_decode_status_name(RawDecodeStatus s) {
   return "DECODE_FAILED";
 }
 
+std::string diagnose_raw_file(const std::string& path) {
+  const TiffTags tags = probe_tiff_tags(path);
+  const ImageIoMeta meta = probe_imageio_metadata(path);
+  const std::string make = !tags.make.empty() ? tags.make : meta.make;
+  const std::string model = !tags.model.empty() ? tags.model : meta.model;
+  if (!tags.any && make.empty() && model.empty()) return {};
+
+  std::string ident = make;
+  if (!model.empty()) ident += ident.empty() ? model : (" " + model);
+  if (ident.empty()) ident = "unknown camera";
+
+  // A RAW compression tag (>1) means the container is real but no decoder we
+  // ship understands it. Anything else is a plain decode failure.
+  std::string out = (tags.compression > 1) ? "UNSUPPORTED_RAW_COMPRESSION" : "DECODE_FAILED";
+  out += ": ";
+  out += ident;
+  if (tags.compression > 0) out += " (compression " + std::to_string(tags.compression) + ")";
+  return out;
+}
+
 }  // namespace bt

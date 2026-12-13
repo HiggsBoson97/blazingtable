@@ -71,7 +71,7 @@ bool load_raw_zero_copy(id<MTLDevice> device,
                         LoadedRaw& out,
                         std::string& err);
 
-// Loads an external 16-bit/8-bit PNG or PFM raster mask for darktable `rasterfile`.
+// Loads an external 16-bit/8-bit PNG or PFM raster mask for the `rasterfile` op.
 // Enforces exact sensor dimension match when expected_w > 0 && expected_h > 0.
 bool load_raster_mask_zero_copy(id<MTLDevice> device,
                                 const std::string& path,
@@ -88,6 +88,15 @@ bool probe_raster_mask_dims(const std::string& path,
                             uint32_t& out_w,
                             uint32_t& out_h,
                             std::string& err);
+
+// Engine-free, GPU-free diagnosis for a file no decoder accepted (used by
+// `blazingtable cull` so an undecodable RAW is reported with the camera identity
+// and compression tag instead of a generic message). Returns an empty string
+// when the file carries no readable TIFF/EXIF identity at all, so the caller can
+// keep its own message. Never throws and never allocates a sensor buffer.
+//
+//   "UNSUPPORTED_RAW_COMPRESSION: SONY ILCE-7M5 (compression 32766)"
+std::string diagnose_raw_file(const std::string& path);
 
 // Media Engine accelerated embedded preview extraction for 100+ RAW/s culling
 struct PreviewThumb {
