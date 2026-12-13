@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Blazingtable v0.8.1 Skin-Tone & Colour-Science Truth Suite (E1-E8).
+"""Blazingtable v0.8.2 Skin-Tone & Colour-Science Truth Suite (E1-E8 + v0.8.2).
 
-Covers all 5 verification contracts from p7-skin-color-science:
-  1. Synthetic dual-illuminant DNG (E1 + E2 + E4): ILCE-7M5 ForwardMatrix1/2 at
-     D65 (6504 K) and StdA (2856 K), BaselineExposure (+0.35 EV), and WB override.
-  2. AgX exposure sweep (-1.0..+1.5 EV, E3): highlight hue stability AND zero
-     midtone/shadow a* red surge + fused == --no-fusion parity.
+Covers all verification contracts from p7-skin-color-science & p8-skin-truth-v082:
+  1. Synthetic dual-illuminant DNG (E1 + E2 + E4 + v0.8.2 DNG 1.4 Profile Tables):
+     ILCE-7M5 ForwardMatrix1/2 at D65 (6504 K) and StdA (2856 K), BaselineExposure
+     (+0.35 EV), BaselineExposureOffset, DefaultBlackRender (Auto vs None),
+     dual-illuminant ProfileHueSatMapData1/2, ProfileLookTableData, ProfileToneCurve,
+     WB override, and fused == --no-fusion == general-path parity.
+  2. AgX exposure sweep (-1.0..+1.5 EV, E3 + v0.8.2): highlight hue stability,
+     zero midtone/shadow red surge, zero shadow/midtone skin chroma/lightness
+     collapse below neutral, explicit look_saturation=0 B&W control, v0.8.1
+     .btgrade backward compatibility, and fused == --no-fusion parity.
   3. Perceptual grading & gamut compression (E5 + E6 + E7):
      - colorbalancergb Oklab saturation hue-linearity, hue_angle rotation,
        luma-neutral cb_tint_vec
@@ -344,8 +349,19 @@ def write_dual_illuminant_dng(
     orientation: int = 1,
     black_level: int = 512,
     white_level: int = 16383,
+    baseline_ev_offset=None,
+    default_black_render=None,
+    hsm_dims=None,
+    hsm_data1=None,
+    hsm_data2=None,
+    hsm_encoding=None,
+    look_dims=None,
+    look_data=None,
+    look_encoding=None,
+    tone_curve_xy=None,
 ):
-    """Writes an uncompressed 16-bit RGGB Bayer DNG with ILCE-7M5 dual-illuminant matrices."""
+    """Writes an uncompressed 16-bit RGGB Bayer DNG with ILCE-7M5 dual-illuminant matrices
+    and optional DNG 1.4 color profile tables (ProfileHueSatMap, ProfileLookTable, ProfileToneCurve)."""
     entries = []
     extra = bytearray()
     # We'll place IFD at offset 8, extra payload after IFD, image data after payload.
@@ -362,6 +378,9 @@ def write_dual_illuminant_dng(
             num = max(1, int(round(v * 1000000)))
             arr.extend(struct.pack("<II", num, 1000000))
         entries.append((tag, 5, len(vals), bytes(arr)))
+
+    def add_float_arr(tag, vals):
+        entries.append((tag, 11, len(vals), struct.pack(f"<{len(vals)}f", *vals)))
 
     def add_short(tag, vals):
         if isinstance(vals, int):
@@ -411,6 +430,24 @@ def write_dual_illuminant_dng(
     add_short(50779, 21)                  # CalibrationIlluminant2 = D65 (6504K)
     add_srational_arr(50964, ILCE_FM1)    # ForwardMatrix1 (StdA)
     add_srational_arr(50965, ILCE_FM2)    # ForwardMatrix2 (D65)
+    if hsm_dims is not None and hsm_data1 is not None:
+        add_long(50937, list(hsm_dims))
+        add_float_arr(50938, list(hsm_data1))
+        if hsm_data2 is not None:
+            add_float_arr(50939, list(hsm_data2))
+        if hsm_encoding is not None:
+            add_long(51107, int(hsm_encoding))
+    if tone_curve_xy is not None:
+        add_float_arr(50940, list(tone_curve_xy))
+    if look_dims is not None and look_data is not None:
+        add_long(50981, list(look_dims))
+        add_float_arr(50982, list(look_data))
+        if look_encoding is not None:
+            add_long(51108, int(look_encoding))
+    if baseline_ev_offset is not None:
+        add_srational_arr(51109, [float(baseline_ev_offset)])
+    if default_black_render is not None:
+        add_long(51110, int(default_black_render))
 
     # Add StripOffsets placeholder
     entries.append((273, 4, 1, None))
@@ -605,6 +642,114 @@ def section_1_dual_illuminant_dng(tmp: Path):
     else:
         check("E2_temperature_override_reinterpolates_FM", False, f"{e1} {e2}")
 
+    # --- v0.8.2 Section 1b: DNG 1.4 Profile Tables, BaselineExposureOffset & DefaultBlackRender ---
+    # (a) DefaultBlackRender = 1 (None) disables automatic viewing-flare toe -> exact linear Macbeth
+    dng_dbr_none = tmp / "synth_d65_dbr_none.dng"
+    write_dual_illuminant_dng(dng_dbr_none, w, h, build_skin_bayer(w, h, ILCE_FM2, n_d65, 0.35),
+                              n_d65, 0.35, default_black_render=1)
+    out_dbr_none = tmp / "out_dbr_none.png"
+    rc_dn, _, e_dn = run([BT, "render", dng_dbr_none, out_dbr_none, "--no-grade-autoload", "--bpp", "16"])
+    if rc_dn == 0:
+        p_dn = read_png_rgb_norm(out_dbr_none)
+        ls_dn = srgb_to_lab(*patch_mean_rgb(p_dn, 32, 80, 96, 160))
+        ds_dn = srgb_to_lab(*patch_mean_rgb(p_dn, 160, 80, 224, 160))
+        de_ls_dn = cie_de2000(ls_dn[0], ls_dn[1], ls_dn[2], ref_ls[0], ref_ls[1], ref_ls[2])
+        de_ds_dn = cie_de2000(ds_dn[0], ds_dn[1], ds_dn[2], ref_ds[0], ref_ds[1], ref_ds[2])
+        p_auto = read_png_rgb_norm(tmp / "out_D65_6504K.png")
+        ds_auto = srgb_to_lab(*patch_mean_rgb(p_auto, 160, 80, 224, 160))
+        check("V082_dng_default_black_render_none_vs_auto",
+              de_ls_dn <= 0.35 and de_ds_dn <= 0.35 and ds_auto[1] > ds_dn[1] + 0.5,
+              f"None LS_dE={de_ls_dn:.3f} DS_dE={de_ds_dn:.3f} (<=0.35); Auto DS a*={ds_auto[1]:.2f} > None {ds_dn[1]:.2f}")
+    else:
+        check("V082_dng_default_black_render_none_vs_auto", False, e_dn)
+
+    # (b) BaselineExposureOffset (51109) adds cleanly to BaselineExposure (50730)
+    dng_beo = tmp / "synth_beo.dng"
+    write_dual_illuminant_dng(dng_beo, w, h, build_skin_bayer(w, h, ILCE_FM2, n_d65, 0.35),
+                              n_d65, 0.20, baseline_ev_offset=0.15, default_black_render=1)
+    out_beo = tmp / "out_beo.png"
+    rc_beo, _, e_beo = run([BT, "render", dng_beo, out_beo, "--no-grade-autoload", "--bpp", "16"])
+    if rc_beo == 0 and out_dbr_none.exists():
+        md_beo = max_png_diff_lsb(read_png_rgb_norm(out_beo), read_png_rgb_norm(out_dbr_none))
+        check("V082_dng_baseline_exposure_offset", md_beo <= 2,
+              f"BE=0.20+BEO=0.15 vs BE=0.35 max_16bit_LSB={md_beo} (<=2)")
+    else:
+        check("V082_dng_baseline_exposure_offset", False, e_beo)
+
+    # (c) Dual-illuminant ProfileHueSatMapData1/2 + fused == --no-fusion == general colorin_f4 parity
+    # Table dims (6 hue, 2 sat, 1 val): sat=0 identity, sat=1 applies illuminant-specific hue/sat shift.
+    def make_hsv_table(dh_deg, sat_scale, val_scale=1.0):
+        arr = []
+        for _v in range(1):
+            for _h in range(6):
+                arr.extend([0.0, 1.0, 1.0])           # sat=0: neutral stays neutral
+                arr.extend([dh_deg, sat_scale, val_scale])  # sat=1: shift
+        return arr
+
+    hsm_d1 = make_hsv_table(+15.0, 1.15, 1.0)  # StdA (illuminant 1)
+    hsm_d2 = make_hsv_table(-12.0, 0.85, 1.0)  # D65  (illuminant 2)
+    dng_hsm_d65 = tmp / "synth_hsm_d65.dng"
+    dng_hsm_stda = tmp / "synth_hsm_stda.dng"
+    write_dual_illuminant_dng(dng_hsm_d65, w, h, build_skin_bayer(w, h, ILCE_FM2, n_d65, 0.35),
+                              n_d65, 0.35, default_black_render=1,
+                              hsm_dims=(6, 2, 1), hsm_data1=hsm_d1, hsm_data2=hsm_d2, hsm_encoding=0)
+    write_dual_illuminant_dng(dng_hsm_stda, w, h, build_skin_bayer(w, h, ILCE_FM1, n_stda, 0.35),
+                              n_stda, 0.35, default_black_render=1,
+                              hsm_dims=(6, 2, 1), hsm_data1=hsm_d1, hsm_data2=hsm_d2, hsm_encoding=0)
+    # Multi-instance exposure (0 EV + 0 EV) forces general path (`colorin_f4`) for 3-way parity!
+    gen_path_spec = tmp / "force_general_colorin.json"
+    gen_path_spec.write_text(json.dumps({
+        "version": 1,
+        "ops": [
+            {"op": "exposure", "instance": 0, "enabled": True, "params": {"exposure": 0.0}},
+            {"op": "exposure", "instance": 1, "enabled": True, "params": {"exposure": 0.0}},
+        ],
+    }))
+    o_hd65_f, o_hd65_u, o_hd65_g = tmp / "hsm_d65_f.png", tmp / "hsm_d65_u.png", tmp / "hsm_d65_g.png"
+    o_ha_f = tmp / "hsm_stda_f.png"
+    r1, _, er1 = run([BT, "render", dng_hsm_d65, o_hd65_f, "--no-grade-autoload", "--bpp", "16"])
+    r2, _, er2 = run([BT, "render", dng_hsm_d65, o_hd65_u, "--no-grade-autoload", "--bpp", "16", "--no-fusion"])
+    r3, _, er3 = run([BT, "render", dng_hsm_d65, o_hd65_g, "--no-grade-autoload", "--edit-json", gen_path_spec, "--bpp", "16"])
+    r4, _, er4 = run([BT, "render", dng_hsm_stda, o_ha_f, "--no-grade-autoload", "--bpp", "16"])
+    if r1 == 0 and r2 == 0 and r3 == 0 and r4 == 0:
+        pf, pu, pg, pa = [read_png_rgb_norm(p) for p in (o_hd65_f, o_hd65_u, o_hd65_g, o_ha_f)]
+        ls_d65 = srgb_to_lab(*patch_mean_rgb(pf, 32, 80, 96, 160))
+        ls_stda = srgb_to_lab(*patch_mean_rgb(pa, 32, 80, 96, 160))
+        dh_d65 = hue_diff_deg(ls_d65[4], ref_ls[4])
+        dh_stda = hue_diff_deg(ls_stda[4], ref_ls[4])
+        md_fu = max_png_diff_lsb(pf, pu)
+        md_fg = max_png_diff_lsb(pf, pg)
+        check("V082_dng_profile_hue_sat_map_dual_illuminant",
+              dh_d65 < -3.0 and dh_stda > 3.0 and ls_stda[3] > ls_d65[3] + 1.5 and md_fu <= 1 and md_fg <= 1,
+              f"D65(Data2) dh={dh_d65:+.2f}° C={ls_d65[3]:.2f}; StdA(Data1) dh={dh_stda:+.2f}° C={ls_stda[3]:.2f}; fuse_u_LSB={md_fu} fuse_gen_LSB={md_fg}")
+    else:
+        check("V082_dng_profile_hue_sat_map_dual_illuminant", False, f"{er1} {er2} {er3} {er4}")
+
+    # (d) ProfileLookTable (sRGB encoding) + ProfileToneCurve + 3-way fused/unfused/general parity
+    look_tbl = make_hsv_table(0.0, 1.12, 1.0)
+    tc_xy = [0.0, 0.0, 0.25, 0.34, 0.50, 0.62, 0.75, 0.84, 1.0, 1.0]
+    dng_ltc = tmp / "synth_look_tc.dng"
+    write_dual_illuminant_dng(dng_ltc, w, h, build_skin_bayer(w, h, ILCE_FM2, n_d65, 0.35),
+                              n_d65, 0.35, look_dims=(6, 2, 1), look_data=look_tbl, look_encoding=1,
+                              tone_curve_xy=tc_xy)
+    o_ltc_f, o_ltc_u, o_ltc_g = tmp / "ltc_f.png", tmp / "ltc_u.png", tmp / "ltc_g.png"
+    r1, _, er1 = run([BT, "render", dng_ltc, o_ltc_f, "--no-grade-autoload", "--bpp", "16"])
+    r2, _, er2 = run([BT, "render", dng_ltc, o_ltc_u, "--no-grade-autoload", "--bpp", "16", "--no-fusion"])
+    r3, _, er3 = run([BT, "render", dng_ltc, o_ltc_g, "--no-grade-autoload", "--edit-json", gen_path_spec, "--bpp", "16"])
+    if r1 == 0 and r2 == 0 and r3 == 0:
+        pf, pu, pg = [read_png_rgb_norm(p) for p in (o_ltc_f, o_ltc_u, o_ltc_g)]
+        # Mid-grey strip (0.18 linear -> sRGB 0.461 -> tone curve lifts ~+0.12 in sRGB -> ~0.58 sRGB)
+        gy_ltc = patch_mean_rgb(pf, 64, 12, 192, 36)
+        gy_base = patch_mean_rgb(read_png_rgb_norm(out_dbr_none), 64, 12, 192, 36)
+        ls_ltc = srgb_to_lab(*patch_mean_rgb(pf, 32, 80, 96, 160))
+        md_fu = max_png_diff_lsb(pf, pu)
+        md_fg = max_png_diff_lsb(pf, pg)
+        check("V082_dng_profile_look_table_and_tone_curve",
+              (gy_ltc[1] - gy_base[1]) > 0.08 and ls_ltc[0] > ref_ls[0] + 6.0 and md_fu <= 1 and md_fg <= 1,
+              f"grey_sRGB {gy_base[1]:.3f}->{gy_ltc[1]:.3f} LightSkin L*={ls_ltc[0]:.1f} (base {ref_ls[0]:.1f}) fuse_u_LSB={md_fu} fuse_gen_LSB={md_fg}")
+    else:
+        check("V082_dng_profile_look_table_and_tone_curve", False, f"{er1} {er2} {er3}")
+
 
 # ---------------------------------------------------------------------------
 # Section 2: AgX Exposure Sweep (-1.0..+1.5 EV, E3)
@@ -679,6 +824,58 @@ def section_2_agx_exposure_sweep(tmp: Path):
           max_surge_a_pct <= 15.0 and max_surge_c_pct <= 15.0 and da_ev0_ls <= 2.5 and da_ev0_ds <= 2.5,
           f"max_surge[-1..0EV] da/a={max_surge_a_pct:+.1f}% dC/C={max_surge_c_pct:+.1f}% (<=+15%); 0EV |da| LS={da_ev0_ls:.2f} DS={da_ev0_ds:.2f} (<=2.5)")
     check("E3_agx_fused_matches_unfused", max_fuse_diff == 0, f"max_8bit_LSB={max_fuse_diff}")
+
+    # v0.8.2 AgX skin chroma/lightness preservation (must NOT desaturate/darken dark/mid skin
+    # below neutral by 6-17% like v0.8.1 did, AND must still honor explicit look_saturation=0!)
+    min_agx_dL = 999.0
+    min_agx_da_ls_pct = 999.0
+    min_agx_da_ds_pct = 999.0
+    for ev in [-0.5, 0.0]:
+        pf = read_png_rgb_norm(tmp / f"agx_{ev:+.1f}_f.png")
+        pl = read_png_rgb_norm(tmp / f"lin_{ev:+.1f}.png")
+        ls_cur = srgb_to_lab(*patch_mean_rgb(pf, 12, 12, 52, 52))
+        ls_base = srgb_to_lab(*patch_mean_rgb(pl, 12, 12, 52, 52))
+        ds_cur = srgb_to_lab(*patch_mean_rgb(pf, 76, 12, 116, 52))
+        ds_base = srgb_to_lab(*patch_mean_rgb(pl, 76, 12, 116, 52))
+        min_agx_dL = min(min_agx_dL, ls_cur[0] - ls_base[0], ds_cur[0] - ds_base[0])
+        min_agx_da_ls_pct = min(min_agx_da_ls_pct, 100.0 * (ls_cur[1] - ls_base[1]) / max(ls_base[1], 1e-6))
+        min_agx_da_ds_pct = min(min_agx_da_ds_pct, 100.0 * (ds_cur[1] - ds_base[1]) / max(ds_base[1], 1e-6))
+    sp_bw = tmp / "agx_bw.json"
+    sp_bw.write_text(json.dumps({"version": 1, "ops": [{"op": "agx", "enabled": True, "params": {"look_saturation": 0.0}}]}))
+    o_bw = tmp / "agx_bw.png"
+    rc_bw, _, e_bw = run([BT, "render", src, o_bw, "--no-grade-autoload", "--edit-json", sp_bw])
+    c_bw = srgb_to_lab(*patch_mean_rgb(read_png_rgb_norm(o_bw), 12, 12, 52, 52))[3] if rc_bw == 0 else 99.0
+    check("V082_agx_preserves_skin_chroma_and_honors_look_sat_zero",
+          rc_bw == 0 and min_agx_dL >= -1.0 and min_agx_da_ds_pct >= 0.0 and min_agx_da_ls_pct >= -5.5 and c_bw < 0.5,
+          f"min_dL[-0.5..0EV]={min_agx_dL:+.2f} (>=-1.0) DS_min_da%={min_agx_da_ds_pct:+.1f}% (>=0%) LS_min_da%={min_agx_da_ls_pct:+.1f}% (>=-5.5%) look_sat=0 C*={c_bw:.3f} (<0.5)")
+
+    # v0.8.1 .btgrade backward compatibility: explicit saved v0.8.1 AgX params preserved verbatim
+    v081_grade = tmp / "legacy_v081.btgrade"
+    v081_grade.write_text(json.dumps({
+        "format": "blazingtable-grade",
+        "version": 1,
+        "ops": [{
+            "op": "agx", "instance": 0, "enabled": True,
+            "params": {
+                "curve_contrast_around_pivot": 3.0,
+                "curve_pivot_y_linear_output": 0.18,
+                "look_original_hue_mix_ratio": 0.6,
+                "look_chroma_gain_limit": 0.25,
+            },
+        }],
+    }))
+    rc_dg, out_dg, err_dg = run([BT, "render", "--dump-grade-json", v081_grade])
+    if rc_dg == 0:
+        agx_p = next((o["params"] for o in json.loads(out_dg)["ops"] if o["op"] == "agx"), {})
+        ok_compat = (
+            abs(agx_p.get("curve_contrast_around_pivot", 0) - 3.0) < 1e-4
+            and abs(agx_p.get("curve_pivot_y_linear_output", 0) - 0.18) < 1e-4
+            and abs(agx_p.get("look_original_hue_mix_ratio", 0) - 0.6) < 1e-4
+            and abs(agx_p.get("look_chroma_gain_limit", 0) - 0.25) < 1e-4
+        )
+        check("V082_btgrade_v081_agx_backward_compat", ok_compat, f"dumped={agx_p}")
+    else:
+        check("V082_btgrade_v081_agx_backward_compat", False, err_dg)
 
 
 # ---------------------------------------------------------------------------
@@ -1061,15 +1258,50 @@ func median(_ arr: [Double]) -> Double {
     return s.count % 2 == 1 ? s[m] : 0.5 * (s[m - 1] + s[m])
 }
 
-let mode = CommandLine.arguments[1]
-if mode == "skin" {
-    let imgPath = CommandLine.arguments[2]
-    let faceDetectPath = CommandLine.arguments[3]
-    let im = loadRGBA(imgPath)
-    let req = VNDetectFaceRectanglesRequest()
-    let handler = VNImageRequestHandler(url: URL(fileURLWithPath: faceDetectPath), options: [:])
-    try handler.perform([req])
-    let boxes = (req.results ?? []).map { $0.boundingBox }
+func loadLinearRGB(_ path: String) -> (w: Int, h: Int, data: [Double]) {
+    let url = URL(fileURLWithPath: path)
+    let src = CGImageSourceCreateWithURL(url as CFURL, nil)!
+    let props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]
+    let orient = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+    let rawW = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+    let rawH = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+    let cg: CGImage
+    if orient != 1 && max(rawW, rawH) > 0 {
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(rawW, rawH)
+        ]
+        cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)!
+    } else {
+        cg = CGImageSourceCreateImageAtIndex(src, 0, nil)!
+    }
+    let w = cg.width, h = cg.height
+    var buf16 = [UInt16](repeating: 0, count: w * h * 4)
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let bi = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+    let ctx = CGContext(data: &buf16, width: w, height: h, bitsPerComponent: 16, bytesPerRow: w * 8,
+                        space: cs, bitmapInfo: bi.rawValue)!
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var lin = [Double](repeating: 0, count: w * h * 3)
+    for i in 0..<(w * h) {
+        lin[i * 3 + 0] = srgbToLin(Double(buf16[i * 4 + 0]) / 65535.0)
+        lin[i * 3 + 1] = srgbToLin(Double(buf16[i * 4 + 1]) / 65535.0)
+        lin[i * 3 + 2] = srgbToLin(Double(buf16[i * 4 + 2]) / 65535.0)
+    }
+    return (w, h, lin)
+}
+
+func linToLab(_ R: Double, _ G: Double, _ B: Double) -> (Double, Double, Double) {
+    let X = (0.4124564 * R + 0.3575761 * G + 0.1804375 * B) / 0.95047
+    let Y =  0.2126729 * R + 0.7151522 * G + 0.0721750 * B
+    let Z = (0.0193339 * R + 0.1191920 * G + 0.9503041 * B) / 1.08883
+    func f(_ t: Double) -> Double { t > 0.008856 ? cbrt(t) : 7.787 * t + 16.0 / 116.0 }
+    let fx = f(max(0, X)), fy = f(max(0, Y)), fz = f(max(0, Z))
+    return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+func sampleLinearFace(_ im: (w: Int, h: Int, data: [Double]), _ boxes: [CGRect], scale: Double) -> [String: Any] {
     var Ls: [Double] = [], As: [Double] = [], Bs: [Double] = []
     for bb in boxes {
         let x0 = max(0, Int((bb.origin.x + 0.24 * bb.size.width) * Double(im.w)))
@@ -1079,8 +1311,11 @@ if mode == "skin" {
         guard x1 > x0 && y1 > y0 else { continue }
         for y in y0..<y1 {
             for x in x0..<x1 {
-                let i = (y * im.w + x) * 4
-                let (L, a, b) = rgbToLab(im.data[i], im.data[i + 1], im.data[i + 2])
+                let i = (y * im.w + x) * 3
+                let R = min(1.0, max(0.0, im.data[i + 0] * scale))
+                let G = min(1.0, max(0.0, im.data[i + 1] * scale))
+                let B = min(1.0, max(0.0, im.data[i + 2] * scale))
+                let (L, a, b) = linToLab(R, G, B)
                 let h = (atan2(b, a) * 180.0 / .pi).truncatingRemainder(dividingBy: 360.0)
                 let hd = h < 0 ? h + 360.0 : h
                 if (hd > 54.0 && a < 9.0) || (a > 26.0 && hd < 22.0) { continue }
@@ -1092,10 +1327,42 @@ if mode == "skin" {
     let mC = hypot(mA, mB)
     var mH = atan2(mB, mA) * 180.0 / .pi
     if mH < 0 { mH += 360.0 }
-    let out: [String: Any] = [
+    return [
         "faces": boxes.count, "pts": Ls.count,
         "L": mL, "a": mA, "b": mB, "C": mC, "h": mH, "ab": mA / max(mB, 1e-6)
     ]
+}
+
+let mode = CommandLine.arguments[1]
+if mode == "skin" {
+    let imgPath = CommandLine.arguments[2]
+    let faceDetectPath = CommandLine.arguments[3]
+    let im = loadLinearRGB(imgPath)
+    let req = VNDetectFaceRectanglesRequest()
+    let handler = VNImageRequestHandler(url: URL(fileURLWithPath: faceDetectPath), options: [:])
+    try handler.perform([req])
+    let boxes = (req.results ?? []).map { $0.boundingBox }
+    let out = sampleLinearFace(im, boxes, scale: 1.0)
+    let d = try JSONSerialization.data(withJSONObject: out)
+    print(String(data: d, encoding: .utf8)!)
+} else if mode == "matchL" {
+    let imgPath = CommandLine.arguments[2]
+    let faceDetectPath = CommandLine.arguments[3]
+    let targetL = Double(CommandLine.arguments[4])!
+    let im = loadLinearRGB(imgPath)
+    let req = VNDetectFaceRectanglesRequest()
+    let handler = VNImageRequestHandler(url: URL(fileURLWithPath: faceDetectPath), options: [:])
+    try handler.perform([req])
+    let boxes = (req.results ?? []).map { $0.boundingBox }
+    var lo = 0.05, hi = 12.0
+    for _ in 0..<22 {
+        let mid = 0.5 * (lo + hi)
+        let r = sampleLinearFace(im, boxes, scale: mid)
+        if (r["L"] as! Double) < targetL { lo = mid } else { hi = mid }
+    }
+    let k = 0.5 * (lo + hi)
+    var out = sampleLinearFace(im, boxes, scale: k)
+    out["ev"] = log2(k)
     let d = try JSONSerialization.data(withJSONObject: out)
     print(String(data: d, encoding: .utf8)!)
 } else if mode == "mask" {
@@ -1235,8 +1502,8 @@ def section_5_castelvetro_canary(tmp: Path):
         out_n = tmp / f"{stem}_neutral.png"
         out_f = tmp / f"{stem}_face_detect.png"
         out_a = tmp / f"{stem}_agx.png"
-        rc1, _, e1 = run([BT, "render", dng, out_n, "--no-grade-autoload", "--width", "1600"])
-        rc3, _, e3 = run([BT, "render", dng, out_a, "--no-grade-autoload", "--edit-json", agx_spec, "--width", "1600"])
+        rc1, _, e1 = run([BT, "render", dng, out_n, "--no-grade-autoload", "--width", "1600", "--bpp", "16"])
+        rc3, _, e3 = run([BT, "render", dng, out_a, "--no-grade-autoload", "--edit-json", agx_spec, "--width", "1600", "--bpp", "16"])
         sony_jpg = (sony_jpg_dir / f"{stem}.jpg") if sony_jpg_dir else None
         if sony_jpg and sony_jpg.exists():
             face_src = sony_jpg
@@ -1288,14 +1555,29 @@ def section_5_castelvetro_canary(tmp: Path):
                 hue_ok = abs(dh_sony) <= 4.5
                 check(f"CANARY_{stem}_floodlight_hue_and_a",
                       hue_ok and improved and m_n["a"] > (r_old["a"] + 3.0 if r_old else 11.0),
-                      f"v0.8.1 L={m_n['L']:.1f} a={m_n['a']:.2f} b={m_n['b']:.2f} h={m_n['h']:.2f}° (dh_sony={dh_sony:+.2f}°, was {dh_old:+.2f}°; dE_sony={de_sony:.2f}, was {de_old:.2f})")
+                      f"v0.8.2 L={m_n['L']:.1f} a={m_n['a']:.2f} b={m_n['b']:.2f} h={m_n['h']:.2f}° (dh_sony={dh_sony:+.2f}°, was {dh_old:+.2f}°; dE_sony={de_sony:.2f}, was {de_old:.2f})")
             else:
                 check(f"CANARY_{stem}_neutral_skin",
                       hue_ok and improved and m_n["pts"] > 0,
-                      f"v0.8.1 L={m_n['L']:.1f} a={m_n['a']:.2f} b={m_n['b']:.2f} h={m_n['h']:.2f}° (dh_sony={dh_sony:+.2f}°, was {dh_old:+.2f}°; dE_sony={de_sony:.2f}, was {de_old:.2f})")
+                      f"v0.8.2 L={m_n['L']:.1f} a={m_n['a']:.2f} b={m_n['b']:.2f} h={m_n['h']:.2f}° (dh_sony={dh_sony:+.2f}°, was {dh_old:+.2f}°; dE_sony={de_sony:.2f}, was {de_old:.2f})")
 
-            # AgX midtone red-surge check on daylight/evening frames
+            # v0.8.2 Luminance-matched parity vs Apple CIRAWFilter (hard bar: dE00 <= 3.0 on every frame!)
+            m_ml = None
+            de_ci_ml = 0.0
+            if r_ciraw:
+                _, pml_s, _ = run([sw_bin, "matchL", out_n, face_src, f"{r_ciraw['L']:.6f}"])
+                m_ml = json.loads(pml_s.strip())
+                de_ci_ml = cie_de2000(m_ml["L"], m_ml["a"], m_ml["b"], r_ciraw["L"], r_ciraw["a"], r_ciraw["b"])
+                check(f"CANARY_{stem}_v082_ciraw_matched_L",
+                      de_ci_ml <= 3.0,
+                      f"v0.8.2@CI_L({m_ml['ev']:+.2f}EV) L={m_ml['L']:.1f} a={m_ml['a']:.2f} b={m_ml['b']:.2f} h={m_ml['h']:.2f}° vs CIRAW({r_ciraw['L']:.1f},{r_ciraw['a']:.2f},{r_ciraw['b']:.2f},h={r_ciraw['h']:.2f}°) dE00={de_ci_ml:.2f} (<=3.0)")
+
+            # AgX midtone red-surge AND no skin desaturation/darkening check across all 8 frames
             agx_a_surge_pct = 100.0 * (m_a["a"] - m_n["a"]) / max(m_n["a"], 1e-6)
+            agx_dL = m_a["L"] - m_n["L"]
+            check(f"CANARY_{stem}_v082_agx_preserves_skin",
+                  agx_dL >= -1.0 and -2.0 <= agx_a_surge_pct <= 25.0,
+                  f"AgX L={m_a['L']:.1f} (dL={agx_dL:+.1f}) a={m_a['a']:.2f} (vs neutral {m_n['a']:.2f}, {agx_a_surge_pct:+.1f}%), h={m_a['h']:.2f}° (Sony {r_sony['h']:.2f}°)")
             if stem in ("DSC01081", "DSC01134", "DSC01340"):
                 check(f"CANARY_{stem}_agx_no_red_surge",
                       agx_a_surge_pct <= 25.0 and abs(hue_diff_deg(m_a["h"], r_sony["h"])) <= 6.5,
@@ -1304,9 +1586,10 @@ def section_5_castelvetro_canary(tmp: Path):
             rows_md.append({
                 "stem": stem, "scene": scene,
                 "sony": r_sony, "ciraw": r_ciraw, "old": r_old,
-                "new_n": m_n, "new_a": m_a,
+                "new_n": m_n, "new_ml": m_ml, "new_a": m_a,
                 "dh_sony": dh_sony, "de_sony": de_sony,
-                "agx_surge_pct": agx_a_surge_pct,
+                "de_ci_ml": de_ci_ml,
+                "agx_surge_pct": agx_a_surge_pct, "agx_dL": agx_dL,
             })
 
     # E8 real-DNG portrait orientation-8 mask placement check on DSC01401 & DSC01503
@@ -1332,18 +1615,19 @@ def section_5_castelvetro_canary(tmp: Path):
     table_out = os.environ.get("BEFORE_AFTER_TABLE_OUT", "").strip()
     if table_out and rows_md:
         lines = [
-            "# Blazingtable v0.8.0 -> v0.8.1 — 8-Frame Castelvetro Skin-Tone Before/After Table",
+            "# Blazingtable v0.8.0 -> v0.8.1 -> v0.8.2 — 8-Frame Castelvetro Skin-Tone Before/After Table",
             "",
-            "Measured on Apple Vision inner-52% face boxes (CIE L*a*b* median, SkinTruth v2 methodology).",
+            "Measured on Apple Vision inner-52% face boxes (16-bit linear CIE L*a*b* median, SkinTruth v2 methodology).",
             "",
-            "| Frame | Scene | Sony JPEG (`L / a / b / h°`) | Apple CIRAW (`L / a / b / h°`) | v0.8.0 Neutral (`L / a / b / h°`, `Δh`, `ΔE00`) | **v0.8.1 Neutral (`L / a / b / h°`, `Δh`, `ΔE00`)** | **v0.8.1 + AgX (`L / a / b / h°`, `Δa%`)** |",
-            "|---|---|---|---|---|---|---|",
+            "| Frame | Scene | Sony JPEG (`L / a / b / h°`) | Apple CIRAW (`L / a / b / h°`) | v0.8.0 Neutral (`L / a / b / h°`, `Δh`, `ΔE00`) | **v0.8.2 Neutral (`L / a / b / h°`, `Δh`, `ΔE00_sony`)** | **v0.8.2 Neutral @ CIRAW `L*` (`ΔEV`, `L / a / b / h°`, `ΔE00_ci`)** | **v0.8.2 + AgX (`L / a / b / h°`, `ΔL`, `Δa%`)** |",
+            "|---|---|---|---|---|---|---|---|",
         ]
         for r in rows_md:
             s = r["sony"]
             c = r["ciraw"] or {"L": 0, "a": 0, "b": 0, "h": 0}
             o = r["old"] or {"L": 0, "a": 0, "b": 0, "h": 0, "dh": 0, "dE00": 0}
             n = r["new_n"]
+            ml = r["new_ml"] or {"L": 0, "a": 0, "b": 0, "h": 0, "ev": 0}
             a = r["new_a"]
             lines.append(
                 f"| `{r['stem']}` | {r['scene']} | "
@@ -1351,7 +1635,8 @@ def section_5_castelvetro_canary(tmp: Path):
                 f"`{c['L']:.1f} / {c['a']:.1f} / {c['b']:.1f} / {c['h']:.1f}°` | "
                 f"`{o['L']:.1f} / {o['a']:.1f} / {o['b']:.1f} / {o['h']:.1f}°` (`{o.get('dh',0):+.1f}°`, `{o.get('dE00',0):.1f}`) | "
                 f"**`{n['L']:.1f} / {n['a']:.1f} / {n['b']:.1f} / {n['h']:.1f}°` (`{r['dh_sony']:+.1f}°`, `{r['de_sony']:.1f}`)** | "
-                f"**`{a['L']:.1f} / {a['a']:.1f} / {a['b']:.1f} / {a['h']:.1f}°` (`{r['agx_surge_pct']:+.1f}%`)** |"
+                f"**`{ml.get('ev',0):+.2f} EV`: `{ml['L']:.1f} / {ml['a']:.1f} / {ml['b']:.1f} / {ml['h']:.1f}°` (`ΔE00={r['de_ci_ml']:.2f}`)** | "
+                f"**`{a['L']:.1f} / {a['a']:.1f} / {a['b']:.1f} / {a['h']:.1f}°` (`{r['agx_dL']:+.1f}`, `{r['agx_surge_pct']:+.1f}%`)** |"
             )
         Path(table_out).write_text("\n".join(lines) + "\n")
         print(f"Wrote before/after skin table to {table_out}")

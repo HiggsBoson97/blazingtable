@@ -84,24 +84,48 @@ primary block: `base_primaries` (`0`/`1` = Rec2020, `2` = sRGB/Rec709),
 
 The shipped defaults reproduce Troy Sobotka's AgX Base Inset
 (`red 0.7054 / green 0.4212 / blue 0.2346`, rotations
-`-2.256° / +1.110° / +3.186°`): a positive `*_inset` widens that primary away
-from the white point, which is what makes the base -> inset change of primaries a
-channel-mixing (chroma-compressing) matrix before the sigmoid. Row sums are
-exactly the white point for any inset/rotation, so a neutral input stays
-exactly neutral. The outset is the exact inverse unless
-`master_outset_ratio` < 1, which blends the un-inset back toward identity.
+`-2.256° / +1.110° / +3.186°`) with midtone-preserving display curve defaults
+(`curve_contrast_around_pivot = 2.65`, `curve_toe_power = 1.15`,
+`curve_pivot_y_linear_output = 0.18`):
+a positive `*_inset` widens that primary away from the white point, which is
+what makes the base -> inset change of primaries a channel-mixing
+(chroma-compressing) matrix before the sigmoid. Row sums are exactly the white
+point for any inset/rotation, so a neutral input stays exactly neutral. The
+outset is the exact inverse unless `master_outset_ratio` < 1, which blends the
+un-inset back toward identity.
 
-Two perceptual guards then run in Oklab, so `agx` never invents a hue it did not
-receive and never lets the sigmoid amplify chroma:
+Two perceptual guards then run in Oklab against the **pre-inset** scene signal,
+so `agx` never invents a hue it did not receive, never lets the sigmoid amplify
+midtone chroma into a red surge, and never desaturates shadows/midtones below
+their luminance-scaled input:
 
-* `look_original_hue_mix_ratio` (default `0.6`) blends the post-curve hue back
-  toward the pre-curve hue of the inset signal, keeping post-curve `L` and `C`.
-  `0` = AgX default behaviour, `1` = full hue restoration. Near-neutral pixels
-  are gated out so grey stays grey.
+* `look_original_hue_mix_ratio` (default `0.70`) blends the post-curve hue back
+  toward the pre-inset scene hue, keeping post-curve `L` and `C`. `0` = AgX
+  default behaviour, `1` = full hue restoration. Near-neutral pixels are gated
+  out so grey stays grey.
 * `look_chroma_gain_limit` (default `0.25`) is an exponential-knee ceiling on
-  post-curve chroma relative to the pre-curve chroma: `0` pins chroma at the
-  pre-curve value, `1` allows +100%, values >= 4 effectively disable the guard.
-  It is what stops the sigmoid from adding a midtone red surge on dark skin.
+  post-curve chroma relative to the pre-inset scene chroma: `0` pins chroma at
+  the pre-inset value, `1` allows +100%, values >= 4 effectively disable the
+  guard. A highlight-gated shadow/midtone floor (attenuating to `0` across
+  Oklab `L = 0.68..0.86` and scaled by `min(look_saturation, 1.0)`) prevents
+  midtone skin chroma collapse while keeping authentic AgX highlight rolloff
+  and full `look_saturation` desaturation control.
+
+### DNG 1.4 color profiles & neutral viewing-flare compensation
+
+RAW DNG inputs execute the full DNG 1.4 color pipeline on the Metal GPU (bit-exact
+across fused, `--no-fusion`, and general multi-instance paths): dual-illuminant
+`ColorMatrix1/2` / `ForwardMatrix1/2` / `CameraCalibration1/2`, `BaselineExposure`
++ `BaselineExposureOffset`, illuminant-interpolated 3D ProPhoto HSV
+`ProfileHueSatMapData1/2` (`ProfileHueSatMapEncoding` linear/sRGB), 3D ProPhoto
+HSV `ProfileLookTableData` (`ProfileLookTableEncoding` linear/sRGB), and
+monotonic cubic Hermite `ProfileToneCurve`. When a RAW carries no embedded
+`ProfileToneCurve` and `DefaultBlackRender != 1` (`Auto` default per DNG 1.4
+spec), `colorin` applies a smooth non-crushing optical viewing-flare compensation
+toe `f(p) = s * p * (p + a) / (p + k)` in linear Rec2020 (`a = 0.004`, `k = 0.016`,
+anchored at 18% middle grey `f(0.18) = 0.18` with positive shadow slope `f'(0) ≈ 0.27`)
+and blended smoothly back to exact identity `f(x) = x` above `0.55` (never applied to
+RGB inputs or when `DefaultBlackRender = 1`).
 
 `bilat.mode` selects the response: `1` (default) is a fulcrum-weighted bilateral
 detail return that protects shadows, `2` is a plain bilateral detail boost with

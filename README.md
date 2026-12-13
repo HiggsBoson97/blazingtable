@@ -5,7 +5,7 @@ image engine built directly on Metal 4 FP32 compute, the Apple Neural Engine (Vi
 MetalFX, and the hardware Media Engine — with zero third-party editor code, zero legacy UI
 toolkits, and zero optional slow paths.
 
-- **Engine version:** `0.8.1` (Independent Big-League v1.0 foundation)
+- **Engine version:** `0.8.2` (Independent Big-League v1.0 foundation)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format

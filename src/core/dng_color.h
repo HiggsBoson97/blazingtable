@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace bt {
 
@@ -26,7 +27,12 @@ namespace bt {
 //   0xC627 AnalogBalance           0xC628 AsShotNeutral
 //   0xC629 AsShotWhiteXY           0xC62A BaselineExposure
 //   0xC65A CalibrationIlluminant1  0xC65B CalibrationIlluminant2
+//   0xC6F9 ProfileHueSatMapDims    0xC6FA ProfileHueSatMapData1
+//   0xC6FB ProfileHueSatMapData2   0xC6FC ProfileToneCurve
 //   0xC714 ForwardMatrix1          0xC715 ForwardMatrix2
+//   0xC725 ProfileLookTableDims    0xC726 ProfileLookTableData
+//   0xC7A3 ProfileHueSatMapEncoding 0xC7A4 ProfileLookTableEncoding
+//   0xC7A5 BaselineExposureOffset  0xC7A6 DefaultBlackRender
 // ---------------------------------------------------------------------------
 struct DngColorProfile {
   bool valid = false;             // ColorMatrix1 present
@@ -36,6 +42,12 @@ struct DngColorProfile {
   bool has_calibration = false;   // CameraCalibration1/2 present
   bool has_as_shot_neutral = false;
   bool has_baseline_exposure = false;
+  bool has_baseline_exposure_offset = false;
+  bool has_default_black_render = false;
+  bool has_hue_sat_map = false;
+  bool has_hue_sat_map_dual = false;
+  bool has_look_table = false;
+  bool has_tone_curve = false;
   bool from_tiff = false;         // tags came from the direct TIFF walker
 
   int32_t illuminant1 = 0;  // EXIF LightSource code (0 = unspecified)
@@ -55,13 +67,45 @@ struct DngColorProfile {
 
   float analog_balance[3] = {1.0f, 1.0f, 1.0f};
   float as_shot_neutral[3] = {1.0f, 1.0f, 1.0f};
-  float baseline_exposure = 0.0f;  // EV (TIFF 0xC62A)
+  float baseline_exposure = 0.0f;         // EV (TIFF 0xC62A)
+  float baseline_exposure_offset = 0.0f;  // EV (TIFF 0xC7A5)
+  int32_t default_black_render = 0;       // 0 = Auto (DNG 1.4 default), 1 = None (TIFF 0xC7A6)
+
+  // DNG 1.4 3D HSV tables (ProPhoto RGB HSV space, layout [v][h][s], 3 floats/entry:
+  // deltaHueDeg, satScale, valScale).
+  uint32_t hsm_dims[3] = {0, 0, 0};       // hueDivs, satDivs, valDivs
+  uint32_t hsm_encoding = 0;              // 0 = Linear, 1 = sRGB
+  std::vector<float> hsm_data1;
+  std::vector<float> hsm_data2;
+
+  uint32_t look_dims[3] = {0, 0, 0};      // hueDivs, satDivs, valDivs
+  uint32_t look_encoding = 0;             // 0 = Linear, 1 = sRGB
+  std::vector<float> look_data;
+
+  // DNG 1.4 ProfileToneCurve: pairs (x0, y0, x1, y1, ...) in [0, 1] sRGB-encoded space.
+  std::vector<float> tone_curve_xy;
 
   // Diagnostics for the as-shot solve (0 when not solved).
   float frame_cct = 0.0f;
   float frame_tint = 0.0f;
   float frame_weight1 = 0.0f;  // 1 = pure illuminant 1, 0 = pure illuminant 2
 };
+
+// Interpolates DNG 1.4 ProfileHueSatMapData1/2 for the frame illuminant weight
+// (`weight1 = 1` -> illuminant 1, `0` -> illuminant 2) and packs into GPU float4
+// entries (dHueDeg, satScale, valScale, 0). Returns false if no valid HSM exists.
+bool dng_bake_hue_sat_map_f4(const DngColorProfile& profile, float weight1,
+                             std::vector<float>& out_rgba);
+
+// Packs DNG 1.4 ProfileLookTableData into GPU float4 entries (dHueDeg, satScale,
+// valScale, 0). Returns false if no valid look table exists.
+bool dng_bake_look_table_f4(const DngColorProfile& profile,
+                            std::vector<float>& out_rgba);
+
+// Evaluates DNG 1.4 ProfileToneCurve via monotonic cubic Hermite interpolation
+// (Fritsch-Carlson) onto 257 uniform sRGB-encoded knots in [0, 1]. Returns false
+// when no valid curve is present.
+bool dng_bake_tone_curve_lut(const DngColorProfile& profile, float out_lut[257]);
 
 // EXIF LightSource code -> calibration CCT in kelvin (0 when unrecognised).
 float dng_illuminant_cct(int32_t light_source);

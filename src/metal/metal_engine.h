@@ -273,6 +273,15 @@ class MetalEngine {
   id<MTLBuffer> buf_mask_exp_f32_ = nil;      // Cached exposure mask for fused path
   id<MTLBuffer> buf_mask_cb_f32_ = nil;       // Cached colorbalancergb mask for fused path
   id<MTLBuffer> buf_dummy_f32_ = nil;
+  // DNG 1.4 color profile GPU tables (ProPhoto 3D HSV LUTs + 257-knot ProfileToneCurve)
+  id<MTLBuffer> buf_dng_hsm_f4_ = nil;
+  id<MTLBuffer> buf_dng_look_f4_ = nil;
+  id<MTLBuffer> buf_dng_tc_f32_ = nil;
+  uint64_t dng_lut_generation_ = 0;
+  float cached_dng_hsm_weight_ = -1.0f;
+  bool dng_has_hsm_ = false;
+  bool dng_has_look_ = false;
+  bool dng_has_tc_ = false;
   // B15 residual: 128-bin log histogram (atomic uint) + [sigma, samples] result.
   id<MTLBuffer> buf_noise_hist_u32_ = nil;
   id<MTLBuffer> buf_noise_est_f32_ = nil;

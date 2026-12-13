@@ -4,7 +4,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
   kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
   agent-driven editing sessions, and cull ranking.
-version: 0.8.1
+version: 0.8.2
 ---
 
 # blazingtable

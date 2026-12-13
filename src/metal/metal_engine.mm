@@ -158,6 +158,14 @@ struct ExposureInstUniformsGPU {
   float black, scale, opacity, _pad;
 };
 
+struct ColorInUniformsGPU {
+  uint32_t width, height, has_tc, _pad0;
+  float row0[4], row1[4], row2[4];
+  uint32_t hsm_dims[4];
+  uint32_t look_dims[4];
+  float flare_k, flare_s, flare_a, _pad2;
+};
+
 struct Mat3UniformsGPU {
   uint32_t width, height, has_mask, clip_neg;
   float row0[4], row1[4], row2[4];
@@ -1247,17 +1255,73 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
 void MetalEngine::update_active_color_matrix(const PipeState& state) {
   std::memcpy(cam_to_rec2020_active_, raw_.info.cam_to_rec2020, sizeof(cam_to_rec2020_active_));
   const DngColorProfile& prof = raw_.info.dng;
-  // Dual-illuminant DNGs only: a single calibration has nothing to interpolate,
-  // and the decoder's matrix is the one the as-shot path uses.
-  if (!prof.valid || !prof.has_dual || !state.temperature.override_wb) return;
-  float neutral[3];
-  for (int i = 0; i < 3; ++i) {
-    const float gain = state.temperature.mul[i];
-    if (!(gain > 1e-6f) || !std::isfinite(gain)) return;
-    neutral[i] = 1.0f / gain;
+  float active_w1 = prof.frame_weight1;
+  // Dual-illuminant RAW DNGs only: RGB/CIRAW inputs are already in linear Rec2020
+  // with identity cam_to_rec2020, and single-illuminant DNGs have nothing to interpolate.
+  if (!raw_.info.is_rgb_input && prof.valid && prof.has_dual && state.temperature.override_wb) {
+    float neutral[3];
+    bool ok = true;
+    for (int i = 0; i < 3; ++i) {
+      const float gain = state.temperature.mul[i];
+      if (!(gain > 1e-6f) || !std::isfinite(gain)) { ok = false; break; }
+      neutral[i] = 1.0f / gain;
+    }
+    if (ok) {
+      float m[9];
+      if (dng_camera_to_rec2020(prof, neutral, m)) std::memcpy(cam_to_rec2020_active_, m, sizeof(m));
+      float cct = 0.0f, tint = 0.0f, w1 = 0.0f;
+      if (dng_frame_solve(prof, neutral, cct, tint, w1)) active_w1 = w1;
+    }
   }
-  float m[9];
-  if (dng_camera_to_rec2020(prof, neutral, m)) std::memcpy(cam_to_rec2020_active_, m, sizeof(m));
+
+  // Sync DNG 1.4 ProfileLookTable & ProfileToneCurve buffers once per loaded RAW.
+  if (dng_lut_generation_ != raw_generation_) {
+    dng_has_hsm_ = false;
+    dng_has_look_ = false;
+    dng_has_tc_ = false;
+    buf_dng_hsm_f4_ = nil;
+    buf_dng_look_f4_ = nil;
+    buf_dng_tc_f32_ = nil;
+    cached_dng_hsm_weight_ = -1.0f;
+    if (!raw_.info.is_rgb_input && prof.valid) {
+      if (prof.has_look_table) {
+        std::vector<float> look_rgba;
+        if (dng_bake_look_table_f4(prof, look_rgba)) {
+          buf_dng_look_f4_ = [device_ newBufferWithBytes:look_rgba.data()
+                                                  length:look_rgba.size() * sizeof(float)
+                                                 options:MTLResourceStorageModeShared];
+          dng_has_look_ = (buf_dng_look_f4_ != nil);
+        }
+      }
+      if (prof.has_tone_curve) {
+        float tc_lut[257];
+        if (dng_bake_tone_curve_lut(prof, tc_lut)) {
+          buf_dng_tc_f32_ = [device_ newBufferWithBytes:tc_lut
+                                                 length:sizeof(tc_lut)
+                                                options:MTLResourceStorageModeShared];
+          dng_has_tc_ = (buf_dng_tc_f32_ != nil);
+        }
+      }
+    }
+    dng_lut_generation_ = raw_generation_;
+  }
+
+  // Sync illuminant-interpolated DNG 1.4 ProfileHueSatMap buffer on load or WB change.
+  if (!raw_.info.is_rgb_input && prof.valid && prof.has_hue_sat_map &&
+      (!dng_has_hsm_ || std::fabs(cached_dng_hsm_weight_ - active_w1) > 1e-5f)) {
+    std::vector<float> hsm_rgba;
+    if (dng_bake_hue_sat_map_f4(prof, active_w1, hsm_rgba)) {
+      const size_t bytes = hsm_rgba.size() * sizeof(float);
+      if (!buf_dng_hsm_f4_ || buf_dng_hsm_f4_.length < bytes) {
+        buf_dng_hsm_f4_ = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+      }
+      if (buf_dng_hsm_f4_) {
+        std::memcpy(buf_dng_hsm_f4_.contents, hsm_rgba.data(), bytes);
+        dng_has_hsm_ = true;
+        cached_dng_hsm_weight_ = active_w1;
+      }
+    }
+  }
 }
 
 void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
@@ -1277,6 +1341,30 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
   if (include_colorin) {
     sb |= STAGE_COLORIN;
     set_mat3_packed12(u.cam_to_rec2020, cam_to_rec2020_active_);
+    const DngColorProfile& prof = raw_.info.dng;
+    if (dng_has_hsm_ && prof.has_hue_sat_map) {
+      u.dng_hsm_dims[0] = prof.hsm_dims[0];
+      u.dng_hsm_dims[1] = prof.hsm_dims[1];
+      u.dng_hsm_dims[2] = prof.hsm_dims[2];
+      u.dng_hsm_dims[3] = prof.hsm_encoding;
+    }
+    if (dng_has_look_ && prof.has_look_table) {
+      u.dng_look_dims[0] = prof.look_dims[0];
+      u.dng_look_dims[1] = prof.look_dims[1];
+      u.dng_look_dims[2] = prof.look_dims[2];
+      u.dng_look_dims[3] = prof.look_encoding;
+    }
+    u.dng_has_tc = dng_has_tc_ ? 1u : 0u;
+    // DNG 1.4 DefaultBlackRender = Auto (0 / absent): smooth C^inf optical viewing-flare
+    // toe f(p) = s * p * (p + a) / (p + k) with positive shadow slope m0 = s*a/k (~0.266,
+    // zero deep-shadow crush), anchored at mid-gray 0.18 (f(0.18) = 0.18), and smoothly
+    // blended back to exact identity f(x) = x above 0.55 (zero HDR knee boost). Skipped
+    // for RGB inputs, when a DNG ships ProfileToneCurve, or when DefaultBlackRender == 1.
+    const bool apply_flare = !raw_.info.is_rgb_input && !dng_has_tc_ &&
+                             !(prof.valid && prof.has_default_black_render && prof.default_black_render == 1);
+    u.dng_flare_k = apply_flare ? 0.016f : 0.0f;
+    u.dng_flare_a = apply_flare ? 0.004f : 0.0f;
+    u.dng_flare_s = apply_flare ? ((0.18f + 0.016f) / (0.18f + 0.004f)) : 1.0f;
   }
   const ExposureParams& ep = state.exposure_instances.empty() ? state.exposure : state.exposure_instances.front();
   if (ep.enabled) {
@@ -2093,6 +2181,9 @@ bool MetalEngine::execute(const PipeState& state,
         [enc setBuffer:(exp_has_mask ? buf_mask_exp_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
         [enc setBuffer:(cb_has_mask ? buf_mask_cb_f32_ : buf_dummy_f32_) offset:0 atIndex:4];
         [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+        [enc setBuffer:(dng_has_hsm_ ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:6];
+        [enc setBuffer:(dng_has_look_ ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:7];
+        [enc setBuffer:(dng_has_tc_ ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:8];
         [enc setTexture:tex_te_q4_ atIndex:0];
         if (drawable_tex != nil) {
           [enc setTexture:drawable_tex atIndex:1];
@@ -2129,6 +2220,9 @@ bool MetalEngine::execute(const PipeState& state,
           [enc setBuffer:((stage_mask_bits & 1u) ? buf_mask_exp_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
           [enc setBuffer:((stage_mask_bits & 2u) ? buf_mask_cb_f32_ : buf_dummy_f32_) offset:0 atIndex:4];
           [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+          [enc setBuffer:(dng_has_hsm_ ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:6];
+          [enc setBuffer:(dng_has_look_ ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:7];
+          [enc setBuffer:(dng_has_tc_ ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:8];
           [enc setTexture:tex_te_q4_ atIndex:0];
           dispatch_2d(enc, pso, work_w, work_h);
           stats.dispatch_count += 1;
@@ -2149,6 +2243,9 @@ bool MetalEngine::execute(const PipeState& state,
           [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3];
           [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
           [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+          [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:6];
+          [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:7];
+          [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:8];
           [enc setTexture:tex_te_q4_ atIndex:0];
           if (drawable_tex != nil) {
             [enc setTexture:drawable_tex atIndex:1];
@@ -2193,12 +2290,30 @@ bool MetalEngine::execute(const PipeState& state,
         export_mask_png16(mpath, static_cast<const float*>(buf_mask_f32_.contents), work_w, work_h, merr);
       };
 
-      // ColorIn (RAW -> linear Rec2020)
+      // ColorIn (RAW -> linear Rec2020 + DNG 1.4 Profile Tables & Flare Toe)
       if (!raw_.info.is_rgb_input) {
-        Mat3UniformsGPU cu{}; cu.width = work_w; cu.height = work_h;
+        ColorInUniformsGPU cu{}; cu.width = work_w; cu.height = work_h;
         set_mat3_rows(cu.row0, cu.row1, cu.row2, cam_to_rec2020_active_);
+        const DngColorProfile& prof = raw_.info.dng;
+        if (dng_has_hsm_ && prof.has_hue_sat_map) {
+          cu.hsm_dims[0] = prof.hsm_dims[0]; cu.hsm_dims[1] = prof.hsm_dims[1];
+          cu.hsm_dims[2] = prof.hsm_dims[2]; cu.hsm_dims[3] = prof.hsm_encoding;
+        }
+        if (dng_has_look_ && prof.has_look_table) {
+          cu.look_dims[0] = prof.look_dims[0]; cu.look_dims[1] = prof.look_dims[1];
+          cu.look_dims[2] = prof.look_dims[2]; cu.look_dims[3] = prof.look_encoding;
+        }
+        cu.has_tc = dng_has_tc_ ? 1u : 0u;
+        const bool apply_flare = !dng_has_tc_ &&
+                                 !(prof.valid && prof.has_default_black_render && prof.default_black_render == 1);
+        cu.flare_k = apply_flare ? 0.016f : 0.0f;
+        cu.flare_a = apply_flare ? 0.004f : 0.0f;
+        cu.flare_s = apply_flare ? ((0.18f + 0.016f) / (0.18f + 0.004f)) : 1.0f;
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setBytes:&cu length:sizeof(cu) atIndex:2];
+        [enc setBuffer:(dng_has_hsm_ ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:3];
+        [enc setBuffer:(dng_has_look_ ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:4];
+        [enc setBuffer:(dng_has_tc_ ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:5];
         dispatch_2d(enc, pso_colorin_f4_, work_w, work_h);
         swap_io(); stats.dispatch_count += 1;
       }
@@ -2448,7 +2563,9 @@ bool MetalEngine::execute(const PipeState& state,
               [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
               [enc setBytes:&fu length:sizeof(fu) atIndex:2];
               [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
-              [enc setBuffer:buf_audit_ offset:0 atIndex:5]; [enc setTexture:tex_te_q4_ atIndex:0];
+              [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:6]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:7];
+              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:8]; [enc setTexture:tex_te_q4_ atIndex:0];
               dispatch_2d(enc, pso, work_w, work_h);
               swap_io(); stats.dispatch_count += 1; stats.fused_ops_count += fops;
             }
@@ -2467,7 +2584,9 @@ bool MetalEngine::execute(const PipeState& state,
               [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
               [enc setBytes:&fu length:sizeof(fu) atIndex:2];
               [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
-              [enc setBuffer:buf_audit_ offset:0 atIndex:5]; [enc setTexture:tex_te_q4_ atIndex:0];
+              [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:6]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:7];
+              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:8]; [enc setTexture:tex_te_q4_ atIndex:0];
               dispatch_2d(enc, pso, work_w, work_h);
               swap_io(); stats.dispatch_count += 1;
             }
