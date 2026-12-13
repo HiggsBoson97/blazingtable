@@ -430,9 +430,6 @@ struct AneAiParams {
   bool ai_subject_mask = false;
   float ai_mask_exposure_boost = 0.35f;
   float ai_mask_strength = 0.85f;
-  bool ai_denoise = false;
-  float ai_denoise_strength = 0.5f;
-
   // v0.3.0 Full Native Apple Silicon AI Suite (all 4 features)
   AiMaskSpec mask;
   AiRawDenoiseParams raw_denoise;
@@ -678,7 +675,7 @@ struct BilatParams {
   float sigma_r = 0.5f;
   float sigma_s = 0.5f;
   float detail = 0.25f;
-  float midtone = 0.5f;
+  float midtone = 0.2f;
   ModuleMask mask;
 };
 
@@ -786,23 +783,6 @@ struct WatermarkParams {
   float opacity = 100.0f;
 };
 
-struct IopOrderEntry {
-  std::string operation;
-  int32_t instance = 0;
-};
-
-struct OpaqueHistoryEntry {
-  int32_t num = 0;
-  std::string operation;
-  bool enabled = false;
-  int32_t modversion = 0;
-  std::string params_blob;
-  std::string multi_name;
-  int32_t multi_priority = 0;
-  std::string blendop_params_blob;
-  int32_t blendop_version = 14;
-};
-
 struct DiagnosticIssue {
   std::string severity;      // "error" | "warning" | "info"
   std::string code;          // e.g. "UNSUPPORTED_OP", "MISSING_MASK_ID", "RASTER_DIM_MISMATCH"
@@ -878,7 +858,7 @@ struct PipeState {
   OverlayParams overlay;
   WatermarkParams watermark;
 
-  // darktable-cli --export_masks support
+  // `render --export-masks` support
   bool export_masks = false;
   std::string export_masks_prefix;
 
@@ -888,16 +868,9 @@ struct PipeState {
   std::vector<ColorBalanceRGBParams> colorbalancergb_instances;
   std::vector<ToneEqualParams> toneequal_instances;
 
-  // XMP history & iop_order metadata (for strict validation + bidirectional JSON<->XMP)
-  int32_t history_end = -1;
-  int32_t iop_order_version = 4;  // 4=v50 RAW, 5=v50 JPEG, 0=custom
-  std::vector<IopOrderEntry> iop_order_list;
-  std::vector<OpaqueHistoryEntry> opaque_entries;
-  // Every darktable:history row exactly as it was read (params + blendop blobs).
-  // Import uses it to verify that the declarative encoder really reproduces each
-  // module byte-for-byte; rows it cannot reproduce are preserved verbatim instead
-  // of being silently rewritten into a truncated parameter block.
-  std::vector<OpaqueHistoryEntry> history_rows;
+  // Op order is the declarative array order (see module_catalog.h); there is no
+  // separate order table and no verbatim pass-through rows, so nothing here can
+  // carry a construct the native encoder cannot reproduce.
   std::vector<DiagnosticIssue> diagnostics;
 
   bool enable_fusion = true;
@@ -952,6 +925,8 @@ struct RawImageInfo {
   float auto_lens_tca_b = 1.0f;
   float auto_lens_vig = 0.0f;
   float auto_lens_sharpness = 0.0f;
+  // Which decoder produced this buffer: "libraw" | "ciraw" | "imageio-rgb".
+  std::string decoder_backend = "libraw";
   double load_ms = 0.0;
 };
 

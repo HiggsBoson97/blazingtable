@@ -7,7 +7,7 @@ import MetalKit
 
 struct LaunchConfig {
     var inputPath: String?
-    var xmpPath: String?
+    var gradePath: String?
     var liveSession: String = "desktop"
     var prototype: PrototypeStyle = .focus
     var screenshotPath: String?
@@ -54,7 +54,7 @@ struct LaunchConfig {
             i += 1
         }
         if !positional.isEmpty { cfg.inputPath = positional[0] }
-        if positional.count > 1 { cfg.xmpPath = positional[1] }
+        if positional.count > 1 { cfg.gradePath = positional[1] }
         return cfg
     }
 
@@ -384,7 +384,7 @@ struct GlobalCommandPaletteOverlay: View {
             },
             Command(id: "filmstrip", title: "Toggle Filmstrip", hint: "F", icon: "film") { $0.showFilmstrip.toggle() },
             Command(id: "solo", title: "Toggle Solo Canvas", hint: "Tab", icon: "rectangle.inset.filled") { $0.isSoloCanvas.toggle() },
-            Command(id: "save", title: "Save .xmp Sidecar", hint: "⌘S", icon: "doc.text") { $0.saveXmpDialog() },
+            Command(id: "save", title: "Save .btgrade Grade", hint: "⌘S", icon: "doc.text") { $0.saveGradeDialog() },
             Command(id: "undo", title: "Undo", hint: "⌘Z", icon: "arrow.uturn.backward") { $0.undo() },
             Command(id: "redo", title: "Redo", hint: "⇧⌘Z", icon: "arrow.uturn.forward") { $0.redo() }
         ]
@@ -681,11 +681,11 @@ struct ExportProofSheet: View {
             icon: "printer"
         ) { doc in doc.exportDialog() },
         Recipe(
-            id: "xmp",
-            title: "darktable Sidecar",
-            detail: "Portable 5.6 / 5.7 .xmp",
+            id: "grade",
+            title: "Grade Sidecar",
+            detail: "Native, diffable .btgrade",
             icon: "doc.text"
-        ) { doc in doc.saveXmpDialog() }
+        ) { doc in doc.saveGradeDialog() }
     ]
 
     private var recipesSection: some View {
@@ -1055,7 +1055,7 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate, NSMenuItem
 
         if let input = config.inputPath {
             let url = URL(fileURLWithPath: (input as NSString).expandingTildeInPath)
-            document.openURL(url, xmpPath: config.xmpPath.map { ($0 as NSString).expandingTildeInPath })
+            document.openURL(url, gradePath: config.gradePath.map { ($0 as NSString).expandingTildeInPath })
         }
 
         keyMonitor = GlobalKeyMonitor(doc: document)
@@ -1150,7 +1150,7 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate, NSMenuItem
         fileMenu.addItem(withTitle: "Open RAW or Folder…", action: #selector(openDocument(_:)), keyEquivalent: "o")
         fileMenu.addItem(withTitle: "Open Folder as Contact Sheet…", action: #selector(openFolder(_:)), keyEquivalent: "O")
         fileMenu.addItem(.separator())
-        fileMenu.addItem(withTitle: "Save .xmp Sidecar", action: #selector(saveXmp(_:)), keyEquivalent: "s")
+        fileMenu.addItem(withTitle: "Save .btgrade Grade", action: #selector(saveGrade(_:)), keyEquivalent: "s")
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Export & Proof…", action: #selector(toggleExportSheet(_:)), keyEquivalent: "e")
         let hdrItem = NSMenuItem(
@@ -1228,7 +1228,7 @@ final class BlazingtableAppDelegate: NSObject, NSApplicationDelegate, NSMenuItem
 
     @objc private func openDocument(_ sender: Any?) { doc?.openPanelDialog() }
     @objc private func openFolder(_ sender: Any?) { doc?.openPanelDialog() }
-    @objc private func saveXmp(_ sender: Any?) { doc?.saveXmpDialog() }
+    @objc private func saveGrade(_ sender: Any?) { doc?.saveGradeDialog() }
     @objc private func exportImage(_ sender: Any?) { doc?.exportDialog() }
     @objc private func exportHdr(_ sender: Any?) { doc?.exportHdrDialog() }
     @objc private func undoEdit(_ sender: Any?) { doc?.undo() }

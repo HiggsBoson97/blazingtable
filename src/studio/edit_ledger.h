@@ -8,7 +8,7 @@
 // reported by verify_chain()/verify_document(). This is the substrate for the
 // "AI Edit Ledger" UI and for agent provenance audits.
 //
-// MUST NOT depend on darktable XMP parser or codec headers.
+// MUST NOT depend on the sidecar codec or the module catalog headers.
 
 #include <cstdint>
 #include <optional>

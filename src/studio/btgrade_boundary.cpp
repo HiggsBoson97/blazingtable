@@ -1,25 +1,30 @@
-// Studio Kernel — .xmp import/export boundary adapter (the only .xmp-aware file).
-// grade_graph / edit_ledger / studio_store never include xmp_parser.h/xmp_codec.h.
+// Studio Kernel — native `.btgrade` sidecar boundary.
 //
-// SINGLE IR (Stage 1): this file owns no op table, no parameter table and no
-// lowering table. Everything about "which operations exist", "which parameters
-// they take", "which of them accept masks" and "which of them are multi-instance"
-// comes from the engine catalog in core/xmp_codec.{h,cpp} (`engine_op_catalog()`),
-// i.e. from the exact same table that powers `blazingtable-cli --print-schema`
-// and compile_edit_json(). Import goes .xmp -> canonical declarative ops ->
-// GradeGraph, export goes GradeGraph -> canonical edit JSON -> compile_edit_json
-// -> emit_darktable_xmp, and render lowering goes GradeGraph -> canonical edit
-// JSON -> compile_edit_json -> PipeState. There is exactly one author for every
-// one of those transformations: the codec.
+// This is the ONLY file in src/studio/ allowed to know the `.btgrade` document
+// layout. grade_graph / edit_ledger / studio_store never include the codec, so
+// document-format quirks cannot leak into the Studio core.
+//
+//   import_btgrade_to_graph()   .btgrade -> GradeGraph
+//   export_graph_to_btgrade()   GradeGraph -> .btgrade (a loss-free document,
+//                               because every node is a catalog operation)
+//   lower_graph_to_pipestate()  GradeGraph -> PipeState, byte-identical to
+//                               `lower_edit_spec()` for every supported op.
+//
+// SINGLE IR: this file owns no op table, no parameter table and no lowering
+// table. Everything about "which operations exist", "which parameters they
+// take", "which of them accept masks" and "which of them are multi-instance"
+// comes from the engine catalog in core/module_catalog.{h,cpp}.
 
-#include "studio/xmp_boundary.h"
+#include "studio/btgrade_boundary.h"
 
-#include "core/xmp_codec.h"
-#include "core/xmp_parser.h"
+#include "core/btgrade_codec.h"
+#include "core/json.h"
+#include "core/module_catalog.h"
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -30,29 +35,24 @@ namespace studio {
 const char* boundary_error_name(BoundaryError e) {
   switch (e) {
     case BoundaryError::Ok: return "OK";
-    case BoundaryError::IoError: return "XMP_IO_ERROR";
-    case BoundaryError::ParseFailed: return "XMP_PARSE_FAILED";
-    case BoundaryError::CompileFailed: return "XMP_COMPILE_FAILED";
-    case BoundaryError::LossyExport: return "XMP_LOSSY_EXPORT";
-    case BoundaryError::UnsupportedOp: return "XMP_UNSUPPORTED_OP";
+    case BoundaryError::IoError: return "GRADE_IO_ERROR";
+    case BoundaryError::ParseFailed: return "GRADE_PARSE_FAILED";
+    case BoundaryError::CompileFailed: return "GRADE_COMPILE_FAILED";
+    case BoundaryError::UnsupportedConstruct: return "GRADE_UNSUPPORTED_CONSTRUCT";
+    case BoundaryError::UnsupportedOp: return "GRADE_UNSUPPORTED_OP";
     case BoundaryError::InvalidGraph: return "INVALID_GRAPH";
   }
-  return "XMP_UNKNOWN";
+  return "GRADE_UNKNOWN";
 }
 
 namespace {
 
-const char* const kOpaqueFlag = "opaque";
-const char* const kParamsBlob = "params_blob";
-const char* const kBlendopBlob = "blendop_params_blob";
-const char* const kModVersion = "modversion";
-
-// .xmp stores drawn-shape angles in DEGREES (float32) while the grade graph keeps
-// radians. Both conversions come from the codec (xmp_deg_to_rad /
-// xmp_rad_to_deg) so the graph, mask JSON and .xmp blobs share one rounding
-// rule and a graph -> .xmp -> graph cycle is an exact fixed point.
-float xmp_rad_to_deg(float rad) { return bt::xmp_rad_to_deg(rad); }
-float xmp_deg_to_rad(float deg) { return bt::xmp_deg_to_rad(deg); }
+// The mask contract authors drawn-shape angles in DEGREES (float32) while the
+// grade graph keeps radians. Both conversions come from the catalog so the
+// graph, the mask JSON and the .btgrade sidecar share one rounding rule and a
+// graph -> .btgrade -> graph cycle is an exact fixed point.
+float rad_to_deg(float rad) { return bt::rad_to_deg(rad); }
+float deg_to_rad(float deg) { return bt::deg_to_rad(deg); }
 
 std::string q(const std::string& s) { return "\"" + json_escape(s) + "\""; }
 
@@ -91,12 +91,6 @@ std::string node_s(const GradeNode& n, const char* key, const std::string& def) 
   return p->str;
 }
 
-bool node_is_opaque(const GradeNode& n) { return node_b(n, kOpaqueFlag, false); }
-
-bool is_opaque_param_key(const std::string& key) {
-  return key == kOpaqueFlag || key == kParamsBlob || key == kBlendopBlob || key == kModVersion;
-}
-
 // ---------------------------------------------------------------------------
 // Mask lowering (GradeMask <-> ModuleMask). Shapes are sensor space in both.
 // ---------------------------------------------------------------------------
@@ -131,9 +125,9 @@ GradeMask capture_mask(const ModuleMask& m) {
     sh.cy = s.cy;
     sh.rx = s.rx;
     sh.ry = s.ry;
-    // Re-project the angle onto the .xmp-representable lattice (deg -> rad) so a
-    // graph built from mask JSON and a graph imported from .xmp hash identically.
-    sh.rotation = xmp_deg_to_rad(xmp_rad_to_deg(s.rotation));
+    // Re-project the angle onto the representable lattice (deg -> rad) so a graph
+    // built from mask JSON and a graph loaded from .btgrade hash identically.
+    sh.rotation = deg_to_rad(rad_to_deg(s.rotation));
     sh.feather = s.feather;
     sh.opacity = s.opacity > 0.0f ? s.opacity : 1.0f;
     sh.state = s.state;
@@ -265,7 +259,7 @@ std::string mask_to_json(const GradeMask& m) {
       else if (s.state & MASK_STATE_DIFFERENCE) opn = "diff";
       os << "{\"type\":" << q(kind) << ",\"cx\":" << fnum(s.cx) << ",\"cy\":" << fnum(s.cy)
          << ",\"rx\":" << fnum(s.rx) << ",\"ry\":" << fnum(s.ry)
-         << ",\"rotation_deg\":" << fnum(xmp_rad_to_deg(s.rotation))
+         << ",\"rotation_deg\":" << fnum(rad_to_deg(s.rotation))
          << ",\"feather\":" << fnum(s.feather) << ",\"opacity\":" << fnum(s.opacity)
          << ",\"invert\":" << (s.invert ? "true" : "false") << ",\"op\":" << q(opn);
       if (s.points.size() >= 4) {
@@ -284,7 +278,7 @@ std::string mask_to_json(const GradeMask& m) {
     static const char* const kChan[15] = {"gray", "red", "green", "blue", "gray", "red", "green",
                                          "blue", "Jz", "Cz", "hz", "Jz", "Cz", "hz", nullptr};
     os << ",\"parametric\":{";
-    // Always publish darktable's raw channel bitfield: a condition-less
+    // Always publish the raw channel bitfield: a condition-less
     // parametric mask (blendif == 0) is fully open and gated only by the blend
     // opacity, so the compiler must be able to tell it apart from "no parametric
     // block at all" instead of rejecting the exported mask.
@@ -360,103 +354,29 @@ bool mask_from_json_object(const std::string& mask_json, int32_t exif_orientatio
   return true;
 }
 
-std::vector<std::string> lossy_constructs(const GradeGraph& graph) {
-  std::vector<std::string> lossy;
-  for (const auto& n : graph.nodes) {
-    const std::string id = n.op + "#" + std::to_string(n.instance);
-    if (n.is_studio_only()) {
-      lossy.push_back("studio_only_op:" + id);
-      continue;
-    }
-    if (!node_is_opaque(n) && !is_representable_op(n.op)) {
-      lossy.push_back("unsupported_op:" + id);
-      continue;
-    }
-    if (!is_multi_instance_op(n.op) && n.instance != 0) {
-      lossy.push_back("multi_instance:" + id);
-      continue;
-    }
-    for (const auto& p : n.params) {
-      if (is_opaque_param_key(p.key)) continue;
-      if (!node_is_opaque(n) && !is_known_param_key(n.op, p.key)) lossy.push_back("param:" + id + "/" + p.key);
-    }
-    // A per-operation AI mask has no darktable blendop field (blendop_params v14
-    // only carries drawn shapes / parametric / raster mask references), so it
-    // cannot survive a .xmp round-trip. Flag it rather than lose it silently.
-    if (n.mask && n.mask->ai.enabled) lossy.push_back("mask_ai:" + id);
-  }
-  return lossy;
-}
-
-// Ops Blazingtable serialises exclusively through its own `blazingtable:*`
-// attribute namespace (xmp_codec.cpp `emit_spec` for the ai_* ops). Stock
-// darktable has no IOP for them: it will read the file, ignore the attributes
-// and render as if the op had never been applied.
-bool is_blazingtable_only_op(const std::string& op) {
-  return op == "ai_raw_denoise" || op == "ai_denoise" || op == "ai_upscale" || op == "ai_mask";
-}
-
-std::vector<std::string> darktable_ignored_constructs(const GradeGraph& graph) {
-  std::vector<std::string> out;
-  for (const auto& n : graph.nodes) {
-    if (!n.enabled) continue;
-    if (is_blazingtable_only_op(n.op)) out.push_back("blazingtable_only_op:" + n.op + "#" +
-                                                     std::to_string(n.instance));
-  }
-  return out;
-}
-
-std::vector<std::string> opaque_nodes(const GradeGraph& graph) {
-  std::vector<std::string> out;
-  for (const auto& n : graph.nodes) {
-    if (node_is_opaque(n)) out.push_back(n.op + "#" + std::to_string(n.instance));
-  }
-  return out;
-}
-
-std::vector<std::string> opaque_not_executed_nodes(const GradeGraph& graph) {
-  std::vector<std::string> out;
-  for (const auto& n : graph.nodes) {
-    if (!node_is_opaque(n)) continue;
-    if (bt::engine_applies_op(n.op)) continue;  // baseline or replayed natively
-    out.push_back(n.op + "#" + std::to_string(n.instance));
-  }
-  return out;
-}
-
 bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::string& err) {
   if (!validate_graph(graph, err)) {
     err = std::string(boundary_error_name(BoundaryError::InvalidGraph)) + ": " + err;
     return false;
   }
   std::ostringstream os;
-  os << "{\"dt_target\":\"5.6\"";
-  os << ",\"exif_orientation\":" << graph.source.exif_orientation;
+  os << "{\"exif_orientation\":" << graph.source.exif_orientation;
   os << ",\"ops\":[";
   bool first = true;
   for (const auto& n : graph.nodes) {
     if (n.is_studio_only()) continue;
-    // Opaque pass-through rows (darktable modules the op catalog does not
-    // parameterize, e.g. `spots`, plus the baseline modules such as `demosaic`)
-    // keep travelling verbatim: filtering them on catalog membership would
-    // silently drop them from the lowered pipe and from the re-emitted .xmp.
-    if (!node_is_opaque(n) && !is_representable_op(n.op)) continue;
+    if (!is_representable_op(n.op)) continue;
     if (!first) os << ",";
     first = false;
     os << "{\"op\":" << q(n.op) << ",\"enabled\":" << (n.enabled ? "true" : "false");
     os << ",\"instance\":" << n.instance << ",\"multi_name\":" << q(n.multi_name);
-    if (node_is_opaque(n)) {
-      os << ",\"modversion\":" << node_i(n, kModVersion, 1) << ",\"opaque\":true";
-      os << ",\"params_blob\":" << q(node_s(n, kParamsBlob, ""));
-      os << ",\"blendop_params_blob\":" << q(node_s(n, kBlendopBlob, ""));
-      os << "}";
-      continue;
-    }
     const EngineOpMeta* meta = find_engine_op(n.op);
     os << ",\"params\":{";
     bool pfirst = true;
-    for (const auto& p : n.params) {
-      if (is_opaque_param_key(p.key)) continue;
+    // Canonical order: the same order the hash encoder writes, so a document
+    // re-imported from a sorted param map re-exports byte-identically.
+    for (const GradeParamValue* pp : canonical_params(n)) {
+      const GradeParamValue& p = *pp;
       if (!pfirst) os << ",";
       pfirst = false;
       os << q(p.key) << ":";
@@ -476,19 +396,21 @@ bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::str
   return true;
 }
 
+
 bool lower_graph_to_pipestate(const GradeGraph& graph, const std::string& base_dir,
                               const std::optional<RawImageInfo>& raw_info_opt, PipeState& out_state,
                               std::string& err) {
   err.clear();
-  // Studio-only constructs have no darktable pipe equivalent (never silently
-  // dropped on the render path; xmp.export reports them as XMP_LOSSY_EXPORT).
+  // Studio-only constructs have no engine pipe equivalent (never silently
+  // dropped on the render path; grade.export reports them as
+  // GRADE_UNSUPPORTED_CONSTRUCT).
   for (const auto& n : graph.nodes) {
     if (n.op.rfind("studio_", 0) == 0) {
-      err = std::string(boundary_error_name(BoundaryError::UnsupportedOp)) + ": '" + n.op + "#" +
-            std::to_string(n.instance) + "' is a Studio-only construct with no darktable pipe equivalent";
+      err = std::string(boundary_error_name(BoundaryError::UnsupportedConstruct)) + ": '" + n.op + "#" +
+            std::to_string(n.instance) + "' is a Studio-only construct with no engine pipe equivalent";
       return false;
     }
-    if (!node_is_opaque(n) && !is_representable_op(n.op)) {
+    if (!is_representable_op(n.op)) {
       err = std::string(boundary_error_name(BoundaryError::UnsupportedOp)) + ": operation '" + n.op + "#" +
             std::to_string(n.instance) + "' has no engine lowering";
       return false;
@@ -497,16 +419,11 @@ bool lower_graph_to_pipestate(const GradeGraph& graph, const std::string& base_d
   std::string spec_json;
   if (!graph_to_edit_json(graph, spec_json, err)) return false;
 
-  // The engine compiler is the only author of "canonical ops -> PipeState".
-  XmpParseOptions opts;
-  opts.unsupported_policy = UnsupportedPolicy::Error;
-  opts.base_dir = base_dir;
+  // The module catalog is the only author of "canonical ops -> PipeState".
+  (void)base_dir;
   PipeState state;
-  std::string xmp_xml;
-  std::string write_path;
   std::string cerr;
-  if (!compile_edit_json(spec_json, base_dir, raw_info_opt ? &*raw_info_opt : nullptr, state, xmp_xml,
-                         write_path, cerr, opts)) {
+  if (!lower_edit_spec(spec_json, raw_info_opt ? &*raw_info_opt : nullptr, state, cerr)) {
     err = std::string(boundary_error_name(BoundaryError::CompileFailed)) + ": " + cerr;
     return false;
   }
@@ -514,75 +431,103 @@ bool lower_graph_to_pipestate(const GradeGraph& graph, const std::string& base_d
   return true;
 }
 
-bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
-                         std::vector<BoundaryWarning>& out_warnings, std::string& err) {
+
+// ---------------------------------------------------------------------------
+// Graph <-> `.btgrade` document.
+// ---------------------------------------------------------------------------
+namespace {
+
+std::string ops_array_text(const std::string& edit_json) {
+  const size_t at = edit_json.find("\"ops\":[");
+  if (at == std::string::npos) return "[]";
+  const size_t begin = at + 7;
+  const size_t end = edit_json.rfind(']');
+  if (end == std::string::npos || end < begin) return "[]";
+  return edit_json.substr(begin, end - begin);
+}
+
+}  // namespace
+
+bool import_btgrade_text(const std::string& json_text, GradeGraph& out_graph,
+                         std::vector<BoundaryWarning>& out_warnings, std::string& err,
+                         BtGradeMeta* out_meta) {
   out_warnings.clear();
   err.clear();
-  std::error_code ec;
-  if (!std::filesystem::exists(xmp_path, ec)) {
-    err = std::string(boundary_error_name(BoundaryError::IoError)) + ": no such file: " + xmp_path;
-    return false;
-  }
-
-  // The codec owns the whole .xmp -> typed-ops decode (including opaque
-  // pass-through entries and coercion warnings); Studio only re-bases the
-  // resulting ops onto its immutable GradeNode representation.
-  std::vector<DeclarativeOp> ops;
-  std::vector<DiagnosticIssue> diags;
-  XmpParseOptions opts;
-  opts.base_dir = std::filesystem::path(xmp_path).parent_path().string();
+  JsonVal root;
+  JsonParser parser(json_text);
   std::string perr;
-  if (!dump_xmp_to_edit_ops(xmp_path, ops, diags, perr, opts)) {
-    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": " + perr;
+  if (!parser.parse(root, perr) || !root.is_obj()) {
+    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": " +
+          (perr.empty() ? "document root must be an object" : perr);
+    return false;
+  }
+  const std::string format = root.get_s("format", "");
+  if (format != kBtGradeFormat) {
+    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": expected format '" +
+          kBtGradeFormat + "', got '" + format + "'";
+    return false;
+  }
+  const int32_t version = root.get_i("version", 0);
+  if (version != kBtGradeVersion) {
+    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) +
+          ": unsupported .btgrade version " + std::to_string(version);
+    return false;
+  }
+  const int32_t orient = root.get_i("exif_orientation", 1);
+  const JsonVal* ops = root.get("ops");
+  if (ops == nullptr || !ops->is_arr()) {
+    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": document has no 'ops' array";
     return false;
   }
 
-  GradeGraph graph;
-  graph.source.kind = "raw";
-  graph.source.exif_orientation = 1;
+  std::vector<DeclarativeOp> decl_ops;
+  std::vector<DiagnosticIssue> diags;
+  std::string derr;
+  if (!parse_ops_to_declarative(*ops, orient, decl_ops, diags, derr)) {
+    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": " + derr;
+    return false;
+  }
   for (const auto& d : diags) {
     if (d.severity != "warning" && d.severity != "info") continue;
     BoundaryWarning w;
-    if (d.code == "UNSUPPORTED_OP") w.code = "XMP_OPAQUE_PASSTHROUGH";
-    // Keep the codec's own diagnostic codes (XMP_PARAMS_UNDECODABLE,
-    // XMP_BASELINE_PASSTHROUGH, ...) so callers can act on the exact downgrade
-    // instead of seeing every warning collapsed into a generic "coerced".
-    else if (!d.code.empty() && d.code.rfind("XMP_", 0) == 0) w.code = d.code;
-    else w.code = "XMP_COERCED";
+    w.code = d.code.empty() ? "GRADE_COERCED" : d.code;
     w.operation = d.operation;
     w.message = d.message;
     out_warnings.push_back(std::move(w));
   }
 
-  for (const auto& dop : ops) {
+  GradeGraph graph;
+  graph.source.kind = "raw";
+  graph.source.exif_orientation = orient;
+  if (const JsonVal* src = root.get("source"); src && src->is_obj()) {
+    const std::string kind = src->get_s("kind", "");
+    if (kind == "raw" || kind == "rgb") graph.source.kind = kind;
+    graph.source.identity = src->get_s("sha256", "");
+    graph.source.width = uint32_t(src->get_i("width", 0));
+    graph.source.height = uint32_t(src->get_i("height", 0));
+    graph.source.camera_make = src->get_s("camera_make", "");
+    graph.source.camera_model = src->get_s("camera_model", "");
+    if (const JsonVal* mat = src->get("cam_to_rec2020"); mat && mat->is_arr() && mat->arr.size() >= 9) {
+      for (size_t i = 0; i < 9; ++i) {
+        graph.source.cam_to_rec2020[i] = mat->arr[i].is_num() ? float(mat->arr[i].num) : 0.0f;
+      }
+    }
+  }
+  for (const auto& dop : decl_ops) {
     GradeNode n;
     n.op = dop.op;
     n.enabled = dop.enabled;
     n.instance = dop.instance;
     n.multi_name = dop.multi_name;
-    if (dop.opaque) {
-      n.params.push_back(GradeParamValue::boolean_of(kOpaqueFlag, true));
-      n.params.push_back(GradeParamValue::i32(kModVersion, dop.modversion));
-      n.params.push_back(GradeParamValue::string_of(kParamsBlob, dop.params_blob));
-      n.params.push_back(GradeParamValue::string_of(kBlendopBlob, dop.blendop_params_blob));
-      graph.nodes.push_back(std::move(n));
-      continue;
-    }
     for (const auto& [key, p] : dop.params) {
       switch (p.kind) {
         case DeclarativeParam::Kind::Number:
-          if (p.nums.size() == 1) {
-            n.params.push_back(GradeParamValue::f32(key, p.nums[0]));
-          } else if (!p.nums.empty()) {
-            n.params.push_back(GradeParamValue::f32(key, p.nums));
-          }
+          if (p.nums.size() == 1) n.params.push_back(GradeParamValue::f32(key, p.nums[0]));
+          else if (!p.nums.empty()) n.params.push_back(GradeParamValue::f32(key, p.nums));
           break;
         case DeclarativeParam::Kind::Integer:
-          if (p.ints.size() == 1) {
-            n.params.push_back(GradeParamValue::i32(key, p.ints[0]));
-          } else if (!p.ints.empty()) {
-            n.params.push_back(GradeParamValue::i32(key, p.ints));
-          }
+          if (p.ints.size() == 1) n.params.push_back(GradeParamValue::i32(key, p.ints[0]));
+          else if (!p.ints.empty()) n.params.push_back(GradeParamValue::i32(key, p.ints));
           break;
         case DeclarativeParam::Kind::Boolean:
           n.params.push_back(GradeParamValue::boolean_of(key, p.boolean));
@@ -602,21 +547,73 @@ bool import_xmp_to_graph(const std::string& xmp_path, GradeGraph& out_graph,
     err = std::string(boundary_error_name(BoundaryError::InvalidGraph)) + ": " + verr;
     return false;
   }
+  if (out_meta != nullptr) {
+    BtGradeMeta m;
+    m.version = version;
+    m.exif_orientation = orient;
+    if (const JsonVal* src = root.get("source"); src && src->is_obj()) {
+      m.source_kind = src->get_s("kind", m.source_kind);
+      m.source_sha256 = src->get_s("sha256", "");
+      m.source_path_hint = src->get_s("path_hint", "");
+      m.source_backend = src->get_s("backend", "");
+      m.source_width = uint32_t(src->get_i("width", 0));
+      m.source_height = uint32_t(src->get_i("height", 0));
+      m.source_camera_make = src->get_s("camera_make", "");
+      m.source_camera_model = src->get_s("camera_model", "");
+      if (const JsonVal* mat = src->get("cam_to_rec2020"); mat && mat->is_arr() && mat->arr.size() >= 9) {
+        for (size_t i = 0; i < 9; ++i) {
+          m.source_cam_to_rec2020[i] = mat->arr[i].is_num() ? float(mat->arr[i].num) : 0.0f;
+        }
+      }
+    }
+    m.graph_hash = root.get_s("graph_hash", "");
+    m.parent = root.get_s("parent", "");
+    m.ledger_head = root.get_s("ledger_head", "");
+    if (const JsonVal* out = root.get("output"); out && out->is_obj()) {
+      m.out_width = uint32_t(out->get_i("width", 0));
+      m.out_height = uint32_t(out->get_i("height", 0));
+      m.out_format = out->get_s("format", "");
+      m.out_icc = out->get_s("icc", "");
+      m.out_quality = out->get_i("quality", 95);
+      m.out_bit_depth = out->get_i("bit_depth", 16);
+    }
+    *out_meta = std::move(m);
+  }
   return true;
 }
 
-bool export_graph_to_xmp_code(const GradeGraph& graph, const std::string& dt_target, bool is_rgb_input,
-                              bool allow_lossy, std::string& out_xmp_xml,
-                              std::vector<BoundaryWarning>& out_warnings, BoundaryError& out_code,
-                              std::string& err, bool* out_darktable_lossless,
-                              std::vector<std::string>* out_disabled_nodes) {
-  out_code = BoundaryError::Ok;
+bool import_btgrade_to_graph(const std::string& path, GradeGraph& out_graph,
+                             std::vector<BoundaryWarning>& out_warnings, std::string& err,
+                             BtGradeMeta* out_meta) {
   out_warnings.clear();
-  out_xmp_xml.clear();
   err.clear();
-  if (out_darktable_lossless) *out_darktable_lossless = true;
-  if (out_disabled_nodes) out_disabled_nodes->clear();
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    err = std::string(boundary_error_name(BoundaryError::IoError)) + ": no such file: " + path;
+    return false;
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    err = std::string(boundary_error_name(BoundaryError::IoError)) + ": cannot open: " + path;
+    return false;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  std::string ierr;
+  if (!import_btgrade_text(ss.str(), out_graph, out_warnings, ierr, out_meta)) {
+    err = ierr;
+    return false;
+  }
+  return true;
+}
 
+bool export_graph_to_btgrade_code(const GradeGraph& graph, const BtGradeMeta& meta_in,
+                                  bool allow_lossy, std::string& out_doc,
+                                  std::vector<BoundaryWarning>& out_warnings,
+                                  BoundaryError& out_code, std::string& err) {
+  out_warnings.clear();
+  out_code = BoundaryError::Ok;
+  err.clear();
   std::string verr;
   if (!validate_graph(graph, verr)) {
     out_code = BoundaryError::InvalidGraph;
@@ -624,122 +621,115 @@ bool export_graph_to_xmp_code(const GradeGraph& graph, const std::string& dt_tar
     return false;
   }
 
-  const std::vector<std::string> lossy = lossy_constructs(graph);
-  if (!lossy.empty() && !allow_lossy) {
-    out_code = BoundaryError::LossyExport;
-    std::string detail;
-    for (size_t i = 0; i < lossy.size(); ++i) {
-      if (i) detail += ", ";
-      detail += lossy[i];
-    }
-    err = std::string(boundary_error_name(out_code)) +
-          ": the grade graph contains constructs darktable .xmp cannot represent: " + detail +
-          " (pass allow_lossy to drop them)";
-    for (const auto& item : lossy) {
-      BoundaryWarning w;
-      w.code = boundary_error_name(BoundaryError::LossyExport);
-      w.operation = item;
-      w.message = "dropped from export: " + item;
-      out_warnings.push_back(std::move(w));
-    }
-    return false;
-  }
-  for (const auto& item : lossy) {
-    // AI-only masks are not just dropped: the consumer row is disabled below so
-    // darktable cannot apply it whole-frame. That gets its own, more precise
-    // warning instead of a second "dropped" line.
-    if (item.rfind("mask_ai:", 0) == 0) continue;
-    BoundaryWarning w;
-    w.code = boundary_error_name(BoundaryError::LossyExport);
-    w.operation = item;
-    w.message = "dropped from export (allow_lossy): " + item;
-    out_warnings.push_back(std::move(w));
-  }
-
-  // Honest reporting: the ai_* ops and their prompts are exported through
-  // `blazingtable:*` attributes. Nothing is dropped, so this is NOT an
-  // XMP_LOSSY_EXPORT refusal, but stock darktable will silently ignore them.
-  const std::vector<std::string> dt_ignored = darktable_ignored_constructs(graph);
-  for (const auto& item : dt_ignored) {
-    BoundaryWarning w;
-    w.code = "DT_IGNORED_BLAZINGTABLE_ONLY";
-    w.operation = item;
-    w.message = item +
-                " is emitted only as a blazingtable:* extension attribute; stock darktable "
-                "ignores it (darktable_lossless=false)";
-    out_warnings.push_back(std::move(w));
-  }
-  if (out_darktable_lossless) *out_darktable_lossless = dt_ignored.empty();
-
-  // Build the declarative spec from the exportable subset, then let the codec
-  // do the single authoritative .xmp emission (never duplicate that logic).
-  GradeGraph exportable = graph;
-  exportable.nodes.clear();
+  // Studio-only nodes have no `.btgrade` representation at all.
+  std::vector<std::string> unrepresentable;
   for (const auto& n : graph.nodes) {
-    if (n.is_studio_only()) continue;
-    if (!node_is_opaque(n) && !is_representable_op(n.op)) continue;
-    if (!is_multi_instance_op(n.op) && n.instance != 0) continue;
-    GradeNode node = n;
-    // An AI-only mask has no darktable blendop representation, and dropping just
-    // the mask would leave the module ENABLED and whole-frame in darktable —
-    // silently applying the effect everywhere instead of inside the subject.
-    // Safe policy: disable the consumer row and say so. (Only reachable with
-    // allow_lossy, which the caller must opt into explicitly.)
-    if (node.mask && node.mask->ai.enabled) {
-      const std::string id = node.op + "#" + std::to_string(node.instance);
-      node.mask->ai = GradeAiMask{};
-      if (!(node.mask->enabled || !node.mask->shapes.empty() || node.mask->parametric.enabled ||
-            node.mask->raster.enabled)) {
-        node.mask = std::nullopt;
-      }
-      node.enabled = false;
-      if (out_disabled_nodes) out_disabled_nodes->push_back(id);
-      BoundaryWarning w;
-      w.code = boundary_error_name(BoundaryError::LossyExport);
-      w.operation = "mask_ai:" + id;
-      w.message = id +
-                  " disabled in the exported .xmp: its AI mask cannot be represented by "
-                  "darktable's blendop, and leaving the row enabled would apply the module "
-                  "to the whole frame";
-      out_warnings.push_back(std::move(w));
+    if (n.is_studio_only()) unrepresentable.push_back("studio_only_op:" + n.op + "#" + std::to_string(n.instance));
+  }
+  if (!unrepresentable.empty() && !allow_lossy) {
+    out_code = BoundaryError::UnsupportedConstruct;
+    std::string list;
+    for (size_t i = 0; i < unrepresentable.size(); ++i) {
+      if (i) list += ", ";
+      list += unrepresentable[i];
     }
-    exportable.nodes.push_back(std::move(node));
+    err = std::string(boundary_error_name(out_code)) + ": " + list;
+    return false;
+  }
+  for (const auto& u : unrepresentable) {
+    BoundaryWarning w;
+    w.code = "GRADE_UNSUPPORTED_CONSTRUCT";
+    w.operation = u;
+    w.message = "Studio-only construct dropped from the exported grade";
+    out_warnings.push_back(std::move(w));
   }
 
-  std::string spec_json;
-  if (!graph_to_edit_json(exportable, spec_json, verr)) {
-    out_code = BoundaryError::CompileFailed;
-    err = std::string(boundary_error_name(out_code)) + ": " + verr;
+  // Ops the catalog does not know are never silently dropped: a strict export
+  // refuses them (GRADE_UNSUPPORTED_OP) and a lossy export has to say so.
+  std::vector<std::string> unknown_ops;
+  for (const auto& n : graph.nodes) {
+    if (n.is_studio_only() || is_representable_op(n.op)) continue;
+    unknown_ops.push_back("op:" + n.op + "#" + std::to_string(n.instance));
+  }
+  if (!unknown_ops.empty() && !allow_lossy) {
+    out_code = BoundaryError::UnsupportedOp;
+    std::string list;
+    for (size_t i = 0; i < unknown_ops.size(); ++i) {
+      if (i) list += ", ";
+      list += unknown_ops[i];
+    }
+    err = std::string(boundary_error_name(out_code)) + ": " + list;
+    return false;
+  }
+  for (const auto& u : unknown_ops) {
+    BoundaryWarning w;
+    w.code = "GRADE_DROPPED";
+    w.operation = u;
+    w.message = "operation has no engine lowering and was dropped from the exported grade";
+    out_warnings.push_back(std::move(w));
+  }
+
+  std::string edit_json;
+  if (!graph_to_edit_json(graph, edit_json, err)) {
+    out_code = BoundaryError::InvalidGraph;
     return false;
   }
 
-  PipeState state;
-  std::string xmp_xml;
-  std::string write_path;
-  std::string cerr;
-  XmpParseOptions opts;
-  opts.unsupported_policy = UnsupportedPolicy::Error;
-  if (!compile_edit_json(spec_json, std::string(), nullptr, state, xmp_xml, write_path, cerr, opts)) {
-    out_code = BoundaryError::CompileFailed;
-    err = std::string(boundary_error_name(out_code)) + ": " + cerr;
-    return false;
-  }
-  // Re-emit with the requested target/document flags so is_rgb_input is honoured.
-  out_xmp_xml = emit_darktable_xmp(state, dt_target.empty() ? "5.6" : dt_target, is_rgb_input);
-  if (out_xmp_xml.empty()) {
-    out_code = BoundaryError::CompileFailed;
-    err = std::string(boundary_error_name(out_code)) + ": empty .xmp emitted";
-    return false;
-  }
+  BtGradeMeta meta = meta_in;
+  meta.version = kBtGradeVersion;
+  meta.exif_orientation = graph.source.exif_orientation;
+  if (meta.source_sha256.empty()) meta.source_sha256 = graph.source.identity;
+  // The document persists the WHOLE hashed source tuple (kind, geometry, camera,
+  // camera->Rec2020 matrix), so importing it restores a graph whose hash is
+  // exactly the one the document was exported from.
+  meta.source_kind = graph.source.kind;
+  meta.source_width = graph.source.width;
+  meta.source_height = graph.source.height;
+  meta.source_camera_make = graph.source.camera_make;
+  meta.source_camera_model = graph.source.camera_model;
+  meta.source_cam_to_rec2020 = graph.source.cam_to_rec2020;
+  std::string ghash;
+  std::string herr;
+  if (graph_hash(graph, ghash, herr)) meta.graph_hash = ghash;
+  if (meta.source_backend.empty()) meta.source_backend = "libraw";
+
+  std::ostringstream os;
+  os << "{\n";
+  os << "  \"format\": \"" << kBtGradeFormat << "\",\n";
+  os << "  \"version\": " << kBtGradeVersion << ",\n";
+  os << "  \"source\": " << emit_btgrade_source_json(meta) << ",\n";
+  os << "  \"graph_hash\": \"" << json_escape(meta.graph_hash) << "\",\n";
+  os << "  \"parent\": \"" << json_escape(meta.parent) << "\",\n";
+  os << "  \"ledger_head\": \"" << json_escape(meta.ledger_head) << "\",\n";
+  os << "  \"exif_orientation\": " << meta.exif_orientation << ",\n";
+  os << "  \"ops\": [" << ops_array_text(edit_json) << "],\n";
+  os << "  \"output\": {\"width\": " << meta.out_width << ", \"height\": " << meta.out_height
+     << ", \"format\": \"" << json_escape(meta.out_format) << "\", \"icc\": \""
+     << json_escape(meta.out_icc) << "\", \"quality\": " << meta.out_quality
+     << ", \"bit_depth\": " << meta.out_bit_depth << "},\n";
+  os << "  \"view\": {\"zoom\": " << meta.view_zoom << ", \"pan\": [" << meta.view_pan_x << ", "
+     << meta.view_pan_y << "]},\n";
+  os << "  \"metadata\": {\"exif\": " << (meta.metadata_exif ? "true" : "false") << ", \"iptc\": "
+     << (meta.metadata_iptc ? "true" : "false") << ", \"icc\": "
+     << (meta.metadata_icc ? "true" : "false") << "}\n";
+  os << "}\n";
+  out_doc = os.str();
   return true;
 }
 
-bool export_graph_to_xmp(const GradeGraph& graph, const std::string& dt_target, bool is_rgb_input,
-                         bool allow_lossy, std::string& out_xmp_xml,
-                         std::vector<BoundaryWarning>& out_warnings, std::string& err) {
+bool export_graph_to_btgrade(const GradeGraph& graph, const BtGradeMeta& meta_in, bool allow_lossy,
+                             std::string& out_doc, std::vector<BoundaryWarning>& out_warnings,
+                             std::string& err) {
   BoundaryError code = BoundaryError::Ok;
-  return export_graph_to_xmp_code(graph, dt_target, is_rgb_input, allow_lossy, out_xmp_xml, out_warnings, code,
-                                  err, nullptr, nullptr);
+  return export_graph_to_btgrade_code(graph, meta_in, allow_lossy, out_doc, out_warnings, code, err);
+}
+
+std::vector<std::string> unrepresentable_constructs(const GradeGraph& graph) {
+  std::vector<std::string> out;
+  for (const auto& n : graph.nodes) {
+    if (n.is_studio_only()) out.push_back("studio_only_op:" + n.op + "#" + std::to_string(n.instance));
+  }
+  return out;
 }
 
 }  // namespace studio

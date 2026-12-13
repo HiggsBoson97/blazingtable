@@ -29,7 +29,8 @@ install-skill:
 	@echo "Installed skills to $(HOME)/.empryo/skills/blazingtable-cli and $(HOME)/.empryo/skills/blazingtable-studio"
 
 audit: build
-	@for b in blazingtable-cli blazingtabled blazingtable-bench blazingtable-batch blazingtable-studio Blazingtable.app/Contents/MacOS/Blazingtable; do \
+	@for b in blazingtable Blazingtable.app/Contents/MacOS/Blazingtable; do \
+	  if [ ! -f "$(BUILD)/$$b" ]; then echo "SKIP $$b (not built)"; continue; fi; \
 	  hits=$$(otool -L "$(BUILD)/$$b" | grep -iE 'gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord' || true); \
 	  if [ -n "$$hits" ]; then echo "FAIL $$b: $$hits"; exit 1; else echo "PASS $$b: 0 forbidden libraries"; fi; \
 	done

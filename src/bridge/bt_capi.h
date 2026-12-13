@@ -7,9 +7,10 @@
 extern "C" {
 #endif
 
-// Unified JSON-driven C ABI for Blazingtable Desktop (v0.5.0).
-// Zero duplicated parameter structs: Desktop and CLI share 100% of PipeState via
-// xmp_codec's declarative JSON protocol and live Unix-socket co-editing.
+// Unified JSON-driven C ABI for Blazingtable Desktop.
+// Zero duplicated parameter structs: the Desktop app and `blazingtable` share
+// 100% of PipeState through module_catalog's declarative JSON protocol, the ONE
+// native `.btgrade` sidecar codec and live Unix-socket co-editing.
 
 typedef struct bt_engine_t bt_engine_t;
 
@@ -42,8 +43,9 @@ bool bt_get_raw_info(bt_engine_t* eng,
                      int32_t* out_orient,
                      bool* out_is_rgb);
 
-// Unified JSON PipeState API (covers ALL 64 IOPs, multi-instance stacks, masks & AI ops)
-bool bt_load_xmp(bt_engine_t* eng, const char* xmp_path, char* err_buf, int err_len);
+// Unified JSON PipeState API (covers every catalogued op, multi-instance stacks,
+// masks and AI ops)
+bool bt_load_btgrade(bt_engine_t* eng, const char* grade_path, char* err_buf, int err_len);
 bool bt_apply_json(bt_engine_t* eng,
                    const char* json_spec,
                    const char* base_dir,
@@ -52,11 +54,11 @@ bool bt_apply_json(bt_engine_t* eng,
 void bt_reset_state(bt_engine_t* eng);
 char* bt_get_state_json(bt_engine_t* eng);   // free with bt_free_string
 char* bt_get_schema_json(void);              // free with bt_free_string
-bool bt_save_xmp(bt_engine_t* eng,
-                 const char* out_xmp_path,
-                 const char* dt_target,
-                 char* err_buf,
-                 int err_len);
+// Writes the ONE native `.btgrade` sidecar (atomic temp + rename).
+bool bt_save_btgrade(bt_engine_t* eng,
+                     const char* out_path,
+                     char* err_buf,
+                     int err_len);
 
 // Zero-copy render straight into a CAMetalLayer/MTKView MTLTexture (120Hz)
 bool bt_render_to_texture(bt_engine_t* eng,
@@ -67,7 +69,7 @@ bool bt_render_to_texture(bt_engine_t* eng,
 // split-wipe and hold-to-compare. Same RAW, EXIF orientation and display
 // options as bt_render_to_texture(), but a neutral 0 EV exposure + AgX tone map
 // instead of the graded stack. Display-only: it never mutates the PipeState and
-// therefore never leaks into a commit, an .xmp or an export.
+// therefore never leaks into a commit, a .btgrade or an export.
 bool bt_render_original_to_texture(bt_engine_t* eng,
                                    void* mtl_texture,
                                    bt_stats_c* out_stats);

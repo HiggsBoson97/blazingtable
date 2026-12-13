@@ -10,8 +10,47 @@
 
 namespace bt {
 
+// Multi-backend RAW decoding ladder (LibRaw -> Apple CoreImage CIRAWFilter ->
+// ImageIO RGB for genuine RGB containers). Every failure is typed: callers get
+// a `DecodeDiagnostic` they can surface verbatim in JSON / RPC / logs instead of
+// a generic "unsupported file format".
+enum class RawDecodeStatus {
+  Ok = 0,
+  FileNotFound,
+  UnsupportedRawCompression,
+  DecodeFailed,
+};
+
+enum class RawBackend {
+  None = 0,
+  LibRaw,
+  CoreImageRaw,
+  ImageIoRgb,
+};
+
+const char* raw_backend_name(RawBackend b);
+// Same value, but the decode ladder's `None` (== total failure) is reported as
+// "failed", so JSON logs carry `libraw | cira | imageio-rgb | failed`.
+const char* raw_backend_json_name(RawBackend b);
+const char* raw_decode_status_name(RawDecodeStatus s);
+
+struct DecodeDiagnostic {
+  RawDecodeStatus status = RawDecodeStatus::Ok;
+  RawBackend backend = RawBackend::None;  // winning backend (None == failed)
+  std::string code;                       // "OK" | "FILE_NOT_FOUND" | ...
+  std::string make;
+  std::string model;
+  int64_t compression = -1;               // TIFF/ARW compression tag when readable
+  std::string detail;                     // human-readable, metadata-aware
+  std::vector<std::string> backend_attempts;
+
+  bool ok() const { return status == RawDecodeStatus::Ok; }
+  std::string message() const;  // "CODE: detail"
+};
+
 struct LoadedRaw {
   RawImageInfo info;
+  DecodeDiagnostic diag;
 #ifdef __OBJC__
   // Zero-copy MTLStorageModeShared buffer:
   // - For Bayer RAW: uint16_t[raw_width * raw_height]
@@ -23,8 +62,10 @@ struct LoadedRaw {
 };
 
 #ifdef __OBJC__
-// Loads RAW (LibRaw) OR HEIC/JPG/PNG/TIFF (Apple ImageIO -> linear Rec2020 FP32)
-// into a zero-copy MTLStorageModeShared buffer.
+// Loads RAW (LibRaw, with a CoreImage CIRAWFilter fallback) OR genuine RGB
+// containers (HEIC/JPG/PNG/TIFF via Apple ImageIO) into a zero-copy
+// MTLStorageModeShared buffer. `err` is the typed `out.diag.message()`; callers
+// that need the structured failure read `out.diag`.
 bool load_raw_zero_copy(id<MTLDevice> device,
                         const std::string& path,
                         LoadedRaw& out,

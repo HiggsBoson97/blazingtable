@@ -267,9 +267,7 @@ public final class PipeDocument {
 
     // Lossless Pipeline State
     public var ops: [PipeOpInstance] = []
-    public var historyEnd: Int = 0
-    public var iopOrderVersion: Int = 4
-    public var sourceXmp: String?
+    public var sourceGrade: String?
     public var renderTick: UInt64 = 0
 
     // Display Options
@@ -867,13 +865,11 @@ public final class PipeDocument {
             jsonOps.append(dict)
         }
 
-        var root: [String: Any] = [
-            "ops": jsonOps,
-            "history_end": historyEnd,
-            "iop_order_version": iopOrderVersion
-        ]
-        if let sourceXmp, !sourceXmp.isEmpty {
-            root["source_xmp"] = sourceXmp
+        // The published declarative contract is exactly `ops` (+ the render hint
+        // that seeds a sidecar); op order is the array order.
+        var root: [String: Any] = ["ops": jsonOps]
+        if let sourceGrade, !sourceGrade.isEmpty {
+            root["source_grade"] = sourceGrade
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]),
@@ -908,9 +904,7 @@ public final class PipeDocument {
         let jsonText = String(cString: cPtr)
         guard let rootVal = JSONVal.parseJSON(jsonText)?.objectValue else { return }
 
-        if let he = rootVal["history_end"]?.intValue { historyEnd = he }
-        if let ver = rootVal["iop_order_version"]?.intValue { iopOrderVersion = ver }
-        if let sx = rootVal["source_xmp"]?.stringValue { sourceXmp = sx }
+        if let sx = rootVal["source_grade"]?.stringValue { sourceGrade = sx }
 
         guard let rawOps = rootVal["ops"]?.arrayValue else { return }
         ops = parseOpInstances(rawOps)
@@ -979,7 +973,7 @@ public final class PipeDocument {
 
     // MARK: - File, Folder & Culling Actions
 
-    public func openURL(_ url: URL, xmpPath: String? = nil) {
+    public func openURL(_ url: URL, gradePath: String? = nil) {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             lastError = "File not found: \(url.path)"
@@ -989,15 +983,15 @@ public final class PipeDocument {
         if isDir.boolValue {
             loadFolder(url)
             if let first = photos.first {
-                loadPhoto(first.url, xmpPath: xmpPath)
+                loadPhoto(first.url, gradePath: gradePath)
             }
         } else {
             loadFolder(url.deletingLastPathComponent())
-            loadPhoto(url, xmpPath: xmpPath)
+            loadPhoto(url, gradePath: gradePath)
         }
     }
 
-    public func loadPhoto(_ url: URL, xmpPath: String? = nil) {
+    public func loadPhoto(_ url: URL, gradePath: String? = nil) {
         guard let eng = engine else {
             lastError = "Metal engine unavailable"
             return
@@ -1031,21 +1025,21 @@ public final class PipeDocument {
         cropModeActive = false
         lastError = nil
 
-        let sidecar = xmpPath ?? (url.path + ".xmp")
+        let sidecar = gradePath ?? (url.path + ".btgrade")
         var sidecarLoaded = false
         if FileManager.default.fileExists(atPath: sidecar) {
-            if bt_load_xmp(eng, sidecar, &errBuf, Int32(errBuf.count)) {
+            if bt_load_btgrade(eng, sidecar, &errBuf, Int32(errBuf.count)) {
                 sidecarLoaded = true
-                sourceXmp = sidecar
+                sourceGrade = sidecar
                 bt_set_display_options(eng, edrEnabled, hdrHeadroomEv, clippingZebras, softProofCS, autoLensEnabled)
                 pullFromEngine()
             } else {
-                sourceXmp = nil
+                sourceGrade = nil
                 ops = Self.defaultOps()
                 pushToEngine()
             }
         } else {
-            sourceXmp = nil
+            sourceGrade = nil
             bt_reset_state(eng)
             ops = Self.defaultOps()
             pushToEngine()
@@ -1241,17 +1235,17 @@ public final class PipeDocument {
     }
 
     @discardableResult
-    public func saveXmp(to url: URL, dtTarget: String = "5.6") -> Bool {
+    public func saveGrade(to url: URL) -> Bool {
         guard let eng = engine else { return false }
         var errBuf = [CChar](repeating: 0, count: 512)
-        if bt_save_xmp(eng, url.path, dtTarget, &errBuf, Int32(errBuf.count)) {
-            sourceXmp = url.path
+        if bt_save_btgrade(eng, url.path, &errBuf, Int32(errBuf.count)) {
+            sourceGrade = url.path
             showToast("Saved \(url.lastPathComponent)")
             return true
         } else {
             let msg = Self.decodeCBuffer(errBuf)
             lastError = msg
-            showToast("Save XMP failed: \(msg)")
+            showToast("Save grade failed: \(msg)")
             return false
         }
     }
@@ -1306,8 +1300,8 @@ public final class PipeDocument {
         var synced = 0
         var errBuf = [CChar](repeating: 0, count: 256)
         for photoURL in targets {
-            let sidecar = photoURL.path + ".xmp"
-            if bt_save_xmp(eng, sidecar, "5.6", &errBuf, Int32(errBuf.count)) {
+            let sidecar = photoURL.path + ".btgrade"
+            if bt_save_btgrade(eng, sidecar, &errBuf, Int32(errBuf.count)) {
                 synced += 1
             }
         }
@@ -1349,9 +1343,9 @@ public final class PipeDocument {
         guard !list.isEmpty else { return }
         if let cur = currentPhotoURL, let idx = list.firstIndex(where: { $0.url == cur }) {
             let nextIdx = (idx + delta + list.count) % list.count
-            loadPhoto(list[nextIdx].url, xmpPath: nil)
+            loadPhoto(list[nextIdx].url, gradePath: nil)
         } else {
-            loadPhoto(list[0].url, xmpPath: nil)
+            loadPhoto(list[0].url, gradePath: nil)
         }
     }
 
@@ -1670,15 +1664,15 @@ public final class PipeDocument {
         }
     }
 
-    public func saveXmpDialog() {
+    public func saveGradeDialog() {
         let panel = NSSavePanel()
         let base = currentPhotoURL?.lastPathComponent ?? "edit"
-        panel.nameFieldStringValue = base + ".xmp"
+        panel.nameFieldStringValue = base + ".btgrade"
         if let dir = currentPhotoURL?.deletingLastPathComponent() {
             panel.directoryURL = dir
         }
         if panel.runModal() == .OK, let url = panel.url {
-            saveXmp(to: url)
+            saveGrade(to: url)
         }
     }
 
@@ -1888,7 +1882,7 @@ extension PipeDocument {
     // MARK: Open
 
     /// Opens the RAW in the Studio Kernel (`doc.open`) and aligns the branch history with the local stack:
-    /// a `.xmp` sidecar seeds an unborn branch via `xmp.import`; otherwise an unborn branch gets a
+    /// a `.btgrade` sidecar seeds an unborn branch via `grade.import`; otherwise an unborn branch gets a
     /// root commit; an existing history without a sidecar is adopted back into the editor.
     fileprivate func openStudioDocument(for url: URL, sidecar: String?) {
         guard let studio else { return }
@@ -1906,12 +1900,12 @@ extension PipeDocument {
                 var seeded = false
                 if let sidecar {
                     do {
-                        let imp = try studio.importXmp(doc: docID, path: sidecar)
+                        let imp = try studio.importGrade(doc: docID, path: sidecar)
                         headCommit = imp.commit
                         activeBranch = imp.branch.isEmpty ? activeBranch : imp.branch
                         seeded = true
                         if !imp.warnings.isEmpty {
-                            showToast("xmp.import: \(imp.warnings.count) note(s)")
+                            showToast("grade.import: \(imp.warnings.count) note(s)")
                         }
                     } catch {
                         // Sidecar holds modules the kernel can't import; fall through to a root commit.
@@ -1963,7 +1957,7 @@ extension PipeDocument {
                 refreshStudioState()
                 return
             } catch let e as StudioKernelError where e.isRevisionConflict && attempt == 0 {
-                // Another actor (MCP agent / CLI) moved the head. The history keeps their commit;
+                // Another actor (agent / CLI) moved the head. The history keeps their commit;
                 // re-read the head and commit the editor's state on top of it.
                 attempt += 1
                 refreshStudioState()
@@ -2110,14 +2104,14 @@ extension PipeDocument {
         }
     }
 
-    // MARK: .xmp Boundary
+    // MARK: .btgrade Boundary
 
     /// Imports a darktable sidecar into the kernel as a new commit and adopts its grade in the editor.
     @discardableResult
-    public func importXmpViaStudio(_ url: URL, branch: String? = nil) -> StudioXmpImportResult? {
+    public func importGradeViaStudio(_ url: URL, branch: String? = nil) -> StudioGradeImportResult? {
         guard let studio, let docID = activeDocId else { return nil }
         do {
-            let r = try studio.importXmp(doc: docID, path: url.path, branch: branch)
+            let r = try studio.importGrade(doc: docID, path: url.path, branch: branch)
             activeBranch = r.branch.isEmpty ? activeBranch : r.branch
             headCommit = r.commit
             recordUndoSnapshotIfNeeded()
@@ -2127,21 +2121,21 @@ extension PipeDocument {
             return r
         } catch {
             studioError = (error as? StudioKernelError)?.description ?? error.localizedDescription
-            showToast("xmp.import failed: \(studioError ?? "")")
+            showToast("grade.import failed: \(studioError ?? "")")
             return nil
         }
     }
 
-    /// Exports the active branch head through the kernel's lossless `.xmp` compiler.
+    /// Exports the active branch head through the kernel's lossless `.btgrade` codec.
     /// Refuses (nothing written) when the graph cannot be expressed losslessly unless `allowLossy`.
     @discardableResult
-    public func exportXmpViaStudio(to url: URL, allowLossy: Bool = false) -> StudioXmpExportResult? {
+    public func exportGradeViaStudio(to url: URL, allowLossy: Bool = false) -> StudioGradeExportResult? {
         guard let studio, let docID = activeDocId else { return nil }
         do {
-            return try studio.exportXmp(doc: docID, path: url.path, allowLossy: allowLossy)
+            return try studio.exportGrade(doc: docID, path: url.path, allowLossy: allowLossy)
         } catch {
             studioError = (error as? StudioKernelError)?.description ?? error.localizedDescription
-            showToast("xmp.export failed: \(studioError ?? "")")
+            showToast("grade.export failed: \(studioError ?? "")")
             return nil
         }
     }

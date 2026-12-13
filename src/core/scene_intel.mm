@@ -1,6 +1,6 @@
 #import "core/scene_intel.h"
 #import "core/raw_loader.h"
-#import "core/xmp_codec.h"
+#import "core/module_catalog.h"
 #import "metal/metal_engine.h"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -334,6 +334,7 @@ static CullResult analyze_one_cull(const std::string& path) {
     return r;
   }
   r.ok = true;
+  r.backend = "imageio-rgb";
   r.thumb_w = w;
   r.thumb_h = h;
 
@@ -820,6 +821,7 @@ std::string format_cull_json(const std::vector<CullResult>& results, double tota
     if (i) os << ",\n";
     os << "    {\"path\":\"" << json_escape(r.path) << "\""
        << ",\"ok\":" << (r.ok ? "true" : "false")
+       << ",\"backend\":\"" << (r.ok ? r.backend : "failed") << "\""
        << ",\"burst_id\":\"" << r.burst_id << "\""
        << ",\"cull_score\":" << r.cull_score
        << ",\"pick_flag\":\"" << r.pick_flag << "\""

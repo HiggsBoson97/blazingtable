@@ -1,7 +1,7 @@
 #pragma once
 
-// Studio Kernel (Stage 2) — ONE headless owner of the GPU pipeline that drives
-// the Desktop (via the C ABI), the CLI and the MCP server equally.
+// Studio Kernel — ONE headless owner of the GPU pipeline that drives the Desktop
+// app (via the C ABI) and `blazingtable agent` equally.
 //
 // Ownership rules:
 //   * The kernel owns exactly one MTLDevice + one MTLCommandQueue. Every
@@ -11,9 +11,9 @@
 //     and render (decode_count == 1, identical CFA buffer address).
 //   * Grades are immutable, content-addressed objects (grade_graph.h). Every
 //     render re-lowers the commit's graph into a PipeState with
-//     lower_graph_to_pipestate() — exactly the code path the .xmp exporter uses —
-//     then executes it through MetalEngine. No render state is retained between
-//     renders, so a render can never observe another branch's grade.
+//     lower_graph_to_pipestate() — exactly the code path the .btgrade exporter
+//     uses — then executes it through MetalEngine. No render state is retained
+//     between renders, so a render can never observe another branch's grade.
 //   * ViewOptions (EDR, zebras, soft-proof, zoom) are display-only. They are
 //     applied to the *lowered PipeState copy* used for a live drawable render
 //     and are NEVER written into the store, the ledger or an export.
@@ -47,7 +47,7 @@ enum class RpcError {
   DocNotFound,
   BranchNotFound,
   CommitNotFound,
-  XmpLossyExport,
+  GradeUnsupportedConstruct,
   DecodeFailed,
   ExportFailed,
   RenderFailed,
@@ -163,8 +163,8 @@ class StudioKernel {
   // Wire dispatch: full JSON-RPC 2.0 response text ("" for notifications).
   std::string dispatch_rpc(const std::string& req_json);
 
-  // Invokes a method with already-parsed JSON arguments (used by the MCP
-  // server, which receives tools/call arguments as an object).
+  // Invokes a method with already-parsed JSON arguments (used by `blazingtable
+  // agent --rpc` and the C ABI, both of which already hold a params object).
   std::string dispatch_method(const std::string& method, const std::string& params_json,
                               const std::string& id_json);
 
@@ -177,7 +177,7 @@ class StudioKernel {
   // hold-to-compare and the split wipe. Geometry (EXIF/flip) is taken from the
   // checked-out branch head so the two halves of a wipe always align; the grade
   // is replaced by a neutral 0 EV exposure + AgX base curve. Display-only: it
-  // mutates neither the store, the ledger, an .xmp nor an export.
+  // mutates neither the store, the ledger, a .btgrade nor an export.
   bool render_original_to_texture(const std::string& doc_id, void* mtl_texture,
                                   const ViewOptions& view, PipeStats& out_stats, std::string& err);
 
@@ -188,17 +188,17 @@ class StudioKernel {
   void* mtl_device() const;
   void* mtl_queue() const;
 
-  // JSON catalogue used by `studio.describe` and the MCP `tools/list`.
+  // JSON catalogue used by `studio.describe` and `blazingtable agent --describe`.
   std::string describe_json() const;
-  std::string tools_json() const;
+  std::string methods_json() const;
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
 
-// Exposed so the MCP server, the C ABI and the tests agree on one list.
-std::string studio_tools_json();
+// Exposed so the agent CLI, the C ABI and the tests agree on one method list.
+std::string studio_methods_json();
 
 }  // namespace studio
 }  // namespace bt

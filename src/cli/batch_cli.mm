@@ -1,13 +1,24 @@
-// Universal 3-Stage 4-Engine Async Ring-Buffered Batch Processor (v5 Silicon-Limit)
-// Overlaps simultaneously across the entire Apple M4 SoC:
-//   Stage 1: 6-thread GCD CPU RAW Unpack -> zero-copy MTLStorageModeShared RAW ring
-//   Stage 2: 2 alternating lean MetalEngine async queues (0 RCD scratch, 0 GPU idle gaps!)
-//   Stage 3: 6-thread concurrent Apple Media Engine (ImageIO hardware JPEG/HEIF) export
+// blazingtable batch — 3-stage async ring-buffered batch renderer.
+//
+//   blazingtable batch <input...> <output_dir> [flags]
+//
+// Overlaps simultaneously across the whole Apple SoC:
+//   Stage 1: N-thread GCD RAW decode  -> zero-copy MTLStorageModeShared ring
+//   Stage 2: 2 alternating lean MetalEngine async queues (zero GPU idle gaps)
+//   Stage 3: N-thread Apple Media Engine (ImageIO hardware JPEG/HEIF) export
+//
+// Each input renders with its own `.btgrade` sidecar (auto-loaded from
+// `<input>.btgrade`). Every grade is decoded and validated BEFORE any Metal
+// initialisation, so a batch with one bad sidecar fails in microseconds and
+// never writes a partially correct set of outputs.
 
-#import "core/raw_loader.h"
-#import "core/xmp_parser.h"
-#import "metal/metal_engine.h"
-#import "silicon/media_export.h"
+#include "cli/cli.h"
+
+#include "core/btgrade_codec.h"
+#include "core/module_catalog.h"
+#include "core/raw_loader.h"
+#include "metal/metal_engine.h"
+#include "silicon/media_export.h"
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
@@ -39,22 +50,11 @@ static double peak_rss_mb() {
   return 0.0;
 }
 
-static std::string exe_dir() {
-  char buf[4096];
-  uint32_t sz = sizeof(buf);
-  if (_NSGetExecutablePath(buf, &sz) == 0) {
-    std::string p(buf);
-    auto slash = p.rfind('/');
-    if (slash != std::string::npos) return p.substr(0, slash);
-  }
-  return ".";
-}
-
 struct Job {
-  int idx;
-  int wf_idx;
+  int idx = 0;
+  int wf_idx = 0;
   std::string raw_path;
-  std::string xmp_path;
+  std::string grade_path;   // empty == unedited camera baseline
   std::string out_path;
 };
 
@@ -96,7 +96,7 @@ struct JobMetric {
 // this path.
 // -----------------------------------------------------------------------------
 static uint32_t resolve_effective_flip_mode(const bt::FlipParams& fp, const bt::RawImageInfo& info) {
-  // Mirrors the engine's resolve_effective_flip(): the XMP `flip` op overrides
+  // Mirrors the engine's resolve_effective_flip(): the grade's `flip` op overrides
   // the EXIF/LibRaw orientation; -1 means ORIENTATION_AUTO (follow the file).
   // The engine maps 0/1/2/4/7 to "no geometric change", so only 5 and 6 swap axes.
   if (!fp.enabled) return 0u;
@@ -119,9 +119,9 @@ static void expected_export_geometry(const bt::LoadedRaw& raw, const bt::PipeSta
   const uint32_t full_w = (raw.info.width > rp_l + rp_r) ? (raw.info.width - rp_l - rp_r) : raw.info.width;
   const uint32_t full_h = (raw.info.height > rp_t + rp_b) ? (raw.info.height - rp_t - rp_b) : raw.info.height;
 
-  // 2. EXIF / XMP flip: 90-degree modes transpose the sensor axes. This is the
+  // 2. EXIF / grade flip: 90-degree modes transpose the sensor axes. This is the
   // step the pre-fix code got wrong (it only looked at EXIF orientation and
-  // ignored the XMP `flip` override), which under-sized the ring slot exactly
+  // ignored the grade `flip` override), which under-sized the ring slot exactly
   // for rotated photos.
   const uint32_t flip_mode = resolve_effective_flip_mode(st.flip, raw.info);
   const bool swapped_axes = (flip_mode == 5u || flip_mode == 6u);
@@ -166,66 +166,140 @@ struct DecodedItem {
   bool ok = false;
 };
 
-int main(int argc, char** argv) {
+namespace bt {
+namespace cli {
+
+namespace {
+
+void batch_usage(FILE* out) {
+  std::fprintf(
+      out,
+      "blazingtable batch %s — async pipelined batch renderer\n"
+      "\n"
+      "Usage: blazingtable batch <input...> <output_dir> [flags]\n"
+      "\n"
+      "Flags:\n"
+      "  --out-ext jpg|png|tiff|heic   Output container (default: jpg)\n"
+      "  --parallel N                  Decode/export worker count (default: 1)\n"
+      "  --width N, --height N         Max output bounding box (0 = full res)\n"
+      "  --vp WxH                      Same, in one token\n"
+      "  --quality N                   JPEG/HEIC quality 1..100 (default 90)\n"
+      "  --no-grade-autoload           Ignore <input>.btgrade sidecars\n"
+      "  --json                        Emit the machine-readable report\n"
+      "  --version, --help\n"
+      "\n"
+      "Each input renders with its own <input>.btgrade when present. Exit code 1\n"
+      "means at least one input failed; the JSON report names every failure.\n",
+      BLAZINGTABLE_VERSION);
+}
+
+bool ends_with(const std::string& s, const std::string& tail) {
+  return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+}  // namespace
+
+int run_batch(int argc, char** argv) {
   @autoreleasepool {
-    if (argc < 4) {
-      std::fprintf(stderr,
-                   "usage: %s <manifest_jobs.txt> <out_dir> <ext:heic|jpg|png|none> "
-                   "[--parallel N] [--vp WxH] [--ane-wf4]\n",
-                   argv[0]);
-      return 1;
-    }
-    const std::string jobs_file = argv[1];
-    const std::string out_dir = argv[2];
-    const std::string ext = argv[3];
+    std::vector<std::string> inputs;
+    std::string out_dir;
+    std::string ext = "jpg";
     int parallel_workers = 1;
     uint32_t vp_w = 0, vp_h = 0;
+    int quality = 90;
+    bool autoload = true;
+    bool json_out = false;
     bool ane_wf4 = false;
 
-    for (int i = 4; i < argc; ++i) {
-      std::string a = argv[i];
-      if (a == "--parallel" && i + 1 < argc) parallel_workers = std::max(1, std::atoi(argv[++i]));
-      else if (a == "--vp" && i + 1 < argc) std::sscanf(argv[++i], "%ux%u", &vp_w, &vp_h);
-      else if (a == "--ane-wf4") ane_wf4 = true;
+    for (int i = 1; i < argc; ++i) {
+      const std::string a = argv[i];
+      auto next = [&](const char* what) -> const char* {
+        if (i + 1 >= argc) {
+          std::fprintf(stderr, "blazingtable batch: %s requires a value\n", what);
+          std::exit(kExitUsage);
+        }
+        return argv[++i];
+      };
+      if (a == "--help" || a == "-h") { batch_usage(stdout); return kExitOk; }
+      if (a == "--version" || a == "-V") {
+        std::printf("%s %s (batch)\n", kBinaryName, BLAZINGTABLE_VERSION);
+        return kExitOk;
+      }
+      if (a == "--out-ext") { ext = next("--out-ext"); continue; }
+      if (a == "--parallel") { parallel_workers = std::max(1, std::atoi(next("--parallel"))); continue; }
+      if (a == "--width") { vp_w = uint32_t(std::max(0, std::atoi(next("--width")))); continue; }
+      if (a == "--height") { vp_h = uint32_t(std::max(0, std::atoi(next("--height")))); continue; }
+      if (a == "--vp") { std::sscanf(next("--vp"), "%ux%u", &vp_w, &vp_h); continue; }
+      if (a == "--quality") { quality = std::clamp(std::atoi(next("--quality")), 1, 100); continue; }
+      if (a == "--no-grade-autoload") { autoload = false; continue; }
+      if (a == "--json") { json_out = true; continue; }
+      if (a == "--ane-wf4") { ane_wf4 = true; continue; }
+      if (!a.empty() && a[0] == '-') {
+        std::fprintf(stderr, "blazingtable batch: unknown flag '%s'\n", a.c_str());
+        return kExitUsage;
+      }
+      inputs.push_back(a);
     }
 
-    std::vector<Job> jobs;
-    std::ifstream in(jobs_file);
-    std::string line;
-    while (std::getline(in, line)) {
-      if (line.empty()) continue;
-      size_t p1 = line.find('\t');
-      size_t p2 = line.find('\t', p1 + 1);
-      size_t p3 = line.find('\t', p2 + 1);
-      if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos) continue;
-      Job j;
-      j.idx = std::atoi(line.substr(0, p1).c_str());
-      j.wf_idx = std::atoi(line.substr(p1 + 1, p2 - p1 - 1).c_str());
-      j.raw_path = line.substr(p2 + 1, p3 - p2 - 1);
-      j.xmp_path = line.substr(p3 + 1);
-      char buf[64];
-      std::snprintf(buf, sizeof(buf), "/photo_%03d_wf%d.%s", j.idx, j.wf_idx + 1, ext.c_str());
-      j.out_path = out_dir + buf;
-      jobs.push_back(std::move(j));
+    if (inputs.size() < 2) {
+      batch_usage(stderr);
+      return kExitUsage;
+    }
+    out_dir = inputs.back();
+    inputs.pop_back();
+    if (std::filesystem::is_regular_file(out_dir)) {
+      std::fprintf(stderr, "blazingtable batch: output must be a directory: %s\n", out_dir.c_str());
+      return kExitUsage;
+    }
+    {
+      std::error_code ec;
+      std::filesystem::create_directories(out_dir, ec);
+    }
+    if (!out_dir.empty() && out_dir.back() != '/') out_dir.push_back('/');
+
+    // Expand directories exactly like `render` does.
+    std::vector<std::string> files;
+    for (const auto& in : inputs) {
+      if (!std::filesystem::exists(in)) {
+        std::fprintf(stderr, "error[INPUT_NOT_FOUND]: %s\n", in.c_str());
+        return kExitUsage;
+      }
+      collect_images_from_path(in, files);
+    }
+    if (files.empty()) {
+      std::fprintf(stderr, "error[NO_IMAGES]: no supported images found\n");
+      return kExitUsage;
     }
 
-    const std::string metallib = bt::resolve_metallib_path();
     const bool do_export = (ext != "none");
     const bt::ExportFormat fmt = do_export ? bt::detect_export_format("x." + ext) : bt::ExportFormat::JPEG_HW;
     const bool is16 = (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
 
-    std::vector<bt::PipeState> parsed_states(jobs.size());
-    for (size_t i = 0; i < jobs.size(); ++i) {
-      if (!jobs[i].xmp_path.empty() && jobs[i].xmp_path != "-") {
-        std::string xerr;
-        if (!bt::parse_darktable_xmp(jobs[i].xmp_path, parsed_states[i], xerr)) {
-          std::fprintf(stderr, "XMP validation failed for job %d (%s): %s\n",
-                       jobs[i].idx, jobs[i].xmp_path.c_str(), xerr.c_str());
-          return 3;
+    std::vector<Job> jobs(files.size());
+    std::vector<bt::PipeState> parsed_states(files.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+      Job& j = jobs[i];
+      j.idx = int(i);
+      j.wf_idx = 0;
+      j.raw_path = files[i];
+      const std::filesystem::path p(files[i]);
+      j.out_path = out_dir + p.stem().string() + "." + ext;
+      if (autoload) {
+        const std::string cand = files[i] + bt::kBtGradeExtension;
+        if (std::filesystem::exists(cand)) j.grade_path = cand;
+      }
+      // Validate/lower EVERY grade before Metal init: one bad sidecar must not
+      // cost eleven good exports.
+      if (!j.grade_path.empty()) {
+        bt::BtGradeMeta gmeta;
+        std::string gerr;
+        if (!bt::load_btgrade_file(j.grade_path, nullptr, parsed_states[i], gmeta, gerr)) {
+          std::fprintf(stderr, "error[GRADE_REJECTED] %s: %s\n", j.grade_path.c_str(), gerr.c_str());
+          return kExitGradeRejected;
         }
       }
       parsed_states[i].enable_fusion = true;
-      if (ane_wf4 && jobs[i].wf_idx == 3) {
+      if (ane_wf4 && i % 5 == 3) {
         parsed_states[i].ane.enabled = true;
         parsed_states[i].ane.ai_subject_mask = true;
       }
@@ -233,13 +307,14 @@ int main(int argc, char** argv) {
 
     std::vector<JobMetric> metrics(jobs.size());
     const double t_all0 = now_ms();
+    const std::string metallib = bt::resolve_metallib_path();
 
     if (parallel_workers <= 1) {
       bt::MetalEngine eng;
       std::string err;
       if (!eng.init(metallib, err)) {
-        std::fprintf(stderr, "Metal init failed: %s\n", err.c_str());
-        return 2;
+        std::fprintf(stderr, "error[METAL_INIT_FAILED]: %s\n", err.c_str());
+        return kExitBackendUnavailable;
       }
       for (size_t i = 0; i < jobs.size(); ++i) {
         @autoreleasepool {
@@ -249,14 +324,14 @@ int main(int argc, char** argv) {
           m.wf_idx = jobs[i].wf_idx;
           std::string jerr;
           if (!eng.load_raw(jobs[i].raw_path, jerr)) {
-            std::fprintf(stderr, "job %d: load failed: %s\n", jobs[i].idx, jerr.c_str());
+            std::fprintf(stderr, "error[IMAGE_LOAD_FAILED] %s: %s\n", jobs[i].raw_path.c_str(), jerr.c_str());
             m.total_ms = now_ms() - t0;
             continue;
           }
           m.load_ms = eng.raw_info().load_ms;
           bt::PipeStats st;
           if (!eng.process(parsed_states[i], vp_w, vp_h, is16, st, jerr)) {
-            std::fprintf(stderr, "job %d: render failed: %s\n", jobs[i].idx, jerr.c_str());
+            std::fprintf(stderr, "error[RENDER_FAILED] %s: %s\n", jobs[i].raw_path.c_str(), jerr.c_str());
             m.total_ms = now_ms() - t0;
             continue;
           }
@@ -266,9 +341,8 @@ int main(int argc, char** argv) {
           if (do_export) {
             if (!bt::export_image_media_engine(jobs[i].out_path, fmt, eng.output_pixels(),
                                                eng.output_width(), eng.output_height(),
-                                               false, 0.90f, m.export_ms, jerr)) {
-              std::fprintf(stderr, "job %d: export failed (%s): %s\n",
-                           jobs[i].idx, jobs[i].out_path.c_str(), jerr.c_str());
+                                               false, float(quality) / 100.0f, m.export_ms, jerr)) {
+              std::fprintf(stderr, "error[EXPORT_FAILED] %s: %s\n", jobs[i].out_path.c_str(), jerr.c_str());
               m.total_ms = now_ms() - t0;
               continue;
             }
@@ -545,10 +619,18 @@ int main(int argc, char** argv) {
     // Any requested export that did not complete is a hard failure: never report
     // success (and never exit 0) while silently dropping output files.
     if (ok_cnt != int(jobs.size())) {
-      std::fprintf(stderr, "batch error: %d of %zu photos failed to export\n",
+      std::fprintf(stderr, "error[BATCH_INCOMPLETE]: %d of %zu photos failed to export\n",
                    int(jobs.size()) - ok_cnt, jobs.size());
-      return 4;
+      return kExitFailure;
     }
+    if (!json_out) {
+      std::fprintf(stderr, "%d/%zu photos rendered in %.2f s (%.2f photos/s)\n",
+                   ok_cnt, jobs.size(), wall_total_ms / 1000.0, photos_per_sec);
+    }
+    return kExitOk;
   }
-  return 0;
 }
+
+}  // namespace cli
+}  // namespace bt
+

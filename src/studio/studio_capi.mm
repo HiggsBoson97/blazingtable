@@ -2,7 +2,7 @@
 //
 // Nothing lives here except argument marshalling: no pixel math, no state, no
 // duplicated document model. The SwiftUI app therefore drives exactly the same
-// kernel the CLI and the MCP server use.
+// kernel `blazingtable agent` uses.
 
 #include "studio/studio_capi.h"
 

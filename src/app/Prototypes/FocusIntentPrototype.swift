@@ -1837,7 +1837,7 @@ public struct FocusIntentPrototype: View {
             FocusPaletteItem(
                 id: "action.matchlook",
                 title: "Match Look…",
-                subtitle: "Copy the look of a reference photo or .xmp",
+                subtitle: "Copy the look of a reference photo or .btgrade",
                 symbol: "square.on.square.dashed",
                 badge: "Action"
             ) {
@@ -1909,13 +1909,13 @@ public struct FocusIntentPrototype: View {
                 presentExportHdr()
             },
             FocusPaletteItem(
-                id: "action.savexmp",
-                title: "Save .xmp Sidecar",
+                id: "action.savegrade",
+                title: "Save .btgrade Grade",
                 subtitle: "Darktable 5.6-compatible sidecar for this photo",
                 symbol: "square.and.arrow.down",
                 badge: "Action"
             ) {
-                presentSaveXmp()
+                presentSaveGrade()
             },
             FocusPaletteItem(
                 id: "action.sync",
@@ -2207,14 +2207,14 @@ public struct FocusIntentPrototype: View {
         doc.runMatchLook(refURL: url, impact: Float(autoImpact))
     }
 
-    private func presentSaveXmp() {
+    private func presentSaveGrade() {
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = defaultBaseName() + ".xmp"
+        panel.nameFieldStringValue = defaultBaseName() + ".btgrade"
         panel.prompt = "Save"
-        panel.message = "Save a darktable 5.6-compatible .xmp sidecar"
+        panel.message = "Save a native Blazingtable .btgrade grade sidecar"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        doc.saveXmp(to: url)
+        doc.saveGrade(to: url)
     }
 
     private func presentExportFull() {

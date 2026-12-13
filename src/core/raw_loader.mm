@@ -1,11 +1,13 @@
 #import "core/raw_loader.h"
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #include <libraw/libraw.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -14,12 +16,34 @@
 
 namespace bt {
 
+const char* raw_backend_name(RawBackend b) {
+  switch (b) {
+    case RawBackend::LibRaw: return "libraw";
+    case RawBackend::CoreImageRaw: return "ciraw";
+    case RawBackend::ImageIoRgb: return "imageio-rgb";
+    case RawBackend::None: break;
+  }
+  return "none";
+}
+
+const char* raw_backend_json_name(RawBackend b) {
+  if (b == RawBackend::None) return "failed";
+  return raw_backend_name(b);
+}
+
+std::string DecodeDiagnostic::message() const {
+  if (status == RawDecodeStatus::Ok) return "OK";
+  return std::string(raw_decode_status_name(status)) + ": " + detail;
+}
+
 namespace {
 
 static double now_ms() {
   using clk = std::chrono::steady_clock;
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
+
+static std::string typed_failure(const DecodeDiagnostic& d) { return d.message(); }
 
 static void mat3_mul(const float A[9], const float B[9], float C[9]) {
   for (int r = 0; r < 3; ++r) {
@@ -189,6 +213,129 @@ static float probe_tiff_exif_iso(const std::string& path) {
   }
   std::fclose(fp);
   return iso;
+}
+
+
+// TIFF/ARW IFD walk used only for *diagnostics*: when every decoder refuses a
+// file we still report the real camera Make/Model and the compression tag
+// instead of "unsupported file format".
+struct TiffTags {
+  std::string make;
+  std::string model;
+  int64_t compression = -1;
+  uint64_t compression_pixels = 0;  // pixel count of the IFD that owns `compression`
+  bool any = false;
+};
+
+static std::string tiff_read_ascii(FILE* fp, uint64_t off, uint32_t count) {
+  if (count == 0 || count > 512) return {};
+  std::string s(count, '\0');
+  if (!file_read_at(fp, off, s.data(), count)) return {};
+  while (!s.empty() && (s.back() == '\0' || s.back() == ' ' || s.back() == '\n')) s.pop_back();
+  return s;
+}
+
+static void tiff_scan_ifd(FILE* fp, uint64_t ifd, bool le, int depth, TiffTags& out) {
+  if (depth > 3 || ifd < 8 || ifd >= (1ull << 30)) return;
+  uint16_t n = 0;
+  if (!tiff_rd16(fp, ifd, le, n) || n == 0 || n > 4096) return;
+  std::vector<uint64_t> sub_ifds;
+  uint64_t exif_ifd = 0;
+  // Per-IFD aggregation: ImageWidth/ImageLength/Compression may appear in any
+  // order, so the IFD's own compression is only promoted once every entry has
+  // been read.
+  int64_t ifd_compression = -1;
+  uint64_t ifd_w = 0, ifd_h = 0;
+  for (uint16_t i = 0; i < n; ++i) {
+    const uint64_t e = ifd + 2 + uint64_t(i) * 12;
+    uint16_t tag = 0, type = 0;
+    uint32_t count = 0;
+    if (!tiff_rd16(fp, e, le, tag) || !tiff_rd16(fp, e + 2, le, type) ||
+        !tiff_rd32(fp, e + 4, le, count)) continue;
+    if (tag == 0x010F || tag == 0x0110) {
+      std::string v;
+      if (count > 4) {
+        uint32_t off = 0;
+        if (tiff_rd32(fp, e + 8, le, off)) v = tiff_read_ascii(fp, off, count);
+      } else if (count > 0) {
+        v = tiff_read_ascii(fp, e + 8, count);
+      }
+      if (tag == 0x010F && out.make.empty()) out.make = v;
+      if (tag == 0x0110 && out.model.empty()) out.model = v;
+      out.any = out.any || !v.empty();
+    } else if (tag == 0x0100 || tag == 0x0101) {
+      if (count < 1) continue;
+      uint64_t v = 0;
+      if (type == 3) { uint16_t x = 0; if (tiff_rd16(fp, e + 8, le, x)) v = x; }
+      else if (type == 4) { uint32_t x = 0; if (tiff_rd32(fp, e + 8, le, x)) v = x; }
+      if (tag == 0x0100) ifd_w = v;
+      else ifd_h = v;
+    } else if (tag == 0x0103 && count >= 1) {
+      int64_t v = -1;
+      if (type == 3) { uint16_t x = 0; if (tiff_rd16(fp, e + 8, le, x)) v = x; }
+      else if (type == 4) { uint32_t x = 0; if (tiff_rd32(fp, e + 8, le, x)) v = x; }
+      if (v > 0) ifd_compression = v;
+      out.any = out.any || v > 0;
+    } else if (tag == 0x8769 && type == 4) {
+      uint32_t v = 0;
+      if (tiff_rd32(fp, e + 8, le, v)) exif_ifd = v;
+    } else if (tag == 0x014A && (type == 3 || type == 4) && count >= 1) {
+      // SubIFDs: an array of IFD offsets. Up to 4 bytes fit inline in the entry
+      // (one LONG or two SHORTs); a longer array lives at the offset stored in
+      // the value field. Count == 1 means the value IS the SubIFD offset, not a
+      // pointer to a one-element array.
+      const uint32_t elem = (type == 4) ? 4u : 2u;
+      uint64_t base = e + 8;
+      if (uint64_t(count) * elem > 4u) {
+        uint32_t off = 0;
+        if (!tiff_rd32(fp, e + 8, le, off) || off == 0) continue;
+        base = off;
+      }
+      const uint32_t nsub = std::min<uint32_t>(count, 8);
+      for (uint32_t k = 0; k < nsub; ++k) {
+        uint32_t v = 0;
+        if (elem == 4) {
+          if (!tiff_rd32(fp, base + uint64_t(k) * 4, le, v)) continue;
+        } else {
+          uint16_t x = 0;
+          if (!tiff_rd16(fp, base + uint64_t(k) * 2, le, x)) continue;
+          v = x;
+        }
+        if (v >= 8) sub_ifds.push_back(v);
+      }
+    }
+  }
+  if (ifd_compression >= 1) {
+    // Sony ARW (and many DNGs) carry a JPEG thumbnail in IFD0/IFD1 and the real
+    // sensor data in a SubIFD. Reporting the thumbnail's compression (6) instead
+    // of the RAW SubIFD's (e.g. 32766 = ARW Compressed 2) is a lie, so the
+    // largest image in the file owns the diagnostic. Ties (both dimensions
+    // unknown) prefer a RAW compression over a plain thumbnail code.
+    const uint64_t pixels = (ifd_w > 0 && ifd_h > 0) ? ifd_w * ifd_h : 0;
+    const bool better = out.compression < 0 || pixels > out.compression_pixels ||
+                        (pixels == out.compression_pixels && ifd_compression > 1 &&
+                         out.compression <= 1);
+    if (better) {
+      out.compression = ifd_compression;
+      out.compression_pixels = pixels;
+    }
+  }
+  if (exif_ifd) tiff_scan_ifd(fp, exif_ifd, le, depth + 1, out);
+  for (uint64_t s : sub_ifds) tiff_scan_ifd(fp, s, le, depth + 1, out);
+}
+
+static TiffTags probe_tiff_tags(const std::string& path) {
+  TiffTags tags;
+  FILE* fp = std::fopen(path.c_str(), "rb");
+  if (!fp) return tags;
+  uint8_t hdr[8];
+  if (file_read_at(fp, 0, hdr, 8) && (hdr[0] == 'I' || hdr[0] == 'M')) {
+    const bool le = (hdr[0] == 'I');
+    uint32_t ifd0 = 0;
+    if (tiff_rd32(fp, 4, le, ifd0)) tiff_scan_ifd(fp, ifd0, le, 0, tags);
+  }
+  std::fclose(fp);
+  return tags;
 }
 
 static int32_t exif_orient_to_libraw_flip(int32_t exif_o) {
@@ -613,30 +760,126 @@ static bool parse_pfm_header(FILE* fp, uint32_t& w, uint32_t& h, bool& is_rgb, f
 
 }  // namespace
 
-bool load_raw_zero_copy(id<MTLDevice> device,
-                        const std::string& path,
-                        LoadedRaw& out,
-                        std::string& err) {
-  const double t0 = now_ms();
-  out = LoadedRaw{};
 
-  if (is_rgb_container_ext(path)) {
-    return load_rgb_image_imageio(device, path, out, t0, err);
+// =============================================================================
+// Backend 2: Apple CoreImage `CIRAWFilter` (native RAW decoder).
+// ZERO-COPY: the FP32 image is rendered straight into an MTLBuffer-backed
+// RGBA32Float texture in extended linear Rec.2020, never through a CPU loop.
+// =============================================================================
+static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path, LoadedRaw& out,
+                                double t0, std::string& err) {
+  if (@available(macOS 12.0, *)) {
+    @autoreleasepool {
+      NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+      CIRAWFilter* filter = [CIRAWFilter filterWithImageURL:url];
+      if (!filter) {
+        err = "CIRAWFilter does not support this file";
+        return false;
+      }
+      // Decode scene-linear: no boost, no gamut mapping, no lens correction, no
+      // rotation (orientation is applied exactly once by the Metal flip stage).
+      filter.boostAmount = 0.0f;
+      filter.boostShadowAmount = 0.0f;
+      filter.gamutMappingEnabled = NO;
+      if ([filter isLensCorrectionSupported]) filter.lensCorrectionEnabled = NO;
+      filter.scaleFactor = 1.0f;
+      filter.orientation = kCGImagePropertyOrientationUp;
+
+      CIImage* image = filter.outputImage;
+      if (!image) {
+        err = "CIRAWFilter produced no output image";
+        return false;
+      }
+      const CGRect ext = image.extent;
+      const uint32_t w = uint32_t(std::max(0.0, std::floor(ext.size.width)));
+      const uint32_t h = uint32_t(std::max(0.0, std::floor(ext.size.height)));
+      if (w == 0 || h == 0) {
+        err = "CIRAWFilter output extent is empty";
+        return false;
+      }
+
+      MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                              width:w
+                                                                             height:h
+                                                                          mipmapped:NO];
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+      td.storageMode = MTLStorageModeShared;
+      const size_t row_bytes = size_t(w) * sizeof(float) * 4;
+      id<MTLBuffer> buf = [device newBufferWithLength:row_bytes * h options:MTLResourceStorageModeShared];
+      if (!buf) {
+        err = "Failed to allocate MTLStorageModeShared buffer for CIRAWFilter output";
+        return false;
+      }
+      id<MTLTexture> tex = [buf newTextureWithDescriptor:td offset:0 bytesPerRow:row_bytes];
+      if (!tex) {
+        err = "Failed to wrap MTLStorageModeShared buffer in a RGBA32Float texture";
+        return false;
+      }
+
+      CGColorSpaceRef linear2020 = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearITUR_2020);
+      CIContext* ctx = [CIContext contextWithMTLDevice:device options:@{
+        kCIContextWorkingColorSpace : (__bridge id)linear2020,
+        kCIContextOutputColorSpace : (__bridge id)linear2020,
+        kCIContextUseSoftwareRenderer : @NO,
+      }];
+      if (!ctx) {
+        CGColorSpaceRelease(linear2020);
+        err = "Failed to create a Metal CIContext for CIRAWFilter";
+        return false;
+      }
+      [ctx render:image
+        toMTLTexture:tex
+       commandBuffer:nil
+              bounds:CGRectMake(0, 0, w, h)
+          colorSpace:linear2020];
+      CGColorSpaceRelease(linear2020);
+
+      const ImageIoMeta meta = probe_imageio_metadata(path);
+      out.raw_buffer = buf;
+      out.info.is_rgb_input = true;
+      out.info.decoder_backend = "ciraw";
+      out.info.raw_width = w;
+      out.info.raw_height = h;
+      out.info.width = w;
+      out.info.height = h;
+      out.info.rawprepare_width = w;
+      out.info.rawprepare_height = h;
+      out.info.exif_width = w;
+      out.info.exif_height = h;
+      out.info.flip = 0;
+      out.info.exif_orientation = 1;
+      out.info.make = meta.make;
+      out.info.model = meta.model;
+      out.info.capture_datetime = meta.datetime;
+      if (meta.iso > 0.0f) out.info.iso = meta.iso;
+      out.info.has_auto_lens = true;
+      out.info.auto_lens_source = "ciraw_native";
+      out.info.auto_lens_sharpness = 0.45f;
+      const float eye[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+      std::memcpy(out.info.cam_to_rec2020, eye, sizeof(eye));
+      std::memcpy(out.info.cam_to_srgb, eye, sizeof(eye));
+      out.info.load_ms = now_ms() - t0;
+      return true;
+    }
   }
+  err = "CIRAWFilter requires macOS 12 or newer";
+  return false;
+}
 
+static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path, LoadedRaw& out,
+                                  double t0, std::string& err) {
+  out = LoadedRaw{};
   // Heap-allocate LibRaw: sizeof(LibRaw) > 512 KB exceeds macOS GCD worker thread stack!
   auto lr_ptr = std::make_unique<LibRaw>();
   LibRaw& lr = *lr_ptr;
   int rc = lr.open_file(path.c_str());
   if (rc != LIBRAW_SUCCESS) {
-    // Fallback to ImageIO in case a non-RAW image has an unusual extension
-    if (load_rgb_image_imageio(device, path, out, t0, err)) return true;
-    err = std::string("LibRaw open_file failed: ") + libraw_strerror(rc);
+    err = std::string("open_file failed: ") + libraw_strerror(rc);
     return false;
   }
   rc = lr.unpack();
   if (rc != LIBRAW_SUCCESS) {
-    err = std::string("LibRaw unpack failed: ") + libraw_strerror(rc);
+    err = std::string("unpack failed: ") + libraw_strerror(rc);
     return false;
   }
 
@@ -654,8 +897,8 @@ bool load_raw_zero_copy(id<MTLDevice> device,
 
   const uint16_t* raw_img = lr.imgdata.rawdata.raw_image;
   if (!raw_img) {
-    err = is_xtrans ? "RAW file does not contain X-Trans 16-bit CFA data"
-                    : "RAW file does not contain Bayer 16-bit CFA data";
+    err = is_xtrans ? "file does not contain X-Trans 16-bit CFA data"
+                    : "file does not contain Bayer 16-bit CFA data";
     return false;
   }
 
@@ -791,8 +1034,120 @@ bool load_raw_zero_copy(id<MTLDevice> device,
     return false;
   }
   std::memcpy(out.raw_buffer.contents, raw_img, nbytes);
+  out.info.decoder_backend = "libraw";
   out.info.load_ms = now_ms() - t0;
   return true;
+}
+
+bool load_raw_zero_copy(id<MTLDevice> device,
+                        const std::string& path,
+                        LoadedRaw& out,
+                        std::string& err) {
+  const double t0 = now_ms();
+  out = LoadedRaw{};
+  err.clear();
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    out.diag.status = RawDecodeStatus::FileNotFound;
+    out.diag.backend = RawBackend::None;
+    out.diag.code = raw_decode_status_name(out.diag.status);
+    out.diag.detail = "no such file: " + path;
+    err = out.diag.message();
+    return false;
+  }
+
+  // Genuine RGB containers are decoded by ImageIO only. A RAW file is never
+  // "recovered" through the ImageIO RGB path (that would silently export an
+  // 8-bit preview as a graded scene-linear RAW).
+  if (is_rgb_container_ext(path)) {
+    const bool ok = load_rgb_image_imageio(device, path, out, t0, err);
+    out.diag.backend_attempts.push_back(std::string("imageio-rgb: ") + (ok ? "ok" : err));
+    if (ok) {
+      out.diag.status = RawDecodeStatus::Ok;
+      out.diag.backend = RawBackend::ImageIoRgb;
+      out.diag.code = raw_decode_status_name(out.diag.status);
+      out.diag.make = out.info.make;
+      out.diag.model = out.info.model;
+      out.info.decoder_backend = "imageio-rgb";
+      return true;
+    }
+    out.diag.status = RawDecodeStatus::DecodeFailed;
+    out.diag.backend = RawBackend::None;
+    out.diag.code = raw_decode_status_name(out.diag.status);
+    out.diag.detail = err;
+    err = out.diag.message();
+    return false;
+  }
+
+  // Backend 1: LibRaw (zero-copy uint16 CFA, X-Trans aware).
+  std::string libraw_err;
+  if (load_raw_with_libraw(device, path, out, t0, libraw_err)) {
+    out.diag.status = RawDecodeStatus::Ok;
+    out.diag.backend = RawBackend::LibRaw;
+    out.diag.code = raw_decode_status_name(out.diag.status);
+    out.diag.make = out.info.make;
+    out.diag.model = out.info.model;
+    // The RAW image's real compression code (Sony 32766 = ARW Compressed 2,
+    // DNG 7 = lossless JPEG, ...), taken from the IFD that owns the sensor data
+    // — never the JPEG thumbnail's code. Keeps `render --log-json` honest about
+    // which container variant the decoder accepted.
+    out.diag.compression = probe_tiff_tags(path).compression;
+    out.diag.backend_attempts.push_back("libraw: ok");
+    return true;
+  }
+  std::vector<std::string> attempts;
+  attempts.push_back(std::string("libraw: ") + libraw_err);
+
+  // Metadata-aware diagnosis: the real camera identity + compression tag even
+  // when every decoder refuses the file.
+  const TiffTags tags = probe_tiff_tags(path);
+  const ImageIoMeta meta = probe_imageio_metadata(path);
+  std::string make = !tags.make.empty() ? tags.make : meta.make;
+  std::string model = !tags.model.empty() ? tags.model : meta.model;
+  const int64_t compression = tags.compression;
+  out = LoadedRaw{};
+
+  // Backend 2: Apple CoreImage CIRAWFilter.
+  std::string ciraw_err;
+  if (load_raw_with_ciraw(device, path, out, t0, ciraw_err)) {
+    out.diag.status = RawDecodeStatus::Ok;
+    out.diag.backend = RawBackend::CoreImageRaw;
+    out.diag.code = raw_decode_status_name(out.diag.status);
+    out.diag.make = out.info.make.empty() ? make : out.info.make;
+    out.diag.model = out.info.model.empty() ? model : out.info.model;
+    out.diag.compression = compression;
+    out.diag.backend_attempts = attempts;
+    out.diag.backend_attempts.push_back("ciraw: ok");
+    return true;
+  }
+  attempts.push_back(std::string("ciraw: ") + ciraw_err);
+  out = LoadedRaw{};
+
+  const bool unsupported_compression =
+      compression > 1 || libraw_err.find("Unsupported") != std::string::npos ||
+      libraw_err.find("unsupported") != std::string::npos;
+  out.diag.status = unsupported_compression ? RawDecodeStatus::UnsupportedRawCompression
+                                            : RawDecodeStatus::DecodeFailed;
+  out.diag.backend = RawBackend::None;
+  out.diag.code = raw_decode_status_name(out.diag.status);
+  out.diag.make = make;
+  out.diag.model = model;
+  out.diag.compression = compression;
+  out.diag.backend_attempts = attempts;
+
+  std::string ident = make;
+  if (!model.empty()) ident += ident.empty() ? model : (" " + model);
+  if (ident.empty()) ident = "unknown camera";
+  std::string detail = ident;
+  if (compression > 0) detail += " (compression " + std::to_string(compression) + ")";
+  detail += "; ";
+  for (size_t i = 0; i < attempts.size(); ++i) {
+    if (i) detail += "; ";
+    detail += attempts[i];
+  }
+  out.diag.detail = detail;
+  err = out.diag.message();
+  return false;
 }
 
 bool probe_raster_mask_dims(const std::string& path,
@@ -972,6 +1327,16 @@ bool extract_embedded_preview(const std::string& path,
     out.ms = now_ms() - t0;
     return true;
   }
+}
+
+const char* raw_decode_status_name(RawDecodeStatus s) {
+  switch (s) {
+    case RawDecodeStatus::Ok: return "OK";
+    case RawDecodeStatus::FileNotFound: return "FILE_NOT_FOUND";
+    case RawDecodeStatus::UnsupportedRawCompression: return "UNSUPPORTED_RAW_COMPRESSION";
+    case RawDecodeStatus::DecodeFailed: return "DECODE_FAILED";
+  }
+  return "DECODE_FAILED";
 }
 
 }  // namespace bt

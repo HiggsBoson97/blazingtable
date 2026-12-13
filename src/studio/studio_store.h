@@ -20,9 +20,9 @@
 // components. They are validated against a strict allow-list
 // ([A-Za-z0-9._:-], <= 128 chars, no "..") before any path is built, and
 // init() additionally proves the canonical document directory stays inside the
-// store root, so no RPC/MCP input can escape the store.
+// store root, so no RPC input can escape the store.
 //
-// MUST NOT depend on darktable XMP parser or codec headers.
+// MUST NOT depend on the sidecar codec or the module catalog headers.
 
 #include "studio/grade_graph.h"
 

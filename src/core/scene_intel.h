@@ -16,6 +16,9 @@ struct CullResult {
   double cpu_ms = 0.0;  // per-item CLOCK_THREAD_CPUTIME_ID (never the batch wall time)
   double wall_ms = 0.0; // per-item elapsed wall time
   std::string burst_id; // burst grouping (>= 2.0 s gap starts a new burst)
+  // Preview decode backend: "imageio-rgb" (Media Engine / ImageIO thumbnail,
+  // the only path culling uses) or "failed" when no preview could be decoded.
+  std::string backend = "failed";
 
   // Focus & Vision ANE Face/Eye telemetry
   float raw_sharpness = 0.0f;     // continuous RMS Laplacian (no 0..100 saturation)

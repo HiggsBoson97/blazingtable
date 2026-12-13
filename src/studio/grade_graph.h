@@ -14,8 +14,8 @@
 //   * OutputSpec (render target) and ViewOptions (display-only) are NOT part of
 //     the grade graph or commit hashes. They are hashed on their own so a
 //     viewport setting can never invalidate a render cache or a grade identity.
-//   * This header/impl MUST NOT depend on darktable XMP parser or codec headers.
-//     darktable's .xmp format lives strictly at the boundary (xmp_boundary.h).
+//   * This header/impl MUST NOT depend on the .btgrade codec or the module
+//     catalog. Serialization lives strictly at the boundary (btgrade_boundary.h).
 
 #include <array>
 #include <cstdint>
@@ -159,7 +159,7 @@ struct GradeNode {
   std::optional<GradeMask> mask;
   GradeBlend blend;
 
-  // Studio-only nodes (op prefix "studio_") are never representable in .xmp.
+  // Studio-only nodes (op prefix "studio_") are never representable in .btgrade.
   bool is_studio_only() const { return op.rfind("studio_", 0) == 0; }
 };
 
@@ -257,6 +257,12 @@ bool validate_graph(const GradeGraph& graph, std::string& err);
 
 // Applies the float32 normalization rule (-0.0f -> +0.0f) in place.
 GradeGraph normalize_graph(GradeGraph graph);
+
+// Canonical parameter order for a node: sorted by key, insertion order kept on
+// ties. Shared by the binary hash encoder and every JSON emitter (edit-spec and
+// `.btgrade`), so hashing a graph never depends on the order parameters were
+// pushed in and a document round-trip is byte-stable.
+std::vector<const GradeParamValue*> canonical_params(const GradeNode& node);
 
 // Sorted list of changed operation names between two graphs ("exposure#0" form).
 std::vector<std::string> changed_ops(const GradeGraph& before, const GradeGraph& after);

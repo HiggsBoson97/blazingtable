@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/lut_style_loader.h"
+#include "core/lut_loader.h"
 #include "core/raw_loader.h"
 #include "core/types.h"
 #include "metal/shader_fuser.h"
@@ -35,6 +35,9 @@ class MetalEngine {
   bool load_raw(const std::string& path, std::string& err);
   void set_preloaded_raw(LoadedRaw&& raw);
   const RawImageInfo& raw_info() const { return raw_.info; }
+  // Typed decode telemetry (winning backend, compression tag, attempts) for the
+  // last load_raw() call, valid on success AND on failure.
+  const DecodeDiagnostic& raw_diagnostic() const { return raw_.diag; }
   bool has_raw() const { return raw_.raw_buffer != nil; }
 
   bool submit_async(const PipeState& state,
