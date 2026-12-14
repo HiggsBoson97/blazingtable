@@ -306,6 +306,7 @@ static void parse_json_mask(const JsonVal& jmask,
     out.ai.feather = std::clamp(ai->get_f("feather", 0.02f), 0.002f, 0.5f);
     out.ai.invert = ai->get_b("invert", false);
     out.ai.export_png_path = ai->get_s("export_png", "");
+    out.ai.export_overlay_path = ai->get_s("export_overlay", "");
     if (const auto* pts = ai->get("points"); pts && pts->is_arr()) {
       for (const auto& pt : pts->arr) {
         if (!pt.is_obj()) continue;

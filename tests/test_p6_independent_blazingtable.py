@@ -239,7 +239,7 @@ def jpeg_meta(data: bytes) -> dict:
     return meta
 
 
-def fake_unsupported_raw(path: Path, make="SONY", model="ILCE-7M5", compression=32766) -> Path:
+def fake_unsupported_raw(path: Path, make="FAKECAM", model="PRO-999", compression=65001) -> Path:
     """Craft a minimal TIFF carrying camera identity + an unknown compression tag.
 
     This is the only way to prove the undecodable-RAW contract deterministically:
@@ -829,7 +829,7 @@ def section_pipelines(tmp: Path, src: Path, grade: Path) -> None:
     H.check("batch with an undecodable input exits 1", rc == 1, f"rc={rc}")
     H.check("batch names the failure code", "IMAGE_LOAD_FAILED" in (err + out), (err + out)[:300])
     H.check("batch names the camera and compression",
-            "UNSUPPORTED_RAW_COMPRESSION" in (err + out) and "32766" in (err + out),
+            "UNSUPPORTED_RAW_COMPRESSION" in (err + out) and "65001" in (err + out),
             (err + out)[:400])
     H.check("batch still exports the good photo",
             bad_rep.get("photos_ok") == 1 and bad_rep.get("photos_total") == 2, bad_rep)
@@ -868,8 +868,8 @@ def section_pipelines(tmp: Path, src: Path, grade: Path) -> None:
     H.check("cull survives an undecodable RAW (exit 0)", rc == 0, f"rc={rc} {err[:200]}")
     H.check("cull marks it as not ok", item.get("ok") is False, item)
     H.check("cull reports the typed unsupported-compression error",
-            str(item.get("error", "")).startswith("UNSUPPORTED_RAW_COMPRESSION: SONY ILCE-7M5")
-            and "32766" in str(item.get("error", "")), item.get("error"))
+            str(item.get("error", "")).startswith("UNSUPPORTED_RAW_COMPRESSION: FAKECAM PRO-999")
+            and "65001" in str(item.get("error", "")), item.get("error"))
     H.check("cull sends an undecodable frame to review", item.get("pick_flag") == "review", item)
 
     rc, out, err, _ = cli("cull", tmp / "does-not-exist", "--json")
@@ -885,9 +885,9 @@ def section_pipelines(tmp: Path, src: Path, grade: Path) -> None:
     doc = jload(out) or {}
     H.check("render of an undecodable RAW exits 1", rc == 1, f"rc={rc}")
     H.eq("render names the typed decode status", doc.get("code"), "UNSUPPORTED_RAW_COMPRESSION")
-    H.eq("render reports the camera make", doc.get("make"), "SONY")
-    H.eq("render reports the camera model", doc.get("model"), "ILCE-7M5")
-    H.eq("render reports the compression tag", doc.get("compression"), 32766)
+    H.eq("render reports the camera make", doc.get("make"), "FAKECAM")
+    H.eq("render reports the camera model", doc.get("model"), "PRO-999")
+    H.eq("render reports the compression tag", doc.get("compression"), 65001)
     H.check("render records every backend attempt",
             len(doc.get("attempts") or []) >= 1 and not (tmp / "nope.jpg").exists(),
             doc.get("attempts"))
@@ -917,24 +917,15 @@ def section_real_world(tmp: Path) -> None:
         rc, out, err, ms = cli("render", arw, tmp / "arw.jpg", "--overwrite",
                                "--width", "800", "--log-json")
         doc = jload(out) or {}
-        if rc == 0:
-            H.check("ARW decodes natively through a real backend",
-                    doc.get("ok") is True and doc.get("backend") in ("libraw", "ciraw"),
-                    doc.get("backend"))
-            H.check("ARW render has zero NaN/Inf",
-                    (doc.get("audit") or {}).get("nan_count") == 0, doc.get("audit"))
-            H.check("ARW render is a real image",
-                    (tmp / "arw.jpg").is_file() and (tmp / "arw.jpg").stat().st_size > 4096)
-        else:
-            detail = json.dumps(doc) + err
-            H.check("unreadable ARW fails loudly with a typed status (1)",
-                    rc == 1 and doc.get("code") == "UNSUPPORTED_RAW_COMPRESSION", detail[:300])
-            H.check("failure names the camera model (ILCE-7M5)", "ILCE-7M5" in detail,
-                    detail[:300])
-            H.check("failure names the compression tag (32766)", "32766" in detail, detail[:300])
-            H.check("failure lists the backends that were tried",
-                    len(doc.get("attempts") or []) >= 2, doc.get("attempts"))
-            H.check("failure never yields a placeholder export", not (tmp / "arw.jpg").exists())
+        H.check("Sony A7 V ARW 6.0 (32766) decodes natively via vendored libraw",
+                rc == 0 and doc.get("ok") is True and doc.get("backend") == "libraw"
+                and doc.get("compression") == 32766,
+                f"rc={rc} backend={doc.get('backend')} comp={doc.get('compression')} err={err[:200]}")
+        H.check("ARW render has zero NaN/Inf",
+                (doc.get("audit") or {}).get("nan_count") == 0
+                and (doc.get("audit") or {}).get("inf_count") == 0, doc.get("audit"))
+        H.check("ARW render is a real image",
+                (tmp / "arw.jpg").is_file() and (tmp / "arw.jpg").stat().st_size > 4096)
 
         rc, out, err, _ = cli("cull", arw, "--json")
         cl = jload(out) or {}

@@ -12,6 +12,7 @@ Proves all 4 native AI features end-to-end (0 ONNX Runtime, 0 forbidden libs):
 
 import json
 import math
+import os
 import random
 import struct
 import subprocess
@@ -84,13 +85,43 @@ def main():
         tmp = Path(td)
 
         # ---------------------------------------------------------------------
-        # A1: --list-ai-models discovery
+        # A0: Fail-loud [MODEL_NOT_INSTALLED] (exit code 4) on empty models dir
+        # ---------------------------------------------------------------------
+        empty_models = tmp / "empty_models"
+        empty_models.mkdir()
+        empty_env = dict(os.environ, BLAZINGTABLE_MODELS=str(empty_models))
+        fl_dng = tmp / "fl_256x176.dng"
+        assert btio.run([str(GEN_DNG), str(fl_dng), "256", "176"])[0] == 0
+        fl_ok = True
+        fl_details = []
+        for tag, extra_args in (
+            ("models_verify", ["models", "verify", "--json"]),
+            ("ai_mask", ["render", str(fl_dng), str(tmp / "fl1.png"), "--ai-mask", "subject", "--log-json"]),
+            ("ai_raw_denoise", ["render", str(fl_dng), str(tmp / "fl2.png"), "--ai-raw-denoise", "0.5", "--log-json"]),
+            ("ai_denoise", ["render", str(fl_dng), str(tmp / "fl3.png"), "--ai-denoise", "0.5", "--log-json"]),
+            ("ai_upscale", ["render", str(fl_dng), str(tmp / "fl4.png"), "--ai-upscale", "2", "--log-json"]),
+        ):
+            p = subprocess.run([str(BT_CLI)] + extra_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, env=empty_env)
+            comb = p.stdout + "\n" + p.stderr
+            ok_one = (p.returncode == 4 and "MODEL_NOT_INSTALLED" in comb)
+            fl_ok = fl_ok and ok_one
+            fl_details.append(f"{tag}=rc{p.returncode}")
+        check("A0_fail_loud_model_not_installed", fl_ok, ", ".join(fl_details))
+
+        # ---------------------------------------------------------------------
+        # A1: --list-ai-models discovery (canonical v0.9.0 CoreML backends)
         # ---------------------------------------------------------------------
         rc, out, err, _ = btio.run([str(BT_CLI), "--list-ai-models"])
         jm = json.loads(out)
         tasks = {t["task"]: t["active_backend"] for t in jm.get("tasks", [])}
         check("A1_list_ai_models",
-              rc == 0 and jm.get("onnx_runtime") is False and jm.get("apple_silicon_native") is True and len(tasks) == 4,
+              rc == 0 and jm.get("onnx_runtime") is False and jm.get("apple_silicon_native") is True
+              and len(tasks) == 4
+              and tasks.get("ai_mask") == "coreml_sam31_birefnet_gpu"
+              and tasks.get("ai_raw_denoise") == "coreml_ansel_raw_ane"
+              and tasks.get("ai_denoise") == "coreml_scunet_rgb_gpu"
+              and tasks.get("ai_upscale") in ("coreml_realplksr_2x_gpu", "coreml_realplksr_4x_gpu"),
               f"tasks={tasks}")
 
         # ---------------------------------------------------------------------
@@ -128,7 +159,7 @@ def main():
         std_on = hf_noise_std(raw_on, 20, 20, 120, 100)
         reduction = (1.0 - std_on / max(std_off, 1e-6)) * 100.0
         check("A2_ai_raw_denoise_bayer_noise_reduction",
-              rc_rd == 0 and j_rd["ok"] and j_rd["ai"]["raw_denoise_backend"] == "metal4_bayer_vst_fp32"
+              rc_rd == 0 and j_rd["ok"] and j_rd["ai"]["raw_denoise_backend"] == "coreml_ansel_raw_ane"
               and reduction >= 40.0 and j_rd["audit"]["nan_count"] == 0 and j_rd["audit"]["inf_count"] == 0,
               f"hf_noise_off={std_off:.4f} -> hf_noise_on={std_on:.4f} ({reduction:.1f}% Bayer noise reduction), wall={ms_rd:.1f}ms")
 
@@ -176,7 +207,7 @@ def main():
         _, tex_d7 = region_stats(rgb_d7, 220, 20, 380, 280)
         flat_red = (1.0 - flat_d0 / max(flat_off, 1e-6)) * 100.0
         check("A3_ai_rgb_denoise_and_dwt_detail_recovery",
-              rc_d0 == 0 and rc_d7 == 0 and jd7["ai"]["rgb_denoise_backend"] == "metal4_opponent_dwt_fp32"
+              rc_d0 == 0 and rc_d7 == 0 and jd7["ai"]["rgb_denoise_backend"] == "coreml_scunet_rgb_gpu"
               and flat_red >= 40.0 and tex_d7 > tex_d0 * 1.15
               and jd7["audit"]["nan_count"] == 0 and jd7["audit"]["inf_count"] == 0,
               f"flat_noise_reduction={flat_red:.1f}%, texture_std(detail=0)={tex_d0:.4f} -> texture_std(detail=0.75)={tex_d7:.4f}")
@@ -219,11 +250,11 @@ def main():
         scene_base = tmp / "scene_base.png"
         scene_masked = tmp / "scene_masked.png"
         assert btio.run([str(BT_CLI), str(scene_png), str(scene_base)])[0] == 0
-        rc_am, out_am, _, ms_am = btio.run([
+        rc_am, out_am, err_am, ms_am = btio.run([
             str(BT_CLI), str(scene_png), str(scene_masked),
             "--edit-json", str(ai_spec), "--log-json"
         ])
-        jam = json.loads(out_am)
+        jam = json.loads(out_am) if out_am.strip().startswith("{") else {"ok": False, "ai": {"mask_backend": ""}, "audit": {"nan_count": -1}, "err": f"rc={rc_am} err={err_am[:300]}"}
         mw, mh, mbd, _, _ = btio.read_png16_rgb(mask_png)
         fg_base, _ = region_stats(scene_base, 160, 140, 200, 180)
         fg_mask, _ = region_stats(scene_masked, 160, 140, 200, 180)
@@ -232,7 +263,8 @@ def main():
         fg_gain = fg_mask - fg_base
         bg_drift = abs(bg_mask - bg_base)
         check("A4_ai_mask_promptable_isolation_and_png16_export",
-              rc_am == 0 and jam["ok"] and mask_png.exists() and mw == sw and mh == sh and mbd == 16
+              rc_am == 0 and jam["ok"] and jam["ai"]["mask_backend"] == "coreml_sam31_birefnet_gpu"
+              and mask_png.exists() and mw == sw and mh == sh and mbd == 16
               and fg_gain > 0.12 and bg_drift < 0.05 and jam["audit"]["nan_count"] == 0,
               f"backend={jam['ai']['mask_backend']}, mask={mw}x{mh}@{mbd}b, fg_gain=+{fg_gain:.3f}, bg_drift={bg_drift:.4f}, wall={ms_am:.1f}ms")
 
@@ -260,10 +292,10 @@ def main():
         w4, h4, _, _, _ = btio.read_png16_rgb(up_4x)
         in_mean, _ = region_stats(up_2x, 280, 200, 360, 280)
         out_mean, _ = region_stats(up_2x, 20, 20, 100, 100)
-        check("A5_metalfx_hardware_upscale_2x_and_4x",
+        check("A5_realplksr_neural_upscale_2x_and_4x",
               rc_u2 == 0 and rc_u4 == 0 and w2 == 640 and h2 == 480 and w4 == 1280 and h4 == 960
-              and ju2["ai"]["upscale_backend"] == "metalfx_spatial_hw"
-              and ju4["ai"]["upscale_backend"] == "metalfx_spatial_hw"
+              and ju2["ai"]["upscale_backend"] == "coreml_realplksr_2x_gpu"
+              and ju4["ai"]["upscale_backend"] == "coreml_realplksr_4x_gpu"
               and (in_mean - out_mean) > 0.45
               and ju2["audit"]["nan_count"] == 0 and ju4["audit"]["nan_count"] == 0,
               f"2x={w2}x{h2} ({ms_u2:.1f}ms), 4x={w4}x{h4} ({ms_u4:.1f}ms), edge_contrast={in_mean - out_mean:.3f}")
@@ -287,15 +319,15 @@ def main():
         rc_dmp, out_dmp, _, _ = btio.run([str(BT_CLI), "--dump-grade-json", str(ai_grade)])
         jdmp = json.loads(out_dmp)
         op_names = {o["op"] for o in jdmp["ops"]}
-        rc_rt2, out_rt2_j, _, _ = btio.run([str(BT_CLI), str(clean_dng), str(ai_grade), str(out_rt2), "--log-json"])
-        jrt2 = json.loads(out_rt2_j)
+        rc_rt2, out_rt2_j, err_rt2, _ = btio.run([str(BT_CLI), str(clean_dng), str(ai_grade), str(out_rt2), "--log-json"])
+        jrt2 = json.loads(out_rt2_j) if out_rt2_j.strip().startswith("{") else {"ok": False, "geometry": {"out_width": 0, "out_height": 0}, "ai": {}, "err": f"rc={rc_rt2} err={err_rt2[:300]}"}
         check("A6_ai_grade_persistence_roundtrip",
               rc_rt1 == 0 and rc_dmp == 0 and rc_rt2 == 0
               and {"ai_raw_denoise", "ai_denoise", "ai_upscale"}.issubset(op_names)
               and jrt2["geometry"]["out_width"] == 1200 and jrt2["geometry"]["out_height"] == 800
-              and jrt2["ai"]["raw_denoise_backend"] == "metal4_bayer_vst_fp32"
-              and jrt2["ai"]["rgb_denoise_backend"] == "metal4_opponent_dwt_fp32"
-              and jrt2["ai"]["upscale_backend"] == "metalfx_spatial_hw",
+              and jrt2["ai"]["raw_denoise_backend"] == "coreml_ansel_raw_ane"
+              and jrt2["ai"]["rgb_denoise_backend"] == "coreml_scunet_rgb_gpu"
+              and jrt2["ai"]["upscale_backend"] == "coreml_realplksr_2x_gpu",
               f"persisted_ops={sorted(op_names & {'ai_raw_denoise','ai_denoise','ai_upscale'})}, replay_out={jrt2['geometry']['out_width']}x{jrt2['geometry']['out_height']}")
 
     print("\n=== v0.3.0 AI SUMMARY ===")

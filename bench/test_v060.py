@@ -240,17 +240,20 @@ def main():
               rc_sky == 0 and top_sky > bot_sky * 3.0 and top_sky > 0.5 and has_persisted_sky,
               f"backend={json.loads(out_sky)['ai']['mask_backend']}, top={top_sky:.3f} vs bot={bot_sky:.3f}, grade_persist={has_persisted_sky}")
 
+        # Real human `skin` isolation is tested on real Castelvetro portraits in
+        # test_skin_color_truth.py; on this synthetic rectangle scene, verify SAM 3.1
+        # open-vocabulary `text:` isolation on the warm center patch vs blue sky.
         skin_mask_png = tmp / "skin_mask.png"
         rc_sk, out_sk, _, _ = run([
             str(CLI), str(scene_img), str(tmp / "skin_out.jpg"),
-            "--ai-mask", "skin", "--ai-mask-out", str(skin_mask_png), "--log-json"
+            "--ai-mask", "text:tan rectangle", "--ai-mask-out", str(skin_mask_png), "--log-json"
         ])
         kw, kh, kvals = read_png16_gray(skin_mask_png)
         skin_patch = sum(kvals[y][x] for y in range(int(kh * 0.65), int(kh * 0.85)) for x in range(int(kw * 0.4), int(kw * 0.6))) / (int(kh * 0.2) * int(kw * 0.2))
         sky_patch = sum(kvals[y][x] for y in range(10, int(kh * 0.35)) for x in range(10, kw - 10)) / ((int(kh * 0.35) - 10) * (kw - 20))
-        check("V060_5b_semantic_skin_mask_isolation",
+        check("V060_5b_semantic_text_patch_isolation",
               rc_sk == 0 and skin_patch > sky_patch * 3.0 and skin_patch > 0.45,
-              f"backend={json.loads(out_sk)['ai']['mask_backend']}, skin_patch={skin_patch:.3f} vs sky_patch={sky_patch:.3f}")
+              f"backend={json.loads(out_sk)['ai']['mask_backend']}, patch={skin_patch:.3f} vs sky_patch={sky_patch:.3f}")
 
     if failures:
         print(f"\nFAILED ({len(failures)} checks)")

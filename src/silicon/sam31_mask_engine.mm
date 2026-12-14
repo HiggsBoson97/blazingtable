@@ -1124,23 +1124,29 @@ struct Sam31MaskEngine::Impl {
       }
     }
 
-    // Calibrate fg threshold relative to global median
+    // Calibrate fg/bg discrimination relative to the seed's own margin so ViT FPN
+    // anisotropy on uniform regions never collapses the clicked object to 1 pixel.
     std::vector<float> samp;
     samp.reserve(N / 16u + 1u);
     for (size_t i = 0; i < N; i += 16u) samp.push_back(fg_sim[i]);
     std::sort(samp.begin(), samp.end());
     const float bg_med = samp.empty() ? 0.25f : samp[samp.size() / 2];
 
-    float seed_min = 1.0f;
+    std::vector<float> margin(N, 0.0f);
+    for (size_t i = 0; i < N; ++i) {
+      margin[i] = has_bg ? (fg_sim[i] - bg_sim[i]) : (fg_sim[i] - bg_med);
+    }
+
+    float seed_margin = 0.0f;
     for (const auto& pt : fg_pts) {
       const int sx = std::clamp(int(std::lround(pt.x * float(kSamMaskSize - 1u))), 0, int(kSamMaskSize) - 1);
       const int sy = std::clamp(int(std::lround(pt.y * float(kSamMaskSize - 1u))), 0, int(kSamMaskSize) - 1);
-      const float v = fg_sim[size_t(sy) * kSamMaskSize + size_t(sx)];
-      if (v > out_max_score) out_max_score = v;
-      if (v < seed_min) seed_min = v;
+      const size_t sidx = size_t(sy) * kSamMaskSize + size_t(sx);
+      if (fg_sim[sidx] > out_max_score) out_max_score = fg_sim[sidx];
+      if (margin[sidx] > seed_margin) seed_margin = margin[sidx];
     }
-
-    const float thr_connect = std::max(bg_med + 0.40f * std::max(seed_min - bg_med, 0.15f), 0.44f);
+    const float inv_seed_margin = 1.0f / std::max(seed_margin, 0.025f);
+    const float rel_connect = 0.28f;
 
     // Flood-fill connected component(s) starting from foreground points, respecting background exclusions
     std::vector<uint8_t> reached(N, 0);
@@ -1167,8 +1173,9 @@ struct Sam31MaskEngine::Impl {
         if (nx < 0 || ny < 0 || nx >= int(kSamMaskSize) || ny >= int(kSamMaskSize)) continue;
         const size_t nidx = size_t(ny) * kSamMaskSize + size_t(nx);
         if (reached[nidx]) continue;
-        if (fg_sim[nidx] < thr_connect) continue;
-        if (has_bg && bg_sim[nidx] > fg_sim[nidx] - 0.02f) continue;
+        const float rel = margin[nidx] * inv_seed_margin;
+        if (rel < rel_connect) continue;
+        if (has_bg && margin[nidx] <= 0.0f) continue;
         reached[nidx] = 1;
         q.push(uint32_t(nidx));
       }
@@ -1177,11 +1184,8 @@ struct Sam31MaskEngine::Impl {
     int pos = 0;
     for (size_t i = 0; i < N; ++i) {
       if (!reached[i]) continue;
-      float v = smoothstep_f(thr_connect - 0.04f, thr_connect + 0.04f, fg_sim[i]);
-      if (has_bg) {
-        // Smooth exclusion near background prototypes
-        v *= smoothstep_f(-0.02f, 0.08f, fg_sim[i] - bg_sim[i]);
-      }
+      const float rel = margin[i] * inv_seed_margin;
+      const float v = smoothstep_f(0.20f, 0.55f, rel);
       out_mask_288[i] = v;
       if (v >= 0.5f) ++pos;
     }

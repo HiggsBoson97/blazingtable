@@ -13,7 +13,7 @@ namespace bt {
 //   2. ai_denoise     : SCUNet-color-real-psnr 256x256 tiled RGB (CPU_AND_GPU)
 //   3. ai_upscale     : RealPLKSR 2x / 4x 512x512 tiled SR (CPU_AND_GPU)
 //
-// Zero ONNX Runtime, zero MetalFX, zero Metal VST/DWT fallbacks.
+// Zero ONNX Runtime, zero game-scaler or non-neural VST/DWT fallbacks.
 // Every runner fails loudly with [MODEL_NOT_INSTALLED] when weights are absent.
 class NeuralDenoiseSrEngine {
  public:
@@ -36,7 +36,8 @@ class NeuralDenoiseSrEngine {
                                  const std::string& models_dir_override = "");
 
   // Post-demosaic scene-linear Rec.2020 RGBA float4 neural denoiser (SCUNet).
-  // Preserves HDR > 1.0 and alpha channel cleanly.
+  // Preserves HDR > 1.0 and alpha channel cleanly. `iso == 0` disables EXIF ISO gating
+  // (processed RGB inputs); `iso > 0` gently gates base-ISO RAWs (`smoothstep(100, 400, iso)`).
   bool run_scunet_rgb_denoise_f4(const float* rgba_in,
                                  float* rgba_out,
                                  uint32_t width,
@@ -45,7 +46,8 @@ class NeuralDenoiseSrEngine {
                                  std::string& out_backend,
                                  double& out_ms,
                                  std::string& err,
-                                 const std::string& models_dir_override = "");
+                                 const std::string& models_dir_override = "",
+                                 float iso = 0.0f);
 
   // Print-safe scene-linear Rec.2020 RGBA float4 neural upscaler (RealPLKSR 2x / 4x).
   // `rgba_out` must hold (width * scale) * (height * scale) * 4 floats.

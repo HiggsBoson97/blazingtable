@@ -4,7 +4,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
   kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
   agent-driven editing sessions, and cull ranking.
-version: 0.8.2
+version: 0.9.0
 ---
 
 # blazingtable
@@ -20,13 +20,15 @@ blazingtable cull    <dir|file...> [--json]
 blazingtable bench   [--frames N] [--json] [--out-dir DIR]
 blazingtable schema  [edit-spec|grade|masks|ops|all]
 blazingtable docs    [--skill] [--reference <name>]
+blazingtable models  list|verify|install [--model <id|all>] [--dir <path>] [--json]
 blazingtable list-ai-models
 blazingtable version | help [grade|icc-type|icc-intent]
 ```
 
 Exit codes: `0` ok · `1` IO/decode/render/export failure · `2` bad command line · `3` grade or edit
-spec rejected · `4` Metal/AI backend unavailable. Add `--log-json` to any render for a machine-readable
-report (`ok`, `code`, `geometry`, `audit.nan_count`, `timing_ms`, `warnings`).
+spec rejected · `4` Metal/AI backend unavailable or `[MODEL_NOT_INSTALLED]`. Add `--log-json` to any
+render for a machine-readable report (`ok`, `code`, `geometry`, `audit.nan_count`, `timing_ms`,
+`peak_rss_mb`, `ai`, `warnings`).
 
 **Full op table, defaults, `.btgrade` envelope and mask contract:** `references/ops-and-grade.md`.
 Machine-readable truth: `blazingtable schema ops|grade|edit-spec|masks` (never parse help text).
@@ -49,10 +51,18 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   `--icc-type SRGB|DISPLAYP3|ADOBERGB|REC2020|LIN_REC2020`, `--icc-file <icc>`,
   `--icc-intent PERCEPTUAL|RELATIVE_COLORIMETRIC|SATURATION|ABSOLUTE_COLORIMETRIC`,
   `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom <n>`.
-- AI: `--ai-raw-denoise [s]`, `--ai-raw-blend [b]`, `--ai-denoise [s]`, `--ai-detail [d]`,
-  `--ai-upscale 2|4`, `--ai-upscale-sharpness [s]`,
-  `--ai-mask subject|background|sky|skin|hair|eyes|teeth|clothes|point|box`,
-  `--ai-mask-out <png>`, `--ai-mask-overlay`, `--ane`. Prefer defaults.
+- AI (CoreML, zero fallbacks — install weights once with `blazingtable models install`, else exit `4`
+  `MODEL_NOT_INSTALLED`): `--ai-raw-denoise [s]` (Ansel Bayer+X-Trans ANE), `--ai-raw-blend [b]`,
+  `--ai-denoise [s]` (SCUNet RGB GPU), `--ai-detail [d]`, `--ai-upscale 2|4` (RealPLKSR print-safe SR),
+  `--ai-upscale-sharpness [s]` (default `0.0`),
+  `--ai-mask subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1|text:<prompt>|exemplar:x0,y0,x1,y1`
+  (SAM 3.1 + BiRefNet v2), `--ai-mask-out <png>`, `--ai-mask-overlay <jpg|png>`, `--ane`.
+- Native RAW: vendored LibRaw 0.23+ decodes Sony A7 V (`ILCE-7M5`, `ARW 6.0` compression `32766`)
+  natively with built-in dual-illuminant calibration (no DNG Converter required).
+- Masks: `mask.space` (`"upright"` default | `"sensor"`) honored across EXIF 1/3/6/8 (incl. closed
+  `path` polygon fill and `--dump-grade-json`), `parametric.hz` strictly `[0.0, 1.0]` (`deg/360`,
+  else `INVALID_PARAMETRIC_HZ_RANGE`), `rasterfile` accepts full file `path` + `space: "sensor"|"upright"`,
+  and `ai` + drawn/parametric/raster masks compose on the same op.
 - Optics/look: `--auto-lens` (needs EXIF), `--auto-grade`, `--match-look <ref...>`,
   `--match-groups`, `--impact`, `--force-match`.
 - Diagnostics: `--log-json`, `--verbose`, `--no-fusion`, `--no-disk-write`.
@@ -106,9 +116,10 @@ face/eye + focus + exposure/WB telemetry; undecodable files appear with `ok: fal
 ## Verification habits
 
 ```bash
+blazingtable models verify --json             # verify all 6 canonical CoreML models (exit 4 if missing)
 blazingtable schema ops | grep bilat          # bilat params: mode, sigma_r, sigma_s, detail, midtone
 blazingtable render --validate g.btgrade      # before a long batch
-blazingtable list-ai-models                   # which AI backend actually executes
+blazingtable list-ai-models                   # canonical v0.9.0 CoreML backends & install status
 ```
 
 Defaults are read from the engine, never guessed: write a grade with an op and empty `params`, then

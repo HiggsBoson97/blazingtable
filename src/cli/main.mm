@@ -21,6 +21,7 @@
 #include "core/module_catalog.h"
 #include "core/scene_intel.h"
 #include "silicon/ane_engine.h"
+#include "silicon/model_manager.h"
 
 #include <algorithm>
 #include <chrono>
@@ -137,6 +138,7 @@ void print_usage(FILE* out) {
       "  blazingtable bench [flags]\n"
       "  blazingtable schema [edit-spec|grade|masks|ops|all]\n"
       "  blazingtable docs [--skill|--reference <name>]\n"
+      "  blazingtable models list|verify|install [flags]\n"
       "  blazingtable list-ai-models\n"
       "  blazingtable version | help [grade|icc-type|icc-intent]\n"
       "\n"
@@ -151,7 +153,7 @@ void print_usage(FILE* out) {
       "  1  IO / decode / render / export failure\n"
       "  2  malformed command line or unknown flag\n"
       "  3  grade or edit spec rejected by validation\n"
-      "  4  Metal / AI backend could not initialise\n",
+      "  4  Metal / AI backend unavailable or MODEL_NOT_INSTALLED\n",
       BLAZINGTABLE_VERSION);
 }
 
@@ -199,11 +201,11 @@ int run_list_ai_models(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help" || a == "-h") {
-      std::printf("blazingtable list-ai-models — CoreML models discoverable for native ANE inference\n");
+      std::printf("blazingtable list-ai-models — canonical v0.9.0 CoreML models and installation state\n");
       return kExitOk;
     }
   }
-  std::cout << bt::list_ai_models_json();
+  std::cout << bt::format_models_list_json();
   return kExitOk;
 }
 
@@ -290,7 +292,7 @@ std::string docs_agent_brief() {
      << "blazingtable schema ops         # every op, param, default, range\n"
      << "```\n"
      << "\n"
-     << "## Batch, agent, cull, bench\n"
+     << "## Batch, agent, cull, models, bench\n"
      << "\n"
      << "```\n"
      << "blazingtable batch <input...> <output_dir> [flags]\n"
@@ -298,6 +300,7 @@ std::string docs_agent_brief() {
      << "blazingtable agent --serve            # warm session / streaming JSON-RPC\n"
      << "blazingtable agent --describe         # method + field catalogue\n"
      << "blazingtable cull <dir|file...>       # eye/focus/EV/WB ranking\n"
+     << "blazingtable models list|verify|install # CoreML model manager (fail-loud exit 4)\n"
      << "blazingtable bench                   # roofline + export benchmark\n"
      << "```\n"
      << "\n"
@@ -395,6 +398,7 @@ int main(int argc, char** argv) {
     if (cmd == "bench") return bt::cli::run_bench(sub_argc, sub_argv);
     if (cmd == "schema") return bt::cli::run_schema(sub_argc, sub_argv);
     if (cmd == "docs") return bt::cli::run_docs(sub_argc, sub_argv);
+    if (cmd == "models") return bt::cli::run_models_cli(sub_argc, sub_argv);
     if (cmd == "list-ai-models") return bt::cli::run_list_ai_models(sub_argc, sub_argv);
 
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {

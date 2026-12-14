@@ -214,7 +214,8 @@ def main():
         check("warmg1_dump_grade_json_exit", rc == 0, err.strip())
         if rc == 0:
             dumped = json.loads(out)
-            m = dumped["ops"][0]["mask"]
+            exp_ops = [o for o in dumped.get("ops", []) if o.get("op") == "exposure"]
+            m = exp_ops[0].get("mask", {}) if exp_ops else {}
             check("warmg1_dump_preserves_upright_space", m.get("space") == "upright", f"space={m.get('space')}")
             pts = m["shapes"][0]["points"]
             check("warmg1_dump_preserves_unrotated_vertices",

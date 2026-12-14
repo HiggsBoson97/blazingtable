@@ -86,7 +86,11 @@ class Contract:
         self.side_output = self.tmp / 'side-output.png'
 
     def string_candidates(self, key):
-        fixtures = {'filepath': [str(c) for c in self.cubes], 'mode': ['subject', 'background', 'point', 'box', 'sky']}
+        fixtures = {
+            'filepath': [str(c) for c in self.cubes],
+            'mode': ['subject', 'background', 'point', 'box', 'text', 'sky'],
+            'prompt': ['bright square', 'dark background'],
+        }
         return fixtures.get(key, [])
 
     def render(self, ops, grade=None):
@@ -122,7 +126,7 @@ class Contract:
 
     def base_params(self, spec):
         base = {k: self.string_candidates(k)[0] for k, p in spec['params'].items()
-                if p['type'] == 'string' and self.string_candidates(k)}
+                if p['type'] == 'string' and not p.get('optional') and self.string_candidates(k)}
         base.update({k: str(self.side_output) for k, p in spec['params'].items() if p.get('effect') == 'writes_file'})
         return base
 
@@ -209,13 +213,18 @@ class Contract:
             if found is None: pending.append((key, p, d, cands))
             elif 'alias_of' not in p: active[key] = found
         unresolved, progress = list(pending), True
+        mode_contexts = []
+        if 'mode' in spec['params'] and spec['params']['mode'].get('type') == 'string':
+            mode_contexts = [{**base, 'mode': mv} for mv in self.string_candidates('mode') if mv != base.get('mode')]
         while unresolved and progress:
             progress = False
             for item in list(unresolved):
                 key, p, d, cands = item
                 others = {k: v for k, v in active.items() if k != key}
-                contexts = [{**base, k: v} for k, v in others.items()] + [others]
+                contexts = [{**base, k: v} for k, v in others.items()] + [others] + mode_contexts
                 found = next((c for ctx in contexts for c in cands[:10] if c != d and self.probe(op, key, d, c, ctx)), None)
+                if found is None and d is None and len(cands) >= 2:
+                    found = next((cands[0] for ctx in contexts if self.probe(op, key, cands[0], cands[1], ctx)), None)
                 if found is None: continue
                 unresolved.remove(item)
                 progress = True

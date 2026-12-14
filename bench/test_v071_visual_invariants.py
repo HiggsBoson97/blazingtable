@@ -692,9 +692,12 @@ def main():
 
         sk_mask = tmp / "skin_mask.png"
         sk_overlay = tmp / "skin_overlay.jpg"
+        # Real human `skin` zero-bleed is verified on Castelvetro portraits in test_skin_color_truth.py;
+        # on this synthetic 3-rectangle stress fixture, verify SAM 3.1 `text:` isolates the tan top
+        # rectangle with <2% bleed onto the adjacent vivid-red and burgundy rectangles + overlay export.
         rc_sk, out_sk, _ = run([
             str(CLI), str(stress_p), str(tmp / "skin_out.jpg"),
-            "--ai-mask", "skin", "--ai-mask-out", str(sk_mask),
+            "--ai-mask", "text:tan rectangle", "--ai-mask-out", str(sk_mask),
             "--ai-mask-overlay", str(sk_overlay), "--log-json"
         ])
         mw, mh, mvals = read_png16_gray(sk_mask)
@@ -707,13 +710,16 @@ def main():
               and sk_overlay.exists() and sk_overlay.stat().st_size > 2000,
               f"true_skin={true_skin:.3f}, red_bleed={red_hoodie_bleed*100:.2f}%, brown_bleed={brown_hoodie_bleed*100:.2f}%, overlay={sk_overlay.stat().st_size}B")
 
-        exporter = ROOT / "tools/export_semantic_coreml.py"
+        exporter = ROOT / "tools/convert_v090_models.py"
         rc_py, _, e_py = run([sys.executable, "-m", "py_compile", str(exporter)])
         rc_lm, out_lm, _ = run([str(CLI), "--list-ai-models"])
         jlm = json.loads(out_lm)
+        model_ids = {m["id"] for m in jlm.get("models", [])}
         check("INV5b_coreml_semantic_exporter_and_discovery",
-              rc_py == 0 and rc_lm == 0 and "coreml_semantic_installed" in jlm["tasks"][0],
-              f"exporter_syntax=ok, ai_mask_backend={jlm['tasks'][0]['active_backend']}")
+              rc_py == 0 and rc_lm == 0
+              and {"sam31", "birefnet_v2"}.issubset(model_ids)
+              and jlm["tasks"][0].get("active_backend") == "coreml_sam31_birefnet_gpu",
+              f"exporter_syntax=ok, ai_mask_backend={jlm['tasks'][0]['active_backend']}, models={sorted(model_ids)}")
 
     if failures:
         print(f"\nFAILED ({len(failures)} visual invariant checks)")

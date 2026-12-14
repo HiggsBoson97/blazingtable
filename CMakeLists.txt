@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.8.2 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.9.0 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,8 +29,13 @@ if(NOT HOMEBREW_PREFIX)
   set(HOMEBREW_PREFIX "/opt/homebrew")
 endif()
 
+# Vendored upstream LibRaw 0.23+ (native Sony A7 V ARW 6.0 / compression 32766)
+# Include BEFORE Homebrew headers so vendored <libraw/libraw.h> shadows any older keg.
+add_subdirectory(third_party/libraw)
+include_directories(BEFORE ${CMAKE_SOURCE_DIR}/third_party/libraw)
+
 # Locate individual keg prefixes (Homebrew builds sandboxed formulas cleanly with these)
-foreach(_pkg libraw jpeg-turbo)
+foreach(_pkg jpeg-turbo)
   execute_process(
     COMMAND brew --prefix ${_pkg}
     OUTPUT_VARIABLE _pkg_prefix
@@ -111,6 +116,8 @@ add_custom_target(metal_shaders ALL DEPENDS ${METAL_LIB})
 # Core Apple Silicon engine static library
 add_library(blazingtable_core STATIC
   src/core/raw_loader.mm
+  src/core/camera_profiles.cpp
+  src/core/raster_mask_loader.mm
   src/core/dng_color.cpp
   src/core/module_catalog.cpp
   src/core/btgrade_codec.cpp
@@ -127,14 +134,18 @@ add_library(blazingtable_core STATIC
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
   src/silicon/ane_engine.mm
+  src/silicon/clip_bpe_tokenizer.cpp
+  src/silicon/sam31_mask_engine.mm
+  src/silicon/model_manager.mm
+  src/silicon/neural_denoise_sr.mm
   src/silicon/media_export.mm
   src/bridge/bt_capi.mm
 )
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
-# DNG color calibration & profile LUT parser/bakers run once per frame on CPU
+# DNG color calibration, built-in camera profiles & LUT parser/bakers run once per frame on CPU
 # and rely on IEEE-754 NaN/Inf detection (`std::isfinite`, spline validation).
-# Disable -ffast-math on this TU so -ffinite-math-only cannot strip guards.
-set_source_files_properties(src/core/dng_color.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+# Disable -ffast-math on these TUs so -ffinite-math-only cannot strip guards.
+set_source_files_properties(src/core/dng_color.cpp src/core/camera_profiles.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 # PUBLIC: every target that links the core (CLIs, app, tests) must report the SAME
 # version, so the macro travels with the library.
 target_compile_definitions(blazingtable_core PUBLIC BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
@@ -143,7 +154,6 @@ add_dependencies(blazingtable_core metal_shaders)
 set(APPLE_FRAMEWORKS
   "-framework Foundation"
   "-framework Metal"
-  "-framework MetalFX"
   "-framework MetalPerformanceShaders"
   "-framework MetalKit"
   "-framework CoreGraphics"
@@ -159,14 +169,14 @@ set(APPLE_FRAMEWORKS
 )
 
 target_link_libraries(blazingtable_core PUBLIC
-  raw
+  blazingtable_libraw
   turbojpeg
   z
   ${APPLE_FRAMEWORKS}
 )
 
 # ONE binary: `blazingtable` dispatches to render / batch / agent / cull / bench /
-# schema / docs. Every adapter links the same core, so there is no second
+# models / schema / docs. Every adapter links the same core, so there is no second
 # executable to install, ship or keep in sync.
 add_executable(blazingtable
   src/cli/main.mm
@@ -174,6 +184,7 @@ add_executable(blazingtable
   src/cli/batch_cli.mm
   src/cli/agent_cli.mm
   src/cli/bench_cli.mm
+  src/cli/models_cli.mm
 )
 target_compile_options(blazingtable PRIVATE ${COMMON_FLAGS})
 target_link_libraries(blazingtable PRIVATE blazingtable_core)
@@ -222,8 +233,9 @@ add_custom_command(
     -import-objc-header ${APP_BRIDGING_HEADER}
     ${APP_SWIFT_SOURCES}
     ${CMAKE_BINARY_DIR}/libblazingtable_core.a
-    -L${HOMEBREW_PREFIX}/lib -lraw -lturbojpeg -lz -lc++
-    -framework Foundation -framework Metal -framework MetalFX -framework MetalPerformanceShaders
+    ${CMAKE_BINARY_DIR}/third_party/libraw/libblazingtable_libraw.a
+    -L${HOMEBREW_PREFIX}/lib -lturbojpeg -lz -lc++
+    -framework Foundation -framework Metal -framework MetalPerformanceShaders
     -framework MetalKit -framework CoreGraphics -framework ImageIO
     -framework CoreImage -framework CoreVideo -framework CoreML
     -framework Vision -framework Accelerate -framework UniformTypeIdentifiers
@@ -233,7 +245,7 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E copy ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable
   COMMAND ${CMAKE_COMMAND} -E copy ${INFO_PLIST} ${APP_BUNDLE}/Contents/Info.plist
   COMMAND ${CMAKE_COMMAND} -E copy ${METAL_LIB} ${APP_BUNDLE}/Contents/Resources/spatial_kernels.metallib
-  DEPENDS blazingtable_core metal_shaders ${APP_SWIFT_SOURCES} ${APP_BRIDGING_HEADER} ${CMAKE_SOURCE_DIR}/src/bridge/bt_capi.h ${CMAKE_SOURCE_DIR}/src/studio/studio_capi.h ${INFO_PLIST}
+  DEPENDS blazingtable_core blazingtable_libraw metal_shaders ${APP_SWIFT_SOURCES} ${APP_BRIDGING_HEADER} ${CMAKE_SOURCE_DIR}/src/bridge/bt_capi.h ${CMAKE_SOURCE_DIR}/src/studio/studio_capi.h ${INFO_PLIST}
   COMMENT "Building native Swift + MetalKit Blazingtable.app bundle"
 )
 add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable)

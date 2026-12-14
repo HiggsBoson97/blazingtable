@@ -67,6 +67,7 @@ const char* rpc_error_name(RpcError e) {
     case RpcError::DecodeFailed: return "DECODE_FAILED";
     case RpcError::ExportFailed: return "EXPORT_FAILED";
     case RpcError::RenderFailed: return "RENDER_FAILED";
+    case RpcError::ModelNotInstalled: return "MODEL_NOT_INSTALLED";
     case RpcError::StoreFailure: return "STORE_FAILURE";
     case RpcError::Internal: return "INTERNAL";
   }
@@ -87,6 +88,7 @@ int rpc_error_json_code(RpcError e) {
     case RpcError::DecodeFailed: return 42202;
     case RpcError::ExportFailed: return 42203;
     case RpcError::RenderFailed: return 42204;
+    case RpcError::ModelNotInstalled: return 42205;
     case RpcError::StoreFailure: return 50001;
     case RpcError::Internal: return -32603;
   }
@@ -112,6 +114,7 @@ const char* rpc_error_hint(RpcError e) {
     case RpcError::DecodeFailed: return "verify the file exists and is a supported RAW/RGB image";
     case RpcError::ExportFailed: return "check the output path is writable and the extension supported";
     case RpcError::RenderFailed: return "call grade.validate on the branch head to inspect the graph";
+    case RpcError::ModelNotInstalled: return "install missing CoreML weights with: blazingtable models install";
     case RpcError::StoreFailure: return "check the store directory is writable";
     case RpcError::Internal: return "re-run the request; file a bug with the exact request json";
   }
@@ -1690,7 +1693,9 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
   const bool pack16 = (efmt == bt::ExportFormat::PNG16 || efmt == bt::ExportFormat::TIFF16);
   bt::PipeStats stats{};
   if (!d.engine->process(state, spec.width, spec.height, pack16, stats, err)) {
-    code = RpcError::RenderFailed;
+    code = (err.find("[MODEL_NOT_INSTALLED]") != std::string::npos)
+               ? RpcError::ModelNotInstalled
+               : RpcError::RenderFailed;
     return false;
   }
   const void* pixels = d.engine->output_pixels();

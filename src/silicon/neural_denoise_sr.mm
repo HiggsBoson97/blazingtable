@@ -297,10 +297,13 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
     const float iso_eff = (raw_info.iso > 1.0f) ? raw_info.iso : 1600.0f;
     const float low_iso = smoothstep_f(100.0f, 400.0f, iso_eff);
     const float eff_str = str * (0.12f + 0.88f * low_iso);
+    // Calibrate Ansel's per-pixel noise sigma channel so midtone (norm ~ 0.18)
+    // matches real high-ISO sensor shot+read noise within Ansel's trained [0, 0.05] range
+    // while staying near-identity at ISO 100 and cast-free on asymmetric black lanes.
     const float sigma_scale = std::clamp(
-        0.00028f * std::sqrt(std::max(iso_eff, 100.0f)) * eff_str * 2.0f,
-        0.0005f, 0.045f);
-    const float sigma_floor_sq = (0.3f * sigma_scale) * (0.3f * sigma_scale);
+        0.00038f * std::sqrt(std::max(iso_eff, 100.0f)) * eff_str * 2.0f,
+        0.0005f, 0.052f);
+    const float sigma_floor_sq = (0.35f * sigma_scale) * (0.35f * sigma_scale);
     const float sigma_gain_sq = sigma_scale * sigma_scale;
     const int64_t cfa_period = raw_info.is_xtrans ? 6 : 2;
 
@@ -379,6 +382,38 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
       }
     }
 
+    // Enforce strict zero per-phase DC bias (E[noise] == 0 per CFA lane) so the
+    // neural denoiser can never inject a white-balance or black-lane colour cast.
+    double phase_sum_diff[4] = {0.0, 0.0, 0.0, 0.0};
+    uint64_t phase_cnt[4] = {0, 0, 0, 0};
+    auto phase_of = [&](uint32_t sx, uint32_t sy) -> int {
+      if (raw_info.is_xtrans) return std::clamp(cfa_color_at(raw_info, sx, sy), 0, 2);
+      const int bx = (int(sx) - int(raw_info.crop_left)) & 1;
+      const int by = (int(sy) - int(raw_info.crop_top)) & 1;
+      return (by << 1) | bx;
+    };
+    for (uint32_t sy = 0; sy < raw_h; ++sy) {
+      for (uint32_t sx = 0; sx < raw_w; ++sx) {
+        const size_t gi = size_t(sy) * raw_w + sx;
+        if (wsum[gi] <= 1e-6f) continue;
+        const float bk = black_at(raw_info, sx, sy);
+        const float range = std::max(1.0f, white - bk);
+        const float orig_norm = (float(raw_in[gi]) - bk) / range;
+        if (orig_norm > 0.01f && orig_norm < 0.95f) {
+          const float den_norm = std::clamp(acc[gi] / wsum[gi], 0.0f, 1.0f);
+          const int ph = phase_of(sx, sy);
+          phase_sum_diff[ph] += double(den_norm - orig_norm);
+          phase_cnt[ph] += 1;
+        }
+      }
+    }
+    float phase_dc_bias[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int ph = 0; ph < 4; ++ph) {
+      if (phase_cnt[ph] >= 64u) {
+        phase_dc_bias[ph] = std::clamp(float(phase_sum_diff[ph] / double(phase_cnt[ph])), -0.04f, 0.04f);
+      }
+    }
+
     for (uint32_t sy = 0; sy < raw_h; ++sy) {
       for (uint32_t sx = 0; sx < raw_w; ++sx) {
         const size_t gi = size_t(sy) * raw_w + sx;
@@ -387,7 +422,10 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
         const float raw_val = float(raw_in[gi]);
         const float orig_norm = (raw_val - bk) / range;
         const float orig_clamped = std::clamp(orig_norm, 0.0f, 1.0f);
-        const float den_norm = (wsum[gi] > 1e-6f) ? std::clamp(acc[gi] / wsum[gi], 0.0f, 1.0f) : orig_clamped;
+        const int ph = phase_of(sx, sy);
+        const float den_norm = (wsum[gi] > 1e-6f)
+            ? std::clamp(acc[gi] / wsum[gi] - phase_dc_bias[ph], 0.0f, 1.0f)
+            : orig_clamped;
         // Preserve highlight headroom above `white` cleanly without clipping.
         const float hl_fade = (orig_norm > 1.0f) ? std::clamp(1.0f - (orig_norm - 1.0f) * 4.0f, 0.0f, 1.0f) : 1.0f;
         const float final_norm = orig_norm + (den_norm - orig_clamped) * bl * hl_fade;
@@ -409,7 +447,8 @@ bool NeuralDenoiseSrEngine::run_scunet_rgb_denoise_f4(const float* rgba_in,
                                                       std::string& out_backend,
                                                       double& out_ms,
                                                       std::string& err,
-                                                      const std::string& models_dir_override) {
+                                                      const std::string& models_dir_override,
+                                                      float iso) {
   const double t0 = now_ms();
   out_backend = "coreml_scunet_rgb_gpu";
   if (!rgba_in || !rgba_out || width == 0u || height == 0u) {
@@ -526,8 +565,72 @@ bool NeuralDenoiseSrEngine::run_scunet_rgb_denoise_f4(const float* rgba_in,
     constexpr float kYr = 0.2627f;
     constexpr float kYg = 0.6780f;
     constexpr float kYb = 0.0593f;
-    const float alpha_y = str * (1.0f - 0.35f * det);
-    const float alpha_c = (cstr > 1e-6f) ? std::clamp(std::max(str, cstr), 0.0f, 1.0f) : 0.0f;
+
+    // 1. EXIF ISO gating for RAW sources (iso > 0): base ISO 100 stays near-identity,
+    //    while processed RGB inputs (iso == 0) and high-ISO RAWs (>= 400) run full strength.
+    const float iso_gate = (iso > 0.0f) ? (0.04f + 0.96f * smoothstep_f(100.0f, 400.0f, iso)) : 1.0f;
+
+    // 2. Clean-frame noise floor estimate (Immerkaer 3x3 Laplacian 25th-percentile MAD
+    //    on perceptual luma) so noiseless high-ISO synthetic/studio frames don't get
+    //    over-smoothed while genuinely noisy frames receive full neural denoising.
+    float noise_gate = 1.0f;
+    if (width >= 16u && height >= 16u) {
+      std::vector<float> lap_samples;
+      const uint32_t step = std::max(2u, std::min(width, height) / 64u);
+      lap_samples.reserve(((height - 2u) / step + 1u) * ((width - 2u) / step + 1u));
+      auto y_perc_at = [&](uint32_t x, uint32_t y) -> float {
+        const size_t si = (size_t(y) * width + x) * 4u;
+        const float yv = kYr * rgba_in[si + 0] + kYg * rgba_in[si + 1] + kYb * rgba_in[si + 2];
+        return srgb_oetf(yv);
+      };
+      for (uint32_t y = 1; y + 1 < height; y += step) {
+        for (uint32_t x = 1; x + 1 < width; x += step) {
+          const float c = y_perc_at(x, y);
+          const float lap = 4.0f * c
+              - 2.0f * (y_perc_at(x - 1, y) + y_perc_at(x + 1, y) + y_perc_at(x, y - 1) + y_perc_at(x, y + 1))
+              + (y_perc_at(x - 1, y - 1) + y_perc_at(x + 1, y - 1) + y_perc_at(x - 1, y + 1) + y_perc_at(x + 1, y + 1));
+          lap_samples.push_back(std::fabs(lap) / 6.0f);
+        }
+      }
+      if (lap_samples.size() >= 64u) {
+        const size_t idx25 = lap_samples.size() / 4u;
+        std::nth_element(lap_samples.begin(), lap_samples.begin() + idx25, lap_samples.end());
+        const float sigma_p25 = lap_samples[idx25];
+        noise_gate = 0.25f + 0.75f * smoothstep_f(0.0015f, 0.0065f, sigma_p25);
+      }
+    }
+
+    const float alpha_y = str * (1.0f - 0.35f * det) * iso_gate * noise_gate;
+    const float base_alpha_c = (cstr > 1e-6f) ? std::clamp(std::max(str, cstr), 0.0f, 1.0f) : 0.0f;
+    const float alpha_c = base_alpha_c * (1.0f - 0.25f * det) * iso_gate;
+
+    // 3. Cancel Jensen/network perceptual luma median bias (p50(y_den) - p50(y_orig))
+    //    so high-ISO denoising never shifts frame tonality while preserving HDR > 1.0.
+    std::vector<float> y_orig_samples;
+    std::vector<float> y_den_samples;
+    const size_t sample_stride = std::max<size_t>(1u, total_px / 16384u);
+    y_orig_samples.reserve(total_px / sample_stride + 1u);
+    y_den_samples.reserve(total_px / sample_stride + 1u);
+    for (size_t gi = 0; gi < total_px; gi += sample_stride) {
+      const size_t si = gi * 4u;
+      const float w = wsum[gi];
+      if (w <= 1e-6f) continue;
+      const float or0 = rgba_in[si + 0], og0 = rgba_in[si + 1], ob0 = rgba_in[si + 2];
+      const float y_orig = kYr * or0 + kYg * og0 + kYb * ob0;
+      const float dr = srgb_eotf(acc[gi * 3u + 0] / w) + ((or0 > 1.0f) ? (or0 - 1.0f) : 0.0f) + ((or0 < 0.0f) ? or0 : 0.0f);
+      const float dg = srgb_eotf(acc[gi * 3u + 1] / w) + ((og0 > 1.0f) ? (og0 - 1.0f) : 0.0f) + ((og0 < 0.0f) ? og0 : 0.0f);
+      const float db = srgb_eotf(acc[gi * 3u + 2] / w) + ((ob0 > 1.0f) ? (ob0 - 1.0f) : 0.0f) + ((ob0 < 0.0f) ? ob0 : 0.0f);
+      const float y_den = kYr * dr + kYg * dg + kYb * db;
+      y_orig_samples.push_back(srgb_oetf(y_orig));
+      y_den_samples.push_back(srgb_oetf(y_den));
+    }
+    float med_dy_perc = 0.0f;
+    if (y_orig_samples.size() >= 64u) {
+      const size_t mid = y_orig_samples.size() / 2u;
+      std::nth_element(y_orig_samples.begin(), y_orig_samples.begin() + mid, y_orig_samples.end());
+      std::nth_element(y_den_samples.begin(), y_den_samples.begin() + mid, y_den_samples.end());
+      med_dy_perc = std::clamp(y_den_samples[mid] - y_orig_samples[mid], -0.05f, 0.05f);
+    }
 
     for (size_t gi = 0; gi < total_px; ++gi) {
       const size_t si = gi * 4u;
@@ -543,11 +646,16 @@ bool NeuralDenoiseSrEngine::run_scunet_rgb_denoise_f4(const float* rgba_in,
 
       const float or0 = rgba_in[si + 0], og0 = rgba_in[si + 1], ob0 = rgba_in[si + 2];
       const float y_orig = kYr * or0 + kYg * og0 + kYb * ob0;
-      const float y_den = kYr * den[0] + kYg * den[1] + kYb * den[2];
+      const float y_den_raw = kYr * den[0] + kYg * den[1] + kYb * den[2];
+      const float y_den_hdr = (y_den_raw > 1.0f) ? (y_den_raw - 1.0f) : 0.0f;
+      const float y_den_neg = (y_den_raw < 0.0f) ? y_den_raw : 0.0f;
+      const float y_den = (y_den_raw > 0.0f)
+          ? (srgb_eotf(std::clamp(srgb_oetf(y_den_raw) - med_dy_perc, 0.0f, 1.0f)) + y_den_hdr)
+          : y_den_neg;
       const float y_out = y_orig + (y_den - y_orig) * alpha_y;
 
       const float cr_orig = or0 - y_orig, cg_orig = og0 - y_orig, cb_orig = ob0 - y_orig;
-      const float cr_den = den[0] - y_den, cg_den = den[1] - y_den, cb_den = den[2] - y_den;
+      const float cr_den = den[0] - y_den_raw, cg_den = den[1] - y_den_raw, cb_den = den[2] - y_den_raw;
 
       rgba_out[si + 0] = y_out + cr_orig + (cr_den - cr_orig) * alpha_c;
       rgba_out[si + 1] = y_out + cg_orig + (cg_den - cg_orig) * alpha_c;
@@ -684,7 +792,18 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
       }
     }
 
-    // Reconstruct scene-linear Rec.2020 + anti-ringing Catmull-Rom HDR excess (>1.0) & negative gamut excess (<0.0).
+    // Reconstruct scene-linear Rec.2020 with:
+    //  1) Anti-ringing Catmull-Rom HDR (>1.0) & negative gamut (<0.0) excess,
+    //  2) Perceptual luma-only super-resolution: RealPLKSR perceptual luma + smooth
+    //     anti-ringing Catmull-Rom perceptual chroma (prevents chroma maze/fringing),
+    //  3) Exact frame perceptual luma median bias cancellation (zero tonal shift).
+    constexpr float kYr = 0.2627f, kYg = 0.6780f, kYb = 0.0593f;
+    std::vector<float> y_sr_samples;
+    std::vector<float> y_bc_samples;
+    const uint32_t dy_step = std::max(1u, uint32_t(std::sqrt(double(out_px) / 16384.0)));
+    y_sr_samples.reserve(16384u);
+    y_bc_samples.reserve(16384u);
+
     for (uint32_t oy = 0; oy < out_h; ++oy) {
       const float sy_f = (float(oy) + 0.5f) / float(scale) - 0.5f;
       const int64_t iy0 = int64_t(std::floor(sy_f));
@@ -697,6 +816,9 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
         float wx[4];
         catmull_rom_weights(sx_f - float(ix0), wx);
 
+        float base_p[3] = {0.0f, 0.0f, 0.0f};
+        float base_p_min[3] = {1e9f, 1e9f, 1e9f};
+        float base_p_max[3] = {-1e9f, -1e9f, -1e9f};
         float hdr_ex[3] = {0.0f, 0.0f, 0.0f};
         float hdr_min[3] = {1e9f, 1e9f, 1e9f};
         float hdr_max[3] = {-1e9f, -1e9f, -1e9f};
@@ -710,11 +832,15 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
             const size_t si = (size_t(sy) * width + sx) * 4u;
             for (int c = 0; c < 3; ++c) {
               const float v = rgba_in[si + c];
+              const float vp = srgb_oetf(v);
               const float he = (v > 1.0f) ? (v - 1.0f) : 0.0f;
               const float ne = (v < 0.0f) ? v : 0.0f;
+              base_p[c] += vp * wt;
               hdr_ex[c] += he * wt;
               neg_ex[c] += ne * wt;
               if (dy >= 1 && dy <= 2 && dx >= 1 && dx <= 2) {
+                base_p_min[c] = std::min(base_p_min[c], vp);
+                base_p_max[c] = std::max(base_p_max[c], vp);
                 hdr_min[c] = std::min(hdr_min[c], he);
                 hdr_max[c] = std::max(hdr_max[c], he);
               }
@@ -726,13 +852,46 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
         const size_t gi = size_t(oy) * out_w + ox;
         const size_t di = gi * 4u;
         const float w = wsum[gi];
+        float sr_p[3], bc_p[3], ex[3];
         for (int c = 0; c < 3; ++c) {
-          const float perc = (w > 1e-6f) ? std::clamp(acc[gi * 3u + c] / w, 0.0f, 1.0f) : 0.0f;
-          const float he_clamped = std::clamp(hdr_ex[c], hdr_min[c], hdr_max[c]);
-          const float ne_clamped = std::min(neg_ex[c], 0.0f);
-          rgba_out[di + c] = srgb_eotf(perc) + he_clamped + ne_clamped;
+          sr_p[c] = (w > 1e-6f) ? std::clamp(acc[gi * 3u + c] / w, 0.0f, 1.0f) : 0.0f;
+          bc_p[c] = std::clamp(base_p[c], base_p_min[c], base_p_max[c]);
+          ex[c] = std::clamp(hdr_ex[c], hdr_min[c], hdr_max[c]) + std::min(neg_ex[c], 0.0f);
+        }
+
+        const float y_sr_p = kYr * sr_p[0] + kYg * sr_p[1] + kYb * sr_p[2];
+        const float y_bc_p = kYr * bc_p[0] + kYg * bc_p[1] + kYb * bc_p[2];
+        if ((oy % dy_step) == 0u && (ox % dy_step) == 0u) {
+          y_sr_samples.push_back(y_sr_p);
+          y_bc_samples.push_back(y_bc_p);
+        }
+
+        // Perceptual luma-only SR: sharp RealPLKSR luma + smooth anti-ringing chroma.
+        for (int c = 0; c < 3; ++c) {
+          const float out_p = std::clamp(y_sr_p + (bc_p[c] - y_bc_p), 0.0f, 1.0f);
+          rgba_out[di + c] = srgb_eotf(out_p) + ex[c];
         }
         rgba_out[di + 3] = std::clamp(alpha_acc, 0.0f, 1.0f);
+      }
+    }
+
+    // Cancel any network perceptual median luma drift while preserving HDR > 1.0 headroom.
+    if (y_sr_samples.size() >= 256u) {
+      const size_t mid = y_sr_samples.size() / 2u;
+      std::nth_element(y_sr_samples.begin(), y_sr_samples.begin() + mid, y_sr_samples.end());
+      std::nth_element(y_bc_samples.begin(), y_bc_samples.begin() + mid, y_bc_samples.end());
+      const float med_dy_perc = std::clamp(y_sr_samples[mid] - y_bc_samples[mid], -0.04f, 0.04f);
+      if (std::fabs(med_dy_perc) > 1e-4f) {
+        for (size_t i = 0; i < out_px; ++i) {
+          const size_t di = i * 4u;
+          const float y_cur = kYr * rgba_out[di + 0] + kYg * rgba_out[di + 1] + kYb * rgba_out[di + 2];
+          if (y_cur <= 1e-5f || y_cur >= 1.0f) continue;
+          const float y_adj = srgb_eotf(std::clamp(srgb_oetf(y_cur) - med_dy_perc, 0.0f, 1.0f));
+          const float dy_lin = y_adj - y_cur;
+          rgba_out[di + 0] += dy_lin;
+          rgba_out[di + 1] += dy_lin;
+          rgba_out[di + 2] += dy_lin;
+        }
       }
     }
 

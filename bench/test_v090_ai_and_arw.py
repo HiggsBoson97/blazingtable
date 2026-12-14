@@ -263,31 +263,102 @@ def eval_rgb_stats(w: int, h: int, px: List[Tuple[float, float, float]]) -> Dict
     }
 
 
+def parse_log_json(out: str) -> dict:
+    s = out.strip()
+    if s.startswith("{"):
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError:
+            pass
+    for line in reversed(out.splitlines()):
+        ls = line.strip()
+        if ls.startswith("{") and ls.endswith("}"):
+            try:
+                return json.loads(ls)
+            except json.JSONDecodeError:
+                continue
+    return {}
+
+
 def make_contact_sheet(images: List[Tuple[str, Path]], out_path: Path) -> bool:
-    try:
-        from PIL import Image, ImageDraw
-    except ImportError:
-        return False
     valid = [(lbl, p) for lbl, p in images if p.is_file()]
     if not valid:
         return False
-    thumbs = []
-    cell_w, cell_h = 480, 360
-    for lbl, p in valid:
-        im = Image.open(p).convert("RGB")
-        im.thumbnail((cell_w - 16, cell_h - 36))
-        thumbs.append((lbl, im))
-    cols = min(3, len(thumbs))
-    rows = (len(thumbs) + cols - 1) // cols
-    sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (24, 24, 26))
-    draw = ImageDraw.Draw(sheet)
-    for idx, (lbl, im) in enumerate(thumbs):
-        r, c = divmod(idx, cols)
-        x0, y0 = c * cell_w, r * cell_h
-        sheet.paste(im, (x0 + 8, y0 + 28))
-        draw.text((x0 + 10, y0 + 6), lbl[:56], fill=(235, 235, 235))
+    try:
+        from PIL import Image, ImageDraw
+        thumbs = []
+        cell_w, cell_h = 480, 360
+        for lbl, p in valid:
+            im = Image.open(p).convert("RGB")
+            im.thumbnail((cell_w - 16, cell_h - 36))
+            thumbs.append((lbl, im))
+        cols = min(3, len(thumbs))
+        rows = (len(thumbs) + cols - 1) // cols
+        sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (24, 24, 26))
+        draw = ImageDraw.Draw(sheet)
+        for idx, (lbl, im) in enumerate(thumbs):
+            r, c = divmod(idx, cols)
+            x0, y0 = c * cell_w, r * cell_h
+            sheet.paste(im, (x0 + 8, y0 + 28))
+            draw.text((x0 + 10, y0 + 6), lbl[:56], fill=(235, 235, 235))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sheet.save(out_path)
+        return True
+    except ImportError:
+        pass
+
+    # Pure-Python PNG8 contact sheet fallback (zero external dependencies)
+    cell_w, cell_h, pad = 320, 240, 8
+    cols = min(3, len(valid))
+    rows = (len(valid) + cols - 1) // cols
+    sw, sh = cols * cell_w, rows * cell_h
+    canvas = bytearray([24, 24, 26] * (sw * sh))
+    for idx, (_, p) in enumerate(valid):
+        try:
+            iw, ih, bpc, ch, raw = btio.read_png16_rgb(p)
+        except Exception:
+            continue
+        if iw <= 0 or ih <= 0:
+            continue
+        avail_w, avail_h = cell_w - 2 * pad, cell_h - 2 * pad
+        scale = min(avail_w / iw, avail_h / ih)
+        tw, th = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
+        r_idx, c_idx = divmod(idx, cols)
+        ox = c_idx * cell_w + (cell_w - tw) // 2
+        oy = r_idx * cell_h + (cell_h - th) // 2
+        bpp = ch * (2 if bpc == 16 else 1)
+        for ty in range(th):
+            sy = min(ih - 1, int(ty * ih / th))
+            srow = sy * iw * bpp
+            drow = (oy + ty) * sw * 3
+            for tx in range(tw):
+                sx = min(iw - 1, int(tx * iw / tw))
+                soff = srow + sx * bpp
+                if bpc == 16:
+                    r8 = raw[soff]
+                    g8 = raw[soff + 2] if ch >= 3 else r8
+                    b8 = raw[soff + 4] if ch >= 3 else r8
+                else:
+                    r8 = raw[soff]
+                    g8 = raw[soff + 1] if ch >= 3 else r8
+                    b8 = raw[soff + 2] if ch >= 3 else r8
+                doff = drow + (ox + tx) * 3
+                canvas[doff] = r8
+                canvas[doff + 1] = g8
+                canvas[doff + 2] = b8
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", sw, sh, 8, 2, 0, 0, 0)
+    raw_rows = bytearray()
+    stride = sw * 3
+    for y in range(sh):
+        raw_rows.append(0)
+        raw_rows.extend(canvas[y * stride:(y + 1) * stride])
+    idat = zlib.compress(bytes(raw_rows), 6)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out_path)
+    out_path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
     return True
 
 
@@ -451,30 +522,40 @@ def main() -> int:
             if not arw_p.is_file():
                 continue
             arw_png = out_dir / f"{fid}_arw.png"
-            rc, out, err, dt = run_nice([str(cli), "render", str(arw_p), str(arw_png), "--no-grade-autoload", "--bpp", "16", "--log-json"], env=models_env)
-            j = json.loads(out) if out.strip().startswith("{") else {}
-            dec = j.get("decoder", j.get("decoder_backend", ""))
+            rc, out, err, dt = run_nice([str(cli), "render", str(arw_p), str(arw_png), "--width", "1200", "--no-grade-autoload", "--bpp", "16", "--log-json"], env=models_env)
+            j = parse_log_json(out)
+            dec = j.get("backend", j.get("decoder", j.get("decoder_backend", "")))
             nans = j.get("audit", {}).get("nan_count", -1)
             infs = j.get("audit", {}).get("inf_count", -1)
-            timings[f"arw_decode_{fid}"] = {"wall_ms": dt, "peak_rss_mb": j.get("peak_rss_mb")}
+            timings[f"arw_decode_{fid}"] = {"wall_ms": dt, "load_ms": j.get("timing_ms", {}).get("load"), "gpu_ms": j.get("timing_ms", {}).get("gpu"), "peak_rss_mb": j.get("peak_rss_mb")}
             frame_ok = (rc == 0 and dec == "libraw" and nans == 0 and infs == 0)
             dng_p = dng_dir / f"{fid}.dng"
             if frame_ok and dng_p.is_file():
                 dng_png = out_dir / f"{fid}_dng.png"
-                rcd, _, _, _ = run_nice([str(cli), "render", str(dng_p), str(dng_png), "--no-grade-autoload", "--bpp", "16"], env=models_env)
+                rcd, _, _, _ = run_nice([str(cli), "render", str(dng_p), str(dng_png), "--width", "1200", "--no-grade-autoload", "--bpp", "16"], env=models_env)
                 if rcd == 0 and dng_png.is_file():
                     wa, ha, pxa = png_to_float_rgb(arw_png)
                     wd, hd, pxd = png_to_float_rgb(dng_png)
                     if (wa, ha) == (wd, hd):
-                        # Sample center grid CIELAB dE2000
+                        # Sample center grid 8x8 color patches (avoids single-pixel high-ISO shot-noise jitter)
                         des = []
-                        for yy in range(ha // 6, 5 * ha // 6, max(1, ha // 16)):
-                            for xx in range(wa // 6, 5 * wa // 6, max(1, wa // 16)):
-                                idx = yy * wa + xx
-                                des.append(delta_e2000(srgb_to_lab(*pxa[idx]), srgb_to_lab(*pxd[idx])))
+                        for yy in range(ha // 6, 5 * ha // 6, max(8, ha // 16)):
+                            for xx in range(wa // 6, 5 * wa // 6, max(8, wa // 16)):
+                                ra = ga = ba = rd = gd = bd = 0.0
+                                cnt = 0
+                                for dy in range(-4, 4):
+                                    ry = min(ha - 1, max(0, yy + dy)) * wa
+                                    for dx in range(-4, 4):
+                                        idx = ry + min(wa - 1, max(0, xx + dx))
+                                        ra += pxa[idx][0]; ga += pxa[idx][1]; ba += pxa[idx][2]
+                                        rd += pxd[idx][0]; gd += pxd[idx][1]; bd += pxd[idx][2]
+                                        cnt += 1
+                                des.append(delta_e2000(srgb_to_lab(ra / cnt, ga / cnt, ba / cnt),
+                                                       srgb_to_lab(rd / cnt, gd / cnt, bd / cnt)))
                         if des:
                             mean_de = sum(des) / len(des)
                             max_de = max(max_de, mean_de)
+                            timings[f"arw_decode_{fid}"]["mean_de00_vs_dng"] = round(mean_de, 4)
                             if mean_de > 3.0:
                                 frame_ok = False
             if frame_ok:
@@ -504,21 +585,47 @@ def main() -> int:
             ov_png = out_dir / f"overlay_{fid}_{tag}.png"
             out_img = out_dir / f"graded_{fid}_{tag}.png"
             ai_obj = dict(ai_cfg)
-            ai_obj["export_png_path"] = str(m_png)
-            ai_obj["export_overlay_path"] = str(ov_png)
+            ai_obj["export_png"] = str(m_png)
+            ai_obj["export_overlay"] = str(ov_png)
             spec_p.write_text(json.dumps({
                 "version": 1,
                 "ops": [{"op": "exposure", "enabled": True, "params": {"exposure": 0.35}, "mask": {"ai": ai_obj}}],
             }))
-            rc, out, err, dt = run_nice([str(cli), "render", str(src), str(out_img), "--edit-json", str(spec_p), "--no-grade-autoload", "--log-json"], env=models_env)
-            j = json.loads(out) if out.strip().startswith("{") else {}
+            rc, out, err, dt = run_nice([str(cli), "render", str(src), str(out_img), "--width", "1200", "--edit-json", str(spec_p), "--no-grade-autoload", "--log-json"], env=models_env)
+            j = parse_log_json(out)
             cov, top15 = 0.0, 0.0
+            orient = int(j.get("geometry", {}).get("exif_orientation", 1))
             if m_png.is_file():
-                mw, mh, mp = png_to_gray_f(m_png)
-                cov = 100.0 * sum(1 for v in mp if v > 0.5) / max(1, len(mp))
-                top_rows = max(1, int(0.15 * mh))
-                top15 = 100.0 * sum(1 for v in mp[: top_rows * mw] if v > 0.5) / max(1, top_rows * mw)
+                mw, mh, bpc, ch, raw_m = btio.read_png16_rgb(m_png)
+                step_px = max(1, mw // 400)
+                bytes_per_px = ch * (2 if bpc == 16 else 1)
+                tot_s = hit_s = top_tot = top_hit = 0
+                for sy in range(0, mh, step_px):
+                    row_off = sy * mw * bytes_per_px
+                    sy_n = (sy + 0.5) / mh
+                    for sx in range(0, mw, step_px):
+                        off = row_off + sx * bytes_per_px
+                        v = (struct.unpack_from(">H", raw_m, off)[0] / 65535.0) if bpc == 16 else (raw_m[off] / 255.0)
+                        sx_n = (sx + 0.5) / mw
+                        if orient == 3:
+                            uy = 1.0 - sy_n
+                        elif orient == 6:
+                            uy = sx_n
+                        elif orient == 8:
+                            uy = 1.0 - sx_n
+                        else:
+                            uy = sy_n
+                        tot_s += 1
+                        if v > 0.5:
+                            hit_s += 1
+                        if uy < 0.15:
+                            top_tot += 1
+                            if v > 0.5:
+                                top_hit += 1
+                cov = 100.0 * hit_s / max(1, tot_s)
+                top15 = 100.0 * top_hit / max(1, top_tot)
                 sheet_items.append((f"{fid}_{tag}", ov_png if ov_png.is_file() else m_png))
+            timings[f"ai_mask_{fid}_{tag}"] = {"wall_ms": dt, "mask_ms": j.get("ai", {}).get("mask_ms"), "peak_rss_mb": j.get("peak_rss_mb"), "cov_pct": round(cov, 3), "top15_wall_pct": round(top15, 3)}
             wall_ok = (not check_wall) or (top15 <= 1.0)
             check(
                 f"G4_{fid}_{tag}",
@@ -536,7 +643,7 @@ def main() -> int:
         raw_on = out_dir / "syn_raw_on.png"
         rc0, _, _, _ = run_nice([str(cli), "render", str(syn_dng), str(raw_off), "--bpp", "16"], env=models_env)
         rc1, out1, err1, dt1 = run_nice([str(cli), "render", str(syn_dng), str(raw_on), "--ai-raw-denoise", "0.80", "--bpp", "16", "--log-json"], env=models_env)
-        j1 = json.loads(out1) if out1.strip().startswith("{") else {}
+        j1 = parse_log_json(out1)
         if rc0 == 0 and rc1 == 0:
             w0, h0, px0 = png_to_float_rgb(raw_off)
             w1, h1, px1 = png_to_float_rgb(raw_on)
@@ -557,7 +664,7 @@ def main() -> int:
     den_on = out_dir / "syn_den_on.png"
     rc_do, _, _, _ = run_nice([str(cli), "render", str(syn_png), str(den_off), "--bpp", "16"], env=models_env)
     rc_dn, out_dn, err_dn, dt_dn = run_nice([str(cli), "render", str(syn_png), str(den_on), "--ai-denoise", "0.85", "--bpp", "16", "--log-json"], env=models_env)
-    j_dn = json.loads(out_dn) if out_dn.strip().startswith("{") else {}
+    j_dn = parse_log_json(out_dn)
     if rc_do == 0 and rc_dn == 0:
         wd0, hd0, pd0 = png_to_float_rgb(den_off)
         wd1, hd1, pd1 = png_to_float_rgb(den_on)
@@ -588,7 +695,7 @@ def main() -> int:
     for scale in (2, 4):
         up_png = out_dir / f"syn_up_{scale}x.png"
         rc_u, out_u, err_u, dt_u = run_nice([str(cli), "render", str(syn_png), str(up_png), "--ai-upscale", str(scale), "--bpp", "16", "--log-json"], env=models_env)
-        j_u = json.loads(out_u) if out_u.strip().startswith("{") else {}
+        j_u = parse_log_json(out_u)
         expected_bk = f"coreml_realplksr_{scale}x_gpu"
         if rc_u == 0 and up_png.is_file():
             wu, hu, pu = png_to_float_rgb(up_png)
@@ -612,12 +719,22 @@ def main() -> int:
             sample_a7ii = a7ii_arws[0]
             a7ii_off = out_dir / "a7ii_off.png"
             a7ii_on = out_dir / "a7ii_on.png"
-            r0, _, _, _ = run_nice([str(cli), "render", str(sample_a7ii), str(a7ii_off), "--no-grade-autoload", "--bpp", "16"], env=models_env)
-            r1, o1, _, d1 = run_nice([str(cli), "render", str(sample_a7ii), str(a7ii_on), "--no-grade-autoload", "--ai-raw-denoise", "0.65", "--ai-denoise", "0.75", "--bpp", "16", "--log-json"], env=models_env)
-            j_ii = json.loads(o1) if o1.strip().startswith("{") else {}
+            r0, _, _, _ = run_nice([str(cli), "render", str(sample_a7ii), str(a7ii_off), "--width", "1200", "--no-grade-autoload", "--bpp", "16"], env=models_env)
+            r1, o1, _, d1 = run_nice([str(cli), "render", str(sample_a7ii), str(a7ii_on), "--width", "1200", "--no-grade-autoload", "--ai-raw-denoise", "0.65", "--ai-denoise", "0.75", "--bpp", "16", "--log-json"], env=models_env)
+            j_ii = parse_log_json(o1)
+            timings["a7ii_high_iso_neural"] = {
+                "file": sample_a7ii.name,
+                "iso": j_ii.get("ai", {}).get("iso"),
+                "wall_ms": d1,
+                "raw_denoise_ms": j_ii.get("ai", {}).get("raw_denoise_ms"),
+                "rgb_denoise_ms": j_ii.get("ai", {}).get("rgb_denoise_ms"),
+                "peak_rss_mb": j_ii.get("peak_rss_mb"),
+            }
             check(
                 "G5d_real_a7ii_high_iso_neural",
-                r0 == 0 and r1 == 0 and j_ii.get("audit", {}).get("nan_count") == 0,
+                r0 == 0 and r1 == 0 and j_ii.get("audit", {}).get("nan_count") == 0
+                and j_ii.get("ai", {}).get("raw_denoise_backend") == "coreml_ansel_raw_ane"
+                and j_ii.get("ai", {}).get("rgb_denoise_backend") == "coreml_scunet_rgb_gpu",
                 f"file={sample_a7ii.name} ms={d1:.0f} rss={j_ii.get('peak_rss_mb')}",
             )
             sheet_items.extend([("a7ii_off", a7ii_off), ("a7ii_neural", a7ii_on)])

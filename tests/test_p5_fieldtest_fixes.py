@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import struct
 import subprocess
@@ -491,7 +492,7 @@ def section_b15(tmp: Path):
     rgb_iso_dng = float(((jr or {}).get("ai") or {}).get("rgb_denoise_iso", -1.0))
     check("B15a_rgb_denoise_active_on_processed_inputs",
           rc0.returncode == 0 and
-          (j0 or {}).get("ai", {}).get("rgb_denoise_backend") == "metal4_opponent_dwt_fp32" and
+          (j0 or {}).get("ai", {}).get("rgb_denoise_backend") == "coreml_scunet_rgb_gpu" and
           rgb_iso_png == 0.0 and rgb_iso_dng == 3200.0 and
           flat_red >= 55.0 and
           (j0 or {}).get("audit", {}).get("nan_count") == 0,
@@ -585,10 +586,10 @@ def section_b16(tmp: Path):
     w4, h4, _ = load_rgb16(up4)
     inner = [luma(p) for p in region(h2, w2, row2, 84, 64, 236, 176)]
     inner_min = min(inner) if inner else 0.0
-    check("B16a_metalfx_scenelinear_hdr_no_reinhard",
+    check("B16a_realplksr_scenelinear_hdr_no_reinhard",
           r2.returncode == 0 and r4.returncode == 0 and
           (w2, h2) == (bw * 2, bh * 2) and (w4, h4) == (bw * 4, bh * 4) and
-          (j2 or {}).get("ai", {}).get("upscale_backend") == "metalfx_spatial_hw" and
+          (j2 or {}).get("ai", {}).get("upscale_backend") == "coreml_realplksr_2x_gpu" and
           inner_min >= 0.99 and
           (j2 or {}).get("audit", {}).get("nan_count") == 0,
           f"2x={w2}x{h2} 4x={w4}x{h4} interior_min={inner_min:.4f}")
@@ -644,8 +645,7 @@ def section_b16(tmp: Path):
           f"wrapped_pixels={dark_inside} audit={(jw or {}).get('audit')}")
 
     # ------------------------------------------------------------------ B16d
-    # Honest backend reporting: no coreml weights are executed for the RGB
-    # denoiser / upscaler, and sharpness 0.0 is the recommended default.
+    # Honest v0.9.0 CoreML backend reporting + fail-loud check on empty dir.
     r = run([CLI, "list-ai-models"])
     out = r.stdout
     jm = {}
@@ -657,18 +657,22 @@ def section_b16(tmp: Path):
     den = tasks.get("ai_denoise", {})
     ups = tasks.get("ai_upscale", {})
     raw = tasks.get("ai_raw_denoise", {})
-    note_den = json.dumps(den).lower()
-    note_ups = json.dumps(ups).lower()
+    msk = tasks.get("ai_mask", {})
+    empty_models = tmp / "b16d_empty_models"
+    empty_models.mkdir(exist_ok=True)
+    fl_env = dict(os.environ, BLAZINGTABLE_MODELS=str(empty_models))
+    fl_p = subprocess.run([str(CLI), "models", "verify", "--json"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=fl_env)
     check("B16d_backend_report_is_honest",
           r.returncode == 0 and jm.get("onnx_runtime") is False and
           jm.get("apple_silicon_native") is True and len(tasks) == 4 and
-          den.get("coreml_executed") is False and "weights" in note_den and
-          ups.get("coreml_executed") is False and
-          float(ups.get("recommended_sharpness", -1)) == 0.0 and
-          "realplksr" in note_ups and
-          raw.get("sigma_model") == "anscombe_vst_iso_sqrt",
+          msk.get("active_backend") == "coreml_sam31_birefnet_gpu" and
+          raw.get("active_backend") == "coreml_ansel_raw_ane" and
+          den.get("active_backend") == "coreml_scunet_rgb_gpu" and
+          ups.get("active_backend") in ("coreml_realplksr_2x_gpu", "coreml_realplksr_4x_gpu") and
+          fl_p.returncode == 4 and "MODEL_NOT_INSTALLED" in (fl_p.stdout + fl_p.stderr),
           f"tasks={sorted(tasks)} den_backend={den.get('active_backend')} "
-          f"ups_backend={ups.get('active_backend')}")
+          f"ups_backend={ups.get('active_backend')} fail_loud_rc={fl_p.returncode}")
 
 
 def section_phase1_guards(tmp: Path):

@@ -27,6 +27,7 @@ Covers all verification contracts from p7-skin-color-science & p8-skin-truth-v08
      CASTELVETRO_REF_TSV / BEFORE_AFTER_TABLE_OUT): skipped cleanly in CI when
      CASTELVETRO_DNG_DIR is unset; runs serial neutral + AgX canary locally.
 """
+import argparse
 import json
 import math
 import os
@@ -1082,7 +1083,7 @@ def section_3_perceptual_grading_and_gamut(tmp: Path):
 # ---------------------------------------------------------------------------
 def section_4_e8_ai_mask(tmp: Path):
     print("\n=== Section 4: E8 AI Mask Validation & EXIF 1/3/6/8 Placement ===")
-    expected_modes = {"subject", "background", "sky", "skin", "hair", "eyes", "teeth", "clothes", "point", "box"}
+    expected_modes = {"subject", "background", "sky", "skin", "hair", "eyes", "teeth", "clothes", "point", "box", "text", "exemplar"}
 
     rc_sm, out_sm, _ = run([BT, "schema", "masks"])
     sm = json.loads(out_sm) if rc_sm == 0 else {}
@@ -1155,11 +1156,13 @@ def section_4_e8_ai_mask(tmp: Path):
 
     # Synthetic EXIF orientation 1, 3, 6, 8 placement test:
     # Build a 240x160 sensor Bayer DNG where the upright UPPER-LEFT quadrant contains a
-    # Macbeth Light Skin patch and the other 3 quadrants are cool blue sky.
-    # For each EXIF orientation (1, 3, 6, 8), place the skin patch in the sensor
-    # coordinates that map to upright upper-left, render with `ai.mode = "skin"` on
-    # `exposure +2.0`, and verify the mask hits the upright upper-left skin quadrant
-    # (>= 60%) and stays off the opposite lower-right sky quadrant (< 2%).
+    # salient foreground patch and the other 3 quadrants are cool blue sky.
+    # For each EXIF orientation (1, 3, 6, 8), place the target patch in the sensor
+    # coordinates that map to upright upper-left, render with `ai.mode = "subject"`
+    # (BiRefNet v2 salient foreground; real human `skin` is tested on Castelvetro
+    # portraits in Section 5) on `exposure +2.0`, and verify the mask hits the
+    # upright upper-left quadrant (>= 60%) and stays off the opposite lower-right
+    # sky quadrant (< 2%).
     sw, sh = 240, 160
     xyz_d65 = [0.95047, 1.00000, 1.08883]
     n_d65_raw = mat3_mul_vec(flat_to_m3(ILCE_CM2), xyz_d65)
@@ -1182,7 +1185,7 @@ def section_4_e8_ai_mask(tmp: Path):
         "version": 1,
         "ops": [{
             "op": "exposure", "enabled": True, "params": {"exposure": 2.0},
-            "mask": {"ai": {"mode": "skin", "feather": 0.02}},
+            "mask": {"ai": {"mode": "subject", "feather": 0.02}},
         }],
     }))
 
@@ -1691,6 +1694,18 @@ def section_5_castelvetro_canary(tmp: Path):
 
 
 def main():
+    global BT
+    ap = argparse.ArgumentParser(description="Blazingtable Skin-Tone & Colour-Science Truth Suite")
+    ap.add_argument("--bin", dest="bt_bin", default=str(BT), help="Path to blazingtable binary")
+    ap.add_argument("--castelvetro-dir", dest="castelvetro_dir", default="",
+                    help="Optional Castelvetro photos root (or dng/ dir) to run Section 5 canary")
+    args = ap.parse_args()
+    BT = Path(args.bt_bin)
+    if args.castelvetro_dir:
+        cdir = Path(args.castelvetro_dir)
+        if (cdir / "dng").is_dir():
+            cdir = cdir / "dng"
+        os.environ["CASTELVETRO_DNG_DIR"] = str(cdir)
     assert BT.exists(), f"Missing binary: {BT} (run make build first)"
     with tempfile.TemporaryDirectory(prefix="bt_skin_truth_") as td:
         tmp = Path(td)

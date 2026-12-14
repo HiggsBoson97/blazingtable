@@ -683,8 +683,8 @@ public enum ModuleCatalog {
             technicalName: "ai_raw_denoise",
             category: .detailAI,
             tier: 2,
-            summary: "Pre-demosaic Bayer RAW neural denoise on the Apple Neural Engine.",
-            synonyms: ["raw denoise", "bayer", "pure raw", "deepprime", "ai", "ane", "high iso"],
+            summary: "Pre-demosaic Bayer & Fuji X-Trans RAW neural denoise on the Apple Neural Engine (Ansel CoreML).",
+            synonyms: ["raw denoise", "bayer", "xtrans", "pure raw", "deepprime", "ai", "ane", "high iso"],
             supportsMask: false,
             supportsMultiInstance: false,
             params: [
@@ -696,11 +696,11 @@ public enum ModuleCatalog {
         ModuleSpec(
             op: "ai_upscale",
             displayName: "AI Super Resolution",
-            technicalName: "ai_upscale (MetalFX)",
+            technicalName: "ai_upscale (RealPLKSR)",
             category: .detailAI,
             tier: 2,
-            summary: "Apple MetalFX hardware 2x or 4x export super-resolution upscaling.",
-            synonyms: ["upscale", "super resolution", "enlarge", "metalfx", "2x", "4x", "print"],
+            summary: "Print-safe CoreML RealPLKSR 2x or 4x super-resolution upscaling.",
+            synonyms: ["upscale", "super resolution", "enlarge", "realplksr", "2x", "4x", "print"],
             supportsMask: false,
             supportsMultiInstance: false,
             params: [
@@ -715,8 +715,8 @@ public enum ModuleCatalog {
             technicalName: "ai_mask",
             category: .detailAI,
             tier: 2,
-            summary: "One-click Neural Engine segmentation for Subject, Sky, Skin, Background, or Click-Point.",
-            synonyms: ["mask", "subject", "sky", "skin", "select", "segmentation", "ai", "local"],
+            summary: "CoreML SAM 3.1 + BiRefNet v2 segmentation for Subject, Sky, Skin, Text prompts, or Visual Exemplars.",
+            synonyms: ["mask", "subject", "sky", "skin", "text", "exemplar", "sam3", "select", "segmentation", "ai", "local"],
             supportsMask: false,
             supportsMultiInstance: false,
             params: [
