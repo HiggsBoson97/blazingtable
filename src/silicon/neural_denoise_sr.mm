@@ -185,6 +185,262 @@ static MLComputeUnits parse_compute_units(const std::string& cu) {
   return MLComputeUnitsCPUAndGPU;
 }
 
+// Fast O(N) separable (2*rad+1)x(2*rad+1) box filter with clamped borders.
+static void box_blur_2d_f32(const float* src,
+                            float* dst,
+                            uint32_t w,
+                            uint32_t h,
+                            int rad) {
+  if (!src || !dst || w == 0u || h == 0u || rad <= 0) return;
+  const int iw = int(w);
+  const int ih = int(h);
+  // Horizontal pass -> dst using sliding window sum.
+  for (int y = 0; y < ih; ++y) {
+    const float* srow = src + size_t(y) * w;
+    float* drow = dst + size_t(y) * w;
+    double sum = 0.0;
+    for (int dx = 0; dx <= rad; ++dx) {
+      sum += double(srow[std::min(iw - 1, dx)]);
+    }
+    // Left padding repeats edge pixel 0 (`rad` times).
+    sum += double(rad) * double(srow[0]);
+    const float inv_span = 1.0f / float(2 * rad + 1);
+    for (int x = 0; x < iw; ++x) {
+      drow[x] = float(sum) * inv_span;
+      const int x_add = std::min(iw - 1, x + rad + 1);
+      const int x_sub = std::max(0, x - rad);
+      sum += double(srow[x_add]) - double(srow[x_sub]);
+    }
+  }
+  // Vertical pass in-place on dst using a single 1D column buffer.
+  std::vector<float> col(h, 0.0f);
+  const float inv_span = 1.0f / float(2 * rad + 1);
+  for (int x = 0; x < iw; ++x) {
+    for (int y = 0; y < ih; ++y) col[size_t(y)] = dst[size_t(y) * w + size_t(x)];
+    double sum = double(rad) * double(col[0]);
+    for (int dy = 0; dy <= rad; ++dy) {
+      sum += double(col[size_t(std::min(ih - 1, dy))]);
+    }
+    for (int y = 0; y < ih; ++y) {
+      dst[size_t(y) * w + size_t(x)] = float(sum) * inv_span;
+      const int y_add = std::min(ih - 1, y + rad + 1);
+      const int y_sub = std::max(0, y - rad);
+      sum += double(col[size_t(y_add)]) - double(col[size_t(y_sub)]);
+    }
+  }
+}
+
+// Applies a luminance-stratified (6 tone bands), flatness-gated, per-CFA-phase
+// local zero-DC residual anchor so Ansel's FP16 residual never shifts shadow
+// chromaticity and bright highlights/tungsten bricks never bleed bias into dark coats.
+static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
+                                        std::vector<float>& acc,
+                                        std::vector<float>& wsum,
+                                        uint16_t* raw_out,
+                                        uint32_t raw_w,
+                                        uint32_t raw_h,
+                                        const RawImageInfo& raw_info,
+                                        float white,
+                                        float blend,
+                                        int64_t cfa_period,
+                                        float pedestal) {
+  for (uint32_t sy = 0; sy < raw_h; ++sy) {
+    for (uint32_t sx = 0; sx < raw_w; ++sx) {
+      const size_t gi = size_t(sy) * raw_w + sx;
+      if (wsum[gi] > 1e-6f) {
+        acc[gi] = (acc[gi] / wsum[gi]) - pedestal;
+      } else {
+        const float bk = black_at(raw_info, sx, sy);
+        const float range = std::max(1.0f, white - bk);
+        acc[gi] = (float(raw_in[gi]) - bk) / range;
+      }
+    }
+  }
+  // Smooth spatial luminance guide in `wsum` avoids pixel-level noise feedback (df/dx == 1).
+  constexpr int kGuideRad = 4;
+  box_blur_2d_f32(acc.data(), wsum.data(), raw_w, raw_h, kGuideRad);
+
+  constexpr uint32_t kCell = 64u;
+  constexpr int kBands = 6;
+  constexpr float kBandEdges[kBands - 1] = {0.004f, 0.012f, 0.036f, 0.110f, 0.330f};
+  constexpr float kBandKnots[kBands] = {0.002f, 0.008f, 0.024f, 0.072f, 0.220f, 0.550f};
+  const uint32_t gw = std::max(1u, (raw_w + kCell - 1u) / kCell);
+  const uint32_t gh = std::max(1u, (raw_h + kCell - 1u) / kCell);
+  const size_t gsz = size_t(gw) * gh;
+  constexpr size_t kStride = size_t(kBands) * 4u;
+  std::vector<double> cell_sum(gsz * kStride, 0.0);
+  std::vector<double> cell_cnt(gsz * kStride, 0.0);
+  double global_sum[kBands][4] = {};
+  double global_cnt[kBands][4] = {};
+
+  auto phase_of = [&](uint32_t sx, uint32_t sy) -> int {
+    if (raw_info.is_xtrans) return std::clamp(cfa_color_at(raw_info, sx, sy), 0, 2);
+    const int bx = (int(sx) - int(raw_info.crop_left)) & 1;
+    const int by = (int(sy) - int(raw_info.crop_top)) & 1;
+    return (by << 1) | bx;
+  };
+  auto band_of = [&](float v) -> int {
+    for (int b = 0; b < kBands - 1; ++b) {
+      if (v < kBandEdges[b]) return b;
+    }
+    return kBands - 1;
+  };
+
+  const float hl_start = 1.0f - pedestal - 0.05f;
+  const uint32_t nb_step = uint32_t(cfa_period);
+  for (uint32_t sy = 0; sy < raw_h; ++sy) {
+    const uint32_t gy = std::min(gh - 1u, sy / kCell);
+    const uint32_t sy_u = (sy >= nb_step) ? (sy - nb_step) : sy;
+    const uint32_t sy_d = (sy + nb_step < raw_h) ? (sy + nb_step) : sy;
+    for (uint32_t sx = 0; sx < raw_w; ++sx) {
+      const size_t gi = size_t(sy) * raw_w + sx;
+      const float bk = black_at(raw_info, sx, sy);
+      const float range = std::max(1.0f, white - bk);
+      const float orig_norm = (float(raw_in[gi]) - bk) / range;
+      if (orig_norm >= hl_start) continue;
+      const float den_raw = acc[gi];
+      const float guide_v = wsum[gi];
+      if (den_raw >= hl_start || guide_v >= hl_start) continue;
+
+      // Gate out sharp spatial edges so edge-smoothing never mimics a tone-band DC bias.
+      const uint32_t sx_l = (sx >= nb_step) ? (sx - nb_step) : sx;
+      const uint32_t sx_r = (sx + nb_step < raw_w) ? (sx + nb_step) : sx;
+      const float d_l = acc[size_t(sy) * raw_w + sx_l];
+      const float d_r = acc[size_t(sy) * raw_w + sx_r];
+      const float d_u = acc[size_t(sy_u) * raw_w + sx];
+      const float d_d = acc[size_t(sy_d) * raw_w + sx];
+      const float d_span = std::max({den_raw, d_l, d_r, d_u, d_d}) - std::min({den_raw, d_l, d_r, d_u, d_d});
+      const float local_tol = 0.010f + 0.10f * std::max(guide_v, 0.0f);
+      if (d_span <= local_tol) {
+        const int ph = phase_of(sx, sy);
+        const int bd = band_of(guide_v);
+        const uint32_t gx = std::min(gw - 1u, sx / kCell);
+        const size_t ci = (size_t(gy) * gw + gx) * kStride + size_t(bd) * 4u + size_t(ph);
+        const double d = double(den_raw - orig_norm);
+        cell_sum[ci] += d;
+        cell_cnt[ci] += 1.0;
+        global_sum[bd][ph] += d;
+        global_cnt[bd][ph] += 1.0;
+      }
+    }
+  }
+
+  float global_bias[kBands][4] = {};
+  for (int bd = 0; bd < kBands; ++bd) {
+    for (int ph = 0; ph < 4; ++ph) {
+      if (global_cnt[bd][ph] > 0.0) {
+        global_bias[bd][ph] = std::clamp(float(global_sum[bd][ph] / global_cnt[bd][ph]), -0.04f, 0.04f);
+      }
+    }
+  }
+  for (int ph = 0; ph < 4; ++ph) {
+    for (int bd = 0; bd < kBands; ++bd) {
+      if (global_cnt[bd][ph] > 0.0) continue;
+      for (int dist = 1; dist < kBands; ++dist) {
+        if (bd - dist >= 0 && global_cnt[bd - dist][ph] > 0.0) {
+          global_bias[bd][ph] = global_bias[bd - dist][ph];
+          break;
+        }
+        if (bd + dist < kBands && global_cnt[bd + dist][ph] > 0.0) {
+          global_bias[bd][ph] = global_bias[bd + dist][ph];
+          break;
+        }
+      }
+    }
+  }
+
+  // Count-weighted 3x3 pooling with Bayesian prior toward frame-wide tone-band bias.
+  constexpr double kPriorCount = 64.0;
+  std::vector<float> bias_grid(gsz * kStride, 0.0f);
+  for (uint32_t gy = 0; gy < gh; ++gy) {
+    for (uint32_t gx = 0; gx < gw; ++gx) {
+      const size_t dst_cell = (size_t(gy) * gw + gx) * kStride;
+      for (int bd = 0; bd < kBands; ++bd) {
+        for (int ph = 0; ph < 4; ++ph) {
+          double s = kPriorCount * double(global_bias[bd][ph]);
+          double w = kPriorCount;
+          for (int dy = -1; dy <= 1; ++dy) {
+            const uint32_t ny = clamp_coord(int64_t(gy) + dy, gh);
+            for (int dx = -1; dx <= 1; ++dx) {
+              const uint32_t nx = clamp_coord(int64_t(gx) + dx, gw);
+              const size_t ci = (size_t(ny) * gw + nx) * kStride + size_t(bd) * 4u + size_t(ph);
+              const double c = cell_cnt[ci];
+              if (c > 0.0) {
+                const double kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+                s += cell_sum[ci] * kw;
+                w += c * kw;
+              }
+            }
+          }
+          bias_grid[dst_cell + size_t(bd) * 4u + size_t(ph)] =
+              std::clamp(float(s / w), -0.04f, 0.04f);
+        }
+      }
+    }
+  }
+
+  auto interp_cell_bias = [&](uint32_t cx, uint32_t cy, int bd0, int bd1, float bt, int ph) -> float {
+    const size_t base = (size_t(cy) * gw + cx) * kStride + size_t(ph);
+    const float v0 = bias_grid[base + size_t(bd0) * 4u];
+    const float v1 = bias_grid[base + size_t(bd1) * 4u];
+    return v0 + (v1 - v0) * bt;
+  };
+
+  for (uint32_t sy = 0; sy < raw_h; ++sy) {
+    const float fy_g = (float(sy) + 0.5f) / float(kCell) - 0.5f;
+    const int64_t gy0 = int64_t(std::floor(fy_g));
+    const float ty_f = std::clamp(fy_g - float(gy0), 0.0f, 1.0f);
+    const uint32_t y0 = clamp_coord(gy0, gh);
+    const uint32_t y1 = clamp_coord(gy0 + 1, gh);
+    for (uint32_t sx = 0; sx < raw_w; ++sx) {
+      const size_t gi = size_t(sy) * raw_w + sx;
+      const float bk = black_at(raw_info, sx, sy);
+      const float range = std::max(1.0f, white - bk);
+      const float orig_norm = (float(raw_in[gi]) - bk) / range;
+      const int ph = phase_of(sx, sy);
+
+      const float den_raw = acc[gi];
+      const float guide_v = wsum[gi];
+      int bd0 = 0, bd1 = 0;
+      float bt = 0.0f;
+      if (guide_v <= kBandKnots[0]) {
+        bd0 = bd1 = 0;
+      } else if (guide_v >= kBandKnots[kBands - 1]) {
+        bd0 = bd1 = kBands - 1;
+      } else {
+        for (int b = 0; b < kBands - 1; ++b) {
+          if (guide_v <= kBandKnots[b + 1]) {
+            bd0 = b;
+            bd1 = b + 1;
+            bt = (guide_v - kBandKnots[b]) / (kBandKnots[b + 1] - kBandKnots[b]);
+            break;
+          }
+        }
+      }
+
+      const float fx_g = (float(sx) + 0.5f) / float(kCell) - 0.5f;
+      const int64_t gx0 = int64_t(std::floor(fx_g));
+      const float tx_f = std::clamp(fx_g - float(gx0), 0.0f, 1.0f);
+      const uint32_t x0 = clamp_coord(gx0, gw);
+      const uint32_t x1 = clamp_coord(gx0 + 1, gw);
+      const float b00 = interp_cell_bias(x0, y0, bd0, bd1, bt, ph);
+      const float b10 = interp_cell_bias(x1, y0, bd0, bd1, bt, ph);
+      const float b01 = interp_cell_bias(x0, y1, bd0, bd1, bt, ph);
+      const float b11 = interp_cell_bias(x1, y1, bd0, bd1, bt, ph);
+      const float local_dc = (b00 * (1.0f - tx_f) + b10 * tx_f) * (1.0f - ty_f) +
+                             (b01 * (1.0f - tx_f) + b11 * tx_f) * ty_f;
+      const float den_norm = den_raw - local_dc;
+
+      const float hl_fade = (orig_norm > hl_start)
+          ? std::clamp(1.0f - (orig_norm - hl_start) * 10.0f, 0.0f, 1.0f)
+          : 1.0f;
+      const float final_norm = orig_norm + (den_norm - orig_norm) * blend * hl_fade;
+      const float out_val = final_norm * range + bk;
+      raw_out[gi] = uint16_t(std::clamp(out_val, 0.0f, 65535.0f) + 0.5f);
+    }
+  }
+}
+
 }  // namespace
 
 struct NeuralDenoiseSrEngine::Impl {
@@ -306,7 +562,7 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
     const float sigma_scale = std::clamp(
         0.00038f * std::sqrt(std::max(iso_eff, 100.0f)) * eff_str * 2.0f,
         0.0005f, 0.052f);
-    const float sigma_floor_sq = (0.35f * sigma_scale) * (0.35f * sigma_scale);
+    const float sigma_floor_sq = (0.37f * sigma_scale) * (0.37f * sigma_scale);
     const float sigma_gain_sq = sigma_scale * sigma_scale;
     const int64_t cfa_period = raw_info.is_xtrans ? 6 : 2;
     // Interior pedestal keeps sub-black negative Gaussian read noise strictly inside
@@ -391,107 +647,8 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
       }
     }
 
-    // Enforce strict local per-CFA-phase zero DC bias (E[den_norm - orig_norm] == 0
-    // locally per R/G1/G2/B lane across shadows, midtones, and highlights) so Ansel's
-    // FP16 residual can never shift dark-shadow chromaticity or inject a WB cast.
-    // Computed on a coarse 32x32-sensor-pixel grid per CFA phase (O(N), < 5 ms,
-    // zero impact on high-frequency noise suppression or micro-detail).
-    constexpr uint32_t kCell = 32u;
-    const uint32_t gw = std::max(1u, (raw_w + kCell - 1u) / kCell);
-    const uint32_t gh = std::max(1u, (raw_h + kCell - 1u) / kCell);
-    const size_t gsz = size_t(gw) * gh;
-    std::vector<double> cell_sum(gsz * 4u, 0.0);
-    std::vector<uint32_t> cell_cnt(gsz * 4u, 0u);
-    auto phase_of = [&](uint32_t sx, uint32_t sy) -> int {
-      if (raw_info.is_xtrans) return std::clamp(cfa_color_at(raw_info, sx, sy), 0, 2);
-      const int bx = (int(sx) - int(raw_info.crop_left)) & 1;
-      const int by = (int(sy) - int(raw_info.crop_top)) & 1;
-      return (by << 1) | bx;
-    };
-
-    for (uint32_t sy = 0; sy < raw_h; ++sy) {
-      const uint32_t gy = std::min(gh - 1u, sy / kCell);
-      for (uint32_t sx = 0; sx < raw_w; ++sx) {
-        const size_t gi = size_t(sy) * raw_w + sx;
-        if (wsum[gi] <= 1e-6f) continue;
-        const float bk = black_at(raw_info, sx, sy);
-        const float range = std::max(1.0f, white - bk);
-        const float orig_norm = (float(raw_in[gi]) - bk) / range;
-        if (orig_norm < (1.0f - kPedestal - 0.05f)) {
-          const float den_raw = (acc[gi] / wsum[gi]) - kPedestal;
-          const int ph = phase_of(sx, sy);
-          const uint32_t gx = std::min(gw - 1u, sx / kCell);
-          const size_t ci = (size_t(gy) * gw + gx) * 4u + size_t(ph);
-          cell_sum[ci] += double(den_raw - orig_norm);
-          cell_cnt[ci] += 1u;
-        }
-      }
-    }
-
-    // Smooth the coarse per-phase bias grid with a 3x3 weighted pass for seamless continuity.
-    std::vector<float> bias_grid(gsz * 4u, 0.0f);
-    for (uint32_t gy = 0; gy < gh; ++gy) {
-      for (uint32_t gx = 0; gx < gw; ++gx) {
-        for (int ph = 0; ph < 4; ++ph) {
-          double s = 0.0, w = 0.0;
-          for (int dy = -1; dy <= 1; ++dy) {
-            const uint32_t ny = clamp_coord(int64_t(gy) + dy, gh);
-            for (int dx = -1; dx <= 1; ++dx) {
-              const uint32_t nx = clamp_coord(int64_t(gx) + dx, gw);
-              const size_t ci = (size_t(ny) * gw + nx) * 4u + size_t(ph);
-              const uint32_t c = cell_cnt[ci];
-              if (c > 0u) {
-                const double kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
-                s += (cell_sum[ci] / double(c)) * kw;
-                w += kw;
-              }
-            }
-          }
-          bias_grid[(size_t(gy) * gw + gx) * 4u + size_t(ph)] =
-              (w > 0.0) ? std::clamp(float(s / w), -0.04f, 0.04f) : 0.0f;
-        }
-      }
-    }
-
-    for (uint32_t sy = 0; sy < raw_h; ++sy) {
-      const float fy_g = (float(sy) + 0.5f) / float(kCell) - 0.5f;
-      const int64_t gy0 = int64_t(std::floor(fy_g));
-      const float ty_f = std::clamp(fy_g - float(gy0), 0.0f, 1.0f);
-      const uint32_t y0 = clamp_coord(gy0, gh);
-      const uint32_t y1 = clamp_coord(gy0 + 1, gh);
-      for (uint32_t sx = 0; sx < raw_w; ++sx) {
-        const size_t gi = size_t(sy) * raw_w + sx;
-        const float bk = black_at(raw_info, sx, sy);
-        const float range = std::max(1.0f, white - bk);
-        const float raw_val = float(raw_in[gi]);
-        const float orig_norm = (raw_val - bk) / range;
-        const int ph = phase_of(sx, sy);
-
-        const float fx_g = (float(sx) + 0.5f) / float(kCell) - 0.5f;
-        const int64_t gx0 = int64_t(std::floor(fx_g));
-        const float tx_f = std::clamp(fx_g - float(gx0), 0.0f, 1.0f);
-        const uint32_t x0 = clamp_coord(gx0, gw);
-        const uint32_t x1 = clamp_coord(gx0 + 1, gw);
-        const float b00 = bias_grid[(size_t(y0) * gw + x0) * 4u + size_t(ph)];
-        const float b10 = bias_grid[(size_t(y0) * gw + x1) * 4u + size_t(ph)];
-        const float b01 = bias_grid[(size_t(y1) * gw + x0) * 4u + size_t(ph)];
-        const float b11 = bias_grid[(size_t(y1) * gw + x1) * 4u + size_t(ph)];
-        const float local_dc = (b00 * (1.0f - tx_f) + b10 * tx_f) * (1.0f - ty_f) +
-                               (b01 * (1.0f - tx_f) + b11 * tx_f) * ty_f;
-
-        const float den_norm = (wsum[gi] > 1e-6f)
-            ? ((acc[gi] / wsum[gi]) - kPedestal - local_dc)
-            : orig_norm;
-        // Preserve highlight headroom above `1.0 - kPedestal` cleanly without clipping.
-        const float hl_start = 1.0f - kPedestal - 0.05f;
-        const float hl_fade = (orig_norm > hl_start)
-            ? std::clamp(1.0f - (orig_norm - hl_start) * 10.0f, 0.0f, 1.0f)
-            : 1.0f;
-        const float final_norm = orig_norm + (den_norm - orig_norm) * bl * hl_fade;
-        const float out_val = final_norm * range + bk;
-        raw_out[gi] = uint16_t(std::clamp(out_val, 0.0f, 65535.0f) + 0.5f);
-      }
-    }
+    apply_tone_banded_dc_anchor(
+        raw_in, acc, wsum, raw_out, raw_w, raw_h, raw_info, white, bl, cfa_period, kPedestal);
 
     out_ms = now_ms() - t0;
     return true;
