@@ -252,13 +252,46 @@ static void parse_json_mask(const JsonVal& jmask,
     }
   }
 
-  // Raster mask reference
-  if (const auto* rast = jmask.get("raster"); rast && rast->is_obj()) {
-    bp.mask_mode |= 9u;  // DEVELOP_MASK_ENABLED | DEVELOP_MASK_RASTER
-    bp.raster_mask_source = rast->get_s("source", "rasterfile");
-    bp.raster_mask_instance = rast->get_i("instance", 0);
-    bp.raster_mask_id = rast->get_i("id", 0);
-    bp.raster_mask_invert = rast->get_b("invert", false);
+  // Raster mask reference (strict schema: only source, instance, id, invert).
+  // Misplaced keys such as `path`, `file`, or `space` belong on a producer op
+  // `{"op":"rasterfile","instance":0,"params":{"path":"...","space":"upright"}}`.
+  if (const auto* rast = jmask.get("raster")) {
+    if (!rast->is_obj()) {
+      DiagnosticIssue d;
+      d.severity = "error";
+      d.code = "INVALID_RASTER_MASK_REF";
+      d.json_pointer = ptr + "/raster";
+      d.message = "mask.raster must be an object with keys {source, instance, id, invert}";
+      diags.push_back(std::move(d));
+    } else {
+      for (const auto& [k, v] : rast->obj) {
+        if (k != "source" && k != "instance" && k != "id" && k != "invert") {
+          DiagnosticIssue d;
+          d.severity = "error";
+          d.code = "INVALID_RASTER_MASK_REF";
+          d.json_pointer = ptr + "/raster/" + k;
+          d.message = "Unknown key '" + k + "' in mask.raster (allowed keys: source, instance, id, invert). "
+                      "Define raster path/space on a producer op {\"op\":\"rasterfile\",\"instance\":0,"
+                      "\"params\":{\"path\":\"...\",\"space\":\"upright\"}} and reference it from mask.raster";
+          diags.push_back(std::move(d));
+        }
+      }
+      if (const auto* sv = rast->get("source")) {
+        if (!sv->is_str() || is_blank_str(sv->str)) {
+          DiagnosticIssue d;
+          d.severity = "error";
+          d.code = "INVALID_RASTER_MASK_REF";
+          d.json_pointer = ptr + "/raster/source";
+          d.message = "mask.raster.source must be a non-empty string (e.g. 'rasterfile')";
+          diags.push_back(std::move(d));
+        }
+      }
+      bp.mask_mode |= 9u;  // DEVELOP_MASK_ENABLED | DEVELOP_MASK_RASTER
+      bp.raster_mask_source = rast->get_s("source", "rasterfile");
+      bp.raster_mask_instance = rast->get_i("instance", 0);
+      bp.raster_mask_id = rast->get_i("id", 0);
+      bp.raster_mask_invert = rast->get_b("invert", false);
+    }
   }
 
   // v0.9.0 Native CoreML SAM 3.1 + BiRefNet v2 AI mask (8 semantic presets +
@@ -1732,6 +1765,102 @@ bool parse_mask_json_text(const std::string& mask_json,
   return true;
 }
 
+static bool parse_strict_csv_floats(const std::string& s,
+                                    size_t expected_count,
+                                    std::vector<float>& out) {
+  out.clear();
+  out.reserve(expected_count);
+  const char* p = s.c_str();
+  const char* const end = p + s.size();
+  for (size_t idx = 0; idx < expected_count; ++idx) {
+    while (p < end && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (p >= end) return false;
+    char* next = nullptr;
+    errno = 0;
+    const double val = std::strtod(p, &next);
+    if (next == p || errno == ERANGE || !fp_bits_finite(val)) return false;
+    // Reject hex floats / NaN / Inf text forms explicitly
+    if (!(val >= -1e30 && val <= 1e30)) return false;
+    out.push_back(static_cast<float>(val));
+    p = next;
+    while (p < end && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (idx + 1 < expected_count) {
+      if (p >= end || *p != ',') return false;
+      ++p;
+    }
+  }
+  while (p < end && std::isspace(static_cast<unsigned char>(*p))) ++p;
+  return p == end;
+}
+
+bool parse_cli_ai_mask_arg(const std::string& arg,
+                           AiMaskSpec& out_spec,
+                           std::string& out_code,
+                           std::string& out_err) {
+  out_code.clear();
+  out_err.clear();
+  if (arg.empty()) {
+    out_code = "INVALID_AI_MASK_ARG";
+    out_err = "--ai-mask requires a non-empty mode (" + std::string(kSupportedAiModesList) + ")";
+    return false;
+  }
+  if (arg == "point" || arg == "box" || arg == "exemplar" || arg == "text") {
+    out_code = "INVALID_AI_MASK_ARG";
+    out_err = "--ai-mask '" + arg + "' requires arguments: point:x,y | box:x0,y0,x1,y1 | exemplar:x0,y0,x1,y1 | text:<prompt>";
+    return false;
+  }
+  if (arg.rfind("point:", 0) == 0) {
+    std::vector<float> coords;
+    if (!parse_strict_csv_floats(arg.substr(6), 2, coords) ||
+        coords[0] < 0.0f || coords[0] > 1.0f || coords[1] < 0.0f || coords[1] > 1.0f) {
+      out_code = "INVALID_AI_MASK_ARG";
+      out_err = "--ai-mask point:x,y requires exactly 2 finite normalized coordinates in [0, 1] (got '" + arg + "')";
+      return false;
+    }
+    out_spec.mode = "point";
+    out_spec.points.clear();
+    out_spec.points.push_back({coords[0], coords[1], 1});
+    return true;
+  }
+  if (arg.rfind("box:", 0) == 0 || arg.rfind("exemplar:", 0) == 0) {
+    const bool is_exemplar = (arg.rfind("exemplar:", 0) == 0);
+    const std::string mode = is_exemplar ? "exemplar" : "box";
+    const size_t off = is_exemplar ? 9u : 4u;
+    std::vector<float> coords;
+    if (!parse_strict_csv_floats(arg.substr(off), 4, coords) ||
+        coords[0] < 0.0f || coords[1] < 0.0f || coords[2] > 1.0f || coords[3] > 1.0f ||
+        !(coords[2] > coords[0]) || !(coords[3] > coords[1])) {
+      out_code = "INVALID_AI_MASK_ARG";
+      out_err = "--ai-mask " + mode + ":x0,y0,x1,y1 requires exactly 4 finite normalized coordinates in [0, 1] with x1 > x0 and y1 > y0 (got '" + arg + "')";
+      return false;
+    }
+    out_spec.mode = mode;
+    out_spec.has_box = true;
+    for (int i = 0; i < 4; ++i) out_spec.box[i] = coords[size_t(i)];
+    return true;
+  }
+  if (arg.rfind("text:", 0) == 0) {
+    const std::string prompt = arg.substr(5);
+    if (is_blank_str(prompt)) {
+      out_code = "MISSING_AI_PROMPT";
+      out_err = "--ai-mask text:<prompt> requires a non-empty prompt";
+      return false;
+    }
+    out_spec.mode = "text";
+    out_spec.prompt = prompt;
+    return true;
+  }
+  if (is_supported_ai_mode(arg)) {
+    out_spec.mode = arg;
+    return true;
+  }
+  out_code = "UNKNOWN_AI_MODE";
+  out_err = "Unsupported --ai-mask mode '" + arg + "'; supported modes: " +
+            std::string(kSupportedAiModesList) +
+            " (or point:x,y, box:x0,y0,x1,y1, exemplar:x0,y0,x1,y1, text:<prompt>)";
+  return false;
+}
+
 // -----------------------------------------------------------------------------
 // Custom-operation parameter validation.
 //
@@ -2117,7 +2246,11 @@ bool lower_edit_spec(const std::string& json_text,
         rf.file = params->get_s("file", "");
         rf.space = params->get_s("space", "sensor");
       }
-      out_state.rasterfiles.push_back(std::move(rf));
+      bool replaced = false;
+      for (auto& existing : out_state.rasterfiles) {
+        if (existing.multi_priority == inst) { existing = rf; replaced = true; break; }
+      }
+      if (!replaced) out_state.rasterfiles.push_back(std::move(rf));
     } else if (op == "ai_mask") {
       out_state.ane.enabled = true;
       out_state.ane.mask.enabled = enabled;
@@ -2201,6 +2334,63 @@ bool lower_edit_spec(const std::string& json_text,
       }
     }
   }
+
+  // Validate every enabled mask.raster reference resolves to a present & enabled
+  // rasterfile producer op (fail loud instead of silently ignoring orphan refs).
+  auto check_raster_ref = [&](const std::string& op_name, int32_t op_inst, const ModuleMask& mm) {
+    if ((mm.blend.mask_mode & 8u) == 0u) return;
+    const std::string& src = mm.blend.raster_mask_source;
+    const int32_t target_inst = mm.blend.raster_mask_instance;
+    bool found_enabled = false;
+    if (src == "rasterfile") {
+      for (const auto& rf : out_state.rasterfiles) {
+        if (rf.enabled && rf.multi_priority == target_inst) {
+          found_enabled = true;
+          break;
+        }
+      }
+    }
+    if (!found_enabled) {
+      DiagnosticIssue d;
+      d.severity = "error";
+      d.code = "INVALID_RASTER_MASK_REF";
+      d.operation = op_name;
+      d.instance = op_inst;
+      d.json_pointer = "/" + op_name + "/mask/raster";
+      d.message = "Operation '" + op_name + "' (instance " + std::to_string(op_inst) +
+                  ") references mask.raster source='" + src + "' instance=" +
+                  std::to_string(target_inst) + ", but no enabled producer op 'rasterfile' with instance=" +
+                  std::to_string(target_inst) + " is present in the grade. Add {\"op\":\"rasterfile\","
+                  "\"instance\":" + std::to_string(target_inst) +
+                  ",\"params\":{\"path\":\"...\",\"space\":\"upright\"}}";
+      out_state.diagnostics.push_back(std::move(d));
+    }
+  };
+  for (const auto& spec : op_specs()) {
+    if (spec.mask && spec.enabled && *spec.enabled(out_state)) {
+      check_raster_ref(spec.op, 0, *spec.mask(out_state));
+    }
+  }
+  if (!out_state.exposure_instances.empty()) {
+    for (const auto& e : out_state.exposure_instances)
+      if (e.enabled) check_raster_ref("exposure", e.multi_priority, e.mask);
+  } else if (out_state.exposure.enabled) {
+    check_raster_ref("exposure", out_state.exposure.multi_priority, out_state.exposure.mask);
+  }
+  if (!out_state.toneequal_instances.empty()) {
+    for (const auto& te : out_state.toneequal_instances)
+      if (te.enabled) check_raster_ref("toneequal", te.multi_priority, te.mask);
+  } else if (out_state.toneequal.enabled) {
+    check_raster_ref("toneequal", out_state.toneequal.multi_priority, out_state.toneequal.mask);
+  }
+  if (!out_state.colorbalancergb_instances.empty()) {
+    for (const auto& cb : out_state.colorbalancergb_instances)
+      if (cb.enabled) check_raster_ref("colorbalancergb", cb.multi_priority, cb.mask);
+  } else if (out_state.colorbalancergb.enabled) {
+    check_raster_ref("colorbalancergb", out_state.colorbalancergb.multi_priority, out_state.colorbalancergb.mask);
+  }
+  if (out_state.colorequal.enabled) check_raster_ref("colorequal", 0, out_state.colorequal.mask);
+  if (out_state.rgblevels.enabled) check_raster_ref("rgblevels", 0, out_state.rgblevels.mask);
 
   for (const auto& d : out_state.diagnostics) {
     if (d.severity == "error") {

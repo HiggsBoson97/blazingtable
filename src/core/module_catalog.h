@@ -96,6 +96,15 @@ bool parse_mask_json_text(const std::string& mask_json,
                           ModuleMask& out_mask,
                           std::vector<DiagnosticIssue>& diags);
 
+// Canonical strict parser for CLI `--ai-mask <spec>` arguments. Rejects unknown
+// modes, malformed coordinates, out-of-range/non-finite numbers, inverted boxes,
+// trailing junk, bare parameterized modes, and blank `text:` prompts with a
+// typed boundary code (`UNKNOWN_AI_MODE`, `INVALID_AI_MASK_ARG`, `MISSING_AI_PROMPT`).
+bool parse_cli_ai_mask_arg(const std::string& arg,
+                           AiMaskSpec& out_spec,
+                           std::string& out_code,
+                           std::string& out_err);
+
 // Canonical typed representation of one declarative op (the `.btgrade` op
 // object). The typing comes from engine_op_catalog(), so a loaded sidecar is
 // described by exactly the same metadata as a CLI edit spec.

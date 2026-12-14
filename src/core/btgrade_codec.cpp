@@ -128,6 +128,7 @@ bool parse_btgrade_json(const std::string& json_text,
   PipeState state;
   std::string lerr;
   if (!lower_edit_spec(spec.str(), raw_info_opt, state, lerr)) {
+    out_state.diagnostics = std::move(state.diagnostics);
     err = grade_error("GRADE_VALIDATION_FAILED", lerr);
     return false;
   }

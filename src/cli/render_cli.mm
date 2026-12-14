@@ -103,6 +103,8 @@ int run_render(int argc, char** argv) {
     uint32_t cli_ai_upscale = 0;
     float cli_ai_upscale_sharpness = 0.0f;
     std::string cli_ai_mask_arg;
+    bool cli_ai_mask_set = false;
+    bt::AiMaskSpec cli_ai_mask_spec{};
     std::string cli_ai_mask_out;
     std::string cli_ai_mask_overlay;
     std::string session_name;
@@ -221,6 +223,7 @@ int run_render(int argc, char** argv) {
       } else if (a == "--ane") { use_ane = true;
       } else if (a == "--ai-mask") {
         if (!next_val(cli_ai_mask_arg)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-mask requires subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1|text:<prompt>|exemplar:x0,y0,x1,y1");
+        cli_ai_mask_set = true;
       } else if (a == "--ai-mask-out") {
         if (!next_val(cli_ai_mask_out)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-mask-out requires output PNG path");
       } else if (a == "--ai-mask-overlay") {
@@ -286,6 +289,14 @@ int run_render(int argc, char** argv) {
         pos.push_back(a);
       } else if (!a.empty() && a[0] == '-') {
         return fail_fast(kExitUsage, "UNKNOWN_FLAG", "Unknown flag: " + a);
+      }
+    }
+
+    // Validate --ai-mask strictly before any RAW decode, Metal init, or file write.
+    if (cli_ai_mask_set) {
+      std::string ai_code, ai_err;
+      if (!bt::parse_cli_ai_mask_arg(cli_ai_mask_arg, cli_ai_mask_spec, ai_code, ai_err)) {
+        return fail_fast(kExitGradeRejected, ai_code.c_str(), "[" + ai_code + "] " + ai_err);
       }
     }
 
@@ -431,6 +442,9 @@ int run_render(int argc, char** argv) {
       bt::PipeState check_st; bt::BtGradeMeta check_meta; std::string perr;
       if (!bt::load_btgrade_file(explicit_grade, nullptr, check_st, check_meta, perr)) {
         for (const auto& d : check_st.diagnostics) cli_diags.push_back(d);
+        if (cli_diags.empty() && !perr.empty()) {
+          cli_diags.push_back({"error", "GRADE_VALIDATION_FAILED", "", 0, "", 0, "", perr});
+        }
         if (log_json) emit_json(bt::format_diagnostics_json(cli_diags, false, explicit_grade));
         else std::fprintf(stderr, "Grade validation error (%s): %s\n", explicit_grade.c_str(), perr.c_str());
         return kExitGradeRejected;
@@ -656,37 +670,20 @@ int run_render(int argc, char** argv) {
       if (cli_ai_raw_denoise) { state.ane.enabled = true; state.ane.raw_denoise.enabled = true; state.ane.raw_denoise.strength = cli_ai_raw_denoise_str; state.ane.raw_denoise.blend = cli_ai_raw_denoise_blend; }
       if (cli_ai_rgb_denoise) { state.ane.enabled = true; state.ane.rgb_denoise.enabled = true; state.ane.rgb_denoise.strength = cli_ai_rgb_denoise_str; state.ane.rgb_denoise.detail_recovery = cli_ai_detail; }
       if (cli_ai_upscale == 2u || cli_ai_upscale == 4u) { state.ane.enabled = true; state.ane.upscale.enabled = true; state.ane.upscale.scale = cli_ai_upscale; state.ane.upscale.sharpness = cli_ai_upscale_sharpness; }
-      if (!cli_ai_mask_arg.empty() || !cli_ai_mask_out.empty() || !cli_ai_mask_overlay.empty()) {
+      if (cli_ai_mask_set || !cli_ai_mask_out.empty() || !cli_ai_mask_overlay.empty()) {
         state.ane.enabled = true; state.ane.mask.enabled = true;
-        state.ane.mask.export_png_path = cli_ai_mask_out;
-        state.ane.mask.export_overlay_path = cli_ai_mask_overlay;
-        state.ane.mask.export_match_output_size = (vp_w > 0 || vp_h > 0);
-        if (cli_ai_mask_arg.rfind("point:", 0) == 0) {
-          state.ane.mask.mode = "point"; float px = 0.5f, py = 0.5f;
-          std::sscanf(cli_ai_mask_arg.c_str() + 6, "%f,%f", &px, &py);
-          state.ane.mask.points.push_back({px, py, 1});
-        } else if (cli_ai_mask_arg.rfind("box:", 0) == 0) {
-          state.ane.mask.mode = "box"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
-          std::sscanf(cli_ai_mask_arg.c_str() + 4, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
-          state.ane.mask.has_box = true; state.ane.mask.box[0] = x0; state.ane.mask.box[1] = y0; state.ane.mask.box[2] = x1; state.ane.mask.box[3] = y1;
-        } else if (cli_ai_mask_arg.rfind("exemplar:", 0) == 0) {
-          state.ane.mask.mode = "exemplar"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
-          std::sscanf(cli_ai_mask_arg.c_str() + 9, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
-          state.ane.mask.has_box = true; state.ane.mask.box[0] = x0; state.ane.mask.box[1] = y0; state.ane.mask.box[2] = x1; state.ane.mask.box[3] = y1;
-        } else if (cli_ai_mask_arg.rfind("text:", 0) == 0) {
-          state.ane.mask.mode = "text";
-          state.ane.mask.prompt = cli_ai_mask_arg.substr(5);
-          if (state.ane.mask.prompt.empty()) {
-            return fail_fast(kExitGradeRejected, "MISSING_AI_PROMPT", "--ai-mask text:<prompt> requires a non-empty prompt");
-          }
-        } else if (cli_ai_mask_arg == "background" || cli_ai_mask_arg == "sky" ||
-                   cli_ai_mask_arg == "skin" || cli_ai_mask_arg == "hair" ||
-                   cli_ai_mask_arg == "eyes" || cli_ai_mask_arg == "teeth" ||
-                   cli_ai_mask_arg == "clothes") {
-          state.ane.mask.mode = cli_ai_mask_arg;
+        if (cli_ai_mask_set) {
+          state.ane.mask.mode = cli_ai_mask_spec.mode;
+          state.ane.mask.prompt = cli_ai_mask_spec.prompt;
+          state.ane.mask.points = cli_ai_mask_spec.points;
+          state.ane.mask.has_box = cli_ai_mask_spec.has_box;
+          for (int i = 0; i < 4; ++i) state.ane.mask.box[i] = cli_ai_mask_spec.box[i];
         } else {
           state.ane.mask.mode = "subject";
         }
+        state.ane.mask.export_png_path = cli_ai_mask_out;
+        state.ane.mask.export_overlay_path = cli_ai_mask_overlay;
+        state.ane.mask.export_match_output_size = (vp_w > 0 || vp_h > 0);
       }
 
       if (!cli_write_grade.empty()) {
