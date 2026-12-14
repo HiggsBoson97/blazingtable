@@ -1258,7 +1258,9 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
                                                      std::string& out_backend,
                                                      double& out_ms,
                                                      std::string& err,
-                                                     const std::string& models_dir_override) {
+                                                     const std::string& models_dir_override,
+                                                     uint32_t out_w_override,
+                                                     uint32_t out_h_override) {
   const double t0 = now_ms();
   if (!rgba_in || !rgba_out || width == 0u || height == 0u) {
     err = "Invalid RGBA buffer dimensions for ai_upscale";
@@ -1285,8 +1287,11 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
     const uint32_t out_halo = kInHalo * scale;
     const uint32_t out_core = kInCore * scale;
 
-    const uint32_t out_w = width * scale;
-    const uint32_t out_h = height * scale;
+    const uint32_t sr_w = width * scale;
+    const uint32_t sr_h = height * scale;
+    const uint32_t out_w = (out_w_override > 0u) ? out_w_override : sr_w;
+    const uint32_t out_h = (out_h_override > 0u) ? out_h_override : sr_h;
+    const bool exact_sr_grid = (out_w == sr_w && out_h == sr_h);
 
     NSError* nserr = nil;
     MLMultiArray* inArr = [[MLMultiArray alloc] initWithShape:@[@1, @3, @(kInTile), @(kInTile)]
@@ -1301,9 +1306,10 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
     const int64_t in_s2 = inArr.strides[2].longLongValue;
     const int64_t in_s3 = inArr.strides[3].longLongValue;
 
+    const size_t sr_px = size_t(sr_w) * sr_h;
     const size_t out_px = size_t(out_w) * out_h;
-    std::vector<float> acc(out_px * 3u, 0.0f);
-    std::vector<float> wsum(out_px, 0.0f);
+    std::vector<float> acc(sr_px * 3u, 0.0f);
+    std::vector<float> wsum(sr_px, 0.0f);
 
     for (uint32_t ty = 0; ty < height; ty += kInStep) {
       for (uint32_t tx = 0; tx < width; tx += kInStep) {
@@ -1353,14 +1359,14 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
         const bool last_x = (tx + kInCore >= width);
         for (uint32_t y = 0; y < out_core; ++y) {
           const uint32_t gy = oty + y;
-          if (gy >= out_h) break;
+          if (gy >= sr_h) break;
           const float wy = raised_cosine_window(y, out_core, out_halo, first_y, last_y);
           for (uint32_t x = 0; x < out_core; ++x) {
             const uint32_t gx = otx + x;
-            if (gx >= out_w) break;
+            if (gx >= sr_w) break;
             const float wx = raised_cosine_window(x, out_core, out_halo, first_x, last_x);
             const float w = wy * wx;
-            const size_t gi = size_t(gy) * out_w + gx;
+            const size_t gi = size_t(gy) * sr_w + gx;
             for (uint32_t c = 0; c < 3u; ++c) {
               const float pv = outView.at(c, y + out_halo, x + out_halo);
               if (!std::isfinite(pv)) {
@@ -1388,13 +1394,24 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
     y_bc_samples.reserve(16384u);
 
     for (uint32_t oy = 0; oy < out_h; ++oy) {
-      const float sy_f = (float(oy) + 0.5f) / float(scale) - 0.5f;
+      const float sy_f = exact_sr_grid
+                             ? ((float(oy) + 0.5f) / float(scale) - 0.5f)
+                             : float((double(oy) + 0.5) * double(height) / double(out_h) - 0.5);
       const int64_t iy0 = int64_t(std::floor(sy_f));
       float wy[4];
       catmull_rom_weights(sy_f - float(iy0), wy);
 
+      const float ry_f = exact_sr_grid
+                             ? float(oy)
+                             : float((double(oy) + 0.5) * double(sr_h) / double(out_h) - 0.5);
+      const int64_t iry0 = int64_t(std::floor(ry_f));
+      float wry[4];
+      if (!exact_sr_grid) catmull_rom_weights(ry_f - float(iry0), wry);
+
       for (uint32_t ox = 0; ox < out_w; ++ox) {
-        const float sx_f = (float(ox) + 0.5f) / float(scale) - 0.5f;
+        const float sx_f = exact_sr_grid
+                               ? ((float(ox) + 0.5f) / float(scale) - 0.5f)
+                               : float((double(ox) + 0.5) * double(width) / double(out_w) - 0.5);
         const int64_t ix0 = int64_t(std::floor(sx_f));
         float wx[4];
         catmull_rom_weights(sx_f - float(ix0), wx);
@@ -1434,10 +1451,43 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
 
         const size_t gi = size_t(oy) * out_w + ox;
         const size_t di = gi * 4u;
-        const float w = wsum[gi];
-        float sr_p[3], bc_p[3], ex[3];
+        float sr_p[3] = {0.0f, 0.0f, 0.0f};
+        float bc_p[3], ex[3];
+        if (exact_sr_grid) {
+          const float w = wsum[gi];
+          for (int c = 0; c < 3; ++c) {
+            sr_p[c] = (w > 1e-6f) ? std::clamp(acc[gi * 3u + c] / w, 0.0f, 1.0f) : 0.0f;
+          }
+        } else {
+          // Anti-ringing Catmull-Rom resample when viewport scaling rounds an odd dimension (e.g. 3598 -> 3599).
+          const float rx_f = float((double(ox) + 0.5) * double(sr_w) / double(out_w) - 0.5);
+          const int64_t irx0 = int64_t(std::floor(rx_f));
+          float wrx[4];
+          catmull_rom_weights(rx_f - float(irx0), wrx);
+          float sr_min[3] = {1e9f, 1e9f, 1e9f};
+          float sr_max[3] = {-1e9f, -1e9f, -1e9f};
+          for (int dy = 0; dy < 4; ++dy) {
+            const uint32_t sy = clamp_coord(iry0 + dy - 1, sr_h);
+            for (int dx = 0; dx < 4; ++dx) {
+              const uint32_t sx = clamp_coord(irx0 + dx - 1, sr_w);
+              const size_t sri = size_t(sy) * sr_w + sx;
+              const float wt = wry[dy] * wrx[dx];
+              const float rw = wsum[sri];
+              for (int c = 0; c < 3; ++c) {
+                const float sv = (rw > 1e-6f) ? std::clamp(acc[sri * 3u + c] / rw, 0.0f, 1.0f) : 0.0f;
+                sr_p[c] += sv * wt;
+                if (dy >= 1 && dy <= 2 && dx >= 1 && dx <= 2) {
+                  sr_min[c] = std::min(sr_min[c], sv);
+                  sr_max[c] = std::max(sr_max[c], sv);
+                }
+              }
+            }
+          }
+          for (int c = 0; c < 3; ++c) {
+            sr_p[c] = std::clamp(sr_p[c], sr_min[c], sr_max[c]);
+          }
+        }
         for (int c = 0; c < 3; ++c) {
-          sr_p[c] = (w > 1e-6f) ? std::clamp(acc[gi * 3u + c] / w, 0.0f, 1.0f) : 0.0f;
           bc_p[c] = std::clamp(base_p[c], base_p_min[c], base_p_max[c]);
           ex[c] = std::clamp(hdr_ex[c], hdr_min[c], hdr_max[c]) + std::min(neg_ex[c], 0.0f);
         }

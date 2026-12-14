@@ -50,7 +50,8 @@ class NeuralDenoiseSrEngine {
                                  float iso = 0.0f);
 
   // Print-safe scene-linear Rec.2020 RGBA float4 neural upscaler (RealPLKSR 2x / 4x).
-  // `rgba_out` must hold (width * scale) * (height * scale) * 4 floats.
+  // `rgba_out` must hold `out_w * out_h * 4` floats, where `(out_w, out_h)` defaults
+  // to `(width * scale, height * scale)` unless `out_w_override`/`out_h_override` are set.
   bool run_realplksr_upscale_f4(const float* rgba_in,
                                 float* rgba_out,
                                 uint32_t width,
@@ -59,7 +60,9 @@ class NeuralDenoiseSrEngine {
                                 std::string& out_backend,
                                 double& out_ms,
                                 std::string& err,
-                                const std::string& models_dir_override = "");
+                                const std::string& models_dir_override = "",
+                                uint32_t out_w_override = 0u,
+                                uint32_t out_h_override = 0u);
 
   // Release cached CoreML model handles (optional memory reclaim).
   void clear_cache();
