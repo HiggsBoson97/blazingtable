@@ -8,6 +8,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <ctime>
 #include <iomanip>
@@ -163,6 +164,7 @@ GradeBlend read_blend(Reader& r) {
 
 void write_mask(Writer& w, const GradeMask& m) {
   w.u8(m.enabled ? 1u : 0u);
+  w.str(m.space.empty() ? std::string("upright") : m.space);
   w.f32(m.opacity);
   w.u8(m.invert ? 1u : 0u);
   w.str(m.combine);
@@ -200,6 +202,7 @@ void write_mask(Writer& w, const GradeMask& m) {
 
   w.u8(m.ai.enabled ? 1u : 0u);
   w.str(m.ai.mode);
+  w.str(m.ai.prompt);
   w.f32(m.ai.feather);
   w.u8(m.ai.invert ? 1u : 0u);
   w.u32(static_cast<uint32_t>(m.ai.points.size()));
@@ -216,6 +219,7 @@ void write_mask(Writer& w, const GradeMask& m) {
 GradeMask read_mask(Reader& r) {
   GradeMask m;
   m.enabled = r.u8() != 0u;
+  m.space = r.str();
   m.opacity = r.f32();
   m.invert = r.u8() != 0u;
   m.combine = r.str();
@@ -255,6 +259,7 @@ GradeMask read_mask(Reader& r) {
 
   m.ai.enabled = r.u8() != 0u;
   m.ai.mode = r.str();
+  m.ai.prompt = r.str();
   m.ai.feather = r.f32();
   m.ai.invert = r.u8() != 0u;
   const uint32_t npts = r.u32();
@@ -671,11 +676,22 @@ bool check_param_value(const GradeParamValue& p, const std::string& where, std::
   return true;
 }
 
+bool is_blank_str(const std::string& s) {
+  for (unsigned char c : s) {
+    if (!std::isspace(c)) return false;
+  }
+  return true;
+}
+
 bool check_mask(const GradeMask& m, const std::string& where, std::string& err) {
   auto bad = [&](const char* field) {
     err = "non-finite float32 in " + where + ".mask." + field;
     return false;
   };
+  if (!m.space.empty() && m.space != "upright" && m.space != "sensor") {
+    err = "invalid mask.space '" + m.space + "' in " + where + ".mask.space (expected 'upright' or 'sensor')";
+    return false;
+  }
   if (!bits_finite(f32_bits(m.opacity))) return bad("opacity");
   if (!bits_finite(f32_bits(m.parametric.channels[0])) && !m.parametric.enabled) {
     // a disabled parametric mask may keep legacy zeros; nothing to reject
@@ -685,6 +701,27 @@ bool check_mask(const GradeMask& m, const std::string& where, std::string& err) 
   }
   for (float v : m.parametric.boost) {
     if (!bits_finite(f32_bits(v))) return bad("parametric.boost");
+  }
+  if (m.parametric.enabled) {
+    static const char* const kHzFieldNames[4] = {"min", "low", "high", "max"};
+    for (int ch : {10, 14}) {
+      if (!(m.parametric.blendif & (1u << ch))) continue;
+      for (int k = 0; k < 4; ++k) {
+        const float v = m.parametric.channels[size_t(ch * 4 + k)];
+        if (!bits_finite(f32_bits(v)) || v < 0.0f || v > 1.0f) {
+          std::ostringstream os;
+          os << "[INVALID_PARAMETRIC_HZ_RANGE] parametric.hz bounds must be normalized in [0.0, 1.0] "
+             << "(degrees / 360.0); got " << kHzFieldNames[k] << "=" << std::setprecision(6) << v;
+          if (bits_finite(f32_bits(v)) && v > 1.0f && v <= 360.0f) {
+            os << " (for " << std::setprecision(6) << v << " deg use "
+               << std::fixed << std::setprecision(4) << (v / 360.0f) << ")";
+          }
+          os << " in " << where << ".mask.parametric.hz." << kHzFieldNames[k];
+          err = os.str();
+          return false;
+        }
+      }
+    }
   }
   for (const auto& s : m.shapes) {
     for (float v : {s.cx, s.cy, s.rx, s.ry, s.rotation, s.feather, s.opacity}) {
@@ -703,15 +740,27 @@ bool check_mask(const GradeMask& m, const std::string& where, std::string& err) 
     if (!bits_finite(f32_bits(v))) return bad("ai.box");
   }
   if (!bits_finite(f32_bits(m.ai.feather))) return bad("ai.feather");
-  // `ai.mode` is the closed enum owned by the core catalog. A graph that names any
-  // other prompt used to hash, validate and then render `subject` silently, which
-  // is how `ai: {mode: "skin"}` passed `grade.validate` while the published mask
-  // schema never advertised it. A `.btgrade` may only carry a mode the ANE engine
-  // can actually segment.
+  // `ai.mode` is the closed enum owned by the core catalog.
   if (m.ai.enabled && !is_supported_ai_mode(m.ai.mode)) {
     err = "unsupported ai.mode '" + m.ai.mode + "' in " + where +
           ".mask.ai.mode; supported modes: " + kSupportedAiModesList;
     return false;
+  }
+  if (m.ai.enabled && m.ai.mode == "text" && is_blank_str(m.ai.prompt)) {
+    err = "[MISSING_AI_PROMPT] ai.mode 'text' requires a non-empty string 'prompt' in " + where +
+          ".mask.ai.prompt";
+    return false;
+  }
+  if (m.ai.enabled && m.ai.mode == "exemplar") {
+    const bool box_ok = m.ai.has_box &&
+                        m.ai.box[0] >= 0.0f && m.ai.box[1] >= 0.0f &&
+                        m.ai.box[2] <= 1.0f && m.ai.box[3] <= 1.0f &&
+                        m.ai.box[2] > m.ai.box[0] && m.ai.box[3] > m.ai.box[1];
+    if (!box_ok) {
+      err = "[MISSING_EXEMPLAR_BOX] ai.mode 'exemplar' requires normalized box [x0, y0, x1, y1] "
+            "with x1 > x0 and y1 > y0 in " + where + ".mask.ai.box";
+      return false;
+    }
   }
   return true;
 }
@@ -761,6 +810,39 @@ bool validate_graph(const GradeGraph& graph, std::string& err) {
           return false;
         }
       }
+      if (n.op == "rasterfile" && p.key == "space") {
+        if (p.kind != ParamKind::String || (p.str != "sensor" && p.str != "upright")) {
+          err = "invalid rasterfile.space '" + p.str + "' in " + where +
+                ".params.space (expected 'sensor' or 'upright')";
+          return false;
+        }
+      }
+    }
+    if (n.op == "ai_mask") {
+      std::string mode = "subject";
+      std::string prompt;
+      const GradeParamValue* box_p = nullptr;
+      for (const auto& p : n.params) {
+        if (p.key == "mode" && p.kind == ParamKind::String) mode = p.str;
+        else if (p.key == "prompt" && p.kind == ParamKind::String) prompt = p.str;
+        else if (p.key == "box") box_p = &p;
+      }
+      if (mode == "text" && is_blank_str(prompt)) {
+        err = "[MISSING_AI_PROMPT] ai_mask mode 'text' requires a non-empty string 'prompt' in " +
+              where + ".params.prompt";
+        return false;
+      }
+      if (mode == "exemplar") {
+        const bool box_ok = box_p && box_p->kind == ParamKind::Float32 && box_p->floats.size() == 4 &&
+                            box_p->floats[0] >= 0.0f && box_p->floats[1] >= 0.0f &&
+                            box_p->floats[2] <= 1.0f && box_p->floats[3] <= 1.0f &&
+                            box_p->floats[2] > box_p->floats[0] && box_p->floats[3] > box_p->floats[1];
+        if (!box_ok) {
+          err = "[MISSING_EXEMPLAR_BOX] ai_mask mode 'exemplar' requires normalized box [x0, y0, x1, y1] "
+                "with x1 > x0 and y1 > y0 in " + where + ".params.box";
+          return false;
+        }
+      }
     }
     if (!bits_finite(f32_bits(n.blend.opacity)) || !bits_finite(f32_bits(n.blend.parameter))) {
       err = where + " has a non-finite blend parameter";
@@ -793,6 +875,7 @@ GradeGraph normalize_graph(GradeGraph graph) {  for (auto& v : graph.source.cam_
     n.blend.parameter = fold_negative_zero(n.blend.parameter);
     if (!n.mask) continue;
     GradeMask& m = *n.mask;
+    if (m.space.empty()) m.space = "upright";
     m.opacity = fold_negative_zero(m.opacity);
     for (auto& f : m.parametric.channels) f = fold_negative_zero(f);
     for (auto& f : m.parametric.boost) f = fold_negative_zero(f);

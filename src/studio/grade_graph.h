@@ -29,9 +29,9 @@ namespace studio {
 // Bumped whenever the canonical encoding changes in a way that must invalidate
 // previously stored object hashes.
 // v2 adds the parametric mask `feather` / `blur` radii to the wire encoding.
-// The wire format is length-free, so the version MUST be bumped: reading a v1
-// document with the v2 reader (or vice versa) would shift every following field.
-constexpr int32_t kGradeSchemaVersion = 2;
+// v3 adds `mask.space` ("upright"|"sensor") and `mask.ai.prompt` to the wire encoding.
+// The wire format is length-free, so the version MUST be bumped whenever fields change.
+constexpr int32_t kGradeSchemaVersion = 3;
 constexpr int32_t kCommitSchemaVersion = 1;
 
 // ---------------------------------------------------------------------------
@@ -68,7 +68,7 @@ struct GradeParamValue {
 };
 
 // ---------------------------------------------------------------------------
-// Masks (drawn shapes are stored in SENSOR space, like the serialized blob)
+// Masks (preserves authored coordinate space: "upright" or "sensor")
 // ---------------------------------------------------------------------------
 enum class MaskShapeKind : uint8_t {
   Ellipse = 0,
@@ -117,6 +117,7 @@ struct GradeRasterMask {
 struct GradeAiMask {
   bool enabled = false;
   std::string mode = "subject";  // one of kSupportedAiModes (core/types.h)
+  std::string prompt;            // required for mode == "text"; optional hint otherwise
   float feather = 0.02f;
   bool invert = false;
   std::vector<std::array<float, 2>> points;
@@ -127,6 +128,7 @@ struct GradeAiMask {
 
 struct GradeMask {
   bool enabled = false;
+  std::string space = "upright";  // "upright" or "sensor"
   float opacity = 100.0f;  // percent scale
   bool invert = false;
   std::string combine = "exclusive";  // exclusive | inclusive
