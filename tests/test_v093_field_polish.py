@@ -14,6 +14,8 @@ BT_V093_FIXTURE_DIR / $HOME auto-discovery and are skipped gracefully when absen
   - Phase 1b: ashift/lens-aligned AI masks (Stage 2.5 geometry shared with
     ai_mask_preview_sample_f4 / ai_mask_sensor_refine_f4) + GRADE_UNSUPPORTED_OP
     diagnostic code closing the P6 --validate regression
+    - Phase 1c: canonical sensor-space ai_mask export stays healthy under any
+      Stage 2.5 ashift/lens warp (R1 blocker B-1 uniform-struct misalignment)
 """
 
 from __future__ import annotations
@@ -587,6 +589,169 @@ def main() -> int:
                             pm0 == _probe_mask(0.0),
                             "same grade+geo must reproduce the identical mask (geo key + frame key stable)",
                         )
+
+            # ---------- Phase 1c: canonical sensor-space export under Stage 2.5 warp (R1 blocker B-1) ----------
+            # B-1 root cause: an 8-byte host/Metal uniform-struct misalignment
+            # (geo_row0 at host offset 120 vs MSL float4-aligned 128) scrambled the
+            # inverse homography, so the canonical sensor matte (ai_mask
+            # export_png / --ai-mask-out without --width) came out all-zero
+            # whenever ANY ashift/lens warp was active. The canonical sensor
+            # export must stay a healthy 7030x4688 matte tracking the warped
+            # subject in BOTH forms, while the unwarped control stays healthy.
+            src1401 = fixture_dir / "DSC01401.ARW"
+
+            def _audit_counts(stdout_text):
+                nan = inf = None
+                for line in stdout_text.splitlines():
+                    s = line.strip()
+                    if s.startswith("{"):
+                        try:
+                            a = json.loads(s).get("audit") or {}
+                        except Exception:
+                            continue
+                        if "nan_count" in a:
+                            nan, inf = a.get("nan_count"), a.get("inf_count")
+                return nan, inf
+
+            def _mad(a, b):
+                n = min(len(a), len(b))
+                return sum(abs(x - y) for x, y in zip(a, b)) / max(n, 1)
+
+            def _centroid(vals, w, h):
+                sx = sy = sw = 0.0
+                for y in range(h):
+                    base = y * w
+                    for x in range(w):
+                        v = vals[base + x]
+                        if v > 0.5:
+                            sx += x
+                            sy += y
+                            sw += 1.0
+                if not sw:
+                    return None
+                return (sx / sw / w, sy / sw / h)
+
+            def _cov50(vals, w, h):
+                cov, _ = zone_cov50(vals, w, h, 0.0, 0.0, 1.0, 1.0)
+                return cov
+
+            def _sensor_cli(grade_ops, name):
+                """CLI canonical export: --ai-mask-out WITHOUT --width (sensor space)."""
+                g = tmp / f"v093_b1_{name}.btgrade"
+                g.write_text(json.dumps({"format": "blazingtable-grade", "version": 1, "ops": grade_ops}))
+                mpath = tmp / f"v093_b1_{name}.png"
+                rr = run(
+                    [binary, "render", src1401, g, "--ai-mask", "skin", "--ai-mask-out", mpath,
+                     "--no-grade-autoload", "--log-json", "--overwrite", tmp / f"v093_b1_{name}.jpg"],
+                    timeout=600, nice=True,
+                )
+                if rr.returncode != 0 or not mpath.exists():
+                    return None
+                mw, mh, mvals = read_png_gray_f32(mpath)
+                return (mw, mh, mvals, rr.stdout)
+
+            def _sensor_op(grade_ops, name):
+                """Op-form canonical export: ai_mask export_png (sensor space)."""
+                mpath = tmp / f"v093_b1_{name}.png"
+                spec = tmp / f"v093_b1_{name}.json"
+                spec.write_text(json.dumps({
+                    "version": 1,
+                    "ops": grade_ops + [
+                        {"op": "ai_mask", "instance": 0, "enabled": True,
+                         "params": {"mode": "skin", "export_png": str(mpath)}}
+                    ],
+                }))
+                rr = run(
+                    [binary, "render", src1401, tmp / f"v093_b1_{name}.jpg", "--edit-json", spec,
+                     "--no-grade-autoload", "--log-json", "--overwrite"],
+                    timeout=600, nice=True,
+                )
+                if rr.returncode != 0 or not mpath.exists():
+                    return None
+                mw, mh, mvals = read_png_gray_f32(mpath)
+                return (mw, mh, mvals, rr.stdout)
+
+            ctrl = _sensor_cli([], "ctrl")
+            rot05 = _sensor_op(
+                [{"op": "ashift", "instance": 0, "enabled": True, "params": {"rotation": 0.5}}],
+                "rot05",
+            )
+            lensk1 = _sensor_cli(
+                [{"op": "lens", "instance": 0, "enabled": True, "params": {"k1": 0.01}}],
+                "lensk1",
+            )
+            combo_ops = [
+                {"op": "ashift", "instance": 0, "enabled": True, "params": {"rotation": 6.0}},
+                {"op": "lens", "instance": 0, "enabled": True, "params": {"k1": 0.12, "k2": -0.03}},
+            ]
+            combo = _sensor_cli(combo_ops, "combo")
+            # Output-space twin of the combined grade (same geometry, --width 1200)
+            # for the sensor/output cov50 ratio check.
+            combo_grade = tmp / "v093_b1_combo.btgrade"
+            combo_grade.write_text(json.dumps({"format": "blazingtable-grade", "version": 1, "ops": combo_ops}))
+            out_m = tmp / "v093_b1_combo_out.png"
+            rr_out = run(
+                [binary, "render", src1401, combo_grade, "--width", "1200", "--ai-mask", "skin",
+                 "--ai-mask-out", out_m, "--no-grade-autoload", "--overwrite", tmp / "v093_b1_combo_out.jpg"],
+                timeout=600, nice=True,
+            )
+            out_ok = rr_out.returncode == 0 and out_m.exists()
+            out_mv = read_png_gray_f32(out_m) if out_ok else (0, 0, [])
+
+            if ctrl is None or rot05 is None or lensk1 is None or combo is None:
+                skip("V1c_sensor_export_warp_B1", "AI render failed (models installed?)")
+            else:
+                check(
+                    "V1c_sensor_export_sizes",
+                    all(m is not None and (m[0], m[1]) == (7030, 4688) for m in (ctrl, rot05, lensk1, combo)),
+                    f"ctrl={ctrl[0]}x{ctrl[1]} rot05={rot05[0]}x{rot05[1]} "
+                    f"lensk1={lensk1[0]}x{lensk1[1]} combo={combo[0]}x{combo[1]}",
+                )
+
+                # (1) ashift rotation 0.5 alone via the ai_mask export_png op form
+                nan1, inf1 = _audit_counts(rot05[3])
+                cov1 = _cov50(rot05[2], rot05[0], rot05[1])
+                check("V1c_rot05_nonzero", max(rot05[2]) >= 0.99 and cov1 > 0.005,
+                      f"max={max(rot05[2]):.3f} cov50={cov1:.3f}%")
+                check("V1c_rot05_finite", nan1 == 0 and inf1 == 0, f"nan={nan1} inf={inf1}")
+                check("V1c_rot05_differs_unwarped", _mad(rot05[2], ctrl[2]) >= 1e-4,
+                      f"mad_vs_unwarped={_mad(rot05[2], ctrl[2]):.5f}")
+
+                # (2) lens k1 0.01 alone via the CLI --ai-mask-out (no --width) form
+                nan2, inf2 = _audit_counts(lensk1[3])
+                cov2 = _cov50(lensk1[2], lensk1[0], lensk1[1])
+                check("V1c_lensk1_nonzero", max(lensk1[2]) >= 0.99 and cov2 > 0.005,
+                      f"max={max(lensk1[2]):.3f} cov50={cov2:.3f}%")
+                check("V1c_lensk1_finite", nan2 == 0 and inf2 == 0, f"nan={nan2} inf={inf2}")
+
+                # (3) combined ashift rotation 6.0 + lens k1 0.12 / k2 -0.03
+                nan3, inf3 = _audit_counts(combo[3])
+                cov3 = _cov50(combo[2], combo[0], combo[1])
+                check("V1c_combo_nonzero", max(combo[2]) >= 0.99 and cov3 > 0.005,
+                      f"max={max(combo[2]):.3f} cov50={cov3:.3f}%")
+                check("V1c_combo_finite", nan3 == 0 and inf3 == 0, f"nan={nan3} inf={inf3}")
+                cen = _centroid(combo[2], combo[0], combo[1])
+                check(
+                    "V1c_combo_centroid_tracks_subject",
+                    cen is not None and 0.05 <= cen[0] <= 0.95 and 0.05 <= cen[1] <= 0.95,
+                    f"centroid={cen}",
+                )
+                check("V1c_combo_differs_unwarped", _mad(combo[2], ctrl[2]) >= 1e-4,
+                      f"mad_vs_unwarped={_mad(combo[2], ctrl[2]):.5f}")
+                if out_ok:
+                    cov_o = _cov50(out_mv[2], out_mv[0], out_mv[1])
+                    ratio = cov3 / cov_o if cov_o > 0 else 0.0
+                    check("V1c_combo_cov_ratio_output", 0.25 <= ratio <= 4.0,
+                          f"sensor={cov3:.3f}% output={cov_o:.3f}% ratio={ratio:.2f}")
+                else:
+                    check("V1c_combo_cov_ratio_output", False, "output-space render failed")
+
+                # (4) unwarped control stays healthy
+                nan4, inf4 = _audit_counts(ctrl[3])
+                cov4 = _cov50(ctrl[2], ctrl[0], ctrl[1])
+                check("V1c_ctrl_healthy", max(ctrl[2]) >= 0.99 and cov4 > 0.01,
+                      f"max={max(ctrl[2]):.3f} cov50={cov4:.3f}%")
+                check("V1c_ctrl_finite", nan4 == 0 and inf4 == 0, f"nan={nan4} inf={inf4}")
 
             # 01401 / 01503 guards mirror the locked v0.9.1 zone semantics
             # (collar exclusion, fingertips recall); the brick-wall top-15%

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -289,10 +290,37 @@ struct AiMaskSensorRefineUniformsGPU {
   float feather, _pad0;
   float crop[4], box[4], fg_color[4], bg_color[4];
   // Inverse Stage 2.5 geometry (geo_row0..2 = H^-1) for the canonical sensor matte.
-  uint32_t has_geo_warp, _pad1;
+  // _pad1a/_pad1b keep geo_row0 on a 16-byte boundary: MSL aligns float4 to 16 B
+  // even after the 8-byte has_geo_warp/_pad1 pair, so the host layout must pad to
+  // match field-for-field or the kernel reads a scrambled homography (R1 B-1).
+  uint32_t has_geo_warp, _pad1, _pad1a, _pad1b;
   float geo_row0[4], geo_row1[4], geo_row2[4];
   float par, k1, k2, _pad2;
 };
+
+// Host/Metal uniform-layout lock: MSL float4 is 16-byte aligned, so every geo
+// row must start on a 16 B boundary and the structs must stay 192 B total.
+// Drift here silently scrambles the sensor-matte homography (R1 blocker B-1).
+static_assert(offsetof(AiMaskPreviewSampleUniformsGPU, crop) % 16 == 0 &&
+                  offsetof(AiMaskPreviewSampleUniformsGPU, row0) % 16 == 0 &&
+                  offsetof(AiMaskPreviewSampleUniformsGPU, row1) % 16 == 0 &&
+                  offsetof(AiMaskPreviewSampleUniformsGPU, row2) % 16 == 0 &&
+                  offsetof(AiMaskPreviewSampleUniformsGPU, geo_row0) % 16 == 0 &&
+                  offsetof(AiMaskPreviewSampleUniformsGPU, geo_row0) == 128 &&
+                  offsetof(AiMaskPreviewSampleUniformsGPU, par) == 176 &&
+                  sizeof(AiMaskPreviewSampleUniformsGPU) == 192,
+              "AiMaskPreviewSampleUniformsGPU layout must match Metal AiMaskPreviewSampleUniforms");
+static_assert(offsetof(AiMaskSensorRefineUniformsGPU, crop) % 16 == 0 &&
+                  offsetof(AiMaskSensorRefineUniformsGPU, box) % 16 == 0 &&
+                  offsetof(AiMaskSensorRefineUniformsGPU, fg_color) % 16 == 0 &&
+                  offsetof(AiMaskSensorRefineUniformsGPU, bg_color) % 16 == 0 &&
+                  offsetof(AiMaskSensorRefineUniformsGPU, geo_row0) % 16 == 0 &&
+                  offsetof(AiMaskSensorRefineUniformsGPU, geo_row0) == 128 &&
+                  offsetof(AiMaskSensorRefineUniformsGPU, geo_row1) == 144 &&
+                  offsetof(AiMaskSensorRefineUniformsGPU, geo_row2) == 160 &&
+                  offsetof(AiMaskSensorRefineUniformsGPU, par) == 176 &&
+                  sizeof(AiMaskSensorRefineUniformsGPU) == 192,
+              "AiMaskSensorRefineUniformsGPU layout must match Metal AiMaskSensorRefineUniforms");
 
 // v0.4.0 Modern IOP Uniforms
 struct HotPixelsUniformsGPU { uint32_t raw_width, raw_height; float threshold, strength; };
@@ -2166,7 +2194,7 @@ bool MetalEngine::execute(const PipeState& state,
             const float d_op = dm.has_blend ? std::clamp(dm.blend.opacity / 100.0f, 0.0f, 1.0f)
                                            : dm.opacity;
             AShiftLensUniformsGPU d_geo{}; bool d_need = false, d_ident = false;
-              build_ashift_lens_uniforms(state, raw_, work_w, work_h, d_geo, d_need, d_ident);
+            build_ashift_lens_uniforms(state, raw_, work_w, work_h, d_geo, d_need, d_ident);
               if (!compute_ai_mask_into_buf(cur, dm.ai, d_has_non_ai ? 1.0f : d_op,
                                           d_has_non_ai ? false : dm.invert,
                                           work_w, work_h, stats, err,
@@ -2514,7 +2542,7 @@ bool MetalEngine::execute(const PipeState& state,
         // size/orientation: hand the pre-flip sensor frame to the exporter.
         id<MTLBuffer> sensor_frame = ai_preview_sensor_frame();
         AShiftLensUniformsGPU s_geo{}; bool s_need = false, s_ident = false;
-          build_ashift_lens_uniforms(state, raw_, work_w, work_h, s_geo, s_need, s_ident);
+        build_ashift_lens_uniforms(state, raw_, work_w, work_h, s_geo, s_need, s_ident);
           if (!compute_ai_mask_into_buf(cur, top_spec, state.ane.ai_mask_strength, false, work_w, work_h,
                                       stats, err, sensor_frame,
                                       full_w, full_h, full_w, full_h, flip_mode, state.crop,
@@ -2542,7 +2570,7 @@ bool MetalEngine::execute(const PipeState& state,
         if (uses_ai) {
           flush_for_sync();
           AShiftLensUniformsGPU m_geo{}; bool m_need = false, m_ident = false;
-            build_ashift_lens_uniforms(state, raw_, work_w, work_h, m_geo, m_need, m_ident);
+          build_ashift_lens_uniforms(state, raw_, work_w, work_h, m_geo, m_need, m_ident);
             if (!compute_ai_mask_into_buf(cur, m.ai, has_non_ai ? 1.0f : op,
                                         has_non_ai ? false : m.invert,
                                         work_w, work_h, stats, err,

@@ -263,20 +263,26 @@ struct AiMaskSensorRefineUniforms {
   // warp the render (and the AI preview) applied. Identity warp = legacy path.
   uint has_geo_warp;
   uint _pad1;
+  // Explicit pads so Metal matches the C++ AiMaskSensorRefineUniformsGPU
+  // field-for-field (zero implicit padding): geo_row0 sits at byte 128 in both.
+  uint _pad1a;
+  uint _pad1b;
   float4 geo_row0;
   float4 geo_row1;
   float4 geo_row2;
-  float par;
-  float k1;
-  float k2;
-  float _pad2;
+    float par;
+    float k1;
+    float k2;
+    float _pad2;
 };
 
 // Inverse of the Stage 2.5 forward map (out_uv -> unwarped crop uv): given an
 // UNWARPED crop-region uv, recover the warped out_uv whose ashift_lens_warp_f4
 // sample landed there. Radial k1/k2 is inverted with 2 fixed-point iterations
-// (converges to <0.01 px for photographic distortion), H with the host-computed
-// inverse homography (par is un-multiplied after H^-1, mirroring p.x *= par).
+// (converges to <0.01 px at photographic distortion and stays finite and bounded
+// even under extreme warp, thanks to the max(|dist|,1e-6)/max(|v.z|,1e-5) guards),
+// H with the host-computed inverse homography (par is un-multiplied after H^-1,
+// mirroring p.x *= par).
 static inline float2 ai_geo_warp_inverse_uv(float2 s_uv,
                                             constant AiMaskSensorRefineUniforms& u) {
   float2 p_g = s_uv * 2.0f - 1.0f;
