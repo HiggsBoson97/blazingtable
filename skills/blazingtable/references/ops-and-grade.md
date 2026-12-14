@@ -176,6 +176,9 @@ can be fed straight back to `render --edit-json`, `render --validate`,
   non-empty `prompt` (else `MISSING_AI_PROMPT`); `mode: "exemplar"` requires normalized `box: [x0,y0,x1,y1]`
   (else `MISSING_EXEMPLAR_BOX`). When `ai` and `shapes`/`parametric`/`raster` are both present on an op,
   they compose cleanly via `combine` (`exclusive`=intersection, `inclusive`=union, or shape `diff`/`exclusion`).
+  Mixed-light architectural surfaces: prefer an open-vocabulary `text:` mask over whole-scene
+  `ai.background` (e.g. `text:floodlit brick wall` isolates the floodlit wall with zero door/step bleed,
+  while `ai.background` also grabs the dark wooden door and blue-lit stone steps beside it).
 - `blend_mode`: `normal|multiply|luminance|chroma`.
 
 ### Boundary & runtime error codes

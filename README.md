@@ -6,7 +6,7 @@ image engine built directly on Metal 4 FP32 compute, Apple Silicon CoreML / ANE 
 hardware Media Engine — with zero third-party editor code, zero cheap fallbacks, zero legacy UI toolkits,
 and zero ONNX Runtime.
 
-- **Engine version:** `0.9.2` (QA Precision Polish: `.ARW`/`.dng` `auto_lens` Parity, Mid-Shadow Neutrality & Facial/Fabric `Ansel` Texture Preservation, `SAM 3.1` Edge/Hair Precision, Exact Portrait SR Odd-Height Parity & `ncpu - 1` Parallel Builds)
+- **Engine version:** `0.9.3` (Production Field Polish: dedicated `render --help` subcommand usage, `render --validate` + `--log-json` combined flag parsing, actionable `render.compare` `output.<field>` error hints, `render --help grade` topics & mixed-light `text:` masking guidance in `skills/blazingtable/`)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format
