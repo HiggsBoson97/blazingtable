@@ -197,9 +197,12 @@ peak RSS.
 2. **Camera support is decoder-bound.** A brand-new camera whose compression neither LibRaw nor
    Apple `CIRAWFilter` understands fails loudly with `UNSUPPORTED_RAW_COMPRESSION` and the
    camera/compression identity; it is never silently substituted by an 8-bit preview.
-3. **CoreML task weights are optional.** AI denoise/upscale/mask run natively on Metal/Vision/MetalFX
-   by default; exported CoreML models are used only when present in a search path.
-   `blazingtable list-ai-models` is the authority on what actually executes.
+3. **CoreML task weights are required for AI ops (zero silent fallbacks).** AI masking (`SAM 3.1 +
+   BiRefNet v2`), neural RAW denoise (`Ansel`), RGB denoise (`SCUNet`), and 2×/4× print-safe SR
+   (`RealPLKSR`) require the canonical CoreML packages installed and SHA-256 verified via
+   `blazingtable models install|verify|list`. Missing or tampered weights fail loudly with
+   `[MODEL_NOT_INSTALLED]` (exit `4` / JSON-RPC `42205`) and never fall back to a non-neural path.
+   (`Vision.framework` is linked only for offline `cull` sharpness/blink scoring, never AI masking.)
 4. **Op coverage is the catalog, not the universe.** `blazingtable schema ops` lists exactly what
    renders; anything else is rejected with a typed diagnostic rather than approximated.
 5. **HEIC/HDR gain maps** require hardware and macOS support; other containers fall back to
