@@ -306,7 +306,7 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
     const float sigma_scale = std::clamp(
         0.00038f * std::sqrt(std::max(iso_eff, 100.0f)) * eff_str * 2.0f,
         0.0005f, 0.052f);
-    const float sigma_floor_sq = (0.20f * sigma_scale) * (0.20f * sigma_scale);
+    const float sigma_floor_sq = (0.35f * sigma_scale) * (0.35f * sigma_scale);
     const float sigma_gain_sq = sigma_scale * sigma_scale;
     const int64_t cfa_period = raw_info.is_xtrans ? 6 : 2;
     // Interior pedestal keeps sub-black negative Gaussian read noise strictly inside
