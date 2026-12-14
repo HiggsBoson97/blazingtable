@@ -4,7 +4,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
   kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
   agent-driven editing sessions, and cull ranking.
-version: 0.9.1
+version: 0.9.2
 ---
 
 # blazingtable
@@ -54,8 +54,8 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
 - AI (CoreML, zero fallbacks — install weights once with `blazingtable models install`, else exit `4`
   `MODEL_NOT_INSTALLED`; cross-process CoreML/E5RT access is serialized via `flock` and `--json` stdout
   is isolated from Apple framework diagnostics): `--ai-raw-denoise [s]` (Ansel Bayer+X-Trans ANE,
-  pedestal + local zero-DC shadow neutrality), `--ai-raw-blend [b]`, `--ai-denoise [s]` (SCUNet RGB GPU),
-  `--ai-detail [d]`, `--ai-upscale 2|4` (RealPLKSR print-safe SR — always runs after denoise; on high-ISO
+  tone-banded CFA zero-DC shadow neutrality + high-frequency edge detail preservation), `--ai-raw-blend [b]`, `--ai-denoise [s]` (SCUNet RGB GPU),
+  `--ai-detail [d]`, `--ai-upscale 2|4` (RealPLKSR print-safe SR with anti-aliased Lanczos-2 downscale prefilter and exact base output geometry on odd portrait heights — always runs after denoise; on high-ISO
   RAW `ISO >= 1600` without active denoise, 4× emits `[UPSCALE_HIGH_ISO_NO_DENOISE]` warning — recommended
   high-ISO print recipe: `--ai-raw-denoise 0.8 --ai-upscale 4`), `--ai-upscale-sharpness [s]` (default `0.0`),
   `--ai-mask subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1|text:<prompt>|exemplar:x0,y0,x1,y1`
@@ -63,9 +63,9 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   `[MISSING_AI_PROMPT]` and zero output file written), `--ai-mask-out <png>` and `--ai-mask-overlay <jpg|png>`
   (honor `--width`/`--height` to match rendered geometry; default preview scale when omitted; `op: "ai_mask"`
   `export_png` in grades stays canonical sensor-sized), `--ane`.
-- Native RAW: vendored LibRaw 0.23+ decodes Sony A7 V (`ILCE-7M5`, `ARW 6.0` compression `32766`)
+- Native RAW & optics: vendored LibRaw 0.23+ decodes Sony A7 V (`ILCE-7M5`, `ARW 6.0` compression `32766`)
   natively at exact active sensor dimensions (`7030×4688`) with built-in dual-illuminant calibration and
-  native `SubIFD` optical correction tables (`optics.source = "sony_arw_subifd"`, `opcodes_available` JSON
+  native `SubIFD` optical correction tables (`optics.source = "sony_arw_subifd"` on `.ARW`, matched seamlessly across DNG `OpcodeList1/2/3`, `GainMap`, and embedded `DNGPrivateData` Sony SR2 tables when `--auto-lens` is enabled; `opcodes_available` JSON
   telemetry, `[OPTICS_PROFILE_UNAVAILABLE]` warning when `--auto-lens` runs without embedded opcodes).
 - Masks: `mask.space` (`"upright"` default | `"sensor"`) honored across EXIF 1/3/6/8 (incl. closed
   `path` polygon fill and `--dump-grade-json`), `parametric.hz` strictly `[0.0, 1.0]` (`deg/360`,
@@ -76,6 +76,8 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
 - Optics/look: `--auto-lens` (needs EXIF), `--auto-grade`, `--match-look <ref...>`,
   `--match-groups`, `--impact`, `--force-match`.
 - Diagnostics: `--log-json`, `--verbose`, `--no-fusion`, `--no-disk-write`.
+- Build parallelism: `make build` and `make package` automatically run CMake at `JOBS = ncpu - 1`
+  (override with `make JOBS=N`) while keeping AI test suites strictly serial (`<= 2` concurrent CoreML renders).
 
 ## `.btgrade` sidecars
 

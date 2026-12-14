@@ -6,7 +6,7 @@ image engine built directly on Metal 4 FP32 compute, Apple Silicon CoreML / ANE 
 hardware Media Engine — with zero third-party editor code, zero cheap fallbacks, zero legacy UI toolkits,
 and zero ONNX Runtime.
 
-- **Engine version:** `0.9.1` (Stress-Hardened Concurrency, Native Sony A7 V `ARW 6.0` + SubIFD Optics, Shadow-Neutral Ansel & Precision CoreML AI Stack)
+- **Engine version:** `0.9.2` (QA Precision Polish: `.ARW`/`.dng` `auto_lens` Parity, Mid-Shadow Neutrality & Facial/Fabric `Ansel` Texture Preservation, `SAM 3.1` Edge/Hair Precision, Exact Portrait SR Odd-Height Parity & `ncpu - 1` Parallel Builds)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format
@@ -21,7 +21,7 @@ and zero ONNX Runtime.
 ```bash
 # Build from source (recommended for development)
 brew install cmake jpeg-turbo
-make build          # core lib + vendored LibRaw + blazingtable + Blazingtable.app + metallib
+make build          # core lib + vendored LibRaw + blazingtable + Blazingtable.app + metallib (-j(ncpu-1), JOBS=N to override)
 make audit          # otool -L forbidden-library gate + privacy gate + zero legacy fallbacks
 make test           # C++ kernel tests, every Python suite, bench smoke
 blazingtable models install   # download, SHA256-verify & compile the 6 canonical CoreML models
