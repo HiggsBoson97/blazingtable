@@ -47,13 +47,13 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `ai_raw_denoise` | `strength`, `blend` | no | no |
 | `ai_denoise` | `strength`, `detail_recovery`, `chroma_strength` | no | no |
 | `ai_upscale` | `scale`, `sharpness` | no | no |
-| `ai_mask` | `mode`, `feather`, `invert`, `export_png`, `points`, `box` | no | no |
+| `ai_mask` | `mode`, `prompt`, `feather`, `invert`, `export_png`, `points`, `box` | no | no |
 | `colorbalancergb` | `shadows_Y`, `shadows_C`, `shadows_H`, `midtones_Y`, `midtones_C`, `midtones_H`, `highlights_Y`, `highlights_C`, `highlights_H`, `global_Y`, `global_C`, `global_H`, `shadows_weight`, `highlights_weight`, `chroma_shadows`, `chroma_midtones`, `chroma_highlights`, `chroma_global`, `saturation_shadows`, `saturation_midtones`, `saturation_highlights`, `saturation_global`, `brilliance_shadows`, `brilliance_midtones`, `brilliance_highlights`, `brilliance_global`, `mask_grey_fulcrum`, `vibrance`, `contrast`, `grey_fulcrum`, `hue_angle`, `saturation_formula` | yes | yes |
 | `colorequal` | `hue_shift`, `smoothing_hue`, `threshold`, `sat`, `hue`, `bright`, `sat_red`, `hue_red`, `bright_red`, `sat_orange`, `hue_orange`, `bright_orange`, `sat_yellow`, `hue_yellow`, `bright_yellow`, `sat_green`, `hue_green`, `bright_green`, `sat_cyan`, `hue_cyan`, `bright_cyan`, `sat_blue`, `hue_blue`, `bright_blue`, `sat_lavender`, `hue_lavender`, `bright_lavender`, `sat_magenta`, `hue_magenta`, `bright_magenta` | yes | no |
 | `crop` | `cx`, `cy`, `cw`, `ch` | no | no |
 | `exposure` | `exposure`, `ev`, `black` | yes | yes |
 | `flip` | `orientation` | no | no |
-| `rasterfile` | `mode`, `path`, `file` | no | yes |
+| `rasterfile` | `mode`, `path`, `file`, `space` | no | yes |
 | `rgblevels` | `black`, `gray`, `white` | no | no |
 | `temperature` | `red`, `green`, `blue` | no | no |
 
@@ -157,19 +157,25 @@ can be fed straight back to `render --edit-json`, `render --validate`,
 
 ### Mask object
 
-`schema masks` publishes the mask contract: `shapes[]` (ellipse, circle,
-gradient, brush, path with `union|intersect|diff`), `parametric`
-(Jz/Cz/hz/gray/red/green/blue), `raster` (`rasterfile`), `ai`
-(`subject|background|sky|skin|hair|eyes|teeth|clothes|point|box`) and `blend_mode` (`normal|multiply|luminance|chroma`).
+`schema masks` publishes the mask contract:
+- `space`: `"upright"` (default, authored in upright viewer coordinates, preserved in `--dump-grade-json`,
+  rotated internally to sensor coordinates across EXIF 1/3/6/8) or `"sensor"`.
+- `shapes[]`: `ellipse`, `circle`, `gradient`, `brush` (open polyline), `path` (closed filled polygon
+  with smooth edge feathering), combinators `union|intersect|diff|exclusion`.
+- `parametric`: `Jz`/`Cz`/`hz`/`gray`/`red`/`green`/`blue`. **`hz` bounds (`min`/`low`/`high`/`max`)
+  MUST be normalized in `[0.0, 1.0]` (`degrees / 360.0`)**; degree values fail validation with
+  `INVALID_PARAMETRIC_HZ_RANGE`.
+- `raster`: references `rasterfile` op (`path` accepts a single full file path or split `path`+`file`;
+  `space: "sensor"|"upright"` rotates upright rasters internally across EXIF 1/3/6/8; empty path fails
+  with `RASTER_PATH_EMPTY`).
+- `ai` (CoreML SAM 3.1 + BiRefNet v2 — 12 modes, zero Vision fallback):
+  `subject|background|sky|skin|hair|eyes|teeth|clothes|point|box|text|exemplar`. `mode: "text"` requires
+  non-empty `prompt` (else `MISSING_AI_PROMPT`); `mode: "exemplar"` requires normalized `box: [x0,y0,x1,y1]`
+  (else `MISSING_EXEMPLAR_BOX`). When `ai` and `shapes`/`parametric`/`raster` are both present on an op,
+  they compose cleanly via `combine` (`exclusive`=intersection, `inclusive`=union, or shape `diff`/`exclusion`).
+- `blend_mode`: `normal|multiply|luminance|chroma`.
 
-### Instance numbering
-
-`instance` is the multi-instance index of that op inside the graph (0-based).
-Ops without `multi_instance` ignore it. `agent --describe` reports the
-`multi_instance_ops` list and `render --log-json` reports the resulting
-`exposure_instances` / `colorbalancergb_instances` counters.
-
-### Boundary codes
+### Boundary & runtime error codes
 
 | code | meaning |
 |---|---|
@@ -177,3 +183,8 @@ Ops without `multi_instance` ignore it. `agent --describe` reports the
 | `GRADE_DROPPED` | an unknown op was dropped (lossy import) |
 | `GRADE_UNSUPPORTED_OP` | a known op with no engine pipe equivalent |
 | `GRADE_UNSUPPORTED_CONSTRUCT` | graph has constructs `.btgrade` cannot express (strict export refuses; `allow_lossy` drops) |
+| `INVALID_PARAMETRIC_HZ_RANGE` | `parametric.hz` bound outside `[0.0, 1.0]` (`deg/360`) |
+| `MISSING_AI_PROMPT` | `ai.mode == "text"` missing non-empty `prompt` |
+| `MISSING_EXEMPLAR_BOX` | `ai.mode == "exemplar"` missing normalized `box` |
+| `RASTER_PATH_EMPTY` | `rasterfile` has neither `path` nor `file` |
+| `MODEL_NOT_INSTALLED` | required CoreML weight missing (CLI exit `4`, RPC code `42205`; run `blazingtable models install`) |

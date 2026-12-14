@@ -51,6 +51,7 @@ enum class RpcError {
   DecodeFailed,
   ExportFailed,
   RenderFailed,
+  ModelNotInstalled,
   StoreFailure,
   Internal,
 };

@@ -473,6 +473,14 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
           std::sscanf(ai_mask_arg.c_str() + 4, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
           st.ane.mask.has_box = true; st.ane.mask.box[0] = x0; st.ane.mask.box[1] = y0;
           st.ane.mask.box[2] = x1; st.ane.mask.box[3] = y1;
+        } else if (ai_mask_arg.rfind("exemplar:", 0) == 0) {
+          st.ane.mask.mode = "exemplar"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
+          std::sscanf(ai_mask_arg.c_str() + 9, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
+          st.ane.mask.has_box = true; st.ane.mask.box[0] = x0; st.ane.mask.box[1] = y0;
+          st.ane.mask.box[2] = x1; st.ane.mask.box[3] = y1;
+        } else if (ai_mask_arg.rfind("text:", 0) == 0) {
+          st.ane.mask.mode = "text";
+          st.ane.mask.prompt = ai_mask_arg.substr(5);
         } else if (!ai_mask_arg.empty()) {
           st.ane.mask.mode = ai_mask_arg;
         } else {
@@ -504,7 +512,9 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
       PipeStats stats;
       std::string err;
       if (!engine_->process(st, vp_w, vp_h, pack16, stats, err)) {
-        return "{\"ok\":false,\"code\":\"GPU_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
+        const char* code_str = (err.find("[MODEL_NOT_INSTALLED]") != std::string::npos)
+            ? "MODEL_NOT_INSTALLED" : "GPU_FAILED";
+        return std::string("{\"ok\":false,\"code\":\"") + code_str + "\",\"error\":\"" + json_escape(err) + "\"}";
       }
 
       const std::string cli_write_grade = ns_str(req, @"write_grade");

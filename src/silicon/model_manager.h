@@ -1,0 +1,107 @@
+#pragma once
+
+#include <map>
+#include <string>
+#include <vector>
+
+namespace bt {
+
+struct CanonicalModelSpec {
+  std::string id;
+  std::string task;
+  std::string subdir;
+  std::string compute_units;  // "ALL" or "CPU_AND_GPU"
+  std::string license;
+  std::string backend;
+  std::string primary_artifact;
+  std::vector<std::string> required_entries;
+  std::vector<std::string> optional_entries;
+};
+
+struct ModelBundlePaths {
+  std::string model_id;
+  std::string models_root;
+  std::string bundle_dir;
+  std::string compute_units;
+  std::string primary_path;
+  std::vector<std::string> compiled_model_paths;
+  std::map<std::string, std::string> named_paths;
+};
+
+struct ModelStatusEntry {
+  std::string id;
+  std::string task;
+  std::string subdir;
+  std::string compute_units;
+  std::string license;
+  std::string backend;
+  bool installed = false;
+  bool verified = false;
+  std::string bundle_dir;
+  std::string primary_path;
+  std::vector<std::string> missing_files;
+  std::vector<std::string> issues;
+};
+
+struct ModelListReport {
+  std::string models_dir;
+  std::vector<ModelStatusEntry> models;
+};
+
+struct ModelVerifyReport {
+  bool ok = true;
+  std::string models_dir;
+  std::vector<ModelStatusEntry> models;
+  std::string error;
+};
+
+class ModelManager {
+ public:
+  static const std::vector<CanonicalModelSpec>& canonical_models();
+  static const CanonicalModelSpec* find_canonical_model(const std::string& model_id);
+
+  // Resolves $BLAZINGTABLE_MODELS (if non-empty) else $HOME/.local/share/blazingtable/models.
+  static std::string default_models_dir();
+
+  // Exact typed fail-loud diagnostic string (never silently falls back).
+  static std::string format_model_not_installed_error(const std::string& model_id,
+                                                      const std::string& task,
+                                                      const std::string& models_dir);
+
+  // Verifies all required .mlmodelc dirs / auxiliary files exist and are intact;
+  // otherwise returns false with [MODEL_NOT_INSTALLED].
+  static bool resolve_model_bundle(const std::string& model_id,
+                                   const std::string& task,
+                                   ModelBundlePaths& out,
+                                   std::string& err,
+                                   const std::string& dir_override = "");
+
+  // Convenience single-path resolver returning the primary .mlmodelc path.
+  static bool resolve_compiled_model(const std::string& model_id,
+                                     std::string& out_path,
+                                     std::string& out_err,
+                                     const std::string& dir_override = "");
+
+  static ModelListReport list_models(const std::string& dir_override = "");
+
+  static ModelVerifyReport verify_models(const std::string& model_filter = "all",
+                                         const std::string& dir_override = "");
+
+  // Downloads (or reuses verified files in cache_dir), verifies SHA256 via CommonCrypto,
+  // converts .anselnn/.pth via tools/convert_v090_models.py, compiles .mlpackage -> .mlmodelc
+  // via xcrun coremlcompiler compile, bundles LICENSE files, and writes manifest.json atomically.
+  static bool install_models(const std::string& model_filter,
+                             const std::string& dir_override,
+                             const std::string& cache_dir,
+                             const std::string& converter_python,
+                             std::string& log_out,
+                             std::string& err);
+
+  // SHA256 helper (lowercase hex) implemented via Apple CommonCrypto (CC_SHA256).
+  static bool sha256_file(const std::string& path, std::string& hex_out, std::string& err);
+};
+
+// Backward-compatible JSON formatter for `blazingtable list-ai-models` and `blazingtable models list --json`.
+std::string format_models_list_json(const std::string& dir_override = "");
+
+}  // namespace bt

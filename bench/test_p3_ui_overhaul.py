@@ -112,7 +112,7 @@ def main():
     check("app_binary", APP.is_file())
     if APP.is_file():
         r = run(["otool", "-L", APP])
-        forbidden = ("gtk", "gdk", "cairo", "pango", "glib", "x11", "opengl", "opencl", "onnx", "lensfun", "gphoto", "flickcurl", "colord")
+        forbidden = ("gtk", "gdk", "cairo", "pango", "glib", "x11", "opengl", "opencl", "onnx", "lensfun", "gphoto", "flickcurl", "colord", "libraw", "metalfx")
         hits = [line.strip() for line in r.stdout.splitlines()[1:] if any(x in line.lower() for x in forbidden)]
         check("app_forbidden_libraries", r.returncode == 0 and not hits, str(hits) if hits else r.stderr.strip())
     else:
@@ -133,12 +133,13 @@ def main():
             else:
                 probe = td / "probe.mm"
                 probe.write_text(PROBE)
-                libdirs = ["libraw", "pugixml", "jpeg-turbo", "libpng"]
-                cmd = ["clang++", "-std=c++17", "-fobjc-arc", "-I", ROOT / "src", probe, BUILD / "libblazingtable_core.a"]
+                libdirs = ["pugixml", "jpeg-turbo", "libpng"]
+                cmd = ["clang++", "-std=c++17", "-fobjc-arc", "-I", ROOT / "src", probe,
+                       BUILD / "libblazingtable_core.a", BUILD / "third_party/libraw/libblazingtable_libraw.a"]
                 for lib in libdirs:
                     cmd += ["-L", f"/opt/homebrew/opt/{lib}/lib", f"-Wl,-rpath,/opt/homebrew/opt/{lib}/lib"]
-                cmd += ["-lraw", "-lpugixml", "-lturbojpeg", "-lz"]
-                for framework in ("Foundation", "Metal", "MetalFX", "MetalPerformanceShaders", "MetalKit", "CoreGraphics", "ImageIO", "CoreImage", "CoreVideo", "CoreML", "Vision", "Accelerate", "UniformTypeIdentifiers", "QuartzCore", "AppKit"):
+                cmd += ["-lpugixml", "-lturbojpeg", "-lz"]
+                for framework in ("Foundation", "Metal", "MetalPerformanceShaders", "MetalKit", "CoreGraphics", "ImageIO", "CoreImage", "CoreVideo", "CoreML", "Vision", "Accelerate", "UniformTypeIdentifiers", "QuartzCore", "AppKit"):
                     cmd += ["-framework", framework]
                 cmd += ["-o", td / "probe"]
                 compiled = run(cmd)

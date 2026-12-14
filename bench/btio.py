@@ -34,7 +34,7 @@ GEN = BUILD / "gen_torture_dng"
 APP = BUILD / "Blazingtable.app" / "Contents" / "MacOS" / "Blazingtable"
 
 SUBCOMMANDS = {
-    "render", "batch", "agent", "cull", "bench", "schema", "docs",
+    "render", "batch", "agent", "cull", "bench", "models", "schema", "docs",
     "list-ai-models", "version", "help",
 }
 RENDER_FLAGS = {

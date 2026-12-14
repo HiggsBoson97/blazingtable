@@ -21,6 +21,7 @@
 #include "metal/metal_engine.h"
 #include "silicon/ane_engine.h"
 #include "silicon/media_export.h"
+#include "silicon/model_manager.h"
 #include "studio/grade_graph.h"
 #import <Foundation/Foundation.h>
 #include <algorithm>
@@ -210,7 +211,7 @@ int run_render(int argc, char** argv) {
       } else if (a == "--p3") { display_p3 = true;
       } else if (a == "--ane") { use_ane = true;
       } else if (a == "--ai-mask") {
-        if (!next_val(cli_ai_mask_arg)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-mask requires subject|point:x,y|box:x0,y0,x1,y1");
+        if (!next_val(cli_ai_mask_arg)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-mask requires subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1|text:<prompt>|exemplar:x0,y0,x1,y1");
       } else if (a == "--ai-mask-out") {
         if (!next_val(cli_ai_mask_out)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-mask-out requires output PNG path");
       } else if (a == "--ai-mask-overlay") {
@@ -304,7 +305,7 @@ int run_render(int argc, char** argv) {
     }
 
     // Pre-init instant subcommands (< 5 ms)
-    if (list_ai_models) { std::cout << bt::list_ai_models_json(); return kExitOk; }
+    if (list_ai_models) { std::cout << bt::format_models_list_json(); return kExitOk; }
     if (print_schema) { std::cout << bt::get_edit_spec_schema(); return kExitOk; }
 
     // Warm-session shutdown command
@@ -658,6 +659,16 @@ int run_render(int argc, char** argv) {
           state.ane.mask.mode = "box"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
           std::sscanf(cli_ai_mask_arg.c_str() + 4, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
           state.ane.mask.has_box = true; state.ane.mask.box[0] = x0; state.ane.mask.box[1] = y0; state.ane.mask.box[2] = x1; state.ane.mask.box[3] = y1;
+        } else if (cli_ai_mask_arg.rfind("exemplar:", 0) == 0) {
+          state.ane.mask.mode = "exemplar"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
+          std::sscanf(cli_ai_mask_arg.c_str() + 9, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
+          state.ane.mask.has_box = true; state.ane.mask.box[0] = x0; state.ane.mask.box[1] = y0; state.ane.mask.box[2] = x1; state.ane.mask.box[3] = y1;
+        } else if (cli_ai_mask_arg.rfind("text:", 0) == 0) {
+          state.ane.mask.mode = "text";
+          state.ane.mask.prompt = cli_ai_mask_arg.substr(5);
+          if (state.ane.mask.prompt.empty()) {
+            return fail_fast(kExitGradeRejected, "MISSING_AI_PROMPT", "--ai-mask text:<prompt> requires a non-empty prompt");
+          }
         } else if (cli_ai_mask_arg == "background" || cli_ai_mask_arg == "sky" ||
                    cli_ai_mask_arg == "skin" || cli_ai_mask_arg == "hair" ||
                    cli_ai_mask_arg == "eyes" || cli_ai_mask_arg == "teeth" ||
@@ -685,7 +696,31 @@ int run_render(int argc, char** argv) {
       const bool pack16 = state.colorout.hdr_pq || (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
 
       bt::PipeStats stats{};
-      if (!engine.process(state, vp_w, vp_h, pack16, stats, err)) return fail_fast(kExitFailure, "GPU_PROCESS_FAILED", err);
+      if (!engine.process(state, vp_w, vp_h, pack16, stats, err)) {
+        if (err.find("[MODEL_NOT_INSTALLED]") != std::string::npos) {
+          std::string model_id;
+          const std::string tag = "Required model '";
+          size_t p = err.find(tag);
+          if (p != std::string::npos) {
+            size_t s = p + tag.size();
+            size_t e = err.find('\'', s);
+            if (e != std::string::npos) model_id = err.substr(s, e - s);
+          }
+          const std::string install_cmd = model_id.empty()
+              ? std::string("blazingtable models install")
+              : ("blazingtable models install --model " + model_id);
+          if (log_json) {
+            std::cout << "{\"ok\":false,\"code\":\"MODEL_NOT_INSTALLED\""
+                      << ",\"model_id\":\"" << bt::json_escape(model_id) << "\""
+                      << ",\"install_cmd\":\"" << bt::json_escape(install_cmd) << "\""
+                      << ",\"error\":\"" << bt::json_escape(err) << "\"}\n";
+          } else {
+            std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", err.c_str());
+          }
+          return kExitBackendUnavailable;
+        }
+        return fail_fast(kExitFailure, "GPU_PROCESS_FAILED", err);
+      }
 
       const bt::OutputColorSpace effective_ocs =
           (state.colorout.display_p3 && state.colorout.color_space == bt::OutputColorSpace::SRGB)
@@ -753,6 +788,7 @@ int run_render(int argc, char** argv) {
            << ",\"audit\":{\"nan_count\":" << stats.nan_count << ",\"inf_count\":" << stats.inf_count << "}"
            << ",\"timing_ms\":{\"load\":" << info.load_ms << ",\"gpu\":" << stats.gpu_ms
            << ",\"export\":" << stats.export_ms << ",\"total\":" << total_ms << "}"
+           << ",\"peak_rss_mb\":" << stats.peak_rss_mb
            << ",\"dispatches\":" << stats.dispatch_count
            << ",\"fused_ops\":" << stats.fused_ops_count
            << ",\"mask_passes\":" << stats.mask_passes
@@ -761,12 +797,15 @@ int run_render(int argc, char** argv) {
            << ",\"mask_ms\":" << stats.ai_mask_ms
            << ",\"preview_exposure\":" << stats.ai_preview_exposure
            << ",\"raw_denoise_backend\":\"" << bt::json_escape(stats.ai_raw_denoise_backend) << "\""
+           << ",\"raw_denoise_ms\":" << stats.ai_raw_denoise_ms
            << ",\"raw_denoise_sigma_q\":" << stats.ai_raw_denoise_sigma_q
            << ",\"iso\":" << info.iso
            << ",\"raw_denoise_iso\":" << stats.ai_raw_denoise_iso
            << ",\"rgb_denoise_backend\":\"" << bt::json_escape(stats.ai_rgb_denoise_backend) << "\""
+           << ",\"rgb_denoise_ms\":" << stats.ai_rgb_denoise_ms
            << ",\"rgb_denoise_iso\":" << stats.ai_rgb_denoise_iso
-           << ",\"upscale_backend\":\"" << bt::json_escape(stats.ai_upscale_backend) << "\"}"
+           << ",\"upscale_backend\":\"" << bt::json_escape(stats.ai_upscale_backend) << "\""
+           << ",\"upscale_ms\":" << stats.ai_upscale_ms << "}"
            << ",\"match_look\":{\"used\":" << (ml_rep.ok ? "true" : "false")
            << ",\"impact\":" << ml_rep.impact
            << ",\"groups\":\"" << bt::json_escape(ml_rep.groups) << "\""
@@ -823,6 +862,7 @@ int run_render(int argc, char** argv) {
         }
         std::cout << "]}\n";
       }
+      std::cout.flush();
     }
     return kExitOk;
   }

@@ -1,16 +1,18 @@
 # Blazingtable
 
 **One binary, one sidecar, 100% Apple Silicon native.** Blazingtable is a from-scratch RAW and RGB
-image engine built directly on Metal 4 FP32 compute, the Apple Neural Engine (Vision / CoreML),
-MetalFX, and the hardware Media Engine — with zero third-party editor code, zero legacy UI
-toolkits, and zero optional slow paths.
+image engine built directly on Metal 4 FP32 compute, Apple Silicon CoreML / ANE (`SAM 3.1 + BiRefNet v2`,
+`Ansel` Bayer+X-Trans RAW denoise, `SCUNet` RGB denoise, `RealPLKSR` 2×/4× print-safe SR), and the
+hardware Media Engine — with zero third-party editor code, zero cheap fallbacks, zero legacy UI toolkits,
+and zero ONNX Runtime.
 
-- **Engine version:** `0.8.2` (Independent Big-League v1.0 foundation)
+- **Engine version:** `0.9.0` (Zero Cheap Fallbacks, Native Sony A7 V `ARW 6.0`, Modern 2026 CoreML AI Stack)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format
-- **Dependencies:** `libraw`, `pugixml`, `libpng`, `jpeg-turbo`, Apple frameworks (Metal, MetalKit,
-  Vision, CoreML, CoreImage, ImageIO, ColorSync, Accelerate)
+- **Dependencies:** vendored static `LibRaw 0.23+` (native Sony `ILCE-7M5` `ARW 6.0` / compression `32766`),
+  `jpeg-turbo`, Apple frameworks (Metal, MetalKit, CoreML, CoreImage, ImageIO, ColorSync, Accelerate,
+  Vision for offline `cull` sharpness/blink scoring only)
 
 ---
 
@@ -18,10 +20,12 @@ toolkits, and zero optional slow paths.
 
 ```bash
 # Build from source (recommended for development)
-brew install cmake libraw pugixml libpng jpeg-turbo
-make build          # core lib + blazingtable + Blazingtable.app + metallib
-make audit          # otool -L forbidden-library gate + tracked-path privacy gate
+brew install cmake jpeg-turbo
+make build          # core lib + vendored LibRaw + blazingtable + Blazingtable.app + metallib
+make audit          # otool -L forbidden-library gate + privacy gate + zero legacy fallbacks
 make test           # C++ kernel tests, every Python suite, bench smoke
+blazingtable models install   # download, SHA256-verify & compile the 6 canonical CoreML models
+blazingtable models verify --json
 make install        # blazingtable + metallib into ~/.local (PREFIX=... to override)
 make install-app    # /Applications/Blazingtable.app (APP_DIR=... to override)
 make install-skill  # skills/blazingtable -> ~/.empryo/skills/blazingtable
@@ -41,17 +45,18 @@ blazingtable cull     <dir|file...> [--json]                       # read-only s
 blazingtable bench    [--frames N] [--json] [--out-dir DIR]        # scrub + roofline + export
 blazingtable schema   [edit-spec|grade|masks|ops|all]              # machine-readable contracts
 blazingtable docs     [--skill] [--reference <name>]               # engine-generated agent docs
-blazingtable list-ai-models                                        # which AI backend really runs
+blazingtable models   list|verify|install [--model <id|all>] [--json]
+blazingtable list-ai-models                                        # canonical v0.9.0 CoreML status
 blazingtable version | help [grade|icc-type|icc-intent]
 ```
 
 Everything is one dispatcher (`src/cli/main.mm`) over adapters that link the same engine, the same op
 catalog, and the same `.btgrade` codec, so `blazingtable render --help`, `batch --help`,
-`agent --help`, `cull --help` and `bench --help` describe exactly what each subcommand accepts.
+`agent --help`, `cull --help`, `models --help` and `bench --help` describe exactly what each subcommand accepts.
 
 Exit codes are shared by every subcommand: `0` success, `1` IO/decode/render/export failure,
 `2` malformed command line, `3` grade or edit spec rejected by validation, `4` Metal/AI backend
-could not initialise.
+unavailable or `[MODEL_NOT_INSTALLED]` (zero silent fallbacks).
 
 ### `render`
 
@@ -93,7 +98,7 @@ Methods (`blazingtable agent --describe` is the authority): `studio.describe`, `
 validate|undo|redo|import|export`, `batch.apply`, `shoot.cull`, `render`, `render.compare`,
 `ledger.list|verify`. Failures carry a typed `error.data.type` (`DOC_NOT_FOUND`, `BRANCH_NOT_FOUND`,
 `COMMIT_NOT_FOUND`, `REVISION_CONFLICT`, `INVALID_PARAM`, `GRADE_UNSUPPORTED_CONSTRUCT`,
-`DECODE_FAILED`, `EXPORT_FAILED`, `STORE_FAILURE`). `--max-cached-sources` / `--cache-mb` bound the
+`MODEL_NOT_INSTALLED`, `DECODE_FAILED`, `EXPORT_FAILED`, `STORE_FAILURE`). `--max-cached-sources` / `--cache-mb` bound the
 decoded-source cache for long shoots; the kernel is the same one the GUI links.
 
 ### `batch` / `cull`
@@ -153,19 +158,19 @@ through `render --edit-json`, `render --validate`, `render --dump-grade-json`, a
 
 | Layer | What it does |
 |---|---|
-| **RAW ladder** | LibRaw (zero-copy uint16 CFA, Bayer + X-Trans) → Apple `CIRAWFilter` fallback → typed `DecodeDiagnostic` (`UNSUPPORTED_RAW_COMPRESSION: <Make> <Model> (compression <n>)`) |
-| **Demosaic** | Single-dispatch threadgroup-SRAM exact RCD, fused with raw-prepare/white-balance |
+| **RAW ladder** | Vendored static LibRaw 0.23+ (native Sony A7 V `ARW 6.0` / compression `32766` + dual-illuminant camera calibration, Bayer + X-Trans) → Apple `CIRAWFilter` → typed `DecodeDiagnostic` (`UNSUPPORTED_RAW_COMPRESSION: <Make> <Model> (compression <n>)`) |
+| **Demosaic** | Single-dispatch threadgroup-SRAM exact RCD (Bayer) & 6×6 X-Trans, fused with raw-prepare/white-balance |
 | **Metal 4 pipeline** | 48-op catalog: `exposure`, multi-instance `colorbalancergb`, `agx`, `sigmoid`, `filmicrgb`, `toneequal`, `colorequal`, `colorharmonizer`, `primaries`, `lut3d`, `bilat`, `blurs`, `grain`, `vignette`, `graduatednd`, `splittoning`, `monochrome`, `negadoctor`, `spektrafilm`, `contrastntexture`, `hazeremoval`, `cacorrectrgb`, `hotpixels`, `ashift`, `lens`, `crop`, `flip`, `borders`, `enlargecanvas`, `dither`, `censorize`, and more (`blazingtable schema ops`) |
-| **Masks** | Parametric, drawn (circle/ellipse/gradient/brush/path), raster, AI subject/point/box — with `normal|multiply|luminance|chroma` blending, cached by content hash |
+| **Masks** | Parametric (`hz` strictly `[0.0, 1.0]` = `deg/360`), drawn (circle/ellipse/gradient/brush/closed-polygon `path`, `mask.space: "upright"|"sensor"` across EXIF 1/3/6/8), oriented `rasterfile` (`path` full path + `space: "sensor"|"upright"`), and 12-mode CoreML AI masking (`subject|background|sky|skin|hair|eyes|teeth|clothes|point|box|text|exemplar`) with `combine_ai_and_drawn_mask_f32` composition |
 | **Fusion** | Runtime MSL codegen collapses contiguous pointwise stages into one dispatch; DAG + dirty-region caching drives interactive scrubbing |
-| **AI** | Vision ANE promptable masking with Metal bilateral refine; Anscombe-VST Bayer denoise; opponent RGB denoise with bounded wavelet detail return; MetalFX HDR spatial super-resolution |
+| **AI (Zero Fallbacks)** | Native CoreML (`~/.local/share/blazingtable/models/` via `blazingtable models install`): `SAM 3.1 + BiRefNet v2` (`coreml_sam31_birefnet_gpu`), `Ansel` Bayer+X-Trans RAW denoise (`coreml_ansel_raw_ane`), `SCUNet` RGB denoise (`coreml_scunet_rgb_gpu`), `RealPLKSR` 2×/4× print-safe SR (`coreml_realplksr_2x_gpu`/`4x`). Missing weights fail loudly with `[MODEL_NOT_INSTALLED]` (exit `4`) |
 | **Export** | Media Engine HEIC, NEON jpeg-turbo, 8/16-bit PNG and TIFF, ColorSync ICC embedding, EXIF/IPTC passthrough |
-| **Studio Kernel** | `grade_graph` + hash-chained `edit_ledger` + atomic content-addressed `studio_store`, shared by CLI, RPC and the SwiftUI app through one C ABI |
+| **Studio Kernel** | `grade_graph` (schema v3) + hash-chained `edit_ledger` + atomic content-addressed `studio_store`, shared by CLI, RPC and the SwiftUI app through one C ABI |
 
 **Hard invariant:** `otool -L build/blazingtable` and
 `otool -L build/Blazingtable.app/Contents/MacOS/Blazingtable` must show **0** matches for
-`gtk gdk cairo pango glib X11 OpenGL OpenCL onnx lensfun gphoto flickcurl colord`. `make audit`
-enforces it on every run; `tests/test_p6_independent_blazingtable.py` re-checks it from Python.
+`gtk gdk cairo pango glib X11 OpenGL OpenCL onnx lensfun gphoto flickcurl colord libraw MetalFX`. `make audit`
+enforces it (plus 0 legacy fallback symbols in `src/`) on every run; `tests/test_p6_independent_blazingtable.py` re-checks it from Python.
 
 ---
 
@@ -192,9 +197,12 @@ peak RSS.
 2. **Camera support is decoder-bound.** A brand-new camera whose compression neither LibRaw nor
    Apple `CIRAWFilter` understands fails loudly with `UNSUPPORTED_RAW_COMPRESSION` and the
    camera/compression identity; it is never silently substituted by an 8-bit preview.
-3. **CoreML task weights are optional.** AI denoise/upscale/mask run natively on Metal/Vision/MetalFX
-   by default; exported CoreML models are used only when present in a search path.
-   `blazingtable list-ai-models` is the authority on what actually executes.
+3. **CoreML task weights are required for AI ops (zero silent fallbacks).** AI masking (`SAM 3.1 +
+   BiRefNet v2`), neural RAW denoise (`Ansel`), RGB denoise (`SCUNet`), and 2×/4× print-safe SR
+   (`RealPLKSR`) require the canonical CoreML packages installed and SHA-256 verified via
+   `blazingtable models install|verify|list`. Missing or tampered weights fail loudly with
+   `[MODEL_NOT_INSTALLED]` (exit `4` / JSON-RPC `42205`) and never fall back to a non-neural path.
+   (`Vision.framework` is linked only for offline `cull` sharpness/blink scoring, never AI masking.)
 4. **Op coverage is the catalog, not the universe.** `blazingtable schema ops` lists exactly what
    renders; anything else is rejected with a typed diagnostic rather than approximated.
 5. **HEIC/HDR gain maps** require hardware and macOS support; other containers fall back to

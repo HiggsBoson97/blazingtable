@@ -91,6 +91,17 @@ struct MaskBlurUniforms {
   float _pad;
 };
 
+struct CombineAiDrawnMaskUniforms {
+  uint width;
+  uint height;
+  uint combine_op;  // 0=union, 1=intersection, 2=difference(ai-drawn), 3=exclusion(|ai-drawn|)
+  uint invert_out;  // 1=invert result before opacity
+  float opacity;    // final opacity multiplier [0..1]
+  float _pad0;
+  float _pad1;
+  float _pad2;
+};
+
 struct ExposureInstUniforms {
   uint width;
   uint height;
@@ -624,7 +635,35 @@ kernel void mask_eval_f4(device const float4* img [[buffer(0)]],
         float2 nrm = float2(-sin(s.rotation), cos(s.rotation));
         float proj = dot(d, nrm);
         val = smoothstep(-feather, feather, proj);
-      } else if (s.pt_count >= 2u) {
+      } else if (s.kind == 4u && s.pt_count >= 3u) {
+        // Closed polygon (Path): exact even-odd ray-casting interior test +
+        // minimum distance to ALL closed edges (including closing edge n-1 -> 0)
+        // in aspect-corrected sensor space.
+        float2 p_sc = float2(sen_uv.x * aspect, sen_uv.y);
+        bool inside = false;
+        float md = 1e9f;
+        for (uint p = 0u; p < s.pt_count; ++p) {
+          uint q = (p + 1u < s.pt_count) ? (p + 1u) : 0u;
+          float2 va = vertices[s.pt_offset + p];
+          float2 vb = vertices[s.pt_offset + q];
+          float2 a_sc = float2(va.x * aspect, va.y);
+          float2 b_sc = float2(vb.x * aspect, vb.y);
+          md = min(md, seg_dist_f32(p_sc, a_sc, b_sc));
+          bool crosses_y = (a_sc.y > p_sc.y) != (b_sc.y > p_sc.y);
+          if (crosses_y) {
+            float x_int = a_sc.x + (p_sc.y - a_sc.y) * (b_sc.x - a_sc.x) / (b_sc.y - a_sc.y);
+            if (p_sc.x < x_int) inside = !inside;
+          }
+        }
+        if (inside) {
+          val = 1.0f;
+        } else if (s.feather <= 1e-6f) {
+          val = 0.0f;
+        } else {
+          val = 1.0f - smoothstep(0.0f, s.feather, md);
+        }
+      } else if ((s.kind == 3u || s.kind == 4u) && s.pt_count >= 2u) {
+        // Open polyline stroke (Brush, or degenerate 2-vertex Path)
         float md = 1e9f;
         for (uint p = 0; p + 1u < s.pt_count; ++p) {
           md = min(md, seg_dist_f32(sen_uv, vertices[s.pt_offset + p], vertices[s.pt_offset + p + 1u]));
@@ -639,6 +678,8 @@ kernel void mask_eval_f4(device const float4* img [[buffer(0)]],
         drawn = min(drawn, val);
       } else if (s.state & 32u) {          // DIFFERENCE
         drawn = max(0.0f, drawn - val);
+      } else if (s.state & 64u) {          // EXCLUSION
+        drawn = fabs(drawn - val);
       } else {                             // UNION
         drawn = max(drawn, val);
       }
@@ -731,6 +772,32 @@ kernel void mask_blur_sep_f4(device const float* src [[buffer(0)]],
     wsum += w;
   }
   dst[idx] = wsum > 1e-8f ? acc / wsum : center;
+}
+
+// Compose an AI semantic/prompted mask with a drawn/parametric/raster mask on
+// the same operation (replaces the old `if (uses_ai) ... else if (needs_mask)`
+// branch that dropped shapes whenever `ai` was enabled). Safe for in-place use.
+kernel void combine_ai_and_drawn_mask_f32(device const float* ai_mask [[buffer(0)]],
+                                          device const float* drawn_mask [[buffer(1)]],
+                                          device float* dst_mask [[buffer(2)]],
+                                          constant CombineAiDrawnMaskUniforms& u [[buffer(3)]],
+                                          uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float a = clamp(ai_mask[idx], 0.0f, 1.0f);
+  const float b = clamp(drawn_mask[idx], 0.0f, 1.0f);
+  float c = a;
+  if (u.combine_op == 0u) {
+    c = max(a, b);           // union
+  } else if (u.combine_op == 1u) {
+    c = min(a, b);           // intersection
+  } else if (u.combine_op == 2u) {
+    c = max(0.0f, a - b);    // difference (ai minus drawn)
+  } else if (u.combine_op == 3u) {
+    c = fabs(a - b);         // exclusion
+  }
+  if (u.invert_out != 0u) c = 1.0f - c;
+  dst_mask[idx] = clamp(c * u.opacity, 0.0f, 1.0f);
 }
 
 // =============================================================================

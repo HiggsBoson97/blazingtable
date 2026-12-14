@@ -5,6 +5,7 @@
 #include "core/types.h"
 #include "metal/shader_fuser.h"
 #include "silicon/ane_engine.h"
+#include "silicon/neural_denoise_sr.h"
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -78,6 +79,8 @@ class MetalEngine {
     uint32_t w = 0;
     uint32_t h = 0;
     std::string path;
+    std::string space;
+    int32_t exif_orientation = 1;
     uint64_t file_size = 0;
   };
 
@@ -183,6 +186,7 @@ class MetalEngine {
   id<MTLLibrary> spatial_lib_ = nil;
   std::unique_ptr<ShaderGraphFuser> fuser_;
   std::unique_ptr<AneEngine> ane_;
+  std::unique_ptr<NeuralDenoiseSrEngine> neural_;
 
   // Pure FP32 P0 Metal 4 Compute Pipelines
   id<MTLComputePipelineState> pso_rcd_f4_ = nil;
@@ -190,6 +194,7 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_flip_crop_f4_ = nil;
   id<MTLComputePipelineState> pso_mask_eval_f4_ = nil;
   id<MTLComputePipelineState> pso_mask_blur_sep_f4_ = nil;
+  id<MTLComputePipelineState> pso_combine_ai_drawn_mask_ = nil;
   id<MTLComputePipelineState> pso_colorin_f4_ = nil;
   id<MTLComputePipelineState> pso_exposure_f4_ = nil;
   id<MTLComputePipelineState> pso_te_ext_f4_ = nil;
@@ -210,29 +215,16 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_scopes_f4_ = nil;
   id<MTLComputePipelineState> pso_hdr_gainmap_f4_ = nil;
 
-  // v0.3.0 Native Apple Silicon AI Compute Pipelines
-  id<MTLComputePipelineState> pso_ai_raw_denoise_ = nil;
+  // v0.9.0 Native Apple Silicon AI Mask Bridge Pipelines (SAM 3.1 + BiRefNet v2)
   id<MTLComputePipelineState> pso_ai_preview_bgra_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_preview_sample_ = nil;
-  // Photo-domain ANE preview snapshot (pre-grade sensor frame, one per render).
+  // Photo-domain AI preview snapshot (pre-grade sensor frame, one per render).
   id<MTLBuffer> buf_ai_preview_f4_ = nil;
   uint32_t ai_preview_w_ = 0, ai_preview_h_ = 0;
   bool ai_preview_valid_ = false;
   float ai_preview_exposure_ = 1.0f;
   id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_sensor_refine_ = nil;
-  id<MTLComputePipelineState> pso_ai_rgb_denoise_ = nil;
-  id<MTLComputePipelineState> pso_ai_dwt_recover_ = nil;
-  // B15 residual: GPU-side perceptual frame-noise floor estimator.
-  id<MTLComputePipelineState> pso_ai_noise_hist_ = nil;
-  id<MTLComputePipelineState> pso_ai_noise_resolve_ = nil;
-  id<MTLComputePipelineState> pso_mfx_buf_to_tex_ = nil;
-  id<MTLComputePipelineState> pso_mfx_tex_to_buf_ = nil;
-  // B16 residual: luma/chroma separated spatial super-resolution.
-  id<MTLComputePipelineState> pso_ai_upscale_split_ = nil;
-  id<MTLComputePipelineState> pso_ai_upscale_chroma_smooth_ = nil;
-  id<MTLComputePipelineState> pso_ai_upscale_chroma_ = nil;
-  id<MTLComputePipelineState> pso_ai_upscale_merge_ = nil;
 
   // v0.4.0 Complete Modern FP32 Spatial/Geo/LUT Compute Pipelines (5.7 parameter ABI)
   id<MTLComputePipelineState> pso_hotpixels_u16_ = nil;
@@ -264,6 +256,7 @@ class MetalEngine {
   id<MTLBuffer> buf_pong_f4_ = nil;
   id<MTLBuffer> buf_orig_f4_ = nil;
   id<MTLBuffer> buf_mask_f32_ = nil;          // Shared work-res float
+  id<MTLBuffer> buf_mask_drawn_f32_ = nil;    // Scratch work-res float for AI + drawn/parametric/raster combination
   // Scratch ping/pong for the parametric-mask separable refinement
   // (blendop v14 feathering_radius / blur_radius). Lazily sized to work_w*work_h.
   id<MTLBuffer> buf_mask_scratch_a_f32_ = nil;
@@ -282,9 +275,6 @@ class MetalEngine {
   bool dng_has_hsm_ = false;
   bool dng_has_look_ = false;
   bool dng_has_tc_ = false;
-  // B15 residual: 128-bin log histogram (atomic uint) + [sigma, samples] result.
-  id<MTLBuffer> buf_noise_hist_u32_ = nil;
-  id<MTLBuffer> buf_noise_est_f32_ = nil;
   id<MTLBuffer> buf_audit_ = nil;
   id<MTLBuffer> buf_scopes_hist_ = nil;
   id<MTLBuffer> buf_hdr_linear_f4_ = nil;

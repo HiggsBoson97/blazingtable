@@ -8,21 +8,22 @@ catalogs, config, or code.
 ## 1. Non-negotiable architecture
 
 1. **One binary — `blazingtable`** (`src/cli/main.mm` dispatcher, adapters in `src/cli/*_cli.mm`).
-   Subcommands: `render`, `batch`, `agent`, `cull`, `schema`, `docs`, `bench`, `list-ai-models`,
-   `version`, `help`. Never add a second CLI, a side protocol, or a server-transport bridge.
+   Subcommands: `render`, `batch`, `agent`, `cull`, `models`, `schema`, `docs`, `bench`,
+   `list-ai-models`, `version`, `help`. Never add a second CLI, side protocol, or server bridge.
 2. **One sidecar format — `.btgrade`** (`src/core/btgrade_codec.*`, `src/studio/`). JSON, versioned,
    diffable, content-addressed graph + hash-chained edit ledger + atomic store. `ops[]` is the same
    declarative array `render --edit-json` accepts, so one schema covers every path. No other sidecar
    format may be introduced, imported, or exported.
 3. **One op catalog** (`src/core/module_catalog.cpp`). `blazingtable schema ops` is generated from it,
    `blazingtable docs` renders from it; documentation cannot drift from the engine.
-4. **100% Apple Silicon native.** Metal 4 FP32 compute, zero-copy Unified Memory
-   (`MTLResourceStorageModeShared`/`IOSurface`), CoreML/ANE, Vision, MetalFX, Media Engine.
-   No CPU pixel-pipe island, no host↔device staging copy, no GPU-fallback escape hatch.
-5. **Multi-backend RAW ladder, honest diagnostics** (`src/core/raw_loader.mm`): LibRaw → Apple
-   `CIRAWFilter` → ImageIO (genuine RGB containers only). Every failure carries a typed
-   `DecodeDiagnostic` (`UNSUPPORTED_RAW_COMPRESSION: <Make> <Model> (compression <n>)`), never a
-   generic "unsupported file format".
+4. **100% Apple Silicon native, zero cheap fallbacks.** Metal 4 FP32 compute, zero-copy Unified
+   Memory (`MTLResourceStorageModeShared`/`IOSurface`), CoreML (`SAM 3.1 + BiRefNet v2`, `Ansel`
+   Bayer+X-Trans RAW denoise, `SCUNet` RGB denoise, `RealPLKSR` 2×/4× SR), Media Engine. Missing AI
+   weights fail loudly with `[MODEL_NOT_INSTALLED]` (exit `4`) — never Vision masking, MetalFX, or
+   non-neural VST/DWT fallbacks.
+5. **Multi-backend RAW ladder, honest diagnostics** (`src/core/raw_loader.mm`): vendored static
+   LibRaw 0.23+ (native Sony A7 V `ARW 6.0`/32766 + `camera_profiles`) → Apple `CIRAWFilter` →
+   ImageIO (genuine RGB only). Failures emit typed `UNSUPPORTED_RAW_COMPRESSION: <Make> <Model> (compression <n>)`.
 6. **`Blazingtable.app`** (SwiftUI + MetalKit) links the same `libblazingtable_core.a` and the same
    Studio Kernel C ABI as the CLI, so the GUI and an agent can never diverge.
 
@@ -30,7 +31,7 @@ catalogs, config, or code.
 
 | Invariant | Gate |
 |---|---|
-| **0 forbidden dynamic links** (`gtk gdk cairo pango glib X11 OpenGL OpenCL onnx lensfun gphoto flickcurl colord`) on `build/blazingtable` + `Blazingtable.app/Contents/MacOS/Blazingtable` | `make forbidden-libs` |
+| **0 forbidden dynamic links** (`gtk gdk cairo pango glib X11 OpenGL OpenCL onnx lensfun gphoto flickcurl colord libraw MetalFX`) & **0 legacy fallback symbols** | `make audit` |
 | **No absolute local paths** or personal media in tracked files (policy strings use `$HOME`) | `make privacy` |
 | **No black frames, no NaN/Inf, no unrequested shadow crush** on every golden-shoot fixture | `make test` |
 | **Universal RAW support** (`DNG ARW CR2 CR3 NEF RAF ORF RW2`); brand fast paths are additive and must fall back cleanly | real-image suite section |
@@ -65,7 +66,7 @@ catalogs, config, or code.
 | `src/core/btgrade_codec.{h,cpp}` | `.btgrade` envelope, validation, atomic write, boundary codes |
 | `src/studio/` | `grade_graph`, hash-chained `edit_ledger`, atomic content-addressed `studio_store`, `studio_kernel` RPC, C ABI |
 | `src/metal/` | Metal 4 FP32 kernels, DAG scheduler, shader fuser, dirty/multi-mask caches |
-| `src/silicon/` | Vision/CoreML ANE masking, MetalFX scaling, Media Engine/NEON export + ICC |
+| `src/silicon/` | CoreML `SAM 3.1 + BiRefNet v2`, `Ansel`/`SCUNet`/`RealPLKSR`, `ModelManager`, Media Engine export |
 | `src/bridge/bt_capi.{h,mm}` | C ABI between `libblazingtable_core.a` and Swift 6 |
 | `src/cli/` | `blazingtable` dispatcher + `render`/`batch`/`agent`/`bench` adapters |
 | `src/app/` | SwiftUI + MetalKit 120 Hz darkroom |

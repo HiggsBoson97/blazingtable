@@ -13,8 +13,10 @@
 // Scratch files go to $BT_STUDIO_EVIDENCE (or the system temp dir).
 
 #include "core/btgrade_codec.h"
+#include "core/camera_profiles.h"
 #include "core/dng_color.h"
 #include "core/module_catalog.h"
+#include "silicon/model_manager.h"
 #include "studio/btgrade_boundary.h"
 #include "studio/edit_ledger.h"
 #include "studio/grade_graph.h"
@@ -1160,6 +1162,160 @@ int main(int argc, char** argv) {
       const float bs_one_good = dng_baseline_scale(bp);
       check(f32_bits_finite(bs_one_good) && std::fabs(bs_one_good - 2.0f) < 1e-5f,
             "dng_baseline_scale ignores NaN BEO and preserves finite BE");
+    }
+  }
+
+  std::cout << "\n[9] v0.9.0 contracts: GradeGraph v3 mask.space/prompt, hz/exemplar/raster validation, ILCE-7M5 profile, ModelManager fail-loud\n";
+  {
+    // 9a. GradeGraph schema v3 preserves mask.space + ai.prompt across binary round-trip and affects hash
+    GradeGraph ga = sample_graph();
+    GradeMask gm;
+    gm.enabled = true;
+    gm.space = "upright";
+    gm.ai.enabled = true;
+    gm.ai.mode = "text";
+    gm.ai.prompt = "red scarf";
+    ga.nodes[0].mask = gm;
+    ga = normalize_graph(std::move(ga));
+    std::string verr;
+    check(validate_graph(ga, verr), "GradeGraph v3 accepts mask.space=upright + ai.mode=text + prompt", verr);
+
+    std::vector<uint8_t> bin;
+    std::string eerr, perr;
+    check(encode_graph(ga, bin, eerr), "GradeGraph v3 binary encode succeeds", eerr);
+    GradeGraph ga_back;
+    check(decode_graph(bin, ga_back, perr), "GradeGraph v3 binary decode succeeds", perr);
+    check(ga_back.nodes[0].mask.has_value() && ga_back.nodes[0].mask->space == "upright" &&
+              ga_back.nodes[0].mask->ai.prompt == "red scarf",
+          "GradeGraph v3 preserves mask.space and ai.prompt");
+
+    std::string ha, hb, hc, herr;
+    GradeGraph gb = ga;
+    gb.nodes[0].mask->space = "sensor";
+    GradeGraph gc = ga;
+    gc.nodes[0].mask->ai.prompt = "sheet music";
+    check(graph_hash(ga, ha, herr) && graph_hash(gb, hb, herr) && graph_hash(gc, hc, herr) &&
+              ha != hb && ha != hc,
+          "mask.space and mask.ai.prompt both participate in GradeGraph content hash", herr);
+
+    // 9b. INVALID_PARAMETRIC_HZ_RANGE, MISSING_AI_PROMPT, MISSING_EXEMPLAR_BOX, rasterfile.space
+    {
+      GradeGraph bad_hz = sample_graph();
+      GradeMask m;
+      m.enabled = true;
+      m.parametric.enabled = true;
+      m.parametric.blendif = (1u << 10u);  // hz channel slot 10
+      m.parametric.channels[10 * 4 + 0] = 40.0f;
+      m.parametric.channels[10 * 4 + 1] = 50.0f;
+      m.parametric.channels[10 * 4 + 2] = 90.0f;
+      m.parametric.channels[10 * 4 + 3] = 100.0f;
+      bad_hz.nodes[0].mask = m;
+      std::string hz_err;
+      check(!validate_graph(bad_hz, hz_err) && hz_err.find("INVALID_PARAMETRIC_HZ_RANGE") != std::string::npos,
+            "validate_graph rejects out-of-range parametric.hz degrees with INVALID_PARAMETRIC_HZ_RANGE", hz_err);
+    }
+    {
+      GradeGraph bad_txt = sample_graph();
+      GradeMask m;
+      m.enabled = true;
+      m.ai.enabled = true;
+      m.ai.mode = "text";
+      m.ai.prompt = "   ";
+      bad_txt.nodes[0].mask = m;
+      std::string txt_err;
+      check(!validate_graph(bad_txt, txt_err) && txt_err.find("MISSING_AI_PROMPT") != std::string::npos,
+            "validate_graph rejects blank ai.mode=text prompt with MISSING_AI_PROMPT", txt_err);
+    }
+    {
+      GradeGraph bad_ex = sample_graph();
+      GradeMask m;
+      m.enabled = true;
+      m.ai.enabled = true;
+      m.ai.mode = "exemplar";
+      m.ai.has_box = false;
+      bad_ex.nodes[0].mask = m;
+      std::string ex_err;
+      check(!validate_graph(bad_ex, ex_err) && ex_err.find("MISSING_EXEMPLAR_BOX") != std::string::npos,
+            "validate_graph rejects ai.mode=exemplar without box with MISSING_EXEMPLAR_BOX", ex_err);
+    }
+    {
+      GradeGraph rf_ok = sample_graph();
+      GradeNode rn;
+      rn.op = "rasterfile";
+      rn.instance = 0;
+      rn.params.push_back(GradeParamValue::string_of("path", "mask.png"));
+      rn.params.push_back(GradeParamValue::string_of("space", "upright"));
+      rf_ok.nodes.push_back(rn);
+      std::string rf_err;
+      check(validate_graph(normalize_graph(std::move(rf_ok)), rf_err),
+            "validate_graph accepts rasterfile space=upright", rf_err);
+
+      GradeGraph rf_bad = sample_graph();
+      GradeNode rnb;
+      rnb.op = "rasterfile";
+      rnb.instance = 0;
+      rnb.params.push_back(GradeParamValue::string_of("path", "mask.png"));
+      rnb.params.push_back(GradeParamValue::string_of("space", "invalid_space"));
+      rf_bad.nodes.push_back(rnb);
+      std::string rfb_err;
+      check(!validate_graph(normalize_graph(std::move(rf_bad)), rfb_err),
+            "validate_graph rejects invalid rasterfile.space", rfb_err);
+    }
+
+    // 9c. Built-in Sony ILCE-7M5 dual-illuminant profile + NaN/Inf guard + non-clobbering
+    {
+      RawImageInfo info{};
+      info.white = 39002.0f;
+      info.wb_mul[0] = 2.4f;
+      info.wb_mul[1] = 1.0f;
+      info.wb_mul[2] = 1.6f;
+      check(apply_builtin_camera_profile("SONY", "ILCE-7M5", info),
+            "apply_builtin_camera_profile matches SONY ILCE-7M5");
+      check(info.dng.valid && info.dng.has_dual && std::fabs(info.white - 32800.0f) < 1e-3f &&
+                std::fabs(info.dng.baseline_exposure - 0.35f) < 1e-4f,
+            "ILCE-7M5 profile sets dual-illuminant DNG calibration, WhiteLevel=32800, BaselineExposure=+0.35");
+      bool mat_finite = true;
+      for (int i = 0; i < 9; ++i) {
+        if (!std::isfinite(info.cam_to_rec2020[i])) mat_finite = false;
+      }
+      check(mat_finite, "ILCE-7M5 cam_to_rec2020 matrix is finite");
+
+      // Non-clobbering guard when dng.valid is already true
+      const float saved_be = info.dng.baseline_exposure;
+      info.dng.baseline_exposure = 1.25f;
+      check(!apply_builtin_camera_profile("SONY", "ILCE-7M5", info) &&
+                std::fabs(info.dng.baseline_exposure - 1.25f) < 1e-5f,
+            "apply_builtin_camera_profile never clobbers an existing embedded DNG profile");
+      (void)saved_be;
+
+      // NaN/Inf wb_mul sanitization guard
+      RawImageInfo bad_wb{};
+      bad_wb.white = 39002.0f;
+      bad_wb.wb_mul[0] = std::numeric_limits<float>::quiet_NaN();
+      bad_wb.wb_mul[1] = 1.0f;
+      bad_wb.wb_mul[2] = std::numeric_limits<float>::infinity();
+      const bool wb_applied = apply_builtin_camera_profile("SONY", "ILCE-7M5", bad_wb);
+      bool wb_mat_finite = true;
+      for (int i = 0; i < 9; ++i) {
+        if (!std::isfinite(bad_wb.cam_to_rec2020[i])) wb_mat_finite = false;
+      }
+      check(wb_applied && bad_wb.dng.valid && !bad_wb.dng.has_as_shot_neutral && wb_mat_finite,
+            "apply_builtin_camera_profile sanitizes NaN/Inf wb_mul to neutral finite matrix");
+    }
+
+    // 9d. ModelManager fail-loud [MODEL_NOT_INSTALLED] on empty directory
+    {
+      const fs::path empty_models = scratch / "empty_models_v090";
+      std::error_code ec;
+      fs::create_directories(empty_models, ec);
+      ModelVerifyReport rep = ModelManager::verify_models("all", empty_models.string());
+      check(!rep.ok && rep.error.find("[MODEL_NOT_INSTALLED]") != std::string::npos,
+            "ModelManager::verify_models fails loudly with [MODEL_NOT_INSTALLED] on empty dir", rep.error);
+      std::string mp, merr;
+      check(!ModelManager::resolve_compiled_model("sam31", mp, merr, empty_models.string()) &&
+                merr.find("[MODEL_NOT_INSTALLED]") != std::string::npos &&
+                merr.find("blazingtable models install --model sam31") != std::string::npos,
+            "ModelManager::resolve_compiled_model emits exact install command on missing model", merr);
     }
   }
 

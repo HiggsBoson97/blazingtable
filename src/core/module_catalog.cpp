@@ -22,13 +22,51 @@ std::string engine_op_catalog_json();
 
 namespace {
 
+// Forward declarations for -ffast-math-safe finiteness predicates defined below.
+static bool fp_bits_finite(float v);
+static bool fp_bits_finite(double v);
+
+static bool is_blank_str(const std::string& s) {
+  for (unsigned char c : s) {
+    if (!std::isspace(c)) return false;
+  }
+  return true;
+}
+
+static std::string format_hz_range_error(const char* field, double v) {
+  std::ostringstream os;
+  os << "parametric.hz bounds must be normalized in [0.0, 1.0] (degrees / 360.0); got "
+     << field << "=";
+  if (!fp_bits_finite(v)) {
+    os << "non-finite";
+  } else {
+    os << std::setprecision(6) << v;
+    if (v > 1.0 && v <= 360.0) {
+      os << " (for " << std::setprecision(6) << v << " deg use "
+         << std::fixed << std::setprecision(4) << (v / 360.0) << ")";
+    } else if (v > 360.0) {
+      os << " (for X deg use X/360)";
+    }
+  }
+  return os.str();
+}
+
+static bool valid_exemplar_box(const float box[4]) {
+  for (int i = 0; i < 4; ++i) {
+    if (!fp_bits_finite(box[i])) return false;
+  }
+  return box[0] >= 0.0f && box[1] >= 0.0f && box[2] <= 1.0f && box[3] <= 1.0f &&
+         box[2] > box[0] && box[3] > box[1];
+}
+
 // -----------------------------------------------------------------------------
 // Minimal, zero-dependency, strict RFC 8259 JSON parser (for --edit-json)
 static void parse_json_mask(const JsonVal& jmask,
                             int32_t exif_orient,
                             ModuleMask& out,
                             std::vector<DiagnosticIssue>& diags,
-                            const std::string& ptr) {
+                            const std::string& ptr,
+                            bool transform_to_sensor) {
   if (!jmask.is_obj()) return;
   if (!jmask.get_b("enabled", true)) {
     out.enabled = false;
@@ -50,8 +88,22 @@ static void parse_json_mask(const JsonVal& jmask,
   else if (bm == "chroma") bp.blend_mode = 20;
   else bp.blend_mode = 24;  // DEVELOP_BLEND_NORMAL2
 
-  const std::string space = jmask.get_s("space", "upright");
+  std::string space = "upright";
+  if (const auto* sp = jmask.get("space")) {
+    if (!sp->is_str() || (sp->str != "upright" && sp->str != "sensor")) {
+      DiagnosticIssue d;
+      d.severity = "error";
+      d.code = "INVALID_PARAM_VALUE";
+      d.json_pointer = ptr + "/space";
+      d.message = "Parameter 'mask.space' must be 'upright' or 'sensor'";
+      diags.push_back(std::move(d));
+    } else {
+      space = sp->str;
+    }
+  }
   const bool upright = (space != "sensor");
+  const bool do_rotate = transform_to_sensor && upright;
+  out.space = transform_to_sensor ? std::string("sensor") : space;
 
   // Drawn shapes
   if (const auto* shapes = jmask.get("shapes"); shapes && shapes->is_arr() && !shapes->arr.empty()) {
@@ -72,7 +124,7 @@ static void parse_json_mask(const JsonVal& jmask,
       float rx = js.get_f("rx", js.get_f("radius", 0.25f));
       float ry = js.get_f("ry", rx);
       float deg = js.get_f("rotation_deg", 0.0f);
-      if (upright && exif_orient != 1) {
+      if (do_rotate && exif_orient != 1) {
         upright_to_sensor_point(x, y, exif_orient, s.cx, s.cy);
         if (exif_orient == 6 || exif_orient == 8) std::swap(rx, ry);
         deg = upright_to_sensor_angle_deg(deg, exif_orient);
@@ -100,10 +152,21 @@ static void parse_json_mask(const JsonVal& jmask,
 
       if (const auto* pts = js.get("points"); pts && pts->is_arr()) {
         for (const auto& pt : pts->arr) {
+          float px = 0.0f, py = 0.0f;
+          bool has_pt = false;
           if (pt.is_arr() && pt.arr.size() >= 2 && pt.arr[0].is_num() && pt.arr[1].is_num()) {
-            float px = float(pt.arr[0].num), py = float(pt.arr[1].num);
+            px = float(pt.arr[0].num);
+            py = float(pt.arr[1].num);
+            has_pt = true;
+          } else if (pt.is_obj() && pt.get("x") && pt.get("x")->is_num() &&
+                     pt.get("y") && pt.get("y")->is_num()) {
+            px = float(pt.get("x")->num);
+            py = float(pt.get("y")->num);
+            has_pt = true;
+          }
+          if (has_pt) {
             float sx = px, sy = py;
-            if (upright && exif_orient != 1) upright_to_sensor_point(px, py, exif_orient, sx, sy);
+            if (do_rotate && exif_orient != 1) upright_to_sensor_point(px, py, exif_orient, sx, sy);
             s.points.push_back(sx);
             s.points.push_back(sy);
           }
@@ -137,10 +200,39 @@ static void parse_json_mask(const JsonVal& jmask,
       const auto* jc = param->get(key);
       if (!jc || !jc->is_obj()) return;
       bp.blendif |= (1u << 31) | (1u << ch_idx);
-      bp.blendif_parameters[ch_idx * 4 + 0] = jc->get_f("min", 0.0f);
-      bp.blendif_parameters[ch_idx * 4 + 1] = jc->get_f("low", 0.0f);
-      bp.blendif_parameters[ch_idx * 4 + 2] = jc->get_f("high", 1.0f);
-      bp.blendif_parameters[ch_idx * 4 + 3] = jc->get_f("max", 1.0f);
+      const double d_min = jc->get_num("min", 0.0);
+      const double d_low = jc->get_num("low", 0.0);
+      const double d_high = jc->get_num("high", 1.0);
+      const double d_max = jc->get_num("max", 1.0);
+      if (ch_idx == 10) {
+        const struct { const char* name; double val; } hz_fields[4] = {
+            {"min", d_min}, {"low", d_low}, {"high", d_high}, {"max", d_max}};
+        for (const auto& f : hz_fields) {
+          const JsonVal* fv = jc->get(f.name);
+          if (fv && !fv->is_num()) {
+            DiagnosticIssue d;
+            d.severity = "error";
+            d.code = "INVALID_PARAMETRIC_HZ_RANGE";
+            d.json_pointer = ptr + "/parametric/hz/" + f.name;
+            d.message = "parametric.hz." + std::string(f.name) +
+                        " must be a finite number normalized in [0.0, 1.0] (degrees / 360.0)";
+            diags.push_back(std::move(d));
+            continue;
+          }
+          if (!fp_bits_finite(f.val) || f.val < 0.0 || f.val > 1.0) {
+            DiagnosticIssue d;
+            d.severity = "error";
+            d.code = "INVALID_PARAMETRIC_HZ_RANGE";
+            d.json_pointer = ptr + "/parametric/hz/" + f.name;
+            d.message = format_hz_range_error(f.name, f.val);
+            diags.push_back(std::move(d));
+          }
+        }
+      }
+      bp.blendif_parameters[ch_idx * 4 + 0] = float(d_min);
+      bp.blendif_parameters[ch_idx * 4 + 1] = float(d_low);
+      bp.blendif_parameters[ch_idx * 4 + 2] = float(d_high);
+      bp.blendif_parameters[ch_idx * 4 + 3] = float(d_max);
       bp.blendif_boost_factors[ch_idx] = jc->get_f("boost", 0.0f);
     };
     load_chan("gray", 0);
@@ -169,13 +261,28 @@ static void parse_json_mask(const JsonVal& jmask,
     bp.raster_mask_invert = rast->get_b("invert", false);
   }
 
-  // v0.3.0 Native Apple Silicon AI mask (subject / point / box) — v0.8.1 adds the
-  // full semantic ladder. `kSupportedAiModes` is the one list; an unknown mode is
-  // a typed error here instead of a silent fall-back to `subject`.
+  // v0.9.0 Native CoreML SAM 3.1 + BiRefNet v2 AI mask (8 semantic presets +
+  // point / box / open-vocabulary text / visual exemplar). `kSupportedAiModes`
+  // is the one list; an unknown or non-string mode is a typed error here.
   if (const auto* ai = jmask.get("ai"); ai && ai->is_obj()) {
     out.ai.enabled = true;
-    out.ai.mode = ai->get_s("mode", "subject");
-    if (!is_supported_ai_mode(out.ai.mode)) {
+    bool mode_valid_type = true;
+    if (const auto* mv = ai->get("mode")) {
+      if (!mv->is_str()) {
+        mode_valid_type = false;
+        DiagnosticIssue d;
+        d.severity = "error";
+        d.code = "INVALID_PARAM_VALUE";
+        d.json_pointer = ptr + "/ai/mode";
+        d.message = "Parameter 'mask.ai.mode' must be a string";
+        diags.push_back(std::move(d));
+      } else {
+        out.ai.mode = mv->str;
+      }
+    } else {
+      out.ai.mode = "subject";
+    }
+    if (mode_valid_type && !is_supported_ai_mode(out.ai.mode)) {
       DiagnosticIssue d;
       d.severity = "error";
       d.code = "UNKNOWN_AI_MODE";
@@ -184,9 +291,22 @@ static void parse_json_mask(const JsonVal& jmask,
                   kSupportedAiModesList;
       diags.push_back(std::move(d));
     }
+    if (const auto* pv = ai->get("prompt")) {
+      if (!pv->is_str()) {
+        DiagnosticIssue d;
+        d.severity = "error";
+        d.code = "INVALID_PARAM_VALUE";
+        d.json_pointer = ptr + "/ai/prompt";
+        d.message = "Parameter 'mask.ai.prompt' must be a string";
+        diags.push_back(std::move(d));
+      } else {
+        out.ai.prompt = pv->str;
+      }
+    }
     out.ai.feather = std::clamp(ai->get_f("feather", 0.02f), 0.002f, 0.5f);
     out.ai.invert = ai->get_b("invert", false);
     out.ai.export_png_path = ai->get_s("export_png", "");
+    out.ai.export_overlay_path = ai->get_s("export_overlay", "");
     if (const auto* pts = ai->get("points"); pts && pts->is_arr()) {
       for (const auto& pt : pts->arr) {
         if (!pt.is_obj()) continue;
@@ -197,9 +317,34 @@ static void parse_json_mask(const JsonVal& jmask,
         out.ai.points.push_back(p);
       }
     }
-    if (const auto* bx = ai->get("box"); bx && bx->is_arr() && bx->arr.size() >= 4) {
-      out.ai.has_box = true;
-      for (int i = 0; i < 4; ++i) out.ai.box[i] = float(bx->arr[i].num);
+    bool box_valid_nums = false;
+    if (const auto* bx = ai->get("box"); bx && bx->is_arr() && bx->arr.size() == 4) {
+      box_valid_nums = true;
+      for (int i = 0; i < 4; ++i) {
+        if (!bx->arr[i].is_num() || !fp_bits_finite(bx->arr[i].num)) {
+          box_valid_nums = false;
+          break;
+        }
+        out.ai.box[i] = float(bx->arr[i].num);
+      }
+      if (box_valid_nums) out.ai.has_box = true;
+    }
+    if (mode_valid_type && out.ai.mode == "text" && is_blank_str(out.ai.prompt)) {
+      DiagnosticIssue d;
+      d.severity = "error";
+      d.code = "MISSING_AI_PROMPT";
+      d.json_pointer = ptr + "/ai/prompt";
+      d.message = "AI mask mode 'text' requires a non-empty string 'prompt' (e.g. \"red scarf\")";
+      diags.push_back(std::move(d));
+    }
+    if (mode_valid_type && out.ai.mode == "exemplar" &&
+        (!out.ai.has_box || !box_valid_nums || !valid_exemplar_box(out.ai.box))) {
+      DiagnosticIssue d;
+      d.severity = "error";
+      d.code = "MISSING_EXEMPLAR_BOX";
+      d.json_pointer = ptr + "/ai/box";
+      d.message = "AI mask mode 'exemplar' requires 'box': [x0, y0, x1, y1] with 4 finite normalized coordinates in [0, 1] (x1 > x0, y1 > y0)";
+      diags.push_back(std::move(d));
     }
   }
 
@@ -296,7 +441,7 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
   os << ",\"opacity\":";
   emit_json_number(os, m.blend.opacity, "mask.opacity");
   os << ",\"invert\":" << (m.invert ? "true" : "false");
-  os << ",\"space\":\"sensor\"";
+  os << ",\"space\":\"" << json_escape(m.space.empty() ? "upright" : m.space) << "\"";
   os << ",\"combine\":\"" << (((m.blend.mask_combine & 2u) != 0u) ? "inclusive" : "exclusive") << "\"";
   os << ",\"blend_mode\":\"" << blend_mode_name(m.blend.blend_mode) << "\"";
 
@@ -378,9 +523,34 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
        << ",\"invert\":" << (m.blend.raster_mask_invert ? "true" : "false") << "}";
   }
   if (m.ai.enabled) {
-    os << ",\"ai\":{\"mode\":\"" << json_escape(m.ai.mode) << "\",\"feather\":";
+    os << ",\"ai\":{\"mode\":\"" << json_escape(m.ai.mode) << "\"";
+    if (!m.ai.prompt.empty()) {
+      os << ",\"prompt\":\"" << json_escape(m.ai.prompt) << "\"";
+    }
+    os << ",\"feather\":";
     emit_json_number(os, m.ai.feather, "mask.ai.feather");
-    os << ",\"invert\":" << (m.ai.invert ? "true" : "false") << "}";
+    os << ",\"invert\":" << (m.ai.invert ? "true" : "false");
+    if (!m.ai.points.empty()) {
+      os << ",\"points\":[";
+      for (size_t i = 0; i < m.ai.points.size(); ++i) {
+        if (i) os << ",";
+        os << "{\"x\":";
+        emit_json_number(os, m.ai.points[i].x, "mask.ai.points.x");
+        os << ",\"y\":";
+        emit_json_number(os, m.ai.points[i].y, "mask.ai.points.y");
+        os << ",\"label\":" << m.ai.points[i].label << "}";
+      }
+      os << "]";
+    }
+    if (m.ai.has_box) {
+      os << ",\"box\":[";
+      for (int i = 0; i < 4; ++i) {
+        if (i) os << ",";
+        emit_json_number(os, m.ai.box[i], "mask.ai.box");
+      }
+      os << "]";
+    }
+    os << "}";
   }
   os << "}";
 }
@@ -621,8 +791,10 @@ static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
         {"flip", {{"orientation", "integer"}}},
         {"crop", nums({"cx", "cy", "cw", "ch"})},
         {"rgblevels", nums({"black", "gray", "white"})},
-        {"rasterfile", {{"mode", "integer"}, {"path", "string"}, {"file", "string"}}},
+        {"rasterfile", {{"mode", "integer"}, {"path", "string"}, {"file", "string"},
+                        {"space", "string", 1, "", true, "pixels", {"sensor", "upright"}}}},
         {"ai_mask", {{std::string("mode"), "string", 1, "", false, "pixels", ai_mode_enum()},
+                     {"prompt", "string", 1, "", true},
                      {"feather", "number"}, {"invert", "boolean"},
                      {"export_png", "string", 1, "", true, "writes_file"},
                      {"points", "points", 1, "", true}, {"box", "number", 4, "", true}}},
@@ -1055,10 +1227,12 @@ std::string engine_mask_schema_json() {
      << "\"opacity\",\"invert\",\"op\",\"points\"],"
      << "\"parametric_channels\":[\"Jz\",\"Cz\",\"hz\",\"gray\",\"red\",\"green\",\"blue\"],"
      << "\"parametric_fields\":[\"min\",\"low\",\"high\",\"max\",\"boost\",\"feather\",\"blur\"],"
+     << "\"parametric_notes\":{\"hz\":\"normalized [0.0, 1.0] = degrees / 360.0 (values outside [0, 1] fail with INVALID_PARAMETRIC_HZ_RANGE)\"},"
      << "\"raster\":{\"fields\":[\"source\",\"instance\",\"id\",\"invert\"],"
-     << "\"sources\":[\"rasterfile\"]},"
+     << "\"sources\":[\"rasterfile\"],\"spaces\":[\"sensor\",\"upright\"],\"default_space\":\"sensor\"},"
      << "\"ai\":{\"modes\":[" << ai_modes << "],"
-     << "\"fields\":[\"mode\",\"feather\",\"invert\",\"points\",\"box\"]},"
+     << "\"fields\":[\"mode\",\"prompt\",\"feather\",\"invert\",\"points\",\"box\"],"
+     << "\"requirements\":{\"text\":\"requires non-empty string prompt\",\"exemplar\":\"requires normalized box [x0,y0,x1,y1] with x1>x0, y1>y0\"}},"
      << "\"blend_modes\":[\"normal\",\"multiply\",\"luminance\",\"chroma\"],"
      << "\"combine\":[\"exclusive\",\"inclusive\"]}";
   return os.str();
@@ -1291,7 +1465,8 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
        << ",\"multi_name\":\"" << json_escape(rf.multi_name)
        << "\",\"params\":{\"mode\":" << rf.mode
        << ",\"path\":\"" << json_escape(rf.path)
-       << "\",\"file\":\"" << json_escape(rf.file) << "\"}}";
+       << "\",\"file\":\"" << json_escape(rf.file)
+       << "\",\"space\":\"" << json_escape(rf.space.empty() ? "sensor" : rf.space) << "\"}}";
   }
   if (!st.exposure_instances.empty()) {
     for (const auto& ep : st.exposure_instances) {
@@ -1389,7 +1564,11 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
   if (st.ane.mask.enabled) {
     sep();
     os << "    {\"op\":\"ai_mask\",\"enabled\":true,\"params\":{\"mode\":\""
-       << json_escape(st.ane.mask.mode) << "\",\"invert\":"
+       << json_escape(st.ane.mask.mode) << "\"";
+    if (!st.ane.mask.prompt.empty()) {
+      os << ",\"prompt\":\"" << json_escape(st.ane.mask.prompt) << "\"";
+    }
+    os << ",\"invert\":"
        << (st.ane.mask.invert ? "true" : "false") << ",\"feather\":";
     emit_json_number(os, st.ane.mask.feather, "ai_mask.feather");
     if (!st.ane.mask.export_png_path.empty())
@@ -1527,7 +1706,7 @@ bool parse_ops_to_declarative(const JsonVal& ops_array,
     if (const JsonVal* mask = jo.get("mask"); mask && mask->is_obj()) {
       op.has_mask = true;
       parse_json_mask(*mask, exif_orientation, op.mask, out_diags,
-                      "/ops/" + std::to_string(i) + "/mask");
+                      "/ops/" + std::to_string(i) + "/mask", false);
     }
     out_ops.push_back(std::move(op));
   }
@@ -1549,7 +1728,7 @@ bool parse_mask_json_text(const std::string& mask_json,
   std::string err;
   if (!parser.parse(root, err)) return false;
   if (!root.is_obj()) return false;
-  parse_json_mask(root, exif_orientation, out_mask, diags, "/mask");
+  parse_json_mask(root, exif_orientation, out_mask, diags, "/mask", false);
   return true;
 }
 
@@ -1708,6 +1887,31 @@ static void validate_custom_params(const std::string& op,
                          "' for operation '" + op + "'; provide only one of them or identical values");
     }
   }
+
+  // Mode-dependent required fields for standalone `ai_mask` op.
+  if (op == "ai_mask") {
+    const JsonVal* mv = params.get("mode");
+    const std::string mode = (mv && mv->is_str()) ? mv->str : std::string("subject");
+    if (mode == "text") {
+      const JsonVal* pv = params.get("prompt");
+      if (!pv || !pv->is_str() || is_blank_str(pv->str)) {
+        add_param_diag(diags, "MISSING_AI_PROMPT", op, inst, ptr + "/params/prompt",
+                       "AI mask mode 'text' requires a non-empty string 'prompt' (e.g. \"red scarf\")");
+      }
+    } else if (mode == "exemplar") {
+      const JsonVal* bx = params.get("box");
+      float b[4] = {0, 0, 0, 0};
+      bool ok = (bx && bx->is_arr() && bx->arr.size() == 4);
+      for (int i = 0; ok && i < 4; ++i) {
+        if (!bx->arr[i].is_num() || !fp_bits_finite(bx->arr[i].num)) ok = false;
+        else b[i] = float(bx->arr[i].num);
+      }
+      if (!ok || !valid_exemplar_box(b)) {
+        add_param_diag(diags, "MISSING_EXEMPLAR_BOX", op, inst, ptr + "/params/box",
+                       "AI mask mode 'exemplar' requires 'box': [x0, y0, x1, y1] with 4 finite normalized coordinates in [0, 1] (x1 > x0, y1 > y0)");
+      }
+    }
+  }
 }
 
 bool lower_edit_spec(const std::string& json_text,
@@ -1723,6 +1927,7 @@ bool lower_edit_spec(const std::string& json_text,
     return false;
   }
 
+  const bool transform_to_sensor = (raw_info_opt != nullptr);
   const int32_t exif_orient = raw_info_opt ? raw_info_opt->exif_orientation
                                            : root.get_i("exif_orientation", 1);
 
@@ -1768,7 +1973,7 @@ bool lower_edit_spec(const std::string& json_text,
       te.enabled = enabled;
       te.multi_priority = inst;
       te.multi_name = mname;
-      if (mask) parse_json_mask(*mask, exif_orient, te.mask, out_state.diagnostics, ptr + "/mask");
+      if (mask) parse_json_mask(*mask, exif_orient, te.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
       bool replaced = false;
       for (auto& existing : out_state.toneequal_instances) {
         if (existing.multi_priority == inst) { existing = te; replaced = true; break; }
@@ -1786,7 +1991,7 @@ bool lower_edit_spec(const std::string& json_text,
       }
       if (op == "diffuse") out_state.diffuse.iterations = std::clamp(out_state.diffuse.iterations, 1, 32);
       if (op.rfind("ai_", 0) == 0) out_state.ane.enabled = true;
-      if (mask && spec->mask) parse_json_mask(*mask, exif_orient, *spec->mask(out_state), out_state.diagnostics, ptr + "/mask");
+      if (mask && spec->mask) parse_json_mask(*mask, exif_orient, *spec->mask(out_state), out_state.diagnostics, ptr + "/mask", transform_to_sensor);
       return;
     }
     if (op == "exposure") {
@@ -1798,7 +2003,7 @@ bool lower_edit_spec(const std::string& json_text,
         ep.black = params->get_f("black", 0.0f);
         ep.ev = params->get_f("exposure", params->get_f("ev", 0.0f));
       }
-      if (mask) parse_json_mask(*mask, exif_orient, ep.mask, out_state.diagnostics, ptr + "/mask");
+      if (mask) parse_json_mask(*mask, exif_orient, ep.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
       // Replace existing instance if present, else append
       bool replaced = false;
       for (auto& existing : out_state.exposure_instances) {
@@ -1854,7 +2059,7 @@ bool lower_edit_spec(const std::string& json_text,
           out_state.colorequal.bright[i] = params->get_f(std::string("bright_") + names[i], out_state.colorequal.bright[i]);
         }
       }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.colorequal.mask, out_state.diagnostics, ptr + "/mask");
+      if (mask) parse_json_mask(*mask, exif_orient, out_state.colorequal.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
     } else if (op == "colorbalancergb") {
       ColorBalanceRGBParams cb;
       cb.enabled = enabled;
@@ -1894,7 +2099,7 @@ bool lower_edit_spec(const std::string& json_text,
         cb.hue_angle = params->get_f("hue_angle", 0.0f);
         cb.saturation_formula = params->get_i("saturation_formula", 1);
       }
-      if (mask) parse_json_mask(*mask, exif_orient, cb.mask, out_state.diagnostics, ptr + "/mask");
+      if (mask) parse_json_mask(*mask, exif_orient, cb.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
       bool replaced = false;
       for (auto& existing : out_state.colorbalancergb_instances) {
         if (existing.multi_priority == inst) { existing = cb; replaced = true; break; }
@@ -1910,6 +2115,7 @@ bool lower_edit_spec(const std::string& json_text,
         rf.mode = params->get_i("mode", 0);
         rf.path = params->get_s("path", "");
         rf.file = params->get_s("file", "");
+        rf.space = params->get_s("space", "sensor");
       }
       out_state.rasterfiles.push_back(std::move(rf));
     } else if (op == "ai_mask") {
@@ -1917,6 +2123,7 @@ bool lower_edit_spec(const std::string& json_text,
       out_state.ane.mask.enabled = enabled;
       if (params && params->is_obj()) {
         out_state.ane.mask.mode = params->get_s("mode", "subject");
+        out_state.ane.mask.prompt = params->get_s("prompt", "");
         out_state.ane.mask.feather = params->get_f("feather", 0.02f);
         out_state.ane.mask.invert = params->get_b("invert", false);
         out_state.ane.mask.export_png_path = params->get_s("export_png", "");
@@ -1941,7 +2148,7 @@ bool lower_edit_spec(const std::string& json_text,
           out_state.rgblevels.levels[c][2] = wh;
         }
       }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.rgblevels.mask, out_state.diagnostics, ptr + "/mask");
+      if (mask) parse_json_mask(*mask, exif_orient, out_state.rgblevels.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
     } else if (enabled) {
       DiagnosticIssue d;
       d.severity = "error";
@@ -2066,9 +2273,9 @@ std::string get_edit_spec_schema() {
               "invert": { "type": "boolean", "default": false },
               "blend_mode": { "type": "string", "enum": ["normal", "multiply", "luminance", "chroma"], "default": "normal" },
               "shapes": { "type": "array" },
-              "parametric": { "type": "object", "description": "Channels: Jz, Cz, hz, gray, red, green, blue with {min, low, high, max, boost}" },
-              "raster": { "type": "object", "description": "{source, instance, id, invert}" },
-              "ai": { "type": "object", "description": "{mode, feather, invert}" }
+              "parametric": { "type": "object", "description": "Channels: Jz, Cz, hz ([0.0, 1.0] = degrees / 360.0), gray, red, green, blue with {min, low, high, max, boost}" },
+              "raster": { "type": "object", "description": "{source, instance, id, invert}; rasterfile supports single full path + space ('sensor' default or 'upright')" },
+              "ai": { "type": "object", "description": "{mode, prompt (required for mode='text'), feather, invert, points, box (required for mode='exemplar')}" }
             }
           }
         }

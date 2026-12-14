@@ -120,21 +120,21 @@ struct ParametricMask {
 //   * `parse_json_mask()`              (an `ai` mask object on any op)
 //   * `validate_custom_params()`       (the standalone `ai_mask` op)
 //   * `bt::studio::check_mask()`       (`grade.validate` on a `.btgrade` graph)
-//   * the ANE engine's mode switch      (`src/silicon/ane_engine.mm`)
-// The eight semantic prompts are Apple Vision / CoreML mattes; `point` and `box`
-// are the interactive seed modes. Anything else is a typed error
-// (`UNKNOWN_AI_MODE`) instead of a silent fall-through to `subject`, which is
-// what let `ai: {mode: "skin"}` pass `grade.validate` while the engine mask
-// schema never advertised it.
+//   * the CoreML SAM 3.1 + BiRefNet v2 mask engine (`src/silicon/sam31_mask_engine.mm`)
+// The eight semantic presets (`subject`..`clothes`), open-vocabulary `text`,
+// and visual `exemplar`/`point`/`box` prompts all run natively via SAM 3.1 +
+// BiRefNet v2 CoreML. Anything else is a typed error (`UNKNOWN_AI_MODE`)
+// instead of a silent fall-through to `subject`.
 // =============================================================================
 inline constexpr const char* kSupportedAiModes[] = {
-    "subject", "background", "sky",    "skin",    "hair",
-    "eyes",    "teeth",      "clothes", "point",   "box"};
+    "subject", "background", "sky",      "skin",     "hair",
+    "eyes",    "teeth",      "clothes",  "point",    "box",
+    "text",    "exemplar"};
 inline constexpr std::size_t kSupportedAiModeCount =
     sizeof(kSupportedAiModes) / sizeof(kSupportedAiModes[0]);
 // Comma-separated form for human-facing diagnostics ("subject, background, ...").
 inline const char* const kSupportedAiModesList =
-    "subject, background, sky, skin, hair, eyes, teeth, clothes, point, box";
+    "subject, background, sky, skin, hair, eyes, teeth, clothes, point, box, text, exemplar";
 
 inline bool is_supported_ai_mode(const std::string& mode) {
   for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) {
@@ -152,6 +152,7 @@ struct AiMaskPoint {
 struct AiMaskSpec {
   bool enabled = false;
   std::string mode = "subject";  // one of kSupportedAiModes
+  std::string prompt;            // required for mode == "text"; optional hint otherwise
   std::vector<AiMaskPoint> points;
   bool has_box = false;
   float box[4] = {0.0f, 0.0f, 1.0f, 1.0f};  // x0, y0, x1, y1
@@ -164,6 +165,7 @@ struct AiMaskSpec {
 
 struct ModuleMask {
   bool enabled = false;
+  std::string space = "upright";  // authored coordinate space ("upright" or "sensor")
   float opacity = 1.0f;
   bool invert = false;
   std::vector<MaskShape> shapes;
@@ -196,8 +198,9 @@ struct RasterFileInstance {
   int32_t multi_priority = 0;
   std::string multi_name;
   int32_t mode = 0;  // 0 = ALL
-  std::string path;  // root folder (v1)
-  std::string file;  // filename (v1)
+  std::string path;  // full file path (when file is empty) or root folder (split compat)
+  std::string file;  // optional filename joined with path
+  std::string space = "sensor";  // "sensor" (default) or "upright" (rotated on EXIF 1/3/6/8)
   std::string entry; // .dtdata entry (v2)
   int32_t entry_width = 0;
   int32_t entry_height = 0;

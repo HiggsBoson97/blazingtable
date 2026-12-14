@@ -115,7 +115,7 @@ struct DeclarativeOp {
   std::string multi_name;
   std::vector<std::pair<std::string, DeclarativeParam>> params;  // explicit order
   bool has_mask = false;
-  ModuleMask mask;              // core mask description (sensor space)
+  ModuleMask mask;              // core mask description (preserves authored space)
 };
 
 // Parses one document `ops` array into typed declarative ops. Fails loudly on an

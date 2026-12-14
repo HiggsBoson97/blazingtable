@@ -11,7 +11,8 @@ STACK := bench/stacks/torture_multi_tier.json
 
 # Every dynamic dependency this list forbids. Checked by `make forbidden-libs`
 # and re-checked from Python in tests/test_p6_independent_blazingtable.py.
-FORBIDDEN := gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord
+FORBIDDEN := gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord|libraw|MetalFX
+LEGACY_FALLBACKS := apple_vision_accurate_ane|metalfx_spatial_hw|metal4_bayer_vst_fp32|metal4_opponent_dwt_fp32|sam21_encoder|nind_rgb|MetalFX
 
 PY_SUITES := \
 	tests/test_p5_track1b.py \
@@ -27,9 +28,12 @@ PY_SUITES := \
 	bench/test_v070.py \
 	bench/test_v071_visual_invariants.py \
 	bench/test_skin_color_truth.py \
+	bench/test_arw6_parity.py \
+	bench/test_warmg_masks.py \
+	bench/test_v090_ai_and_arw.py \
 	tests/test_p6_independent_blazingtable.py
 
-.PHONY: all build install install-app install-skill forbidden-libs privacy audit test bench-smoke package clean
+.PHONY: all build install install-app install-skill forbidden-libs privacy no-legacy-fallbacks audit test bench-smoke package clean
 
 all: build
 
@@ -76,7 +80,12 @@ privacy:
 	if [ -n "$$hits" ]; then echo "FAIL tracked files contain absolute local paths:"; echo "$$hits"; exit 1; fi; \
 	echo "PASS tracked files: 0 absolute local paths"
 
-audit: forbidden-libs privacy
+no-legacy-fallbacks:
+	@hits=$$(git grep -nE '$(LEGACY_FALLBACKS)' -- src/ 2>/dev/null || true); \
+	if [ -n "$$hits" ]; then echo "FAIL src/ contains deleted legacy fallback symbols:"; echo "$$hits"; exit 1; fi; \
+	echo "PASS src/: 0 legacy fallback symbols"
+
+audit: forbidden-libs privacy no-legacy-fallbacks
 
 test: audit
 	$(BT) version

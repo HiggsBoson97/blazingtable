@@ -91,7 +91,7 @@ struct JobMetric {
 //   5. borders | enlargecanvas
 //
 // Keep this in lock-step with metal_engine.mm: any change there must land here.
-// Note: the MetalFX 2x/4x AI upscale stage is deliberately absent because the
+// Note: the neural 2x/4x AI upscale stage is deliberately absent because the
 // engine only runs it when `custom_out_buf == nil`, which is never the case on
 // this path.
 // -----------------------------------------------------------------------------
@@ -306,6 +306,7 @@ int run_batch(int argc, char** argv) {
     }
 
     std::vector<JobMetric> metrics(jobs.size());
+    bool any_model_missing = false;
     const double t_all0 = now_ms();
     const std::string metallib = bt::resolve_metallib_path();
 
@@ -331,7 +332,12 @@ int run_batch(int argc, char** argv) {
           m.load_ms = eng.raw_info().load_ms;
           bt::PipeStats st;
           if (!eng.process(parsed_states[i], vp_w, vp_h, is16, st, jerr)) {
-            std::fprintf(stderr, "error[RENDER_FAILED] %s: %s\n", jobs[i].raw_path.c_str(), jerr.c_str());
+            if (jerr.find("[MODEL_NOT_INSTALLED]") != std::string::npos) {
+              any_model_missing = true;
+              std::fprintf(stderr, "error[MODEL_NOT_INSTALLED] %s: %s\n", jobs[i].raw_path.c_str(), jerr.c_str());
+            } else {
+              std::fprintf(stderr, "error[RENDER_FAILED] %s: %s\n", jobs[i].raw_path.c_str(), jerr.c_str());
+            }
             m.total_ms = now_ms() - t0;
             continue;
           }
@@ -553,7 +559,12 @@ int run_batch(int argc, char** argv) {
             gerr);
 
         if (!sub_ok) {
-          std::fprintf(stderr, "job %d: render submit failed: %s\n", jobs_ptr[i].idx, gerr.c_str());
+          if (gerr.find("[MODEL_NOT_INSTALLED]") != std::string::npos) {
+            any_model_missing = true;
+            std::fprintf(stderr, "error[MODEL_NOT_INSTALLED] job %d: %s\n", jobs_ptr[i].idx, gerr.c_str());
+          } else {
+            std::fprintf(stderr, "job %d: render submit failed: %s\n", jobs_ptr[i].idx, gerr.c_str());
+          }
           met_ptr[i].total_ms = met_ptr[i].load_ms;
           dispatch_semaphore_signal(lane_sem);
           dispatch_semaphore_signal(sem_dec_space);
@@ -619,6 +630,11 @@ int run_batch(int argc, char** argv) {
     // Any requested export that did not complete is a hard failure: never report
     // success (and never exit 0) while silently dropping output files.
     if (ok_cnt != int(jobs.size())) {
+      if (any_model_missing) {
+        std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %d of %zu photos failed due to missing CoreML model weights\n",
+                     int(jobs.size()) - ok_cnt, jobs.size());
+        return kExitBackendUnavailable;
+      }
       std::fprintf(stderr, "error[BATCH_INCOMPLETE]: %d of %zu photos failed to export\n",
                    int(jobs.size()) - ok_cnt, jobs.size());
       return kExitFailure;
