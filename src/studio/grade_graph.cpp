@@ -852,6 +852,26 @@ bool validate_graph(const GradeGraph& graph, std::string& err) {
       if (!check_mask(*n.mask, where, err)) return false;
     }
   }
+  // Cross-node validation: every enabled op referencing mask.raster must resolve
+  // to an enabled `rasterfile` producer node with matching instance.
+  std::set<int32_t> enabled_rasterfiles;
+  for (const auto& n : graph.nodes) {
+    if (n.op == "rasterfile" && n.enabled) enabled_rasterfiles.insert(n.instance);
+  }
+  for (size_t i = 0; i < graph.nodes.size(); ++i) {
+    const GradeNode& n = graph.nodes[i];
+    if (!n.enabled || !n.mask || !n.mask->raster.enabled) continue;
+    const auto& rm = n.mask->raster;
+    if (rm.source != "rasterfile" || enabled_rasterfiles.find(rm.instance) == enabled_rasterfiles.end()) {
+      err = "[INVALID_RASTER_MASK_REF] nodes[" + std::to_string(i) + "] ('" + n.op +
+            "') references mask.raster source='" + rm.source + "' instance=" +
+            std::to_string(rm.instance) + ", but no enabled producer op 'rasterfile' with instance=" +
+            std::to_string(rm.instance) + " exists in the grade. Add {\"op\":\"rasterfile\","
+            "\"instance\":" + std::to_string(rm.instance) +
+            ",\"params\":{\"path\":\"...\",\"space\":\"upright\"}}";
+      return false;
+    }
+  }
   return true;
 }
 

@@ -6,7 +6,7 @@ image engine built directly on Metal 4 FP32 compute, Apple Silicon CoreML / ANE 
 hardware Media Engine — with zero third-party editor code, zero cheap fallbacks, zero legacy UI toolkits,
 and zero ONNX Runtime.
 
-- **Engine version:** `0.9.0` (Zero Cheap Fallbacks, Native Sony A7 V `ARW 6.0`, Modern 2026 CoreML AI Stack)
+- **Engine version:** `0.9.1` (Stress-Hardened Concurrency, Native Sony A7 V `ARW 6.0` + SubIFD Optics, Shadow-Neutral Ansel & Precision CoreML AI Stack)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format
@@ -46,7 +46,7 @@ blazingtable bench    [--frames N] [--json] [--out-dir DIR]        # scrub + roo
 blazingtable schema   [edit-spec|grade|masks|ops|all]              # machine-readable contracts
 blazingtable docs     [--skill] [--reference <name>]               # engine-generated agent docs
 blazingtable models   list|verify|install [--model <id|all>] [--json]
-blazingtable list-ai-models                                        # canonical v0.9.0 CoreML status
+blazingtable list-ai-models                                        # canonical CoreML model status
 blazingtable version | help [grade|icc-type|icc-intent]
 ```
 

@@ -13,6 +13,7 @@
 // never writes a partially correct set of outputs.
 
 #include "cli/cli.h"
+#include "cli/stdout_guard.h"
 
 #include "core/btgrade_codec.h"
 #include "core/module_catalog.h"
@@ -270,6 +271,8 @@ int run_batch(int argc, char** argv) {
       std::fprintf(stderr, "error[NO_IMAGES]: no supported images found\n");
       return kExitUsage;
     }
+
+    StdoutJsonGuard json_guard(json_out);
 
     const bool do_export = (ext != "none");
     const bt::ExportFormat fmt = do_export ? bt::detect_export_format("x." + ext) : bt::ExportFormat::JPEG_HW;
@@ -604,6 +607,7 @@ int run_batch(int argc, char** argv) {
     }
 
     const double photos_per_sec = (wall_total_ms > 0.0) ? (double(ok_cnt) / (wall_total_ms / 1000.0)) : 0.0;
+    json_guard.restore();
     std::printf(
         "{\n"
         "  \"photos_ok\": %d, \"photos_total\": %zu, \"workers\": %d, \"export_ext\": \"%s\",\n"

@@ -4,7 +4,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
   kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
   agent-driven editing sessions, and cull ranking.
-version: 0.9.0
+version: 0.9.1
 ---
 
 # blazingtable
@@ -52,16 +52,26 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   `--icc-intent PERCEPTUAL|RELATIVE_COLORIMETRIC|SATURATION|ABSOLUTE_COLORIMETRIC`,
   `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom <n>`.
 - AI (CoreML, zero fallbacks — install weights once with `blazingtable models install`, else exit `4`
-  `MODEL_NOT_INSTALLED`): `--ai-raw-denoise [s]` (Ansel Bayer+X-Trans ANE), `--ai-raw-blend [b]`,
-  `--ai-denoise [s]` (SCUNet RGB GPU), `--ai-detail [d]`, `--ai-upscale 2|4` (RealPLKSR print-safe SR),
-  `--ai-upscale-sharpness [s]` (default `0.0`),
+  `MODEL_NOT_INSTALLED`; cross-process CoreML/E5RT access is serialized via `flock` and `--json` stdout
+  is isolated from Apple framework diagnostics): `--ai-raw-denoise [s]` (Ansel Bayer+X-Trans ANE,
+  pedestal + local zero-DC shadow neutrality), `--ai-raw-blend [b]`, `--ai-denoise [s]` (SCUNet RGB GPU),
+  `--ai-detail [d]`, `--ai-upscale 2|4` (RealPLKSR print-safe SR — always runs after denoise; on high-ISO
+  RAW `ISO >= 1600` without active denoise, 4× emits `[UPSCALE_HIGH_ISO_NO_DENOISE]` warning — recommended
+  high-ISO print recipe: `--ai-raw-denoise 0.8 --ai-upscale 4`), `--ai-upscale-sharpness [s]` (default `0.0`),
   `--ai-mask subject|background|sky|skin|hair|eyes|teeth|clothes|point:x,y|box:x0,y0,x1,y1|text:<prompt>|exemplar:x0,y0,x1,y1`
-  (SAM 3.1 + BiRefNet v2), `--ai-mask-out <png>`, `--ai-mask-overlay <jpg|png>`, `--ane`.
+  (SAM 3.1 + BiRefNet v2; strict parser fails fast exit `3` with `[UNKNOWN_AI_MODE]` / `[INVALID_AI_MASK_ARG]` /
+  `[MISSING_AI_PROMPT]` and zero output file written), `--ai-mask-out <png>` and `--ai-mask-overlay <jpg|png>`
+  (honor `--width`/`--height` to match rendered geometry; default preview scale when omitted; `op: "ai_mask"`
+  `export_png` in grades stays canonical sensor-sized), `--ane`.
 - Native RAW: vendored LibRaw 0.23+ decodes Sony A7 V (`ILCE-7M5`, `ARW 6.0` compression `32766`)
-  natively with built-in dual-illuminant calibration (no DNG Converter required).
+  natively at exact active sensor dimensions (`7030×4688`) with built-in dual-illuminant calibration and
+  native `SubIFD` optical correction tables (`optics.source = "sony_arw_subifd"`, `opcodes_available` JSON
+  telemetry, `[OPTICS_PROFILE_UNAVAILABLE]` warning when `--auto-lens` runs without embedded opcodes).
 - Masks: `mask.space` (`"upright"` default | `"sensor"`) honored across EXIF 1/3/6/8 (incl. closed
   `path` polygon fill and `--dump-grade-json`), `parametric.hz` strictly `[0.0, 1.0]` (`deg/360`,
   else `INVALID_PARAMETRIC_HZ_RANGE`), `rasterfile` accepts full file `path` + `space: "sensor"|"upright"`,
+  `mask.raster` accepts only `{source, instance, id, invert}` and must reference an enabled `op: "rasterfile"`
+  producer (else exit `3` `[INVALID_RASTER_MASK_REF]` in both CLI and `agent` RPC with zero output file),
   and `ai` + drawn/parametric/raster masks compose on the same op.
 - Optics/look: `--auto-lens` (needs EXIF), `--auto-grade`, `--match-look <ref...>`,
   `--match-groups`, `--impact`, `--force-match`.
@@ -119,7 +129,7 @@ face/eye + focus + exposure/WB telemetry; undecodable files appear with `ok: fal
 blazingtable models verify --json             # verify all 6 canonical CoreML models (exit 4 if missing)
 blazingtable schema ops | grep bilat          # bilat params: mode, sigma_r, sigma_s, detail, midtone
 blazingtable render --validate g.btgrade      # before a long batch
-blazingtable list-ai-models                   # canonical v0.9.0 CoreML backends & install status
+blazingtable list-ai-models                   # canonical CoreML backends & install status
 ```
 
 Defaults are read from the engine, never guessed: write a grade with an op and empty `params`, then

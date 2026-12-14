@@ -8,6 +8,7 @@
 // same workload and the same machine, so a regression is visible immediately.
 
 #include "cli/cli.h"
+#include "cli/stdout_guard.h"
 
 #include "core/btgrade_codec.h"
 #include "core/raw_loader.h"
@@ -161,6 +162,7 @@ int run_bench(int argc, char** argv) {
     }
 
     const double t_boot = now_ms_local();
+    StdoutJsonGuard json_guard(json_only);
 
     bt::MetalEngine eng;
     std::string err;
@@ -217,6 +219,7 @@ int run_bench(int argc, char** argv) {
     double cull_ms = 0.0;
     if (bt::extract_embedded_preview(raw_path, 512, thumb)) cull_ms = thumb.ms;
 
+    json_guard.restore();
     std::printf(
         "{\n"
         "  \"cold_init_ms\": %.2f,\n"

@@ -464,25 +464,19 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         st.ane.enabled = true; st.ane.mask.enabled = true;
         st.ane.mask.export_png_path = ai_mask_out;
         st.ane.mask.export_overlay_path = ai_mask_overlay;
-        if (ai_mask_arg.rfind("point:", 0) == 0) {
-          st.ane.mask.mode = "point"; float px = 0.5f, py = 0.5f;
-          std::sscanf(ai_mask_arg.c_str() + 6, "%f,%f", &px, &py);
-          st.ane.mask.points.push_back({px, py, 1});
-        } else if (ai_mask_arg.rfind("box:", 0) == 0) {
-          st.ane.mask.mode = "box"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
-          std::sscanf(ai_mask_arg.c_str() + 4, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
-          st.ane.mask.has_box = true; st.ane.mask.box[0] = x0; st.ane.mask.box[1] = y0;
-          st.ane.mask.box[2] = x1; st.ane.mask.box[3] = y1;
-        } else if (ai_mask_arg.rfind("exemplar:", 0) == 0) {
-          st.ane.mask.mode = "exemplar"; float x0 = 0.2f, y0 = 0.2f, x1 = 0.8f, y1 = 0.8f;
-          std::sscanf(ai_mask_arg.c_str() + 9, "%f,%f,%f,%f", &x0, &y0, &x1, &y1);
-          st.ane.mask.has_box = true; st.ane.mask.box[0] = x0; st.ane.mask.box[1] = y0;
-          st.ane.mask.box[2] = x1; st.ane.mask.box[3] = y1;
-        } else if (ai_mask_arg.rfind("text:", 0) == 0) {
-          st.ane.mask.mode = "text";
-          st.ane.mask.prompt = ai_mask_arg.substr(5);
-        } else if (!ai_mask_arg.empty()) {
-          st.ane.mask.mode = ai_mask_arg;
+        st.ane.mask.export_match_output_size = (vp_w > 0 || vp_h > 0);
+        if (!ai_mask_arg.empty()) {
+          AiMaskSpec parsed{};
+          std::string ai_code, ai_err;
+          if (!parse_cli_ai_mask_arg(ai_mask_arg, parsed, ai_code, ai_err)) {
+            return "{\"ok\":false,\"code\":\"" + json_escape(ai_code) + "\",\"error\":\"" +
+                   json_escape("[" + ai_code + "] " + ai_err) + "\"}";
+          }
+          st.ane.mask.mode = parsed.mode;
+          st.ane.mask.prompt = parsed.prompt;
+          st.ane.mask.points = parsed.points;
+          st.ane.mask.has_box = parsed.has_box;
+          for (int i = 0; i < 4; ++i) st.ane.mask.box[i] = parsed.box[i];
         } else {
           st.ane.mask.mode = "subject";
         }

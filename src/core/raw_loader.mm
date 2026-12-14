@@ -599,6 +599,63 @@ static bool parse_dng_opcode_list3(const uint8_t* data, size_t len, RawImageInfo
   return found_any;
 }
 
+static bool parse_sony_optics_tag(uint16_t tag, uint16_t type, uint32_t cnt, uint32_t val_off,
+                                  const uint8_t* buf, size_t fsize, bool le, RawImageInfo& info) {
+  if ((type != 3 && type != 8) || cnt < 17 || cnt > 64) return false;
+  if (size_t(val_off) + size_t(cnt) * 2 > fsize) return false;
+  auto rd_s16 = [&](uint32_t idx) -> int16_t {
+    return int16_t(rd_u16(buf + val_off + idx * 2, le));
+  };
+
+  if (tag == 0x7037 && rd_s16(0) == 16 && cnt >= 17) {
+    // Sony DistortionCorrParams: 16 radial knots r = (k+1)/16, scale = 1 + v/32768.
+    // ashift_lens_warp_f4 evaluates (1 + k1*r2 + k2*r2^2) where corner r2 = 2.0,
+    // so fit y = k1 * (2*r^2) for exact corner-matched radial scaling.
+    double s4 = 0.0, sy2 = 0.0;
+    for (int k = 0; k < 16; ++k) {
+      const double r = double(k + 1) / 16.0;
+      const double r2 = 2.0 * r * r;
+      const double y = double(rd_s16(uint32_t(k + 1))) / 32768.0;
+      s4 += r2 * r2;
+      sy2 += y * r2;
+    }
+    if (s4 > 1e-6) {
+      info.auto_lens_k1 = std::clamp(float(sy2 / s4), -0.35f, 0.35f);
+      return true;
+    }
+  } else if (tag == 0x7032 && rd_s16(0) == 16 && cnt >= 17) {
+    // Sony VignettingCorrParams: 16 radial knots, EV falloff encoded in 1/16384 stops
+    // (gain(r) = 2^(v/16384)); fit (gain - 1) = vig_corr * (2*r^2).
+    double s4 = 0.0, sy2 = 0.0;
+    for (int k = 0; k < 16; ++k) {
+      const double r = double(k + 1) / 16.0;
+      const double r2 = 2.0 * r * r;
+      const double g = std::exp2(double(rd_s16(uint32_t(k + 1))) / 16384.0) - 1.0;
+      s4 += r2 * r2;
+      sy2 += g * r2;
+    }
+    if (s4 > 1e-6) {
+      info.auto_lens_vig = std::clamp(float(sy2 / s4), -0.5f, 1.5f);
+      return true;
+    }
+  } else if (tag == 0x7035 && rd_s16(0) == 32 && cnt >= 33) {
+    // Sony ChromaticAberrationCorrParams: 16 R knots (indices 1..16) + 16 B knots
+    // (indices 17..32), scaled by 2^21 (2097152.0) — verified against Adobe DNG
+    // Converter OpcodeList3 WarpRectilinear kr0 on Sony A7 V .ARW/.dng pairs.
+    double sum_r = 0.0, sum_b = 0.0;
+    for (int k = 0; k < 16; ++k) {
+      sum_r += double(rd_s16(uint32_t(1 + k)));
+      sum_b += double(rd_s16(uint32_t(17 + k)));
+    }
+    const double dr = (sum_r / 16.0) / 2097152.0;
+    const double db = (sum_b / 16.0) / 2097152.0;
+    info.auto_lens_tca_r = std::clamp(float(1.0 + dr), 0.985f, 1.015f);
+    info.auto_lens_tca_b = std::clamp(float(1.0 + db), 0.985f, 1.015f);
+    return true;
+  }
+  return false;
+}
+
 static bool parse_sony_makernote_optics(const uint8_t* buf, size_t fsize, size_t mn_off, size_t mn_len, bool le, RawImageInfo& info) {
   if (mn_off + 12 > fsize || mn_len < 12) return false;
   // Sony MakerNote starts either immediately with IFD count or after "SONY DSC \0\0\0" (12 bytes)
@@ -616,45 +673,7 @@ static bool parse_sony_makernote_optics(const uint8_t* buf, size_t fsize, size_t
     uint16_t type = rd_u16(buf + eoff + 2, le);
     uint32_t cnt = rd_u32(buf + eoff + 4, le);
     uint32_t val_off = rd_u32(buf + eoff + 8, le);
-    if ((type != 3 && type != 8) || cnt < 17 || cnt > 64) continue;
-    if (size_t(val_off) + size_t(cnt) * 2 > fsize) continue;
-    auto rd_s16 = [&](uint32_t idx) -> int16_t {
-      return int16_t(rd_u16(buf + val_off + idx * 2, le));
-    };
-
-    if (tag == 0x7037 && rd_s16(0) == 16 && cnt >= 17) {
-      // Sony DistortionCorrParams: 16 radial knots r = (k+1)/16, scale = 1 + v/32768
-      double s2 = 0.0, sy2 = 0.0;
-      for (int k = 0; k < 16; ++k) {
-        double r = double(k + 1) / 16.0;
-        double r2 = r * r;
-        double y = double(rd_s16(uint32_t(k + 1))) / 32768.0;
-        s2 += r2 * r2;
-        sy2 += y * r2;
-      }
-      if (s2 > 1e-6) {
-        info.auto_lens_k1 = std::clamp(float(sy2 / s2), -0.35f, 0.35f);
-        found = true;
-      }
-    } else if (tag == 0x7032 && rd_s16(0) == 16 && cnt >= 17) {
-      // Sony VignettingCorrParams: 16 radial knots, gain = 2^(v/1024)
-      double s4 = 0.0, sy2 = 0.0;
-      for (int k = 0; k < 16; ++k) {
-        double r = double(k + 1) / 16.0;
-        double r2 = r * r;
-        double g = std::exp2(double(rd_s16(uint32_t(k + 1))) / 1024.0) - 1.0;
-        s4 += r2 * r2;
-        sy2 += g * r2;
-      }
-      if (s4 > 1e-6) {
-        info.auto_lens_vig = std::clamp(float(sy2 / s4), -0.5f, 1.5f);
-        found = true;
-      }
-    } else if (tag == 0x7035 && rd_s16(0) == 32 && cnt >= 33) {
-      double dr = double(rd_s16(16)) / 32768.0;
-      double db = double(rd_s16(32)) / 32768.0;
-      info.auto_lens_tca_r = std::clamp(float(1.0 + dr), 0.985f, 1.015f);
-      info.auto_lens_tca_b = std::clamp(float(1.0 + db), 0.985f, 1.015f);
+    if (parse_sony_optics_tag(tag, type, cnt, val_off, buf, fsize, le, info)) {
       found = true;
     }
   }
@@ -688,6 +707,7 @@ static bool extract_embedded_raw_optical_profile(const std::string& path, RawIma
   if (ifd0 >= 8 && ifd0 < got) ifd_queue.push_back(ifd0);
 
   uint32_t exif_ifd = 0;
+  bool found_sony_subifd = false;
   size_t visited = 0;
   while (visited < ifd_queue.size() && visited < 16) {
     uint32_t off = ifd_queue[visited++];
@@ -698,6 +718,7 @@ static bool extract_embedded_raw_optical_profile(const std::string& path, RawIma
       size_t eoff = size_t(off) + 2 + size_t(i) * 12;
       if (eoff + 12 > got) break;
       uint16_t tag = rd_u16(buf.data() + eoff, le);
+      uint16_t type = rd_u16(buf.data() + eoff + 2, le);
       uint32_t cnt = rd_u32(buf.data() + eoff + 4, le);
       uint32_t val = rd_u32(buf.data() + eoff + 8, le);
       if (tag == 51022u && cnt >= 4 && size_t(val) + cnt <= got) {
@@ -706,6 +727,12 @@ static bool extract_embedded_raw_optical_profile(const std::string& path, RawIma
           info.has_verified_optical_profile = true;
           info.auto_lens_source = "dng_opcode_list3";
           return true;
+        }
+      } else if (tag == 0x7037u || tag == 0x7032u || tag == 0x7035u) {
+        // Native Sony ARW SubIFD embedded optical correction tables (unencrypted
+        // DistortionCorrParams 0x7037, VignettingCorrParams 0x7032, CA 0x7035).
+        if (parse_sony_optics_tag(tag, type, cnt, val, buf.data(), got, le, info)) {
+          found_sony_subifd = true;
         }
       } else if (tag == 330u) {
         // SubIFDs
@@ -721,6 +748,11 @@ static bool extract_embedded_raw_optical_profile(const std::string& path, RawIma
         exif_ifd = val;
       }
     }
+  }
+  if (found_sony_subifd) {
+    info.has_verified_optical_profile = true;
+    info.auto_lens_source = "sony_arw_subifd";
+    return true;
   }
 
   // Fallback: inspect EXIF MakerNote for Sony ARW optical correction tables (0x7032/0x7035/0x7037)

@@ -9,6 +9,7 @@
 
 #include "core/raster_mask_loader.h"
 #include "silicon/clip_bpe_tokenizer.h"
+#include "silicon/coreml_guard.h"
 #include "silicon/sam31_mask_engine.h"
 
 #include <algorithm>
@@ -31,6 +32,7 @@ namespace {
 constexpr uint32_t kSamImgSize = 1008u;
 constexpr uint32_t kSamMaskSize = 288u;
 constexpr uint32_t kSamFpn1Size = 144u;
+constexpr uint32_t kSamFpn2Size = 72u;
 constexpr uint32_t kSamFpnC = 256u;
 constexpr uint32_t kSamNumQueries = 200u;
 constexpr uint32_t kBiRefSize = 1024u;
@@ -129,50 +131,96 @@ void box_blur_f32(const float* src, float* dst, uint32_t w, uint32_t h, int radi
   }
 }
 
-// O(N) He-Sun-Tang luminance guided filter for crisp edge-aligned mask refinement.
-void guided_filter_luma_f32(const float* guide,
-                            const float* p,
-                            float* out,
-                            uint32_t w,
-                            uint32_t h,
-                            int radius,
-                            float eps) {
+// O(N) He-Sun-Tang 3-channel RGB Color Guided Filter for razor-sharp edge &
+// inter-finger matte snapping (snaps across both luma and chroma transitions).
+void guided_filter_rgb_f32(const float* guide_r,
+                           const float* guide_g,
+                           const float* guide_b,
+                           const float* p,
+                           float* out,
+                           uint32_t w,
+                           uint32_t h,
+                           int radius,
+                           float eps) {
   const size_t n = size_t(w) * h;
   std::vector<float> tmp(n);
-  std::vector<float> mean_I(n), mean_p(n), corr_I(n), corr_Ip(n);
-  std::vector<float> prod_II(n), prod_Ip(n);
-  for (size_t i = 0; i < n; ++i) {
-    prod_II[i] = guide[i] * guide[i];
-    prod_Ip[i] = guide[i] * p[i];
-  }
-  box_blur_f32(guide, mean_I.data(), w, h, radius, tmp);
-  box_blur_f32(p, mean_p.data(), w, h, radius, tmp);
-  box_blur_f32(prod_II.data(), corr_I.data(), w, h, radius, tmp);
-  box_blur_f32(prod_Ip.data(), corr_Ip.data(), w, h, radius, tmp);
+  std::vector<float> mr(n), mg(n), mb(n), mp(n);
+  box_blur_f32(guide_r, mr.data(), w, h, radius, tmp);
+  box_blur_f32(guide_g, mg.data(), w, h, radius, tmp);
+  box_blur_f32(guide_b, mb.data(), w, h, radius, tmp);
+  box_blur_f32(p, mp.data(), w, h, radius, tmp);
 
-  std::vector<float> a(n), b(n), mean_a(n), mean_b(n);
+  std::vector<float> prod(n);
+  auto blur_prod = [&](const float* a, const float* b, std::vector<float>& dst) {
+    dst.resize(n);
+    for (size_t i = 0; i < n; ++i) prod[i] = a[i] * b[i];
+    box_blur_f32(prod.data(), dst.data(), w, h, radius, tmp);
+  };
+
+  std::vector<float> crr, crg, crb, cgg, cgb, cbb, crp, cgp, cbp;
+  blur_prod(guide_r, guide_r, crr);
+  blur_prod(guide_r, guide_g, crg);
+  blur_prod(guide_r, guide_b, crb);
+  blur_prod(guide_g, guide_g, cgg);
+  blur_prod(guide_g, guide_b, cgb);
+  blur_prod(guide_b, guide_b, cbb);
+  blur_prod(guide_r, p, crp);
+  blur_prod(guide_g, p, cgp);
+  blur_prod(guide_b, p, cbp);
+
+  std::vector<float> ar(n), ag(n), ab(n), bval(n);
   for (size_t i = 0; i < n; ++i) {
-    const float var_I = std::max(0.0f, corr_I[i] - mean_I[i] * mean_I[i]);
-    const float cov_Ip = corr_Ip[i] - mean_I[i] * mean_p[i];
-    a[i] = cov_Ip / (var_I + eps);
-    b[i] = mean_p[i] - a[i] * mean_I[i];
+    const float vrr = crr[i] - mr[i] * mr[i] + eps;
+    const float vrg = crg[i] - mr[i] * mg[i];
+    const float vrb = crb[i] - mr[i] * mb[i];
+    const float vgg = cgg[i] - mg[i] * mg[i] + eps;
+    const float vgb = cgb[i] - mg[i] * mb[i];
+    const float vbb = cbb[i] - mb[i] * mb[i] + eps;
+
+    const float vrp = crp[i] - mr[i] * mp[i];
+    const float vgp = cgp[i] - mg[i] * mp[i];
+    const float vbp = cbp[i] - mb[i] * mp[i];
+
+    // Closed-form symmetric 3x3 inverse of (Sigma + eps * I)
+    const float i00 = vgg * vbb - vgb * vgb;
+    const float i01 = vrb * vgb - vrg * vbb;
+    const float i02 = vrg * vgb - vrb * vgg;
+    const float i11 = vrr * vbb - vrb * vrb;
+    const float i12 = vrb * vrg - vrr * vgb;
+    const float i22 = vrr * vgg - vrg * vrg;
+    const float det = vrr * i00 + vrg * i01 + vrb * i02;
+    const float inv_det = (std::fabs(det) > 1e-12f) ? (1.0f / det) : 0.0f;
+
+    ar[i] = (i00 * vrp + i01 * vgp + i02 * vbp) * inv_det;
+    ag[i] = (i01 * vrp + i11 * vgp + i12 * vbp) * inv_det;
+    ab[i] = (i02 * vrp + i12 * vgp + i22 * vbp) * inv_det;
+    bval[i] = mp[i] - ar[i] * mr[i] - ag[i] * mg[i] - ab[i] * mb[i];
   }
-  box_blur_f32(a.data(), mean_a.data(), w, h, radius, tmp);
-  box_blur_f32(b.data(), mean_b.data(), w, h, radius, tmp);
+
+  std::vector<float> mar(n), mag(n), mab(n), mbval(n);
+  box_blur_f32(ar.data(), mar.data(), w, h, radius, tmp);
+  box_blur_f32(ag.data(), mag.data(), w, h, radius, tmp);
+  box_blur_f32(ab.data(), mab.data(), w, h, radius, tmp);
+  box_blur_f32(bval.data(), mbval.data(), w, h, radius, tmp);
   for (size_t i = 0; i < n; ++i) {
-    out[i] = clamp01(mean_a[i] * guide[i] + mean_b[i]);
+    out[i] = clamp01(mar[i] * guide_r[i] + mag[i] * guide_g[i] + mab[i] * guide_b[i] + mbval[i]);
   }
 }
 
-void build_luma_guide_f32(const uint8_t* px,
-                          uint32_t src_w,
-                          uint32_t src_h,
-                          uint32_t channels,
-                          bool is_bgra,
-                          uint32_t dst_w,
-                          uint32_t dst_h,
-                          std::vector<float>& out_luma) {
-  out_luma.resize(size_t(dst_w) * dst_h);
+void build_rgb_guide_f32(const uint8_t* px,
+                         uint32_t src_w,
+                         uint32_t src_h,
+                         uint32_t channels,
+                         bool is_bgra,
+                         uint32_t dst_w,
+                         uint32_t dst_h,
+                         std::vector<float>& out_r,
+                         std::vector<float>& out_g,
+                         std::vector<float>& out_b) {
+  const size_t n = size_t(dst_w) * dst_h;
+  out_r.resize(n);
+  out_g.resize(n);
+  out_b.resize(n);
   const float sx_scale = float(src_w) / float(dst_w);
   const float sy_scale = float(src_h) / float(dst_h);
   const int r_off = is_bgra ? 2 : 0;
@@ -183,14 +231,13 @@ void build_luma_guide_f32(const uint8_t* px,
   for (uint32_t dy = 0; dy < dst_h; ++dy) {
     const uint32_t sy = std::min<uint32_t>(src_h - 1u, uint32_t((float(dy) + 0.5f) * sy_scale));
     const uint8_t* srow = px + size_t(sy) * src_w * channels;
-    float* drow = out_luma.data() + size_t(dy) * dst_w;
+    const size_t row_off = size_t(dy) * dst_w;
     for (uint32_t dx = 0; dx < dst_w; ++dx) {
       const uint32_t sx = std::min<uint32_t>(src_w - 1u, uint32_t((float(dx) + 0.5f) * sx_scale));
       const uint8_t* p = srow + size_t(sx) * channels;
-      const float r = float(p[r_off]) * inv255;
-      const float g = float(p[g_off]) * inv255;
-      const float b = float(p[b_off]) * inv255;
-      drow[dx] = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+      out_r[row_off + dx] = float(p[r_off]) * inv255;
+      out_g[row_off + dx] = float(p[g_off]) * inv255;
+      out_b[row_off + dx] = float(p[b_off]) * inv255;
     }
   }
 }
@@ -345,6 +392,11 @@ CVPixelBufferRef make_birefnet_pixelbuffer(const uint8_t* px,
 
 // Casts a [1, 32] Float32/Float16 MLMultiArray to a fresh [1, 32] Float16 MLMultiArray.
 MLMultiArray* cast_text_mask_to_fp16(MLMultiArray* src, std::string& err) {
+  if (!src || src.shape.count < 2 || src.strides.count < 2 ||
+      src.shape[1].integerValue < 32) {
+    err = "SAM3.1 TextEncoder returned invalid text_mask tensor rank/shape";
+    return nil;
+  }
   NSError* nserr = nil;
   MLMultiArray* dst = [[MLMultiArray alloc] initWithShape:@[@1, @32]
                                                  dataType:MLMultiArrayDataTypeFloat16
@@ -370,7 +422,14 @@ MLMultiArray* cast_text_mask_to_fp16(MLMultiArray* src, std::string& err) {
 
 // Unpacks [1, 256, H, W] FP16 FPN tensor into row-major [H*W, 256] L2-normalized FP32 matrix
 // for fast AMX cblas_sgemv cosine similarity queries.
-void unpack_fpn_l2norm_hwc(MLMultiArray* arr, uint32_t H, uint32_t W, std::vector<float>& out_hwc) {
+bool unpack_fpn_l2norm_hwc(MLMultiArray* arr, uint32_t H, uint32_t W, std::vector<float>& out_hwc, std::string& err) {
+  if (!arr || arr.shape.count < 4 || arr.strides.count < 4 ||
+      arr.shape[1].integerValue < NSInteger(kSamFpnC) ||
+      arr.shape[2].integerValue < NSInteger(H) ||
+      arr.shape[3].integerValue < NSInteger(W)) {
+    err = "SAM3.1 ImageEncoder returned invalid FPN tensor shape/rank";
+    return false;
+  }
   const size_t HW = size_t(H) * W;
   out_hwc.assign(HW * kSamFpnC, 0.0f);
   const NSInteger sc = arr.strides[1].integerValue;
@@ -403,14 +462,27 @@ void unpack_fpn_l2norm_hwc(MLMultiArray* arr, uint32_t H, uint32_t W, std::vecto
     }
   }
 
-  // L2-normalize each 256-dim spatial feature vector
+  // Subtract per-frame spatial mean (removes ViT FPN scene/lighting anisotropy cone
+  // that otherwise makes warm floodlit bricks & doors score >0.5 against any warm object)
+  // before L2-normalizing each 256-dim spatial feature vector.
+  std::array<double, kSamFpnC> fmean{};
+  for (size_t p = 0; p < HW; ++p) {
+    const float* v = out_hwc.data() + p * kSamFpnC;
+    for (uint32_t c = 0; c < kSamFpnC; ++c) fmean[c] += double(v[c]);
+  }
+  const float inv_hw = 1.0f / float(std::max<size_t>(HW, 1u));
+  std::array<float, kSamFpnC> fmean_f{};
+  for (uint32_t c = 0; c < kSamFpnC; ++c) fmean_f[c] = float(fmean[c]) * inv_hw;
+
   for (size_t p = 0; p < HW; ++p) {
     float* v = out_hwc.data() + p * kSamFpnC;
+    for (uint32_t c = 0; c < kSamFpnC; ++c) v[c] -= fmean_f[c];
     float norm2 = 0.0f;
     vDSP_dotpr(v, 1, v, 1, &norm2, kSamFpnC);
     const float inv = (norm2 > 1e-12f) ? (1.0f / std::sqrt(norm2)) : 0.0f;
     vDSP_vsmul(v, 1, &inv, v, 1, kSamFpnC);
   }
+  return true;
 }
 
 void l2_normalize_256(float proto[kSamFpnC]) {
@@ -509,6 +581,7 @@ struct CachedFrame {
   bool has_fpn_norm = false;
   std::vector<float> fpn0_norm_hwc;  // [288*288, 256]
   std::vector<float> fpn1_norm_hwc;  // [144*144, 256]
+  std::vector<float> fpn2_norm_hwc;  // [72*72, 256] semantic level
 };
 
 }  // namespace
@@ -693,8 +766,10 @@ struct Sam31MaskEngine::Impl {
       }
 
       MLMultiArray* mask_arr = [out featureValueForName:@"mask"].multiArrayValue;
-      if (!mask_arr) {
-        err = "BiRefNet v2 returned nil 'mask' tensor";
+      if (!mask_arr || mask_arr.shape.count < 4 || mask_arr.strides.count < 4 ||
+          mask_arr.shape[2].integerValue < NSInteger(kBiRefSize) ||
+          mask_arr.shape[3].integerValue < NSInteger(kBiRefSize)) {
+        err = "BiRefNet v2 returned invalid 'mask' tensor rank/shape";
         return false;
       }
 
@@ -737,11 +812,13 @@ struct Sam31MaskEngine::Impl {
     return true;
   }
 
-  void ensure_fpn_norm_locked() {
-    if (frame_cache.has_fpn_norm) return;
-    unpack_fpn_l2norm_hwc(frame_cache.fpn0, kSamMaskSize, kSamMaskSize, frame_cache.fpn0_norm_hwc);
-    unpack_fpn_l2norm_hwc(frame_cache.fpn1, kSamFpn1Size, kSamFpn1Size, frame_cache.fpn1_norm_hwc);
+  bool ensure_fpn_norm_locked(std::string& err) {
+    if (frame_cache.has_fpn_norm) return true;
+    if (!unpack_fpn_l2norm_hwc(frame_cache.fpn0, kSamMaskSize, kSamMaskSize, frame_cache.fpn0_norm_hwc, err)) return false;
+    if (!unpack_fpn_l2norm_hwc(frame_cache.fpn1, kSamFpn1Size, kSamFpn1Size, frame_cache.fpn1_norm_hwc, err)) return false;
+    if (!unpack_fpn_l2norm_hwc(frame_cache.fpn2, kSamFpn2Size, kSamFpn2Size, frame_cache.fpn2_norm_hwc, err)) return false;
     frame_cache.has_fpn_norm = true;
+    return true;
   }
 
   bool encode_text_locked(const std::string& prompt, CachedText& out_txt, std::string& err) {
@@ -835,8 +912,14 @@ struct Sam31MaskEngine::Impl {
 
       MLMultiArray* logits_arr = [out featureValueForName:@"var_4806"].multiArrayValue;  // [1, 200]
       MLMultiArray* masks_arr = [out featureValueForName:@"var_5020"].multiArrayValue;   // [1, 200, 288, 288]
-      if (!logits_arr || !masks_arr) {
-        err = "SAM3.1 Detector returned missing score/mask tensors";
+      if (!logits_arr || !masks_arr ||
+          logits_arr.shape.count < 2 || logits_arr.strides.count < 2 ||
+          logits_arr.shape[1].integerValue < NSInteger(kSamNumQueries) ||
+          masks_arr.shape.count < 4 || masks_arr.strides.count < 4 ||
+          masks_arr.shape[1].integerValue < NSInteger(kSamNumQueries) ||
+          masks_arr.shape[2].integerValue < NSInteger(kSamMaskSize) ||
+          masks_arr.shape[3].integerValue < NSInteger(kSamMaskSize)) {
+        err = "SAM3.1 Detector returned missing or malformed score/mask tensors";
         return false;
       }
 
@@ -910,30 +993,82 @@ struct Sam31MaskEngine::Impl {
     return true;
   }
 
-  // Multi-scale FPN visual prototype matcher for `exemplar` (matches ALL similar instances across frame).
-  void run_fpn_exemplar_locked(const float box[4],
+  // Multi-scale mean-centered discriminative FPN visual exemplar matcher.
+  // Combines high-level semantic FPN2 (72x72) with spatial FPN1/FPN0 prototypes,
+  // multi-scale local-ring negative contrast, and q95 background calibration so
+  // matching semantic instances are isolated cleanly without leaking onto shoes,
+  // floor boxes, bricks, doors, or pavement shadows.
+  bool run_fpn_exemplar_locked(const float box[4],
                                std::vector<float>& out_mask_288,
                                int32_t& out_hits,
-                               float& out_max_score) {
-    ensure_fpn_norm_locked();
-    float proto0[kSamFpnC], proto1[kSamFpnC];
+                               float& out_max_score,
+                               std::string& err) {
+    if (!ensure_fpn_norm_locked(err)) return false;
+    float proto0[kSamFpnC], proto1[kSamFpnC], proto2[kSamFpnC];
     pool_box_prototype(frame_cache.fpn0_norm_hwc, kSamMaskSize, kSamMaskSize, box, proto0);
     pool_box_prototype(frame_cache.fpn1_norm_hwc, kSamFpn1Size, kSamFpn1Size, box, proto1);
+    pool_box_prototype(frame_cache.fpn2_norm_hwc, kSamFpn2Size, kSamFpn2Size, box, proto2);
 
-    std::vector<float> sim0, sim1, sim1_up(size_t(kSamMaskSize) * kSamMaskSize);
-    compute_cosine_map(frame_cache.fpn0_norm_hwc, kSamMaskSize, kSamMaskSize, proto0, sim0);
-    compute_cosine_map(frame_cache.fpn1_norm_hwc, kSamFpn1Size, kSamFpn1Size, proto1, sim1);
-    resample_mask_bilinear_f32(sim1.data(), kSamFpn1Size, kSamFpn1Size, sim1_up.data(), kSamMaskSize, kSamMaskSize);
-
-    const size_t N = size_t(kSamMaskSize) * kSamMaskSize;
-    std::vector<float> sim(N);
-    for (size_t i = 0; i < N; ++i) sim[i] = 0.65f * sim0[i] + 0.35f * sim1_up[i];
-
-    // Measure self-similarity inside exemplar box core vs global frame median baseline
     const int ix0 = std::clamp(int(std::floor(box[0] * float(kSamMaskSize))), 0, int(kSamMaskSize) - 1);
     const int iy0 = std::clamp(int(std::floor(box[1] * float(kSamMaskSize))), 0, int(kSamMaskSize) - 1);
     const int ix1 = std::clamp(int(std::ceil(box[2] * float(kSamMaskSize))) - 1, ix0, int(kSamMaskSize) - 1);
     const int iy1 = std::clamp(int(std::ceil(box[3] * float(kSamMaskSize))) - 1, iy0, int(kSamMaskSize) - 1);
+
+    // Local ring background around the exemplar box at both FPN0 and semantic FPN2.
+    float bg0[kSamFpnC] = {}, bg2[kSamFpnC] = {};
+    const int pad = std::max(6, std::min(24, (ix1 - ix0 + iy1 - iy0) / 2 + 4));
+    const int rx0 = std::max(0, ix0 - pad), ry0 = std::max(0, iy0 - pad);
+    const int rx1 = std::min(int(kSamMaskSize) - 1, ix1 + pad), ry1 = std::min(int(kSamMaskSize) - 1, iy1 + pad);
+    int bg_cnt = 0;
+    for (int y = ry0; y <= ry1; ++y) {
+      for (int x = rx0; x <= rx1; ++x) {
+        if (x >= ix0 && x <= ix1 && y >= iy0 && y <= iy1) continue;
+        const float* v = frame_cache.fpn0_norm_hwc.data() + (size_t(y) * kSamMaskSize + size_t(x)) * kSamFpnC;
+        for (uint32_t c = 0; c < kSamFpnC; ++c) bg0[c] += v[c];
+        ++bg_cnt;
+      }
+    }
+    if (bg_cnt > 0) l2_normalize_256(bg0);
+
+    const int ix2_0 = std::clamp(int(std::floor(box[0] * float(kSamFpn2Size))), 0, int(kSamFpn2Size) - 1);
+    const int iy2_0 = std::clamp(int(std::floor(box[1] * float(kSamFpn2Size))), 0, int(kSamFpn2Size) - 1);
+    const int ix2_1 = std::clamp(int(std::ceil(box[2] * float(kSamFpn2Size))) - 1, ix2_0, int(kSamFpn2Size) - 1);
+    const int iy2_1 = std::clamp(int(std::ceil(box[3] * float(kSamFpn2Size))) - 1, iy2_0, int(kSamFpn2Size) - 1);
+    const int pad2 = std::max(2, std::min(8, (ix2_1 - ix2_0 + iy2_1 - iy2_0) / 2 + 2));
+    int bg2_cnt = 0;
+    for (int y = std::max(0, iy2_0 - pad2); y <= std::min(int(kSamFpn2Size) - 1, iy2_1 + pad2); ++y) {
+      for (int x = std::max(0, ix2_0 - pad2); x <= std::min(int(kSamFpn2Size) - 1, ix2_1 + pad2); ++x) {
+        if (x >= ix2_0 && x <= ix2_1 && y >= iy2_0 && y <= iy2_1) continue;
+        const float* v = frame_cache.fpn2_norm_hwc.data() + (size_t(y) * kSamFpn2Size + size_t(x)) * kSamFpnC;
+        for (uint32_t c = 0; c < kSamFpnC; ++c) bg2[c] += v[c];
+        ++bg2_cnt;
+      }
+    }
+    if (bg2_cnt > 0) l2_normalize_256(bg2);
+
+    const size_t N = size_t(kSamMaskSize) * kSamMaskSize;
+    std::vector<float> sim0, sim1, sim2, sim_bg0, sim_bg2;
+    std::vector<float> sim1_up(N), sim2_up(N), sim_bg2_up(N, 0.0f);
+    compute_cosine_map(frame_cache.fpn0_norm_hwc, kSamMaskSize, kSamMaskSize, proto0, sim0);
+    compute_cosine_map(frame_cache.fpn1_norm_hwc, kSamFpn1Size, kSamFpn1Size, proto1, sim1);
+    compute_cosine_map(frame_cache.fpn2_norm_hwc, kSamFpn2Size, kSamFpn2Size, proto2, sim2);
+    resample_mask_bilinear_f32(sim1.data(), kSamFpn1Size, kSamFpn1Size, sim1_up.data(), kSamMaskSize, kSamMaskSize);
+    resample_mask_bilinear_f32(sim2.data(), kSamFpn2Size, kSamFpn2Size, sim2_up.data(), kSamMaskSize, kSamMaskSize);
+    if (bg_cnt > 0) compute_cosine_map(frame_cache.fpn0_norm_hwc, kSamMaskSize, kSamMaskSize, bg0, sim_bg0);
+    if (bg2_cnt > 0) {
+      compute_cosine_map(frame_cache.fpn2_norm_hwc, kSamFpn2Size, kSamFpn2Size, bg2, sim_bg2);
+      resample_mask_bilinear_f32(sim_bg2.data(), kSamFpn2Size, kSamFpn2Size, sim_bg2_up.data(), kSamMaskSize, kSamMaskSize);
+    }
+
+    std::vector<float> sim(N);
+    for (size_t i = 0; i < N; ++i) {
+      const float fg = 0.25f * sim0[i] + 0.30f * sim1_up[i] + 0.45f * sim2_up[i];
+      const float bp0 = (bg_cnt > 0) ? std::max(0.0f, sim_bg0[i]) : 0.0f;
+      const float bp2 = (bg2_cnt > 0) ? std::max(0.0f, sim_bg2_up[i]) : 0.0f;
+      sim[i] = fg - 0.35f * (0.45f * bp0 + 0.55f * bp2);
+    }
+
+    // Measure self-similarity inside exemplar box core vs upper-tail global background (q95)
     std::vector<float> box_sims;
     box_sims.reserve(size_t((ix1 - ix0 + 1) * (iy1 - iy0 + 1)));
     for (int y = iy0; y <= iy1; ++y) {
@@ -942,18 +1077,18 @@ struct Sam31MaskEngine::Impl {
       }
     }
     std::sort(box_sims.begin(), box_sims.end());
-    const float self_q75 = box_sims.empty() ? 0.85f : box_sims[(box_sims.size() * 3) / 4];
+    const float self_q75 = box_sims.empty() ? 0.75f : box_sims[(box_sims.size() * 3) / 4];
+    const float self_q50 = box_sims.empty() ? 0.60f : box_sims[box_sims.size() / 2];
 
-    // Sample global distribution for background median
     std::vector<float> global_samp;
     global_samp.reserve(N / 16u + 1u);
     for (size_t i = 0; i < N; i += 16u) global_samp.push_back(sim[i]);
     std::sort(global_samp.begin(), global_samp.end());
-    const float bg_q50 = global_samp.empty() ? 0.2f : global_samp[global_samp.size() / 2];
+    const float bg_q95 = global_samp.empty() ? 0.25f : global_samp[(global_samp.size() * 95) / 100];
 
-    const float gap = std::max(self_q75 - bg_q50, 0.12f);
-    const float lo = std::max(bg_q50 + 0.48f * gap, 0.42f);
-    const float hi = std::min(std::max(lo + 0.08f, bg_q50 + 0.68f * gap), std::max(lo + 0.05f, self_q75 - 0.02f));
+    const float gap = std::max(self_q75 - bg_q95, 0.08f);
+    const float lo = std::max(bg_q95 + 0.30f * gap, std::min(self_q50 * 0.72f, 0.48f));
+    const float hi = std::max(lo + 0.08f, std::min(self_q75 - 0.02f, lo + 0.20f));
 
     out_mask_288.resize(N);
     out_max_score = 0.0f;
@@ -996,14 +1131,16 @@ struct Sam31MaskEngine::Impl {
       }
     }
     out_hits = comps;
+    return true;
   }
 
   // Multi-scale FPN visual matcher for single target `box` (discriminative fg vs ring-bg inside box).
-  void run_fpn_box_locked(const float box[4],
+  bool run_fpn_box_locked(const float box[4],
                           std::vector<float>& out_mask_288,
                           int32_t& out_hits,
-                          float& out_max_score) {
-    ensure_fpn_norm_locked();
+                          float& out_max_score,
+                          std::string& err) {
+    if (!ensure_fpn_norm_locked(err)) return false;
     float proto0[kSamFpnC], proto1[kSamFpnC];
     pool_box_prototype(frame_cache.fpn0_norm_hwc, kSamMaskSize, kSamMaskSize, box, proto0);
     pool_box_prototype(frame_cache.fpn1_norm_hwc, kSamFpn1Size, kSamFpn1Size, box, proto1);
@@ -1072,14 +1209,16 @@ struct Sam31MaskEngine::Impl {
       }
     }
     out_hits = pos_cnt > 0 ? 1 : 0;
+    return true;
   }
 
   // Multi-scale FPN interactive `point` matcher supporting fg (label=1) and bg (label=0) exclusion points.
-  void run_fpn_points_locked(const std::vector<AiMaskPoint>& pts,
+  bool run_fpn_points_locked(const std::vector<AiMaskPoint>& pts,
                              std::vector<float>& out_mask_288,
                              int32_t& out_hits,
-                             float& out_max_score) {
-    ensure_fpn_norm_locked();
+                             float& out_max_score,
+                             std::string& err) {
+    if (!ensure_fpn_norm_locked(err)) return false;
     const size_t N = size_t(kSamMaskSize) * kSamMaskSize;
     out_mask_288.assign(N, 0.0f);
     out_hits = 0;
@@ -1090,7 +1229,7 @@ struct Sam31MaskEngine::Impl {
       if (pt.label == 0) bg_pts.push_back(pt);
       else fg_pts.push_back(pt);
     }
-    if (fg_pts.empty()) return;
+    if (fg_pts.empty()) return true;
 
     std::vector<float> fg_sim(N, -1e9f);
     std::vector<float> s0, s1, s1_up(N);
@@ -1190,6 +1329,7 @@ struct Sam31MaskEngine::Impl {
       if (v >= 0.5f) ++pos;
     }
     out_hits = pos > 0 ? int32_t(fg_pts.size()) : 0;
+    return true;
   }
 };
 
@@ -1204,6 +1344,7 @@ bool Sam31MaskEngine::validate_installed(std::string& err) const {
 }
 
 bool Sam31MaskEngine::ensure_loaded(std::string& err) {
+  CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
   return impl_->ensure_loaded_locked(err);
 }
@@ -1260,6 +1401,7 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
     }
   }
 
+  CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
   if (!impl_->ensure_loaded_locked(err)) return false;
 
@@ -1297,9 +1439,13 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
     if (!impl_->run_sam_text_prompt_locked(spec.prompt, 0.35f, work_mask, out.detection_count, out.max_score, err)) {
       return false;
     }
-    if (out.detection_count == 0 && out.max_score >= 0.25f) {
-      // Soft retry for subtle small targets (e.g. distant sheet music / small accessories)
-      if (!impl_->run_sam_text_prompt_locked(spec.prompt, 0.25f, work_mask, out.detection_count, out.max_score, err)) {
+    // Check if primary threshold yielded 0 detections or very sparse (<0.5%) coverage
+    // when secondary queries sit in [0.24..0.35) (e.g. glowing sheet music / subtle scarves).
+    size_t pos_px = 0;
+    for (float v : work_mask) if (v >= 0.5f) ++pos_px;
+    const float cov_frac = float(pos_px) / float(std::max<size_t>(work_mask.size(), 1u));
+    if ((out.detection_count == 0 || cov_frac < 0.005f) && out.max_score >= 0.24f) {
+      if (!impl_->run_sam_text_prompt_locked(spec.prompt, 0.24f, work_mask, out.detection_count, out.max_score, err)) {
         return false;
       }
     }
@@ -1328,18 +1474,37 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
       return false;
     }
   } else if (spec.mode == "skin") {
-    // Multi-prompt union catches dense choir faces, conductor face, neck, and shaded fingertips
-    // with zero brick-wall leaks.
-    if (!union_prompts({{"face", 0.35f}, {"hand", 0.35f}, {"neck", 0.38f}, {"skin", 0.42f}}, work_mask)) {
+    // Multi-prompt union catches faces, hands, and raised fingertips while avoiding
+    // dark garment collars ("neck" previously bled onto jacket collars behind beards)
+    // and winter gloves (which SAM detects under "hand" unless explicitly subtracted).
+    std::vector<float> sam_skin, sam_garment, sam_glove;
+    if (!union_prompts({{"face", 0.35f}, {"hand", 0.30f}, {"fingers", 0.32f}, {"skin", 0.42f}}, sam_skin)) {
       return false;
+    }
+    if (!union_prompts({{"coat", 0.42f}, {"jacket", 0.42f}, {"collar", 0.40f}}, sam_garment)) {
+      return false;
+    }
+    if (!union_prompts({{"glove", 0.30f}}, sam_glove)) {
+      return false;
+    }
+    work_mask.resize(sam_skin.size());
+    for (size_t i = 0; i < work_mask.size(); ++i) {
+      // Exclude garment collars (except strong skin) and gloved hands cleanly.
+      const float g_excl = smoothstep_f(0.45f, 0.78f, sam_garment[i]) * (1.0f - smoothstep_f(0.70f, 0.90f, sam_skin[i]));
+      const float glove_excl = smoothstep_f(0.28f, 0.58f, sam_glove[i]);
+      work_mask[i] = sam_skin[i] * (1.0f - g_excl) * (1.0f - glove_excl);
     }
   } else if (spec.mode == "hair") {
     if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
                                        out.birefnet_ms, err)) {
       return false;
     }
-    std::vector<float> sam_hair;
-    if (!union_prompts({{"hair", 0.35f}}, sam_hair)) return false;
+    std::vector<float> sam_hair, sam_headwear;
+    if (!union_prompts({{"hair", 0.32f}}, sam_hair)) return false;
+    if (!union_prompts({{"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.32f}, {"cap", 0.36f}, {"hood", 0.35f}}, sam_headwear)) return false;
+    for (size_t i = 0; i < sam_hair.size(); ++i) {
+      sam_hair[i] *= (1.0f - smoothstep_f(0.32f, 0.65f, sam_headwear[i]));
+    }
     work_w = kBiRefSize;
     work_h = kBiRefSize;
     std::vector<float> sam_up(size_t(kBiRefSize) * kBiRefSize);
@@ -1361,9 +1526,18 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
                                        out.birefnet_ms, err)) {
       return false;
     }
-    std::vector<float> sam_clothes;
-    if (!union_prompts({{"clothing", 0.35f}, {"jacket", 0.35f}, {"coat", 0.35f}, {"scarf", 0.35f}}, sam_clothes)) {
+    std::vector<float> sam_clothes, sam_headwear, sam_person;
+    if (!union_prompts({{"jacket", 0.35f}, {"coat", 0.35f}, {"shirt", 0.35f},
+                        {"sweater", 0.35f}, {"dress", 0.35f}, {"pants", 0.35f}, {"scarf", 0.35f}}, sam_clothes)) {
       return false;
+    }
+    if (!union_prompts({{"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.38f}, {"cap", 0.38f}}, sam_headwear)) return false;
+    if (!union_prompts({{"person", 0.32f}}, sam_person)) return false;
+    for (size_t i = 0; i < sam_clothes.size(); ++i) {
+      const float hw_excl = 1.0f - smoothstep_f(0.32f, 0.65f, sam_headwear[i]);
+      const float person_gate = smoothstep_f(0.20f, 0.55f, sam_person[i]);
+      // Suppress sub-threshold logit tails (~0.15-0.25) so face/hair/hands stay 0.0.
+      sam_clothes[i] = smoothstep_f(0.20f, 0.50f, sam_clothes[i]) * hw_excl * person_gate;
     }
     work_w = kBiRefSize;
     work_h = kBiRefSize;
@@ -1377,24 +1551,25 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
       work_mask[i] = sc * sil_gate;
     }
   } else if (spec.mode == "exemplar") {
-    impl_->run_fpn_exemplar_locked(spec.box, work_mask, out.detection_count, out.max_score);
+    if (!impl_->run_fpn_exemplar_locked(spec.box, work_mask, out.detection_count, out.max_score, err)) return false;
   } else if (spec.mode == "box") {
     float box[4] = {0.25f, 0.25f, 0.75f, 0.75f};
     if (spec.has_box) {
       for (int i = 0; i < 4; ++i) box[i] = clamp01(spec.box[i]);
     }
-    impl_->run_fpn_box_locked(box, work_mask, out.detection_count, out.max_score);
+    if (!impl_->run_fpn_box_locked(box, work_mask, out.detection_count, out.max_score, err)) return false;
   } else if (spec.mode == "point") {
-    impl_->run_fpn_points_locked(spec.points, work_mask, out.detection_count, out.max_score);
+    if (!impl_->run_fpn_points_locked(spec.points, work_mask, out.detection_count, out.max_score, err)) return false;
   }
   out.prompt_ms = now_ms() - t_prompt0;
 
-  // Optional edge-aware guided refinement on upright working resolution (capped at 1024px)
+  // Optional edge-aware 3-channel RGB color guided refinement on upright preview resolution
+  // (up to 1024px so fine inter-finger gaps and high-contrast garment edges snap cleanly).
   uint32_t refine_w = work_w, refine_h = work_h;
   std::vector<float> refined;
-  if (spec.refine_radius >= 1.0f && work_w < 512u && upright_w >= 512u) {
-    // Upsample SAM 288x288 mask to 512-scale upright aspect before guided edge refinement
-    const float sc = 512.0f / float(std::max(upright_w, upright_h));
+  if (spec.refine_radius >= 1.0f && work_w < 1024u && std::max(upright_w, upright_h) >= 512u) {
+    const float target_long = std::min(1024.0f, float(std::max(upright_w, upright_h)));
+    const float sc = target_long / float(std::max(upright_w, upright_h));
     refine_w = std::max(64u, uint32_t(std::lround(float(upright_w) * sc)));
     refine_h = std::max(64u, uint32_t(std::lround(float(upright_h) * sc)));
     refined.resize(size_t(refine_w) * refine_h);
@@ -1404,12 +1579,32 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   }
 
   if (spec.refine_radius >= 1.0f) {
-    std::vector<float> guide;
-    build_luma_guide_f32(upright_pixels, upright_w, upright_h, channels, is_bgra, refine_w, refine_h, guide);
+    std::vector<float> gr, gg, gb;
+    build_rgb_guide_f32(upright_pixels, upright_w, upright_h, channels, is_bgra, refine_w, refine_h, gr, gg, gb);
     std::vector<float> gf_out(size_t(refine_w) * refine_h);
-    const int rad = std::clamp(int(std::lround(spec.refine_radius * 0.5f)), 1, 8);
-    guided_filter_luma_f32(guide.data(), refined.data(), gf_out.data(), refine_w, refine_h, rad, 5.0e-4f);
-    refined = std::move(gf_out);
+    if (work_w == kSamMaskSize) {
+      // Save coarse upsampled support before guided filtering so color-similar
+      // background bricks/walls outside the SAM mask never receive a wide halo.
+      std::vector<float> coarse_support(refined.size());
+      {
+        std::vector<float> tmp_sup;
+        box_blur_f32(refined.data(), coarse_support.data(), refine_w, refine_h, 3, tmp_sup);
+      }
+      // 2-stage compact RGB color guided filter: Stage 1 (rad=6) bridges the
+      // 288->1024px edge without attenuating small targets; Stage 2 (rad=3) locks edges.
+      guided_filter_rgb_f32(gr.data(), gg.data(), gb.data(), refined.data(), gf_out.data(), refine_w, refine_h, 6, 1.2e-4f);
+      guided_filter_rgb_f32(gr.data(), gg.data(), gb.data(), gf_out.data(), refined.data(), refine_w, refine_h, 3, 5.0e-5f);
+      for (size_t i = 0; i < refined.size(); ++i) {
+        // Gate out any far-field halo where coarse support is negligible, and scrub <5% tail.
+        const float sup_gate = smoothstep_f(0.01f, 0.14f, coarse_support[i]);
+        const float v = refined[i] * sup_gate;
+        refined[i] = clamp01((v - 0.05f) / 0.90f);
+      }
+    } else {
+      const int rad = std::clamp(int(std::lround(spec.refine_radius * 0.75f)), 2, 10);
+      guided_filter_rgb_f32(gr.data(), gg.data(), gb.data(), refined.data(), gf_out.data(), refine_w, refine_h, rad, 2.0e-4f);
+      refined = std::move(gf_out);
+    }
   }
 
   // Optional feathering (normalized radius in [0..0.5]; default 0.02 already gets crisp

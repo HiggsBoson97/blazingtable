@@ -1,5 +1,6 @@
 #import "metal/metal_engine.h"
 #include "core/raster_mask_loader.h"
+#include "silicon/coreml_guard.h"
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
@@ -1195,49 +1196,63 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
   }
 
   if (!spec.export_png_path.empty()) {
-    // `buf_mask_f32_` is the COMPOSITING matte: cropped/upright render size with
-    // the consumer opacity (ai_mask_strength) already baked in. An exported matte
-    // is an interchange asset (`rasterfile` re-import): it must be a canonical
-    // 0..1 detection matte at the exact rawprepare sensor dimensions in SENSOR
-    // orientation. Re-run the refine pass against the pre-flip sensor frame.
-    const bool can_export_sensor = (sensor_img != nil) && sensor_w > 0 && sensor_h > 0;
-    if (can_export_sensor) {
-      id<MTLBuffer> sensor_mask = [device_ newBufferWithLength:size_t(sensor_w) * sensor_h * sizeof(float)
-                                                  options:MTLResourceStorageModeShared];
-      AiMaskSensorRefineUniformsGPU su{};
-      su.width = sensor_w; su.height = sensor_h;
-      su.src_w = sensor_src_w ? sensor_src_w : sensor_w;
-      su.src_h = sensor_src_h ? sensor_src_h : sensor_h;
-      su.raw_mask_w = mw; su.raw_mask_h = mh;
-      su.flip_mode = flip_mode;
-      su.invert = ru.invert; su.has_box = ru.has_box; su.has_fg_seed = ru.has_fg_seed;
-      su.feather = ru.feather;
-      su.crop[0] = crop.enabled ? crop.cx : 0.0f; su.crop[1] = crop.enabled ? crop.cy : 0.0f;
-      su.crop[2] = crop.enabled ? crop.cw : 1.0f; su.crop[3] = crop.enabled ? crop.ch : 1.0f;
-      for (int i = 0; i < 4; ++i) { su.box[i] = ru.box[i]; su.fg_color[i] = ru.fg_color[i]; su.bg_color[i] = ru.bg_color[i]; }
-      id<MTLCommandBuffer> ecb = [queue_ commandBuffer];
-      id<MTLComputeCommandEncoder> eenc = [ecb computeCommandEncoder];
-      [eenc setBuffer:sensor_img offset:0 atIndex:0];
-      [eenc setBuffer:coarse_buf offset:0 atIndex:1];
-      [eenc setBuffer:sensor_mask offset:0 atIndex:2];
-      [eenc setBytes:&su length:sizeof(su) atIndex:3];
-      dispatch_2d(eenc, pso_ai_mask_sensor_refine_, sensor_w, sensor_h);
-      [eenc endEncoding];
-      [ecb commit];
-      [ecb waitUntilCompleted];
-      stats.dispatch_count += 1;
-      stats.mask_passes += 1;
-      if (!export_mask_png16(spec.export_png_path, static_cast<const float*>(sensor_mask.contents),
-                              sensor_w, sensor_h, err)) {
+    if (spec.export_match_output_size) {
+      // CLI `--ai-mask-out` with explicit `--width`/`--height`: export upright matte
+      // matching the rendered output geometry (w x h) with unscaled [0, 1] alpha.
+      std::vector<float> unscaled(size_t(w) * h);
+      const float* src_m = static_cast<const float*>(buf_mask_f32_.contents);
+      const float inv_op = (ru.opacity > 1e-4f) ? (1.0f / ru.opacity) : 1.0f;
+      for (size_t i = 0; i < unscaled.size(); ++i) {
+        unscaled[i] = std::clamp(src_m[i] * inv_op, 0.0f, 1.0f);
+      }
+      if (!export_mask_png16(spec.export_png_path, unscaled.data(), w, h, err)) {
         return false;
       }
-    } else if (!export_mask_png16(spec.export_png_path, static_cast<const float*>(buf_mask_f32_.contents), w, h, err)) {
-      return false;
+    } else {
+      // Canonical interchange asset (`op: ai_mask export_png` or CLI without --width):
+      // 0..1 detection matte at exact rawprepare sensor dimensions in SENSOR orientation.
+      const bool can_export_sensor = (sensor_img != nil) && sensor_w > 0 && sensor_h > 0;
+      if (can_export_sensor) {
+        id<MTLBuffer> sensor_mask = [device_ newBufferWithLength:size_t(sensor_w) * sensor_h * sizeof(float)
+                                                    options:MTLResourceStorageModeShared];
+        AiMaskSensorRefineUniformsGPU su{};
+        su.width = sensor_w; su.height = sensor_h;
+        su.src_w = sensor_src_w ? sensor_src_w : sensor_w;
+        su.src_h = sensor_src_h ? sensor_src_h : sensor_h;
+        su.raw_mask_w = mw; su.raw_mask_h = mh;
+        su.flip_mode = flip_mode;
+        su.invert = ru.invert; su.has_box = ru.has_box; su.has_fg_seed = ru.has_fg_seed;
+        su.feather = ru.feather;
+        su.crop[0] = crop.enabled ? crop.cx : 0.0f; su.crop[1] = crop.enabled ? crop.cy : 0.0f;
+        su.crop[2] = crop.enabled ? crop.cw : 1.0f; su.crop[3] = crop.enabled ? crop.ch : 1.0f;
+        for (int i = 0; i < 4; ++i) { su.box[i] = ru.box[i]; su.fg_color[i] = ru.fg_color[i]; su.bg_color[i] = ru.bg_color[i]; }
+        id<MTLCommandBuffer> ecb = [queue_ commandBuffer];
+        id<MTLComputeCommandEncoder> eenc = [ecb computeCommandEncoder];
+        [eenc setBuffer:sensor_img offset:0 atIndex:0];
+        [eenc setBuffer:coarse_buf offset:0 atIndex:1];
+        [eenc setBuffer:sensor_mask offset:0 atIndex:2];
+        [eenc setBytes:&su length:sizeof(su) atIndex:3];
+        dispatch_2d(eenc, pso_ai_mask_sensor_refine_, sensor_w, sensor_h);
+        [eenc endEncoding];
+        [ecb commit];
+        [ecb waitUntilCompleted];
+        stats.dispatch_count += 1;
+        stats.mask_passes += 1;
+        if (!export_mask_png16(spec.export_png_path, static_cast<const float*>(sensor_mask.contents),
+                                sensor_w, sensor_h, err)) {
+          return false;
+        }
+      } else if (!export_mask_png16(spec.export_png_path, static_cast<const float*>(buf_mask_f32_.contents), w, h, err)) {
+        return false;
+      }
     }
   }
   if (!spec.export_overlay_path.empty()) {
+    const uint32_t ov_w = spec.export_match_output_size ? w : pw;
+    const uint32_t ov_h = spec.export_match_output_size ? h : ph;
     if (!export_mask_overlay_image(spec.export_overlay_path, pbytes, pw, ph,
-                                   static_cast<const float*>(buf_mask_f32_.contents), w, h, err)) {
+                                   static_cast<const float*>(buf_mask_f32_.contents), w, h, err,
+                                   ov_w, ov_h)) {
       return false;
     }
   }
@@ -1744,6 +1759,15 @@ bool MetalEngine::execute(const PipeState& state,
   // turned into a full cache invalidation instead of being swallowed.
   bool sync_failed = false;
   std::string sync_err;
+
+  // Serialize cross-process CoreML/E5RT work per render burst so N concurrent
+  // processes finish sequentially without loading N copies of SAM 3.1 / BiRefNet
+  // (~2.2 GB each) into Unified Memory simultaneously and thrashing GPU memory.
+  const bool uses_coreml_ai = has_ai_ops || state.ane.raw_denoise.enabled;
+  std::unique_ptr<CoreMlProcessLock> render_coreml_lock;
+  if (uses_coreml_ai) {
+    render_coreml_lock = std::make_unique<CoreMlProcessLock>();
+  }
 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [queue_ commandBuffer];

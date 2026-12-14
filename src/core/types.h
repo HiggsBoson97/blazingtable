@@ -159,8 +159,9 @@ struct AiMaskSpec {
   float refine_radius = 4.0f;
   float feather = 0.02f;
   bool invert = false;
-  std::string export_png_path;      // optional exact sensor-dim 16-bit PNG export
+  std::string export_png_path;      // optional 16-bit PNG mask export
   std::string export_overlay_path;  // optional ruby visual QA overlay export
+  bool export_match_output_size = false;  // true when CLI --width/--height passed for --ai-mask-out/--ai-mask-overlay
 };
 
 struct ModuleMask {

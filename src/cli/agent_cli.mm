@@ -12,6 +12,7 @@
 // this: the RPC surface IS the agent surface.
 
 #include "cli/cli.h"
+#include "cli/stdout_guard.h"
 
 #include "studio/studio_kernel.h"
 
@@ -82,7 +83,7 @@ void usage(FILE* out = stderr) {
 // The stream is consumed incrementally (never slurped) so `--rpc-file -` and
 // `--serve` work interactively: a client can write one request line and read one
 // reply line before sending the next, without closing stdin.
-int run_requests(bt::studio::StudioKernel& kernel, std::istream& in) {
+int run_requests(bt::studio::StudioKernel& kernel, std::istream& in, const bt::cli::StdoutJsonGuard& json_guard) {
   std::string line;
   int printed = 0;
   while (std::getline(in, line)) {
@@ -92,12 +93,10 @@ int run_requests(bt::studio::StudioKernel& kernel, std::istream& in) {
     const std::string req = line.substr(b, e - b + 1);
     const std::string resp = kernel.dispatch_rpc(req);
     if (!resp.empty()) {
-      std::printf("%s\n", resp.c_str());
-      std::fflush(stdout);
+      json_guard.write_json(resp + "\n");
       ++printed;
     }
   }
-  std::fflush(stdout);
   if (printed == 0) {
     std::fprintf(stderr, "blazingtable agent: no JSON-RPC request found\n");
     return 2;
@@ -176,6 +175,10 @@ int run_agent(int argc, char** argv) {
       return kExitUsage;
     }
 
+    // Isolate fd 1 (stdout) so CoreML / E5RT / Metal diagnostics never corrupt
+    // JSON-RPC / JSONL stdout streams.
+    StdoutJsonGuard json_guard(true);
+
     bt::studio::StudioKernel kernel;
     std::string err;
     if (!kernel.init(metallib, store, err)) {
@@ -187,13 +190,13 @@ int run_agent(int argc, char** argv) {
     kernel.set_cache_limits(max_cached_sources, cache_mb);
 
     if (describe) {
-      std::printf("%s\n", kernel.describe_json().c_str());
+      json_guard.write_json(kernel.describe_json() + "\n");
       return kExitOk;
     }
 
     // A warm session (spawned by `render --session`) is just this process
     // streaming requests, so `--serve` and `--rpc-file -` share one code path.
-    if (serve || rpc_file == "-") return run_requests(kernel, std::cin);
+    if (serve || rpc_file == "-") return run_requests(kernel, std::cin, json_guard);
 
     if (have_rpc) {
       // `--rpc agent.describe` (a bare method name) is sugar for a parameterless
@@ -208,7 +211,7 @@ int run_agent(int argc, char** argv) {
         body = os.str();
       }
       std::istringstream in(body);
-      return run_requests(kernel, in);
+      return run_requests(kernel, in, json_guard);
     }
 
     std::string body;
@@ -217,7 +220,7 @@ int run_agent(int argc, char** argv) {
       return kExitFailure;
     }
     std::istringstream in(body);
-    return run_requests(kernel, in);
+    return run_requests(kernel, in, json_guard);
   }
 }
 

@@ -31,7 +31,9 @@ bool export_mask_overlay_image(const std::string& out_path,
                                const float* mask_f32,
                                uint32_t mask_w,
                                uint32_t mask_h,
-                               std::string& err);
+                               std::string& err,
+                               uint32_t out_w = 0,
+                               uint32_t out_h = 0);
 
 #ifdef __OBJC__
 // Native Apple Silicon AI Mask Engine (CoreML SAM 3.1 + BiRefNet v2).
