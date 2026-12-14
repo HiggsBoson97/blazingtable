@@ -1,0 +1,1297 @@
+#import "silicon/model_manager.h"
+
+#include "core/json.h"
+#include "core/version.h"
+
+#import <CommonCrypto/CommonDigest.h>
+#import <Foundation/Foundation.h>
+#include <mach-o/dyld.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <unistd.h>
+
+namespace bt {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+struct DownloadBlob {
+  std::string rel_path;
+  std::string url;
+  std::string expected_sha256;  // optional if empty (e.g. Manifest.json / model.mlmodel / LICENSE)
+};
+
+struct MlPackageSource {
+  std::string package_name;       // e.g. "RealPLKSR-2x.mlpackage"
+  std::string compiled_name;      // e.g. "RealPLKSR-2x.mlmodelc"
+  std::vector<std::string> cache_subdirs;
+  std::vector<DownloadBlob> files;
+};
+
+struct ModelInstallRecipe {
+  std::string model_id;
+  bool uses_converter = false;
+  std::string raw_weight_filename;
+  std::string raw_weight_url;
+  std::string raw_weight_sha256;
+  std::string converted_package_name;
+  std::string compiled_name;
+  std::vector<MlPackageSource> packages;
+  std::vector<DownloadBlob> aux_files;
+};
+
+static std::vector<DownloadBlob> hf_mlpackage_blobs(const std::string& base_url,
+                                                    const std::string& weight_sha256) {
+  return {
+      {"Manifest.json", base_url + "/Manifest.json", ""},
+      {"Data/com.apple.CoreML/model.mlmodel", base_url + "/Data/com.apple.CoreML/model.mlmodel", ""},
+      {"Data/com.apple.CoreML/weights/weight.bin",
+       base_url + "/Data/com.apple.CoreML/weights/weight.bin", weight_sha256},
+  };
+}
+
+static const std::vector<ModelInstallRecipe>& install_recipes() {
+  static const std::vector<ModelInstallRecipe> kRecipes = {
+      {
+          "sam31",
+          false,
+          "",
+          "",
+          "",
+          "",
+          "",
+          {
+              {
+                  "SAM3.1_ImageEncoder_FP16.mlpackage",
+                  "SAM3.1_ImageEncoder_FP16.mlmodelc",
+                  {"sam31", "sam31-coreml-fp16"},
+                  hf_mlpackage_blobs(
+                      "https://huggingface.co/AllanVester/SAM3.1-CoreML-FP16/resolve/main/SAM3.1_ImageEncoder_FP16.mlpackage",
+                      "e957fa30bcd5ae746ecdb8f078fc5051f053f5a4f949a71a323161cc8dd9ca05"),
+              },
+              {
+                  "SAM3.1_TextEncoder_FP16.mlpackage",
+                  "SAM3.1_TextEncoder_FP16.mlmodelc",
+                  {"sam31", "sam31-coreml-fp16"},
+                  hf_mlpackage_blobs(
+                      "https://huggingface.co/AllanVester/SAM3.1-CoreML-FP16/resolve/main/SAM3.1_TextEncoder_FP16.mlpackage",
+                      "65ffb8bfd0cbd1aa167c7cae407506649912eec1b2a376ffa8245c80f47a8505"),
+              },
+              {
+                  "SAM3.1_Detector_FP16.mlpackage",
+                  "SAM3.1_Detector_FP16.mlmodelc",
+                  {"sam31", "sam31-coreml-fp16"},
+                  hf_mlpackage_blobs(
+                      "https://huggingface.co/AllanVester/SAM3.1-CoreML-FP16/resolve/main/SAM3.1_Detector_FP16.mlpackage",
+                      "edf5213df00da221ef622e413da03057299afec99a81d61ca324cbd9c55302be"),
+              },
+          },
+          {
+              {"bpe_simple_vocab_16e6.txt.gz",
+               "https://huggingface.co/appautomaton/sam3.1-multiplex-bf16-mlx/resolve/main/bpe_simple_vocab_16e6.txt.gz",
+               "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a"},
+              {"LICENSE",
+               "https://raw.githubusercontent.com/facebookresearch/sam3/main/LICENSE",
+               ""},
+          },
+      },
+      {
+          "birefnet_v2",
+          false,
+          "",
+          "",
+          "",
+          "",
+          "",
+          {
+              {
+                  "birefnet_v2_lite_1024_fp16.mlpackage",
+                  "birefnet_v2_lite_1024_fp16.mlmodelc",
+                  {"birefnet_v2", "birefnet-v2-coreml"},
+                  hf_mlpackage_blobs(
+                      "https://huggingface.co/BitesBytesLab/BiRefNet-V2_lite-DIS5K-CoreML/resolve/main/birefnet_v2_lite_1024_fp16.mlpackage",
+                      "808d4a1461e86745fd30482fae8694e82086a569ddbcc5f702c61581b9699587"),
+              },
+          },
+          {
+              {"LICENSE",
+               "https://huggingface.co/BitesBytesLab/BiRefNet-V2_lite-DIS5K-CoreML/resolve/main/LICENSE",
+               ""},
+          },
+      },
+      {
+          "ansel_raw_denoise",
+          true,
+          "denoise-large-single-v1.anselnn",
+          "https://raw.githubusercontent.com/aurelienpierreeng/ansel-denoise/master/models/denoise-large-single-v1.anselnn",
+          "bc5ef61637a3d63902bee2d367995e8b1d1219d1062268458ea71d550a43ae35",
+          "ansel_raw_denoise_large_512.mlpackage",
+          "ansel_raw_denoise_large_512.mlmodelc",
+          {},
+          {},
+      },
+      {
+          "scunet_rgb_denoise",
+          true,
+          "scunet_color_real_psnr.pth",
+          "https://github.com/cszn/KAIR/releases/download/v1.0/scunet_color_real_psnr.pth",
+          "fa78899ba2caec9d235a900e91d96c689da71c42029230c2028b00f09f809c2e",
+          "scunet_color_real_psnr_256.mlpackage",
+          "scunet_color_real_psnr_256.mlmodelc",
+          {},
+          {},
+      },
+      {
+          "realplksr_2x",
+          false,
+          "",
+          "",
+          "",
+          "",
+          "",
+          {
+              {
+                  "RealPLKSR-2x.mlpackage",
+                  "RealPLKSR-2x.mlmodelc",
+                  {"realplksr", "gumka-realplksr-coreml"},
+                  hf_mlpackage_blobs(
+                      "https://huggingface.co/gumka/realplksr-coreml/resolve/main/RealPLKSR-2x.mlpackage",
+                      "929cfceaa7d06f78b2882f9e1a78266c6c72fca25426599da3440f1be4d8a1c2"),
+              },
+          },
+          {
+              {"LICENSE",
+               "https://huggingface.co/gumka/realplksr-coreml/resolve/main/LICENSE",
+               ""},
+          },
+      },
+      {
+          "realplksr_4x",
+          false,
+          "",
+          "",
+          "",
+          "",
+          "",
+          {
+              {
+                  "RealPLKSR-4x.mlpackage",
+                  "RealPLKSR-4x.mlmodelc",
+                  {"realplksr", "gumka-realplksr-coreml"},
+                  hf_mlpackage_blobs(
+                      "https://huggingface.co/gumka/realplksr-coreml/resolve/main/RealPLKSR-4x.mlpackage",
+                      "da081b4a3aad61e6533f6a900155b3b583bb0433c8f8a0e719c3c649dee4a4ec"),
+              },
+          },
+          {
+              {"LICENSE",
+               "https://huggingface.co/gumka/realplksr-coreml/resolve/main/LICENSE",
+               ""},
+          },
+      },
+  };
+  return kRecipes;
+}
+
+static const ModelInstallRecipe* find_recipe(const std::string& model_id) {
+  for (const auto& r : install_recipes()) {
+    if (r.model_id == model_id) return &r;
+  }
+  return nullptr;
+}
+
+static std::string json_esc(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
+          out += buf;
+        } else {
+          out.push_back(char(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+static std::string lowercase_str(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  return s;
+}
+
+static bool ends_with(const std::string& s, const std::string& suffix) {
+  return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static bool read_text_file(const fs::path& p, std::string& out) {
+  std::ifstream ifs(p, std::ios::binary);
+  if (!ifs) return false;
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  out = ss.str();
+  return true;
+}
+
+static bool write_text_file_atomic(const fs::path& p, const std::string& content, std::string& err) {
+  std::error_code ec;
+  fs::create_directories(p.parent_path(), ec);
+  if (ec) {
+    err = "Cannot create directory " + p.parent_path().string() + ": " + ec.message();
+    return false;
+  }
+  const fs::path tmp = p.string() + ".tmp." + std::to_string(long(::getpid()));
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      err = "Cannot open temp file for writing: " + tmp.string();
+      return false;
+    }
+    ofs.write(content.data(), std::streamsize(content.size()));
+    ofs.flush();
+    if (!ofs) {
+      err = "Failed writing temp file: " + tmp.string();
+      fs::remove(tmp, ec);
+      return false;
+    }
+  }
+  fs::rename(tmp, p, ec);
+  if (ec) {
+    err = "Atomic rename failed for " + p.string() + ": " + ec.message();
+    fs::remove(tmp, ec);
+    return false;
+  }
+  return true;
+}
+
+static bool run_subprocess(const std::string& executable,
+                           const std::vector<std::string>& args,
+                           std::string& combined_out,
+                           int& exit_code,
+                           std::string& err) {
+  @autoreleasepool {
+    NSTask* task = [[NSTask alloc] init];
+    if (executable.find('/') != std::string::npos) {
+      task.executableURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:executable.c_str()]];
+      NSMutableArray<NSString*>* ns_args = [NSMutableArray arrayWithCapacity:args.size()];
+      for (const auto& a : args) {
+        [ns_args addObject:[NSString stringWithUTF8String:a.c_str()]];
+      }
+      task.arguments = ns_args;
+    } else {
+      task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/env"];
+      NSMutableArray<NSString*>* ns_args = [NSMutableArray arrayWithCapacity:args.size() + 1];
+      [ns_args addObject:[NSString stringWithUTF8String:executable.c_str()]];
+      for (const auto& a : args) {
+        [ns_args addObject:[NSString stringWithUTF8String:a.c_str()]];
+      }
+      task.arguments = ns_args;
+    }
+
+    NSPipe* pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = pipe;
+
+    NSError* launch_err = nil;
+    if (![task launchAndReturnError:&launch_err]) {
+      err = "Failed to launch '" + executable + "': " +
+            (launch_err ? std::string(launch_err.localizedDescription.UTF8String) : "unknown error");
+      return false;
+    }
+
+    NSData* data = [[pipe fileHandleForReading] readDataToEndOfFile];
+    [task waitUntilExit];
+    exit_code = int(task.terminationStatus);
+    if (data && data.length > 0) {
+      NSString* str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+      if (str) combined_out = std::string(str.UTF8String);
+    } else {
+      combined_out.clear();
+    }
+    return true;
+  }
+}
+
+static std::string find_converter_script() {
+  std::error_code ec;
+  if (const char* env_p = std::getenv("BLAZINGTABLE_CONVERTER_SCRIPT"); env_p && env_p[0]) {
+    if (fs::is_regular_file(env_p, ec)) return env_p;
+  }
+
+  std::vector<fs::path> candidates;
+  uint32_t sz = 0;
+  _NSGetExecutablePath(nullptr, &sz);
+  if (sz > 0) {
+    std::string exe_buf(sz, '\0');
+    if (_NSGetExecutablePath(exe_buf.data(), &sz) == 0) {
+      fs::path exe_dir = fs::weakly_canonical(fs::path(exe_buf.c_str()), ec).parent_path();
+      if (!exe_dir.empty()) {
+        candidates.push_back(exe_dir / "tools" / "convert_v090_models.py");
+        candidates.push_back(exe_dir.parent_path() / "tools" / "convert_v090_models.py");
+        candidates.push_back(exe_dir.parent_path().parent_path() / "tools" / "convert_v090_models.py");
+        candidates.push_back(exe_dir.parent_path() / "share" / "blazingtable" / "convert_v090_models.py");
+      }
+    }
+  }
+  const fs::path cwd = fs::current_path(ec);
+  if (!cwd.empty()) {
+    candidates.push_back(cwd / "tools" / "convert_v090_models.py");
+    candidates.push_back(cwd.parent_path() / "tools" / "convert_v090_models.py");
+  }
+  // Source-relative fallback for dev/test builds.
+  candidates.push_back(fs::path(__FILE__).parent_path().parent_path().parent_path() / "tools" / "convert_v090_models.py");
+
+  for (const auto& c : candidates) {
+    if (fs::is_regular_file(c, ec)) {
+      return fs::weakly_canonical(c, ec).string();
+    }
+  }
+  return {};
+}
+
+static bool verify_mlmodelc_dir(const fs::path& mlc_dir, std::vector<std::string>& issues) {
+  std::error_code ec;
+  if (!fs::is_directory(mlc_dir, ec)) {
+    issues.push_back("missing compiled model dir: " + mlc_dir.filename().string());
+    return false;
+  }
+  const fs::path coremldata = mlc_dir / "coremldata.bin";
+  if (!fs::is_regular_file(coremldata, ec) || fs::file_size(coremldata, ec) == 0) {
+    issues.push_back("missing or empty coremldata.bin in " + mlc_dir.filename().string());
+    return false;
+  }
+  const fs::path metadata = mlc_dir / "metadata.json";
+  if (!fs::is_regular_file(metadata, ec) || fs::file_size(metadata, ec) == 0) {
+    issues.push_back("missing or empty metadata.json in " + mlc_dir.filename().string());
+    return false;
+  }
+  const fs::path weight_bin = mlc_dir / "weights" / "weight.bin";
+  if (fs::exists(mlc_dir / "weights", ec)) {
+    if (!fs::is_regular_file(weight_bin, ec) || fs::file_size(weight_bin, ec) == 0) {
+      issues.push_back("missing or empty weights/weight.bin in " + mlc_dir.filename().string());
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool parse_manifest_json(const fs::path& manifest_path, JsonVal& root_out, std::string& err) {
+  std::string raw;
+  if (!read_text_file(manifest_path, raw)) {
+    err = "Cannot read manifest.json";
+    return false;
+  }
+  JsonParser parser(raw);
+  if (!parser.parse(root_out, err) || !root_out.is_obj()) {
+    if (err.empty()) err = "manifest.json root is not a JSON object";
+    return false;
+  }
+  return true;
+}
+
+static void inspect_model_status(const CanonicalModelSpec& spec,
+                                 const fs::path& root,
+                                 const JsonVal* manifest_models_obj,
+                                 bool manifest_present,
+                                 bool manifest_valid,
+                                 ModelStatusEntry& out) {
+  out = ModelStatusEntry{};
+  out.id = spec.id;
+  out.task = spec.task;
+  out.subdir = spec.subdir;
+  out.compute_units = spec.compute_units;
+  out.license = spec.license;
+  out.backend = spec.backend;
+  const fs::path bundle = root / spec.subdir;
+  out.bundle_dir = bundle.string();
+  out.primary_path = (bundle / spec.primary_artifact).string();
+
+  std::error_code ec;
+  bool all_present = true;
+  bool all_valid = true;
+
+  for (const auto& entry : spec.required_entries) {
+    const fs::path p = bundle / entry;
+    if (ends_with(entry, ".mlmodelc")) {
+      if (!fs::is_directory(p, ec)) {
+        all_present = false;
+        all_valid = false;
+        out.missing_files.push_back(entry);
+      } else {
+        std::vector<std::string> mlc_issues;
+        if (!verify_mlmodelc_dir(p, mlc_issues)) {
+          all_valid = false;
+          out.issues.insert(out.issues.end(), mlc_issues.begin(), mlc_issues.end());
+        }
+      }
+    } else {
+      if (!fs::is_regular_file(p, ec) || fs::file_size(p, ec) == 0) {
+        all_present = false;
+        all_valid = false;
+        out.missing_files.push_back(entry);
+      }
+    }
+  }
+
+  // Known static SHA256 checks for required files regardless of manifest.
+  if (spec.id == "sam31") {
+    const fs::path vocab = bundle / "bpe_simple_vocab_16e6.txt.gz";
+    if (fs::is_regular_file(vocab, ec)) {
+      std::string hex, herr;
+      if (!ModelManager::sha256_file(vocab.string(), hex, herr) ||
+          hex != "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a") {
+        all_valid = false;
+        out.issues.push_back("SHA256 mismatch on bpe_simple_vocab_16e6.txt.gz");
+      }
+    }
+  }
+
+  // Check expected compiled weight.bin SHA256s for directly packaged CoreML models.
+  if (const auto* recipe = find_recipe(spec.id)) {
+    for (const auto& pkg : recipe->packages) {
+      const fs::path wbin = bundle / pkg.compiled_name / "weights" / "weight.bin";
+      for (const auto& blob : pkg.files) {
+        if (blob.rel_path == "Data/com.apple.CoreML/weights/weight.bin" &&
+            !blob.expected_sha256.empty() && fs::is_regular_file(wbin, ec)) {
+          std::string hex, herr;
+          if (!ModelManager::sha256_file(wbin.string(), hex, herr) || hex != blob.expected_sha256) {
+            all_valid = false;
+            out.issues.push_back("SHA256 mismatch on " + pkg.compiled_name + "/weights/weight.bin");
+          }
+        }
+      }
+    }
+  }
+
+  if (manifest_present) {
+    if (!manifest_valid) {
+      all_valid = false;
+      out.issues.push_back("manifest.json is corrupted");
+    } else if (manifest_models_obj) {
+      const JsonVal* entry = manifest_models_obj->get(spec.id);
+      if (entry && entry->is_obj()) {
+        const JsonVal* artifacts = entry->get("artifacts");
+        if (artifacts && artifacts->is_obj()) {
+          for (const auto& kv : artifacts->obj) {
+            if (!kv.second.is_str()) continue;
+            const fs::path ap = bundle / kv.first;
+            if (!fs::is_regular_file(ap, ec)) {
+              all_valid = false;
+              out.issues.push_back("manifest artifact missing: " + kv.first);
+            } else {
+              std::string hex, herr;
+              if (!ModelManager::sha256_file(ap.string(), hex, herr) ||
+                  hex != lowercase_str(kv.second.str)) {
+                all_valid = false;
+                out.issues.push_back("manifest SHA256 mismatch: " + kv.first);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  out.installed = all_present && all_valid;
+  out.verified = all_present && all_valid && manifest_present && manifest_valid &&
+                 manifest_models_obj && manifest_models_obj->get(spec.id) != nullptr;
+}
+
+static bool curl_download(const std::string& url, const fs::path& dst, std::string& err) {
+  std::error_code ec;
+  fs::create_directories(dst.parent_path(), ec);
+  const fs::path tmp = dst.string() + ".part." + std::to_string(long(::getpid()));
+  fs::remove(tmp, ec);
+  std::string cmd_out;
+  int rc = -1;
+  if (!run_subprocess("/usr/bin/curl",
+                      {"-fsSL", "--retry", "3", "--retry-delay", "1", "-o", tmp.string(), url},
+                      cmd_out, rc, err)) {
+    fs::remove(tmp, ec);
+    return false;
+  }
+  if (rc != 0) {
+    fs::remove(tmp, ec);
+    err = "curl failed (exit " + std::to_string(rc) + ") for " + url +
+          (cmd_out.empty() ? "" : ": " + cmd_out);
+    return false;
+  }
+  fs::rename(tmp, dst, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    err = "Failed to move downloaded file into place: " + ec.message();
+    return false;
+  }
+  return true;
+}
+
+static fs::path find_in_cache(const fs::path& cache_dir,
+                               const std::vector<std::string>& subdirs,
+                               const std::string& rel_name,
+                               bool want_dir) {
+  if (cache_dir.empty()) return {};
+  std::error_code ec;
+  std::vector<fs::path> cands = {cache_dir / rel_name};
+  for (const auto& sd : subdirs) {
+    cands.push_back(cache_dir / sd / rel_name);
+  }
+  for (const auto& c : cands) {
+    if (want_dir ? fs::is_directory(c, ec) : fs::is_regular_file(c, ec)) {
+      return c;
+    }
+  }
+  return {};
+}
+
+static bool copy_tree_overwrite(const fs::path& src, const fs::path& dst, std::string& err) {
+  std::error_code ec;
+  fs::remove_all(dst, ec);
+  fs::create_directories(dst.parent_path(), ec);
+  fs::copy(src, dst, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+  if (ec) {
+    err = "Failed copying " + src.string() + " -> " + dst.string() + ": " + ec.message();
+    return false;
+  }
+  return true;
+}
+
+static bool atomic_replace_dir(const fs::path& staged_dir, const fs::path& dst_dir, std::string& err) {
+  std::error_code ec;
+  fs::create_directories(dst_dir.parent_path(), ec);
+  const fs::path backup = dst_dir.string() + ".bak." + std::to_string(long(::getpid()));
+  fs::remove_all(backup, ec);
+  bool had_existing = fs::exists(dst_dir, ec);
+  if (had_existing) {
+    fs::rename(dst_dir, backup, ec);
+    if (ec) {
+      err = "Failed moving existing directory " + dst_dir.string() + ": " + ec.message();
+      return false;
+    }
+  }
+  fs::rename(staged_dir, dst_dir, ec);
+  if (ec) {
+    if (had_existing) fs::rename(backup, dst_dir, ec);
+    err = "Failed moving staged directory into " + dst_dir.string() + ": " + ec.message();
+    return false;
+  }
+  if (had_existing) {
+    fs::remove_all(backup, ec);
+  }
+  return true;
+}
+
+static void record_mlmodelc_hashes(const fs::path& bundle_dir,
+                                   const std::string& mlc_name,
+                                   std::map<std::string, std::string>& artifacts) {
+  std::error_code ec;
+  for (const char* rel : {"coremldata.bin", "metadata.json", "model.mil", "weights/weight.bin"}) {
+    const fs::path p = bundle_dir / mlc_name / rel;
+    if (fs::is_regular_file(p, ec)) {
+      std::string hex, herr;
+      if (ModelManager::sha256_file(p.string(), hex, herr)) {
+        artifacts[mlc_name + "/" + rel] = hex;
+      }
+    }
+  }
+}
+
+static std::string serialize_manifest(const std::map<std::string, JsonVal>& models_map) {
+  std::ostringstream os;
+  os << "{\n"
+     << "  \"schema\": \"blazingtable-models-manifest\",\n"
+     << "  \"version\": 1,\n"
+     << "  \"blazingtable_version\": \"" << BLAZINGTABLE_VERSION << "\",\n"
+     << "  \"models\": {\n";
+  size_t idx = 0;
+  for (const auto& [mid, val] : models_map) {
+    if (idx++) os << ",\n";
+    os << "    \"" << json_esc(mid) << "\": {\n"
+       << "      \"id\": \"" << json_esc(val.get_s("id", mid)) << "\",\n"
+       << "      \"task\": \"" << json_esc(val.get_s("task", "")) << "\",\n"
+       << "      \"compute_units\": \"" << json_esc(val.get_s("compute_units", "")) << "\",\n"
+       << "      \"license\": \"" << json_esc(val.get_s("license", "")) << "\"";
+    const std::string src_sha = val.get_s("source_sha256", "");
+    if (!src_sha.empty()) {
+      os << ",\n      \"source_sha256\": \"" << json_esc(src_sha) << "\"";
+    }
+    os << ",\n      \"artifacts\": {\n";
+    if (const auto* arts = val.get("artifacts"); arts && arts->is_obj()) {
+      size_t aidx = 0;
+      for (const auto& [k, v] : arts->obj) {
+        if (!v.is_str()) continue;
+        if (aidx++) os << ",\n";
+        os << "        \"" << json_esc(k) << "\": \"" << json_esc(v.str) << "\"";
+      }
+    }
+    os << "\n      }\n    }";
+  }
+  os << "\n  }\n}\n";
+  return os.str();
+}
+
+}  // namespace
+
+const std::vector<CanonicalModelSpec>& ModelManager::canonical_models() {
+  static const std::vector<CanonicalModelSpec> kCanonicalModels = {
+      {
+          "sam31",
+          "ai_mask",
+          "sam31",
+          "CPU_AND_GPU",
+          "SAM License",
+          "coreml_sam31_birefnet_gpu",
+          "SAM3.1_ImageEncoder_FP16.mlmodelc",
+          {"SAM3.1_ImageEncoder_FP16.mlmodelc",
+           "SAM3.1_TextEncoder_FP16.mlmodelc",
+           "SAM3.1_Detector_FP16.mlmodelc",
+           "bpe_simple_vocab_16e6.txt.gz",
+           "LICENSE"},
+          {"SAM3.1_GeometryEncoder_FP16.mlmodelc"},
+      },
+      {
+          "birefnet_v2",
+          "ai_mask",
+          "birefnet_v2",
+          "CPU_AND_GPU",
+          "MIT",
+          "coreml_sam31_birefnet_gpu",
+          "birefnet_v2_lite_1024_fp16.mlmodelc",
+          {"birefnet_v2_lite_1024_fp16.mlmodelc", "LICENSE"},
+          {},
+      },
+      {
+          "ansel_raw_denoise",
+          "ai_raw_denoise",
+          "ansel_raw_denoise",
+          "ALL",
+          "GPL-3.0",
+          "coreml_ansel_raw_ane",
+          "ansel_raw_denoise_large_512.mlmodelc",
+          {"ansel_raw_denoise_large_512.mlmodelc"},
+          {},
+      },
+      {
+          "scunet_rgb_denoise",
+          "ai_denoise",
+          "scunet_rgb_denoise",
+          "CPU_AND_GPU",
+          "Apache-2.0",
+          "coreml_scunet_rgb_gpu",
+          "scunet_color_real_psnr_256.mlmodelc",
+          {"scunet_color_real_psnr_256.mlmodelc"},
+          {},
+      },
+      {
+          "realplksr_2x",
+          "ai_upscale",
+          "realplksr",
+          "CPU_AND_GPU",
+          "MIT",
+          "coreml_realplksr_2x_gpu",
+          "RealPLKSR-2x.mlmodelc",
+          {"RealPLKSR-2x.mlmodelc", "LICENSE"},
+          {},
+      },
+      {
+          "realplksr_4x",
+          "ai_upscale",
+          "realplksr",
+          "CPU_AND_GPU",
+          "MIT",
+          "coreml_realplksr_4x_gpu",
+          "RealPLKSR-4x.mlmodelc",
+          {"RealPLKSR-4x.mlmodelc", "LICENSE"},
+          {},
+      },
+  };
+  return kCanonicalModels;
+}
+
+const CanonicalModelSpec* ModelManager::find_canonical_model(const std::string& model_id) {
+  for (const auto& m : canonical_models()) {
+    if (m.id == model_id) return &m;
+  }
+  return nullptr;
+}
+
+std::string ModelManager::default_models_dir() {
+  if (const char* env_d = std::getenv("BLAZINGTABLE_MODELS"); env_d && env_d[0]) {
+    return env_d;
+  }
+  if (const char* home = std::getenv("HOME"); home && home[0]) {
+    return (fs::path(home) / ".local" / "share" / "blazingtable" / "models").string();
+  }
+  return "/tmp/blazingtable/models";
+}
+
+std::string ModelManager::format_model_not_installed_error(const std::string& model_id,
+                                                           const std::string& task,
+                                                           const std::string& models_dir) {
+  return "[MODEL_NOT_INSTALLED] Required model '" + model_id + "' for '" + task +
+         "' is not installed in '" + models_dir +
+         "'. Run: blazingtable models install --model " + model_id;
+}
+
+bool ModelManager::sha256_file(const std::string& path, std::string& hex_out, std::string& err) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) {
+    err = "Cannot open file for SHA256: " + path;
+    return false;
+  }
+  CC_SHA256_CTX ctx;
+  CC_SHA256_Init(&ctx);
+  std::array<char, 1 << 16> buf{};
+  while (ifs) {
+    ifs.read(buf.data(), std::streamsize(buf.size()));
+    std::streamsize got = ifs.gcount();
+    if (got > 0) CC_SHA256_Update(&ctx, buf.data(), CC_LONG(got));
+  }
+  if (ifs.bad()) {
+    err = "IO error reading file for SHA256: " + path;
+    return false;
+  }
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256_Final(digest, &ctx);
+  static constexpr char kHex[] = "0123456789abcdef";
+  hex_out.resize(CC_SHA256_DIGEST_LENGTH * 2);
+  for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+    hex_out[2 * i] = kHex[(digest[i] >> 4) & 0xF];
+    hex_out[2 * i + 1] = kHex[digest[i] & 0xF];
+  }
+  return true;
+}
+
+bool ModelManager::resolve_model_bundle(const std::string& model_id,
+                                        const std::string& task,
+                                        ModelBundlePaths& out,
+                                        std::string& err,
+                                        const std::string& dir_override) {
+  out = ModelBundlePaths{};
+  const std::string root = dir_override.empty() ? default_models_dir() : dir_override;
+  const CanonicalModelSpec* spec = find_canonical_model(model_id);
+  if (!spec) {
+    err = "[MODEL_NOT_INSTALLED] Unknown canonical model '" + model_id + "' for '" + task + "'.";
+    return false;
+  }
+
+  std::error_code ec;
+  const fs::path manifest_path = fs::path(root) / "manifest.json";
+  const bool manifest_present = fs::exists(manifest_path, ec);
+  JsonVal manifest_root;
+  std::string merr;
+  const bool manifest_valid = manifest_present ? parse_manifest_json(manifest_path, manifest_root, merr) : false;
+  const JsonVal* models_obj = manifest_valid ? manifest_root.get("models") : nullptr;
+
+  ModelStatusEntry status;
+  inspect_model_status(*spec, fs::path(root), models_obj, manifest_present, manifest_valid, status);
+  if (!status.installed) {
+    err = format_model_not_installed_error(model_id, task.empty() ? spec->task : task, root);
+    if (!status.issues.empty()) {
+      err += " (" + status.issues.front() + ")";
+    }
+    return false;
+  }
+
+  out.model_id = spec->id;
+  out.models_root = root;
+  out.bundle_dir = status.bundle_dir;
+  out.compute_units = spec->compute_units;
+  out.primary_path = status.primary_path;
+  out.named_paths["primary"] = status.primary_path;
+
+  const fs::path bundle(status.bundle_dir);
+  for (const auto& entry : spec->required_entries) {
+    const std::string full = (bundle / entry).string();
+    out.named_paths[entry] = full;
+    if (ends_with(entry, ".mlmodelc")) {
+      out.compiled_model_paths.push_back(full);
+    }
+  }
+  for (const auto& entry : spec->optional_entries) {
+    const fs::path opt = bundle / entry;
+    if (fs::exists(opt, ec)) {
+      out.named_paths[entry] = opt.string();
+      if (ends_with(entry, ".mlmodelc")) {
+        out.compiled_model_paths.push_back(opt.string());
+      }
+    }
+  }
+  return true;
+}
+
+bool ModelManager::resolve_compiled_model(const std::string& model_id,
+                                          std::string& out_path,
+                                          std::string& out_err,
+                                          const std::string& dir_override) {
+  ModelBundlePaths bundle;
+  const CanonicalModelSpec* spec = find_canonical_model(model_id);
+  const std::string task = spec ? spec->task : "ai";
+  if (!resolve_model_bundle(model_id, task, bundle, out_err, dir_override)) {
+    out_path.clear();
+    return false;
+  }
+  out_path = bundle.primary_path;
+  return true;
+}
+
+ModelListReport ModelManager::list_models(const std::string& dir_override) {
+  ModelListReport report;
+  report.models_dir = dir_override.empty() ? default_models_dir() : dir_override;
+
+  std::error_code ec;
+  const fs::path root(report.models_dir);
+  const fs::path manifest_path = root / "manifest.json";
+  const bool manifest_present = fs::exists(manifest_path, ec);
+  JsonVal manifest_root;
+  std::string merr;
+  const bool manifest_valid = manifest_present ? parse_manifest_json(manifest_path, manifest_root, merr) : false;
+  const JsonVal* models_obj = manifest_valid ? manifest_root.get("models") : nullptr;
+
+  for (const auto& spec : canonical_models()) {
+    ModelStatusEntry entry;
+    inspect_model_status(spec, root, models_obj, manifest_present, manifest_valid, entry);
+    report.models.push_back(std::move(entry));
+  }
+  return report;
+}
+
+ModelVerifyReport ModelManager::verify_models(const std::string& model_filter,
+                                              const std::string& dir_override) {
+  ModelVerifyReport report;
+  report.models_dir = dir_override.empty() ? default_models_dir() : dir_override;
+
+  const bool all = model_filter.empty() || model_filter == "all";
+  if (!all && !find_canonical_model(model_filter)) {
+    report.ok = false;
+    report.error = "Unknown model id '" + model_filter + "'";
+    return report;
+  }
+
+  std::error_code ec;
+  const fs::path root(report.models_dir);
+  const fs::path manifest_path = root / "manifest.json";
+  const bool manifest_present = fs::exists(manifest_path, ec);
+  JsonVal manifest_root;
+  std::string merr;
+  const bool manifest_valid = manifest_present ? parse_manifest_json(manifest_path, manifest_root, merr) : false;
+  const JsonVal* models_obj = manifest_valid ? manifest_root.get("models") : nullptr;
+
+  for (const auto& spec : canonical_models()) {
+    if (!all && spec.id != model_filter) continue;
+    ModelStatusEntry entry;
+    inspect_model_status(spec, root, models_obj, manifest_present, manifest_valid, entry);
+    if (!entry.installed || !entry.verified) {
+      report.ok = false;
+      if (report.error.empty()) {
+        report.error = format_model_not_installed_error(spec.id, spec.task, report.models_dir);
+        if (!entry.issues.empty()) report.error += " (" + entry.issues.front() + ")";
+      }
+    }
+    report.models.push_back(std::move(entry));
+  }
+  return report;
+}
+
+bool ModelManager::install_models(const std::string& model_filter,
+                                  const std::string& dir_override,
+                                  const std::string& cache_dir,
+                                  const std::string& converter_python,
+                                  std::string& log_out,
+                                  std::string& err) {
+  std::ostringstream log;
+  const std::string root_str = dir_override.empty() ? default_models_dir() : dir_override;
+  const fs::path root(root_str);
+  const fs::path cache(cache_dir);
+  const bool all = model_filter.empty() || model_filter == "all";
+
+  std::vector<const CanonicalModelSpec*> targets;
+  if (all) {
+    for (const auto& m : canonical_models()) targets.push_back(&m);
+  } else {
+    const CanonicalModelSpec* spec = find_canonical_model(model_filter);
+    if (!spec) {
+      err = "Unknown model id '" + model_filter + "'";
+      return false;
+    }
+    targets.push_back(spec);
+  }
+
+  std::error_code ec;
+  fs::create_directories(root, ec);
+  if (ec) {
+    err = "Cannot create models directory '" + root.string() + "': " + ec.message();
+    return false;
+  }
+
+  // Load any existing manifest so single-model installs preserve sibling entries.
+  std::map<std::string, JsonVal> manifest_models;
+  const fs::path manifest_path = root / "manifest.json";
+  if (fs::exists(manifest_path, ec)) {
+    JsonVal existing;
+    std::string perr;
+    if (parse_manifest_json(manifest_path, existing, perr)) {
+      if (const auto* m = existing.get("models"); m && m->is_obj()) {
+        manifest_models = m->obj;
+      }
+    }
+  }
+
+  std::string python_bin = converter_python;
+  if (python_bin.empty()) {
+    if (const char* env_py = std::getenv("BLAZINGTABLE_PYTHON"); env_py && env_py[0]) {
+      python_bin = env_py;
+    } else {
+      python_bin = "python3";
+    }
+  }
+
+  const fs::path staging_root = root / (".staging_" + std::to_string(long(::getpid())));
+  auto cleanup_staging = [&]() {
+    std::error_code cec;
+    fs::remove_all(staging_root, cec);
+  };
+
+  for (const CanonicalModelSpec* spec : targets) {
+    const ModelInstallRecipe* recipe = find_recipe(spec->id);
+    if (!recipe) {
+      cleanup_staging();
+      err = "Internal error: missing install recipe for " + spec->id;
+      return false;
+    }
+    const fs::path stage = staging_root / spec->id;
+    const fs::path stage_pkg_dir = stage / "packages";
+    const fs::path stage_out = stage / "out";
+    fs::create_directories(stage_pkg_dir, ec);
+    fs::create_directories(stage_out, ec);
+
+    std::string source_sha256;
+    std::map<std::string, std::string> artifact_hashes;
+
+    if (recipe->uses_converter) {
+      const std::string conv_script = find_converter_script();
+      if (conv_script.empty()) {
+        cleanup_staging();
+        err = "Cannot locate tools/convert_v090_models.py (set BLAZINGTABLE_CONVERTER_SCRIPT)";
+        return false;
+      }
+
+      fs::path weight_src = find_in_cache(cache, {spec->subdir, "weights"}, recipe->raw_weight_filename, false);
+      fs::path staged_weight = stage / recipe->raw_weight_filename;
+      if (!weight_src.empty()) {
+        fs::copy_file(weight_src, staged_weight, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+          cleanup_staging();
+          err = "Failed copying cached weight " + weight_src.string() + ": " + ec.message();
+          return false;
+        }
+        log << "[" << spec->id << "] Using cached weight: " << weight_src.string() << "\n";
+      } else {
+        log << "[" << spec->id << "] Downloading " << recipe->raw_weight_url << "\n";
+        if (!curl_download(recipe->raw_weight_url, staged_weight, err)) {
+          cleanup_staging();
+          return false;
+        }
+      }
+
+      std::string actual_sha;
+      if (!sha256_file(staged_weight.string(), actual_sha, err)) {
+        cleanup_staging();
+        return false;
+      }
+      if (actual_sha != lowercase_str(recipe->raw_weight_sha256)) {
+        cleanup_staging();
+        err = "SHA256 verification failed for " + recipe->raw_weight_filename +
+              ": expected " + recipe->raw_weight_sha256 + ", got " + actual_sha;
+        return false;
+      }
+      source_sha256 = actual_sha;
+      log << "[" << spec->id << "] SHA256 verified: " << actual_sha << "\n";
+
+      const fs::path mlpkg_path = stage_pkg_dir / recipe->converted_package_name;
+      std::string py_out;
+      int py_rc = -1;
+      if (!run_subprocess(python_bin,
+                          {conv_script,
+                           "--model", spec->id,
+                           "--input", staged_weight.string(),
+                           "--output", mlpkg_path.string(),
+                           "--verify-sha256"},
+                          py_out, py_rc, err)) {
+        cleanup_staging();
+        return false;
+      }
+      if (py_rc != 0) {
+        cleanup_staging();
+        err = "Model conversion failed for '" + spec->id + "' (exit " + std::to_string(py_rc) + "): " + py_out;
+        return false;
+      }
+      log << "[" << spec->id << "] Converted -> " << recipe->converted_package_name << "\n";
+
+      std::string cc_out;
+      int cc_rc = -1;
+      if (!run_subprocess("/usr/bin/xcrun",
+                          {"coremlcompiler", "compile", mlpkg_path.string(), stage_out.string()},
+                          cc_out, cc_rc, err)) {
+        cleanup_staging();
+        return false;
+      }
+      if (cc_rc != 0) {
+        cleanup_staging();
+        err = "xcrun coremlcompiler failed for '" + spec->id + "' (exit " + std::to_string(cc_rc) + "): " + cc_out;
+        return false;
+      }
+      log << "[" << spec->id << "] Compiled -> " << recipe->compiled_name << "\n";
+    } else {
+      for (const auto& pkg : recipe->packages) {
+        const fs::path staged_pkg = stage_pkg_dir / pkg.package_name;
+        fs::path cached_pkg = find_in_cache(cache, pkg.cache_subdirs, pkg.package_name, true);
+        if (!cached_pkg.empty()) {
+          if (!copy_tree_overwrite(cached_pkg, staged_pkg, err)) {
+            cleanup_staging();
+            return false;
+          }
+          log << "[" << spec->id << "] Using cached package: " << cached_pkg.string() << "\n";
+        } else {
+          for (const auto& blob : pkg.files) {
+            log << "[" << spec->id << "] Downloading " << blob.url << "\n";
+            if (!curl_download(blob.url, staged_pkg / blob.rel_path, err)) {
+              cleanup_staging();
+              return false;
+            }
+          }
+        }
+
+        for (const auto& blob : pkg.files) {
+          const fs::path bf = staged_pkg / blob.rel_path;
+          if (!fs::is_regular_file(bf, ec) || fs::file_size(bf, ec) == 0) {
+            cleanup_staging();
+            err = "Missing or empty CoreML package file: " + pkg.package_name + "/" + blob.rel_path;
+            return false;
+          }
+          if (!blob.expected_sha256.empty()) {
+            std::string actual_sha;
+            if (!sha256_file(bf.string(), actual_sha, err)) {
+              cleanup_staging();
+              return false;
+            }
+            if (actual_sha != lowercase_str(blob.expected_sha256)) {
+              cleanup_staging();
+              err = "SHA256 mismatch on " + pkg.package_name + "/" + blob.rel_path +
+                    ": expected " + blob.expected_sha256 + ", got " + actual_sha;
+              return false;
+            }
+            log << "[" << spec->id << "] Verified " << pkg.package_name << " SHA256: " << actual_sha << "\n";
+          }
+        }
+
+        std::string cc_out;
+        int cc_rc = -1;
+        if (!run_subprocess("/usr/bin/xcrun",
+                            {"coremlcompiler", "compile", staged_pkg.string(), stage_out.string()},
+                            cc_out, cc_rc, err)) {
+          cleanup_staging();
+          return false;
+        }
+        if (cc_rc != 0) {
+          cleanup_staging();
+          err = "xcrun coremlcompiler failed for '" + pkg.package_name + "' (exit " +
+                std::to_string(cc_rc) + "): " + cc_out;
+          return false;
+        }
+        log << "[" << spec->id << "] Compiled -> " << pkg.compiled_name << "\n";
+      }
+    }
+
+    // Fetch/copy auxiliary files (CLIP BPE vocab, LICENSEs)
+    std::vector<std::string> cache_dirs_for_aux = {spec->subdir};
+    for (const auto& pkg : recipe->packages) {
+      cache_dirs_for_aux.insert(cache_dirs_for_aux.end(), pkg.cache_subdirs.begin(), pkg.cache_subdirs.end());
+    }
+    for (const auto& aux : recipe->aux_files) {
+      const fs::path dst_aux = stage_out / aux.rel_path;
+      fs::path cached_aux = find_in_cache(cache, cache_dirs_for_aux, aux.rel_path, false);
+      if (!cached_aux.empty()) {
+        fs::copy_file(cached_aux, dst_aux, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+          cleanup_staging();
+          err = "Failed copying cached auxiliary file " + cached_aux.string() + ": " + ec.message();
+          return false;
+        }
+        log << "[" << spec->id << "] Using cached " << aux.rel_path << "\n";
+      } else {
+        log << "[" << spec->id << "] Downloading " << aux.url << "\n";
+        if (!curl_download(aux.url, dst_aux, err)) {
+          cleanup_staging();
+          return false;
+        }
+      }
+      if (!fs::is_regular_file(dst_aux, ec) || fs::file_size(dst_aux, ec) == 0) {
+        cleanup_staging();
+        err = "Missing or empty auxiliary file: " + aux.rel_path;
+        return false;
+      }
+      if (!aux.expected_sha256.empty()) {
+        std::string actual_sha;
+        if (!sha256_file(dst_aux.string(), actual_sha, err)) {
+          cleanup_staging();
+          return false;
+        }
+        if (actual_sha != lowercase_str(aux.expected_sha256)) {
+          cleanup_staging();
+          err = "SHA256 mismatch on " + aux.rel_path + ": expected " + aux.expected_sha256 +
+                ", got " + actual_sha;
+          return false;
+        }
+      }
+    }
+
+    // Move artifacts into <root>/<spec->subdir>/.
+    // Note realplksr_2x and realplksr_4x share subdir "realplksr", so move each artifact atomically
+    // without wiping sibling artifacts in the shared subdir.
+    const fs::path final_bundle = root / spec->subdir;
+    fs::create_directories(final_bundle, ec);
+    if (ec) {
+      cleanup_staging();
+      err = "Cannot create model directory " + final_bundle.string() + ": " + ec.message();
+      return false;
+    }
+
+    for (const auto& entry : spec->required_entries) {
+      const fs::path src_e = stage_out / entry;
+      const fs::path dst_e = final_bundle / entry;
+      if (ends_with(entry, ".mlmodelc")) {
+        if (!atomic_replace_dir(src_e, dst_e, err)) {
+          cleanup_staging();
+          return false;
+        }
+        record_mlmodelc_hashes(final_bundle, entry, artifact_hashes);
+      } else {
+        fs::path tmp_f = dst_e.string() + ".tmp." + std::to_string(long(::getpid()));
+        fs::copy_file(src_e, tmp_f, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+          cleanup_staging();
+          err = "Failed staging auxiliary file " + entry + ": " + ec.message();
+          return false;
+        }
+        fs::rename(tmp_f, dst_e, ec);
+        if (ec) {
+          fs::remove(tmp_f, ec);
+          cleanup_staging();
+          err = "Failed installing auxiliary file " + entry + ": " + ec.message();
+          return false;
+        }
+        std::string hex, herr;
+        if (sha256_file(dst_e.string(), hex, herr)) {
+          artifact_hashes[entry] = hex;
+        }
+      }
+    }
+
+    JsonVal mentry;
+    mentry.kind = JsonVal::Object;
+    auto make_str = [](const std::string& s) {
+      JsonVal v;
+      v.kind = JsonVal::String;
+      v.str = s;
+      return v;
+    };
+    mentry.obj["id"] = make_str(spec->id);
+    mentry.obj["task"] = make_str(spec->task);
+    mentry.obj["compute_units"] = make_str(spec->compute_units);
+    mentry.obj["license"] = make_str(spec->license);
+    if (!source_sha256.empty()) mentry.obj["source_sha256"] = make_str(source_sha256);
+    JsonVal arts;
+    arts.kind = JsonVal::Object;
+    for (const auto& [k, v] : artifact_hashes) {
+      arts.obj[k] = make_str(v);
+    }
+    mentry.obj["artifacts"] = std::move(arts);
+    manifest_models[spec->id] = std::move(mentry);
+  }
+
+  cleanup_staging();
+
+  if (!write_text_file_atomic(manifest_path, serialize_manifest(manifest_models), err)) {
+    return false;
+  }
+  log << "Wrote manifest: " << manifest_path.string() << "\n";
+  log_out = log.str();
+  return true;
+}
+
+std::string format_models_list_json(const std::string& dir_override) {
+  const ModelListReport rep = ModelManager::list_models(dir_override);
+
+  auto find_installed = [&](const std::string& id) -> bool {
+    for (const auto& m : rep.models) {
+      if (m.id == id) return m.installed;
+    }
+    return false;
+  };
+  const bool has_mask = find_installed("sam31") && find_installed("birefnet_v2");
+  const bool has_raw = find_installed("ansel_raw_denoise");
+  const bool has_rgb = find_installed("scunet_rgb_denoise");
+  const bool has_up2 = find_installed("realplksr_2x");
+  const bool has_up4 = find_installed("realplksr_4x");
+
+  std::ostringstream os;
+  os << "{\n"
+     << "  \"version\": \"" << BLAZINGTABLE_VERSION << "\",\n"
+     << "  \"onnx_runtime\": false,\n"
+     << "  \"apple_silicon_native\": true,\n"
+     << "  \"models_dir\": \"" << json_esc(rep.models_dir) << "\",\n"
+     << "  \"models\": [\n";
+  for (size_t i = 0; i < rep.models.size(); ++i) {
+    const auto& m = rep.models[i];
+    if (i) os << ",\n";
+    os << "    {\"id\":\"" << json_esc(m.id)
+       << "\",\"task\":\"" << json_esc(m.task)
+       << "\",\"backend\":\"" << json_esc(m.backend)
+       << "\",\"compute_units\":\"" << json_esc(m.compute_units)
+       << "\",\"license\":\"" << json_esc(m.license)
+       << "\",\"installed\":" << (m.installed ? "true" : "false")
+       << ",\"verified\":" << (m.verified ? "true" : "false")
+       << ",\"path\":\"" << json_esc(m.primary_path) << "\"}";
+  }
+  os << "\n  ],\n  \"tasks\": [\n"
+     << "    {\"task\":\"ai_mask\",\"active_backend\":\"coreml_sam31_birefnet_gpu\""
+     << ",\"coreml_installed\":" << (has_mask ? "true" : "false")
+     << ",\"coreml_executed\":" << (has_mask ? "true" : "false")
+     << ",\"modes\":[\"subject\",\"background\",\"sky\",\"skin\",\"hair\",\"eyes\",\"teeth\",\"clothes\",\"point\",\"box\",\"text\",\"exemplar\"]},\n"
+     << "    {\"task\":\"ai_raw_denoise\",\"active_backend\":\"coreml_ansel_raw_ane\""
+     << ",\"coreml_installed\":" << (has_raw ? "true" : "false")
+     << ",\"coreml_executed\":" << (has_raw ? "true" : "false")
+     << ",\"cfa\":[\"bayer\",\"xtrans\"],\"stage\":\"pre_demosaic_cfa\"},\n"
+     << "    {\"task\":\"ai_denoise\",\"active_backend\":\"coreml_scunet_rgb_gpu\""
+     << ",\"coreml_installed\":" << (has_rgb ? "true" : "false")
+     << ",\"coreml_executed\":" << (has_rgb ? "true" : "false")
+     << ",\"stage\":\"post_demosaic_rgb\"},\n"
+     << "    {\"task\":\"ai_upscale\",\"active_backend\":\"coreml_realplksr_2x_gpu\""
+     << ",\"active_backends\":[\"coreml_realplksr_2x_gpu\",\"coreml_realplksr_4x_gpu\"]"
+     << ",\"coreml_installed\":" << ((has_up2 || has_up4) ? "true" : "false")
+     << ",\"coreml_executed\":" << ((has_up2 || has_up4) ? "true" : "false")
+     << ",\"scales\":[2,4],\"recommended_sharpness\":0.0}\n"
+     << "  ]\n}\n";
+  return os.str();
+}
+
+}  // namespace bt
