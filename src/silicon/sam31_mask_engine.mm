@@ -207,6 +207,57 @@ void guided_filter_rgb_f32(const float* guide_r,
   }
 }
 
+// Fast confidence-weighted Joint Bilateral filter on 288->1024 boundary bands.
+// Weights confident interior/exterior pixels higher than ambiguous transition halos
+// so low-res spillover onto contrasting backgrounds (e.g. dark beanies/bricks) collapses.
+void joint_bilateral_conf_band_f32(const std::vector<float>& gr,
+                                   const std::vector<float>& gg,
+                                   const std::vector<float>& gb,
+                                   const std::vector<uint8_t>& active,
+                                   std::vector<float>& mask,
+                                   uint32_t w,
+                                   uint32_t h,
+                                   int rad,
+                                   int step,
+                                   float sig_c,
+                                   float sig_s,
+                                   float conf_gamma) {
+  std::vector<float> out = mask;
+  const float ic2 = -0.5f / std::max(sig_c * sig_c, 1e-6f);
+  const float is2 = -0.5f / std::max(sig_s * sig_s, 1e-6f);
+  const int iw = int(w);
+  const int ih = int(h);
+  for (int y = 0; y < ih; ++y) {
+    for (int x = 0; x < iw; ++x) {
+      const size_t i = size_t(y) * w + size_t(x);
+      if (!active[i]) continue;
+      const float r0 = gr[i], g0 = gg[i], b0 = gb[i];
+      float num = 0.0f;
+      float den = 0.0f;
+      for (int dy = -rad; dy <= rad; dy += step) {
+        const int yy = std::clamp(y + dy, 0, ih - 1);
+        const size_t rrow = size_t(yy) * w;
+        const float dy2 = float(dy * dy);
+        for (int dx = -rad; dx <= rad; dx += step) {
+          const int xx = std::clamp(x + dx, 0, iw - 1);
+          const size_t j = rrow + size_t(xx);
+          const float mj = mask[j];
+          const float cw = 0.08f + 0.92f * std::pow(std::fabs(2.0f * mj - 1.0f), conf_gamma);
+          const float dr = gr[j] - r0;
+          const float dg = gg[j] - g0;
+          const float db = gb[j] - b0;
+          const float wt = cw * std::exp((dr * dr + dg * dg + db * db) * ic2 +
+                                         (float(dx * dx) + dy2) * is2);
+          num += wt * mj;
+          den += wt;
+        }
+      }
+      out[i] = num / std::max(den, 1e-8f);
+    }
+  }
+  mask.swap(out);
+}
+
 void build_rgb_guide_f32(const uint8_t* px,
                          uint32_t src_w,
                          uint32_t src_h,
@@ -238,6 +289,81 @@ void build_rgb_guide_f32(const uint8_t* px,
       out_r[row_off + dx] = float(p[r_off]) * inv255;
       out_g[row_off + dx] = float(p[g_off]) * inv255;
       out_b[row_off + dx] = float(p[b_off]) * inv255;
+    }
+  }
+}
+
+// Suppresses giant out-of-focus foreground silhouette domes in ai.hair that have
+// near-zero BiRefNet response and low local RGB gradient texture (unlike sharp crowd hair).
+void suppress_oof_non_biref_hair_silhouettes(const uint8_t* px,
+                                            uint32_t uw,
+                                            uint32_t uh,
+                                            uint32_t ch,
+                                            bool is_bgra,
+                                            const std::vector<float>& biref_1024,
+                                            std::vector<float>& mask_1024) {
+  std::vector<float> gr, gg, gb;
+  build_rgb_guide_f32(px, uw, uh, ch, is_bgra, kBiRefSize, kBiRefSize, gr, gg, gb);
+  const size_t N = size_t(kBiRefSize) * kBiRefSize;
+  // 3x3 smoothed luma cancels high-ISO preview shot noise before measuring focus sharpness.
+  std::vector<float> luma(N), lsmooth(N);
+  for (size_t i = 0; i < N; ++i) {
+    luma[i] = 0.299f * gr[i] + 0.587f * gg[i] + 0.114f * gb[i];
+  }
+  {
+    std::vector<float> tmp;
+    box_blur_f32(luma.data(), lsmooth.data(), kBiRefSize, kBiRefSize, 2, tmp);
+  }
+  std::vector<uint8_t> vis(N, 0);
+  std::vector<size_t> comp;
+  std::vector<float> grads;
+  const int w = int(kBiRefSize);
+  for (uint32_t y = 0; y < kBiRefSize; ++y) {
+    for (uint32_t x = 0; x < kBiRefSize; ++x) {
+      const size_t idx = size_t(y) * kBiRefSize + x;
+      if (vis[idx] || mask_1024[idx] < 0.25f) continue;
+      std::queue<size_t> q;
+      q.push(idx);
+      vis[idx] = 1;
+      comp.clear();
+      float br_max = 0.0f;
+      while (!q.empty()) {
+        const size_t cur = q.front();
+        q.pop();
+        comp.push_back(cur);
+        if (biref_1024[cur] > br_max) br_max = biref_1024[cur];
+        const int cx = int(cur % kBiRefSize);
+        const int cy = int(cur / kBiRefSize);
+        const int dx4[4] = {-1, 1, 0, 0};
+        const int dy4[4] = {0, 0, -1, 1};
+        for (int k = 0; k < 4; ++k) {
+          const int nx = cx + dx4[k], ny = cy + dy4[k];
+          if (nx < 0 || ny < 0 || nx >= w || ny >= w) continue;
+          const size_t nidx = size_t(ny) * kBiRefSize + size_t(nx);
+          if (!vis[nidx] && mask_1024[nidx] >= 0.25f) {
+            vis[nidx] = 1;
+            q.push(nidx);
+          }
+        }
+      }
+      if (comp.size() < 4000u || br_max >= 0.08f) continue;
+      grads.clear();
+      grads.reserve(comp.size() / 2u + 1u);
+      for (size_t k = 0; k < comp.size(); k += 2u) {
+        const size_t cur = comp[k];
+        const uint32_t cx = uint32_t(cur % kBiRefSize);
+        const uint32_t cy = uint32_t(cur / kBiRefSize);
+        if (cx < 2u || cy < 2u || cx + 2u >= kBiRefSize || cy + 2u >= kBiRefSize) continue;
+        const float gx = std::fabs(lsmooth[cur + 2u] - lsmooth[cur - 2u]);
+        const float gy = std::fabs(lsmooth[cur + 2u * kBiRefSize] - lsmooth[cur - 2u * kBiRefSize]);
+        grads.push_back(gx + gy);
+      }
+      if (grads.empty()) continue;
+      const size_t q90 = (grads.size() * 9u) / 10u;
+      std::nth_element(grads.begin(), grads.begin() + q90, grads.end());
+      if (grads[q90] < 0.090f) {
+        for (size_t cur : comp) mask_1024[cur] = 0.0f;
+      }
     }
   }
 }
@@ -1499,11 +1625,14 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
                                        out.birefnet_ms, err)) {
       return false;
     }
-    std::vector<float> sam_hair, sam_headwear;
-    if (!union_prompts({{"hair", 0.32f}}, sam_hair)) return false;
-    if (!union_prompts({{"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.32f}, {"cap", 0.36f}, {"hood", 0.35f}}, sam_headwear)) return false;
+    std::vector<float> sam_hair, sam_headwear, sam_fg_excl;
+    if (!union_prompts({{"hair", 0.34f}}, sam_hair)) return false;
+    if (!union_prompts({{"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.32f}, {"cap", 0.36f}, {"hood", 0.32f}}, sam_headwear)) return false;
+    if (!union_prompts({{"face", 0.35f}, {"neck", 0.35f}, {"collar", 0.35f}, {"scarf", 0.35f}, {"coat", 0.35f}, {"jacket", 0.35f}}, sam_fg_excl)) return false;
     for (size_t i = 0; i < sam_hair.size(); ++i) {
-      sam_hair[i] *= (1.0f - smoothstep_f(0.32f, 0.65f, sam_headwear[i]));
+      const float hw_excl = 1.0f - smoothstep_f(0.24f, 0.55f, sam_headwear[i]);
+      const float fg_excl = smoothstep_f(0.35f, 0.68f, sam_fg_excl[i]) * (1.0f - smoothstep_f(0.62f, 0.88f, sam_hair[i]));
+      sam_hair[i] = smoothstep_f(0.32f, 0.64f, sam_hair[i]) * hw_excl * (1.0f - fg_excl);
     }
     work_w = kBiRefSize;
     work_h = kBiRefSize;
@@ -1517,6 +1646,9 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
       const float sil_gate = std::max(clamp01(br * 1.15f), smoothstep_f(0.65f, 0.90f, sh));
       work_mask[i] = sh * sil_gate;
     }
+    suppress_oof_non_biref_hair_silhouettes(
+        upright_pixels, upright_w, upright_h, channels, is_bgra,
+        impl_->frame_cache.birefnet_1024, work_mask);
   } else if (spec.mode == "eyes") {
     if (!union_prompts({{"eye", 0.28f}}, work_mask)) return false;
   } else if (spec.mode == "teeth") {
@@ -1563,6 +1695,39 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   }
   out.prompt_ms = now_ms() - t_prompt0;
 
+  // Broad architectural/surface continuity lift for text prompts covering >=12% of frame
+  // so shadowed pilasters/seams inside detected walls stay solid while non-surface cutouts stay 0.0.
+  if (work_w == kSamMaskSize && spec.mode == "text") {
+    size_t pos35 = 0;
+    for (float v : work_mask) if (v >= 0.35f) ++pos35;
+    if (float(pos35) >= 0.12f * float(work_mask.size())) {
+      for (float& v : work_mask) v = smoothstep_f(0.24f, 0.44f, v);
+    }
+  }
+
+  std::vector<uint8_t> edge_288;
+  if (spec.refine_radius >= 1.0f && work_w == kSamMaskSize) {
+    edge_288.assign(size_t(kSamMaskSize) * kSamMaskSize, 0);
+    for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+      const uint32_t y0 = (y > 5u) ? (y - 6u) : 0u;
+      const uint32_t y1 = std::min(kSamMaskSize - 1u, y + 6u);
+      for (uint32_t x = 0; x < kSamMaskSize; ++x) {
+        const uint32_t x0 = (x > 5u) ? (x - 6u) : 0u;
+        const uint32_t x1 = std::min(kSamMaskSize - 1u, x + 6u);
+        float mn = 1.0f, mx = 0.0f;
+        for (uint32_t yy = y0; yy <= y1; ++yy) {
+          const size_t r = size_t(yy) * kSamMaskSize;
+          for (uint32_t xx = x0; xx <= x1; ++xx) {
+            const float v = work_mask[r + xx];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+          }
+        }
+        edge_288[size_t(y) * kSamMaskSize + x] = (mx - mn > 0.02f) ? 1u : 0u;
+      }
+    }
+  }
+
   // Optional edge-aware 3-channel RGB color guided refinement on upright preview resolution
   // (up to 1024px so fine inter-finger gaps and high-contrast garment edges snap cleanly).
   uint32_t refine_w = work_w, refine_h = work_h;
@@ -1583,27 +1748,38 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
     build_rgb_guide_f32(upright_pixels, upright_w, upright_h, channels, is_bgra, refine_w, refine_h, gr, gg, gb);
     std::vector<float> gf_out(size_t(refine_w) * refine_h);
     if (work_w == kSamMaskSize) {
-      // Save coarse upsampled support before guided filtering so color-similar
-      // background bricks/walls outside the SAM mask never receive a wide halo.
       std::vector<float> coarse_support(refined.size());
       {
         std::vector<float> tmp_sup;
-        box_blur_f32(refined.data(), coarse_support.data(), refine_w, refine_h, 3, tmp_sup);
+        box_blur_f32(refined.data(), coarse_support.data(), refine_w, refine_h, 2, tmp_sup);
       }
-      // 2-stage compact RGB color guided filter: Stage 1 (rad=6) bridges the
-      // 288->1024px edge without attenuating small targets; Stage 2 (rad=3) locks edges.
-      guided_filter_rgb_f32(gr.data(), gg.data(), gb.data(), refined.data(), gf_out.data(), refine_w, refine_h, 6, 1.2e-4f);
-      guided_filter_rgb_f32(gr.data(), gg.data(), gb.data(), gf_out.data(), refined.data(), refine_w, refine_h, 3, 5.0e-5f);
+      // Restrict Joint Bilateral passes to the 5-cell transition band from edge_288
+      // so deep solid interiors never suffer pinholes while halos collapse tightly on boundaries.
+      std::vector<uint8_t> active(size_t(refine_w) * refine_h, 0);
+      for (uint32_t y = 0; y < refine_h; ++y) {
+        const uint32_t sy = std::min(kSamMaskSize - 1u, uint32_t((float(y) + 0.5f) * float(kSamMaskSize) / float(refine_h)));
+        for (uint32_t x = 0; x < refine_w; ++x) {
+          const uint32_t sx = std::min(kSamMaskSize - 1u, uint32_t((float(x) + 0.5f) * float(kSamMaskSize) / float(refine_w)));
+          active[size_t(y) * refine_w + x] = edge_288[size_t(sy) * kSamMaskSize + sx];
+        }
+      }
+      joint_bilateral_conf_band_f32(gr, gg, gb, active, refined, refine_w, refine_h, 18, 3, 0.036f, 12.0f, 2.5f);
+      joint_bilateral_conf_band_f32(gr, gg, gb, active, refined, refine_w, refine_h, 5,  1, 0.036f, 3.5f,  2.0f);
       for (size_t i = 0; i < refined.size(); ++i) {
-        // Gate out any far-field halo where coarse support is negligible, and scrub <5% tail.
-        const float sup_gate = smoothstep_f(0.01f, 0.14f, coarse_support[i]);
+        const float sup_gate = smoothstep_f(0.12f, 0.34f, coarse_support[i]);
         const float v = refined[i] * sup_gate;
-        refined[i] = clamp01((v - 0.05f) / 0.90f);
+        refined[i] = clamp01((v - 0.15f) / 0.65f);
       }
     } else {
-      const int rad = std::clamp(int(std::lround(spec.refine_radius * 0.75f)), 2, 10);
-      guided_filter_rgb_f32(gr.data(), gg.data(), gb.data(), refined.data(), gf_out.data(), refine_w, refine_h, rad, 2.0e-4f);
+      const int rad = (spec.mode == "hair")
+          ? 3
+          : std::clamp(int(std::lround(spec.refine_radius * 0.75f)), 2, 10);
+      const float eps = (spec.mode == "hair") ? 1.5e-4f : 2.0e-4f;
+      guided_filter_rgb_f32(gr.data(), gg.data(), gb.data(), refined.data(), gf_out.data(), refine_w, refine_h, rad, eps);
       refined = std::move(gf_out);
+      if (spec.mode == "hair") {
+        for (float& v : refined) v = clamp01((v - 0.12f) / 0.85f);
+      }
     }
   }
 
