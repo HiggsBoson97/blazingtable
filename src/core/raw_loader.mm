@@ -1,4 +1,5 @@
 #import "core/raw_loader.h"
+#include "core/camera_profiles.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
@@ -1149,6 +1150,11 @@ static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path, 
     if (dng_camera_to_rec2020(prof, neutral, dng_matrix)) {
       std::memcpy(out.info.cam_to_rec2020, dng_matrix, sizeof(dng_matrix));
     }
+  } else {
+    // Native non-DNG RAWs (e.g. Sony ILCE-7M5 ARW 6.0) do not embed DNG
+    // ColorMatrix/ForwardMatrix/BaselineExposure tags: apply the built-in
+    // dual-illuminant camera profile when no embedded DNG profile is present.
+    apply_builtin_camera_profile(out.info.make, out.info.model, out.info);
   }
 
   const size_t nbytes = size_t(sz.raw_width) * sz.raw_height * sizeof(uint16_t);
