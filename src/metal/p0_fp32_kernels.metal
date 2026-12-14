@@ -31,7 +31,7 @@ struct FlipCropUniforms {
   uint dst_w;
   uint dst_h;
   uint flip_mode;   // 0=none, 3=180, 5=90CCW(EXIF 8), 6=90CW(EXIF 6)
-  uint _pad0;
+  uint aa_mode;     // 0=2x2 bilinear (fast default), 1=anti-aliased Lanczos-2 prefilter (for SR downscales)
   float cx;         // normalized crop [0..1] in upright space
   float cy;
   float cw;
@@ -521,6 +521,15 @@ static inline float2 upright_uv_to_sensor_uv(float2 uv, uint flip_mode) {
   return uv;
 }
 
+static inline float lanczos2_wt(float t) {
+  const float ax = fabs(t);
+  if (ax >= 2.0f) return 0.0f;
+  if (ax < 1e-4f) return 1.0f;
+  constexpr float kPi = 3.14159265358979323846f;
+  const float px = kPi * ax;
+  return (sin(px) / px) * (sin(0.5f * px) / (0.5f * px));
+}
+
 kernel void flip_crop_scale_f4(device const float4* src [[buffer(0)]],
                                device float4* dst [[buffer(1)]],
                                constant FlipCropUniforms& u [[buffer(2)]],
@@ -533,6 +542,48 @@ kernel void flip_crop_scale_f4(device const float4* src [[buffer(0)]],
 
   const float sx = sen_uv.x * float(u.src_w) - 0.5f;
   const float sy = sen_uv.y * float(u.src_h) - 0.5f;
+
+  if (u.aa_mode != 0u) {
+    const bool swapped = (u.flip_mode == 5u || u.flip_mode == 6u);
+    const float step_x = max(1.0f, swapped ? ((u.ch - u.cy) * float(u.src_w) / float(u.dst_h))
+                                           : ((u.cw - u.cx) * float(u.src_w) / float(u.dst_w)));
+    const float step_y = max(1.0f, swapped ? ((u.cw - u.cx) * float(u.src_h) / float(u.dst_w))
+                                           : ((u.ch - u.cy) * float(u.src_h) / float(u.dst_h)));
+    if (max(step_x, step_y) > 1.25f) {
+      const float inv_sx = 1.0f / step_x;
+      const float inv_sy = 1.0f / step_y;
+      const int rx = min(int(ceil(2.0f * step_x)), 16);
+      const int ry = min(int(ceil(2.0f * step_y)), 16);
+      const int cx0 = int(floor(sx + 0.5f));
+      const int cy0 = int(floor(sy + 0.5f));
+      float4 acc = float4(0.0f);
+      float wsum = 0.0f;
+      float4 mn = float4(1e20f), mx = float4(-1e20f);
+      for (int dy = -ry; dy <= ry; ++dy) {
+        const int yy = clamp(cy0 + dy, 0, int(u.src_h) - 1);
+        const float wy = lanczos2_wt((float(cy0 + dy) - sy) * inv_sy);
+        if (fabs(wy) < 1e-6f) continue;
+        const bool in_core_y = (fabs(float(cy0 + dy) - sy) <= 0.75f * step_y);
+        for (int dx = -rx; dx <= rx; ++dx) {
+          const int xx = clamp(cx0 + dx, 0, int(u.src_w) - 1);
+          const float wx = lanczos2_wt((float(cx0 + dx) - sx) * inv_sx);
+          const float wt = wy * wx;
+          const float4 p = src[uint(yy) * u.src_w + uint(xx)];
+          acc += p * wt;
+          wsum += wt;
+          if (in_core_y && fabs(float(cx0 + dx) - sx) <= 0.75f * step_x) {
+            mn = min(mn, p);
+            mx = max(mx, p);
+          }
+        }
+      }
+      if (fabs(wsum) > 1e-6f) {
+        dst[gid.y * u.dst_w + gid.x] = clamp(acc / wsum, mn, mx);
+        return;
+      }
+    }
+  }
+
   const int x0 = clamp(int(floor(sx)), 0, int(u.src_w) - 1);
   const int y0 = clamp(int(floor(sy)), 0, int(u.src_h) - 1);
   const int x1 = min(x0 + 1, int(u.src_w) - 1);

@@ -124,7 +124,7 @@ struct alignas(16) XTransPrepUniformsGPU {
 static_assert(sizeof(XTransPrepUniformsGPU) == 128, "XTransPrepUniformsGPU layout must match Metal XTransPrepUniforms");
 
 struct FlipCropUniformsGPU {
-  uint32_t src_w, src_h, dst_w, dst_h, flip_mode, _pad0;
+  uint32_t src_w, src_h, dst_w, dst_h, flip_mode, aa_mode;
   float cx, cy, cw, ch;
 };
 
@@ -1625,11 +1625,15 @@ bool MetalEngine::execute(const PipeState& state,
 
   update_active_color_matrix(state);
 
+  const uint32_t fcu_aa_mode =
+      (state.ane.upscale.enabled &&
+       (double(cropped_w) > double(work_w) * 1.25 || double(cropped_h) > double(work_h) * 1.25)) ? 1u : 0u;
+
   // Compute DAG hash of ALL upstream spatial/sensor/geometry stages!
   uint64_t sh = 14695981039346656037ULL;
   sh = fnv_val(sh, raw_generation_);
   sh = fnv_val(sh, full_w); sh = fnv_val(sh, full_h); sh = fnv_val(sh, work_w); sh = fnv_val(sh, work_h);
-  sh = fnv_val(sh, flip_mode); sh = fnv_val(sh, state.crop.enabled); sh = fnv_val(sh, state.crop.cx);
+  sh = fnv_val(sh, flip_mode); sh = fnv_val(sh, fcu_aa_mode); sh = fnv_val(sh, state.crop.enabled); sh = fnv_val(sh, state.crop.cx);
   sh = fnv_val(sh, state.crop.cy); sh = fnv_val(sh, state.crop.cw); sh = fnv_val(sh, state.crop.ch);
   sh = fnv_val(sh, state.temperature.enabled); sh = fnv_val(sh, state.temperature.override_wb);
   for (float v : state.temperature.mul) sh = fnv_val(sh, v);
@@ -1918,6 +1922,7 @@ bool MetalEngine::execute(const PipeState& state,
       {
         FlipCropUniformsGPU fcu{};
         fcu.src_w = full_w; fcu.src_h = full_h; fcu.dst_w = work_w; fcu.dst_h = work_h; fcu.flip_mode = flip_mode;
+        fcu.aa_mode = fcu_aa_mode;
         fcu.cx = state.crop.enabled ? state.crop.cx : 0.0f; fcu.cy = state.crop.enabled ? state.crop.cy : 0.0f;
         fcu.cw = state.crop.enabled ? state.crop.cw : 1.0f; fcu.ch = state.crop.enabled ? state.crop.ch : 1.0f;
         id<MTLBuffer> src_full = raw_.info.is_rgb_input ? raw_.raw_buffer : buf_demosaic_f4_;
@@ -1950,8 +1955,8 @@ bool MetalEngine::execute(const PipeState& state,
         } else {
           alu.k1 = run_lens ? (state.lens.k1 != 0.0f ? state.lens.k1 : (state.lens.auto_lens ? raw_.info.auto_lens_k1 : 0.0f)) : 0.0f;
           alu.k2 = run_lens ? (state.lens.k2 != 0.0f ? state.lens.k2 : (state.lens.auto_lens ? raw_.info.auto_lens_k2 : 0.0f)) : 0.0f;
-          alu.tca_r = run_lens ? state.lens.tca_r : 1.0f;
-          alu.tca_b = run_lens ? state.lens.tca_b : 1.0f;
+          alu.tca_r = run_lens ? (std::fabs(state.lens.tca_r - 1.0f) > 1e-6f ? state.lens.tca_r : (state.lens.auto_lens ? raw_.info.auto_lens_tca_r : 1.0f)) : 1.0f;
+          alu.tca_b = run_lens ? (std::fabs(state.lens.tca_b - 1.0f) > 1e-6f ? state.lens.tca_b : (state.lens.auto_lens ? raw_.info.auto_lens_tca_b : 1.0f)) : 1.0f;
           alu.vig_corr = run_lens ? (state.lens.vignette_corr != 0.0f ? state.lens.vignette_corr : (state.lens.auto_lens ? raw_.info.auto_lens_vig : 0.0f)) : 0.0f;
           alu.lens_sharpness = run_lens ? (state.lens.lens_sharpness > 0.0f ? state.lens.lens_sharpness : (state.lens.auto_lens ? raw_.info.auto_lens_sharpness : 0.0f)) : 0.0f;
         }
@@ -2775,7 +2780,16 @@ bool MetalEngine::execute(const PipeState& state,
       if (state.ane.upscale.enabled && (state.ane.upscale.scale == 2u || state.ane.upscale.scale == 4u) &&
           drawable_tex == nil && custom_out_buf == nil) {
         const uint32_t scale = state.ane.upscale.scale;
-        const uint32_t target_w = out_w * scale, target_h = out_h * scale;
+        uint32_t target_w = out_w * scale, target_h = out_h * scale;
+        if (!state.borders.enabled && !state.enlargecanvas.enabled &&
+            (viewport_w > 0u || viewport_h > 0u)) {
+          const double sx = (viewport_w > 0u) ? (double(viewport_w) / double(cropped_w)) : 1e9;
+          const double sy = (viewport_h > 0u) ? (double(viewport_h) / double(cropped_h)) : 1e9;
+          double base_s = std::min(sx, sy);
+          if (!state.upscale) base_s = std::min(base_s, 1.0);
+          target_w = std::max(1u, uint32_t(std::lround(double(cropped_w) * base_s * double(scale))));
+          target_h = std::max(1u, uint32_t(std::lround(double(cropped_h) * base_s * double(scale))));
+        }
         const size_t in_bytes = size_t(out_w) * out_h * sizeof(float) * 4;
         const size_t out_bytes = size_t(target_w) * target_h * sizeof(float) * 4;
         id<MTLBuffer> sr_in = [device_ newBufferWithLength:in_bytes options:MTLResourceStorageModeShared];
@@ -2796,7 +2810,8 @@ bool MetalEngine::execute(const PipeState& state,
         if (!neural_->run_realplksr_upscale_f4(
                 static_cast<const float*>(sr_in.contents),
                 static_cast<float*>(sr_out.contents),
-                out_w, out_h, state.ane.upscale, up_backend, up_ms, err)) {
+                out_w, out_h, state.ane.upscale, up_backend, up_ms, err, "",
+                target_w, target_h)) {
           return abort_render(err);
         }
         cb = [queue_ commandBuffer];

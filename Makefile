@@ -1,8 +1,10 @@
-VERSION := $(shell awk '/project.*VERSION/{for(i=1;i<=NF;i++)if($$i=="VERSION"){print $$(i+1);exit}}' CMakeLists.txt)
-PREFIX  ?= $(HOME)/.local
-APP_DIR ?= /Applications
-BUILD   ?= build
-NATIVE  ?= ON
+VERSION    := $(shell awk '/project.*VERSION/{for(i=1;i<=NF;i++)if($$i=="VERSION"){print $$(i+1);exit}}' CMakeLists.txt)
+PREFIX     ?= $(HOME)/.local
+APP_DIR    ?= /Applications
+BUILD      ?= build
+NATIVE     ?= ON
+JOBS       ?= $(shell n=$$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2); if [ $$n -gt 1 ]; then echo $$((n - 1)); else echo 1; fi)
+BUILD_JOBS := -j$(JOBS)
 
 BT   := ./$(BUILD)/blazingtable
 GEN  := ./$(BUILD)/gen_torture_dng
@@ -32,6 +34,7 @@ PY_SUITES := \
 	bench/test_warmg_masks.py \
 	bench/test_v090_ai_and_arw.py \
 	bench/test_v091_stress_fixes.py \
+	bench/test_v092_qa_polish.py \
 	tests/test_p6_independent_blazingtable.py
 
 .PHONY: all build install install-app install-skill forbidden-libs privacy no-legacy-fallbacks audit test bench-smoke package clean
@@ -45,7 +48,7 @@ build:
 	@if [ ! -f "$(BUILD)/CMakeCache.txt" ]; then \
 	  cmake -S . -B "$(BUILD)" -DBLAZINGTABLE_NATIVE_CPU=$(NATIVE); \
 	fi
-	cmake --build "$(BUILD)"
+	cmake --build "$(BUILD)" $(BUILD_JOBS)
 
 install: build
 	cmake --install "$(BUILD)" --prefix "$(PREFIX)"
@@ -117,7 +120,7 @@ bench-smoke:
 package:
 	rm -rf "$(BUILD)-release" dist/stage "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz"*
 	cmake -S . -B "$(BUILD)-release" -DBLAZINGTABLE_NATIVE_CPU=OFF
-	cmake --build "$(BUILD)-release"
+	cmake --build "$(BUILD)-release" $(BUILD_JOBS)
 	cmake --install "$(BUILD)-release" --prefix "$(CURDIR)/dist/stage"
 	@mkdir -p dist
 	tar -C dist/stage -czf "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz" .
