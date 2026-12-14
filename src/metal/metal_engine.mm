@@ -1,5 +1,6 @@
 #import "metal/metal_engine.h"
 #include "core/raster_mask_loader.h"
+#include "silicon/coreml_guard.h"
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
@@ -1744,6 +1745,15 @@ bool MetalEngine::execute(const PipeState& state,
   // turned into a full cache invalidation instead of being swallowed.
   bool sync_failed = false;
   std::string sync_err;
+
+  // Serialize cross-process CoreML/E5RT work per render burst so N concurrent
+  // processes finish sequentially without loading N copies of SAM 3.1 / BiRefNet
+  // (~2.2 GB each) into Unified Memory simultaneously and thrashing GPU memory.
+  const bool uses_coreml_ai = has_ai_ops || state.ane.raw_denoise.enabled;
+  std::unique_ptr<CoreMlProcessLock> render_coreml_lock;
+  if (uses_coreml_ai) {
+    render_coreml_lock = std::make_unique<CoreMlProcessLock>();
+  }
 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [queue_ commandBuffer];

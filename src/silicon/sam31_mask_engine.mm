@@ -9,6 +9,7 @@
 
 #include "core/raster_mask_loader.h"
 #include "silicon/clip_bpe_tokenizer.h"
+#include "silicon/coreml_guard.h"
 #include "silicon/sam31_mask_engine.h"
 
 #include <algorithm>
@@ -345,6 +346,11 @@ CVPixelBufferRef make_birefnet_pixelbuffer(const uint8_t* px,
 
 // Casts a [1, 32] Float32/Float16 MLMultiArray to a fresh [1, 32] Float16 MLMultiArray.
 MLMultiArray* cast_text_mask_to_fp16(MLMultiArray* src, std::string& err) {
+  if (!src || src.shape.count < 2 || src.strides.count < 2 ||
+      src.shape[1].integerValue < 32) {
+    err = "SAM3.1 TextEncoder returned invalid text_mask tensor rank/shape";
+    return nil;
+  }
   NSError* nserr = nil;
   MLMultiArray* dst = [[MLMultiArray alloc] initWithShape:@[@1, @32]
                                                  dataType:MLMultiArrayDataTypeFloat16
@@ -370,7 +376,14 @@ MLMultiArray* cast_text_mask_to_fp16(MLMultiArray* src, std::string& err) {
 
 // Unpacks [1, 256, H, W] FP16 FPN tensor into row-major [H*W, 256] L2-normalized FP32 matrix
 // for fast AMX cblas_sgemv cosine similarity queries.
-void unpack_fpn_l2norm_hwc(MLMultiArray* arr, uint32_t H, uint32_t W, std::vector<float>& out_hwc) {
+bool unpack_fpn_l2norm_hwc(MLMultiArray* arr, uint32_t H, uint32_t W, std::vector<float>& out_hwc, std::string& err) {
+  if (!arr || arr.shape.count < 4 || arr.strides.count < 4 ||
+      arr.shape[1].integerValue < NSInteger(kSamFpnC) ||
+      arr.shape[2].integerValue < NSInteger(H) ||
+      arr.shape[3].integerValue < NSInteger(W)) {
+    err = "SAM3.1 ImageEncoder returned invalid FPN tensor shape/rank";
+    return false;
+  }
   const size_t HW = size_t(H) * W;
   out_hwc.assign(HW * kSamFpnC, 0.0f);
   const NSInteger sc = arr.strides[1].integerValue;
@@ -411,6 +424,7 @@ void unpack_fpn_l2norm_hwc(MLMultiArray* arr, uint32_t H, uint32_t W, std::vecto
     const float inv = (norm2 > 1e-12f) ? (1.0f / std::sqrt(norm2)) : 0.0f;
     vDSP_vsmul(v, 1, &inv, v, 1, kSamFpnC);
   }
+  return true;
 }
 
 void l2_normalize_256(float proto[kSamFpnC]) {
@@ -693,8 +707,10 @@ struct Sam31MaskEngine::Impl {
       }
 
       MLMultiArray* mask_arr = [out featureValueForName:@"mask"].multiArrayValue;
-      if (!mask_arr) {
-        err = "BiRefNet v2 returned nil 'mask' tensor";
+      if (!mask_arr || mask_arr.shape.count < 4 || mask_arr.strides.count < 4 ||
+          mask_arr.shape[2].integerValue < NSInteger(kBiRefSize) ||
+          mask_arr.shape[3].integerValue < NSInteger(kBiRefSize)) {
+        err = "BiRefNet v2 returned invalid 'mask' tensor rank/shape";
         return false;
       }
 
@@ -737,11 +753,12 @@ struct Sam31MaskEngine::Impl {
     return true;
   }
 
-  void ensure_fpn_norm_locked() {
-    if (frame_cache.has_fpn_norm) return;
-    unpack_fpn_l2norm_hwc(frame_cache.fpn0, kSamMaskSize, kSamMaskSize, frame_cache.fpn0_norm_hwc);
-    unpack_fpn_l2norm_hwc(frame_cache.fpn1, kSamFpn1Size, kSamFpn1Size, frame_cache.fpn1_norm_hwc);
+  bool ensure_fpn_norm_locked(std::string& err) {
+    if (frame_cache.has_fpn_norm) return true;
+    if (!unpack_fpn_l2norm_hwc(frame_cache.fpn0, kSamMaskSize, kSamMaskSize, frame_cache.fpn0_norm_hwc, err)) return false;
+    if (!unpack_fpn_l2norm_hwc(frame_cache.fpn1, kSamFpn1Size, kSamFpn1Size, frame_cache.fpn1_norm_hwc, err)) return false;
     frame_cache.has_fpn_norm = true;
+    return true;
   }
 
   bool encode_text_locked(const std::string& prompt, CachedText& out_txt, std::string& err) {
@@ -835,8 +852,14 @@ struct Sam31MaskEngine::Impl {
 
       MLMultiArray* logits_arr = [out featureValueForName:@"var_4806"].multiArrayValue;  // [1, 200]
       MLMultiArray* masks_arr = [out featureValueForName:@"var_5020"].multiArrayValue;   // [1, 200, 288, 288]
-      if (!logits_arr || !masks_arr) {
-        err = "SAM3.1 Detector returned missing score/mask tensors";
+      if (!logits_arr || !masks_arr ||
+          logits_arr.shape.count < 2 || logits_arr.strides.count < 2 ||
+          logits_arr.shape[1].integerValue < NSInteger(kSamNumQueries) ||
+          masks_arr.shape.count < 4 || masks_arr.strides.count < 4 ||
+          masks_arr.shape[1].integerValue < NSInteger(kSamNumQueries) ||
+          masks_arr.shape[2].integerValue < NSInteger(kSamMaskSize) ||
+          masks_arr.shape[3].integerValue < NSInteger(kSamMaskSize)) {
+        err = "SAM3.1 Detector returned missing or malformed score/mask tensors";
         return false;
       }
 
@@ -911,11 +934,12 @@ struct Sam31MaskEngine::Impl {
   }
 
   // Multi-scale FPN visual prototype matcher for `exemplar` (matches ALL similar instances across frame).
-  void run_fpn_exemplar_locked(const float box[4],
+  bool run_fpn_exemplar_locked(const float box[4],
                                std::vector<float>& out_mask_288,
                                int32_t& out_hits,
-                               float& out_max_score) {
-    ensure_fpn_norm_locked();
+                               float& out_max_score,
+                               std::string& err) {
+    if (!ensure_fpn_norm_locked(err)) return false;
     float proto0[kSamFpnC], proto1[kSamFpnC];
     pool_box_prototype(frame_cache.fpn0_norm_hwc, kSamMaskSize, kSamMaskSize, box, proto0);
     pool_box_prototype(frame_cache.fpn1_norm_hwc, kSamFpn1Size, kSamFpn1Size, box, proto1);
@@ -996,14 +1020,16 @@ struct Sam31MaskEngine::Impl {
       }
     }
     out_hits = comps;
+    return true;
   }
 
   // Multi-scale FPN visual matcher for single target `box` (discriminative fg vs ring-bg inside box).
-  void run_fpn_box_locked(const float box[4],
+  bool run_fpn_box_locked(const float box[4],
                           std::vector<float>& out_mask_288,
                           int32_t& out_hits,
-                          float& out_max_score) {
-    ensure_fpn_norm_locked();
+                          float& out_max_score,
+                          std::string& err) {
+    if (!ensure_fpn_norm_locked(err)) return false;
     float proto0[kSamFpnC], proto1[kSamFpnC];
     pool_box_prototype(frame_cache.fpn0_norm_hwc, kSamMaskSize, kSamMaskSize, box, proto0);
     pool_box_prototype(frame_cache.fpn1_norm_hwc, kSamFpn1Size, kSamFpn1Size, box, proto1);
@@ -1072,14 +1098,16 @@ struct Sam31MaskEngine::Impl {
       }
     }
     out_hits = pos_cnt > 0 ? 1 : 0;
+    return true;
   }
 
   // Multi-scale FPN interactive `point` matcher supporting fg (label=1) and bg (label=0) exclusion points.
-  void run_fpn_points_locked(const std::vector<AiMaskPoint>& pts,
+  bool run_fpn_points_locked(const std::vector<AiMaskPoint>& pts,
                              std::vector<float>& out_mask_288,
                              int32_t& out_hits,
-                             float& out_max_score) {
-    ensure_fpn_norm_locked();
+                             float& out_max_score,
+                             std::string& err) {
+    if (!ensure_fpn_norm_locked(err)) return false;
     const size_t N = size_t(kSamMaskSize) * kSamMaskSize;
     out_mask_288.assign(N, 0.0f);
     out_hits = 0;
@@ -1090,7 +1118,7 @@ struct Sam31MaskEngine::Impl {
       if (pt.label == 0) bg_pts.push_back(pt);
       else fg_pts.push_back(pt);
     }
-    if (fg_pts.empty()) return;
+    if (fg_pts.empty()) return true;
 
     std::vector<float> fg_sim(N, -1e9f);
     std::vector<float> s0, s1, s1_up(N);
@@ -1190,6 +1218,7 @@ struct Sam31MaskEngine::Impl {
       if (v >= 0.5f) ++pos;
     }
     out_hits = pos > 0 ? int32_t(fg_pts.size()) : 0;
+    return true;
   }
 };
 
@@ -1204,6 +1233,7 @@ bool Sam31MaskEngine::validate_installed(std::string& err) const {
 }
 
 bool Sam31MaskEngine::ensure_loaded(std::string& err) {
+  CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
   return impl_->ensure_loaded_locked(err);
 }
@@ -1260,6 +1290,7 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
     }
   }
 
+  CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
   if (!impl_->ensure_loaded_locked(err)) return false;
 
@@ -1377,15 +1408,15 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
       work_mask[i] = sc * sil_gate;
     }
   } else if (spec.mode == "exemplar") {
-    impl_->run_fpn_exemplar_locked(spec.box, work_mask, out.detection_count, out.max_score);
+    if (!impl_->run_fpn_exemplar_locked(spec.box, work_mask, out.detection_count, out.max_score, err)) return false;
   } else if (spec.mode == "box") {
     float box[4] = {0.25f, 0.25f, 0.75f, 0.75f};
     if (spec.has_box) {
       for (int i = 0; i < 4; ++i) box[i] = clamp01(spec.box[i]);
     }
-    impl_->run_fpn_box_locked(box, work_mask, out.detection_count, out.max_score);
+    if (!impl_->run_fpn_box_locked(box, work_mask, out.detection_count, out.max_score, err)) return false;
   } else if (spec.mode == "point") {
-    impl_->run_fpn_points_locked(spec.points, work_mask, out.detection_count, out.max_score);
+    if (!impl_->run_fpn_points_locked(spec.points, work_mask, out.detection_count, out.max_score, err)) return false;
   }
   out.prompt_ms = now_ms() - t_prompt0;
 

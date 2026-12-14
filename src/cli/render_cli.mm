@@ -12,6 +12,7 @@
 // so there is exactly one op schema and one lowering (`core/module_catalog.h`).
 
 #include "cli/cli.h"
+#include "cli/stdout_guard.h"
 
 #include "core/btgrade_codec.h"
 #include "core/daemon.h"
@@ -125,18 +126,26 @@ int run_render(int argc, char** argv) {
     bt::UnsupportedPolicy unsup_policy = bt::UnsupportedPolicy::Error;
     std::vector<bt::DiagnosticIssue> cli_diags;
 
-    auto fail_fast = [&](int code, const std::string& err_code, const std::string& msg) -> int {
-      bt::DiagnosticIssue d{"error", err_code, "", 0, "", 0, "", msg};
-      cli_diags.push_back(d);
-      if (log_json) std::cout << bt::format_diagnostics_json(cli_diags, false);
-      else std::fprintf(stderr, "error[%s]: %s\n", err_code.c_str(), msg.c_str());
-      return code;
-    };
-
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
       if (a == "--log-json" || a == "--json") log_json = true;
     }
+
+    // Isolate POSIX fd 1 (stdout) while executing in JSON mode so Apple CoreML /
+    // E5RT / Metal / LibRaw C++ internals writing directly to fd 1 route to
+    // stderr and can never corrupt structured JSON output.
+    StdoutJsonGuard json_guard(log_json);
+    auto emit_json = [&](const std::string& payload) {
+      json_guard.write_json(payload);
+    };
+
+    auto fail_fast = [&](int code, const std::string& err_code, const std::string& msg) -> int {
+      bt::DiagnosticIssue d{"error", err_code, "", 0, "", 0, "", msg};
+      cli_diags.push_back(d);
+      if (log_json) emit_json(bt::format_diagnostics_json(cli_diags, false));
+      else std::fprintf(stderr, "error[%s]: %s\n", err_code.c_str(), msg.c_str());
+      return code;
+    };
 
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -305,8 +314,8 @@ int run_render(int argc, char** argv) {
     }
 
     // Pre-init instant subcommands (< 5 ms)
-    if (list_ai_models) { std::cout << bt::format_models_list_json(); return kExitOk; }
-    if (print_schema) { std::cout << bt::get_edit_spec_schema(); return kExitOk; }
+    if (list_ai_models) { emit_json(bt::format_models_list_json()); return kExitOk; }
+    if (print_schema) { emit_json(bt::get_edit_spec_schema()); return kExitOk; }
 
     // Warm-session shutdown command
     if (daemon_stop) {
@@ -315,7 +324,7 @@ int run_render(int argc, char** argv) {
       if (!bt::daemon_request(sname, "{\"cmd\":\"shutdown\"}", resp, derr, false)) {
         return fail_fast(kExitUsage, "SESSION_NOT_RUNNING", derr);
       }
-      if (log_json) std::cout << resp << "\n";
+      if (log_json) emit_json(resp + "\n");
       return kExitOk;
     }
 
@@ -351,7 +360,7 @@ int run_render(int argc, char** argv) {
       bt::PipeState st; bt::BtGradeMeta meta; std::string err;
       if (!bt::load_btgrade_file(dump_grade_path, nullptr, st, meta, err))
         return fail_fast(kExitGradeRejected, "GRADE_DUMP_FAILED", err);
-      std::cout << bt::emit_btgrade_document(st, meta);
+      emit_json(bt::emit_btgrade_document(st, meta));
       return kExitOk;
     }
     if (!validate_path.empty()) {
@@ -383,7 +392,7 @@ int run_render(int argc, char** argv) {
         bt::DiagnosticIssue d{"error", code, "", 0, "", 0, "", err};
         st.diagnostics.push_back(d);
       }
-      std::cout << bt::format_diagnostics_json(st.diagnostics, ok, validate_path);
+      emit_json(bt::format_diagnostics_json(st.diagnostics, ok, validate_path));
       return ok ? kExitOk : kExitGradeRejected;
     }
 
@@ -422,7 +431,7 @@ int run_render(int argc, char** argv) {
       bt::PipeState check_st; bt::BtGradeMeta check_meta; std::string perr;
       if (!bt::load_btgrade_file(explicit_grade, nullptr, check_st, check_meta, perr)) {
         for (const auto& d : check_st.diagnostics) cli_diags.push_back(d);
-        if (log_json) std::cout << bt::format_diagnostics_json(cli_diags, false, explicit_grade);
+        if (log_json) emit_json(bt::format_diagnostics_json(cli_diags, false, explicit_grade));
         else std::fprintf(stderr, "Grade validation error (%s): %s\n", explicit_grade.c_str(), perr.c_str());
         return kExitGradeRejected;
       }
@@ -506,7 +515,7 @@ int run_render(int argc, char** argv) {
         return fail_fast(kExitFailure, "DAEMON_ERROR", derr);
       }
       if (log_json) {
-        std::cout << resp << "\n";
+        emit_json(resp + "\n");
       } else if (resp.find("\"ok\":true") == std::string::npos) {
         std::fprintf(stderr, "%s\n", resp.c_str());
       }
@@ -560,7 +569,7 @@ int run_render(int argc, char** argv) {
         }
         os << "],\"diagnostics\":[{\"severity\":\"error\",\"code\":\"" << bt::json_escape(diag.code)
            << "\",\"message\":\"" << bt::json_escape(diag.message()) << "\"}]}\n";
-        std::cout << os.str();
+        emit_json(os.str());
         return kExitFailure;
       }
       const auto& info = engine.raw_info();
@@ -581,7 +590,7 @@ int run_render(int argc, char** argv) {
         if (!read_file_all(edit_json_path, jtxt, err)) return fail_fast(kExitUsage, "READ_FAILED", err);
         if (!bt::lower_edit_spec(jtxt, &info, state, err)) {
           for (const auto& d : state.diagnostics) cli_diags.push_back(d);
-          if (log_json) std::cout << bt::format_diagnostics_json(cli_diags, false, edit_json_path);
+          if (log_json) emit_json(bt::format_diagnostics_json(cli_diags, false, edit_json_path));
           else std::fprintf(stderr, "Edit JSON error: %s\n", err.c_str());
           return kExitGradeRejected;
         }
@@ -589,7 +598,7 @@ int run_render(int argc, char** argv) {
         bt::BtGradeMeta grade_meta;
         if (!bt::load_btgrade_file(grade_path, &info, state, grade_meta, err)) {
           for (const auto& d : state.diagnostics) cli_diags.push_back(d);
-          if (log_json) std::cout << bt::format_diagnostics_json(cli_diags, false, grade_path);
+          if (log_json) emit_json(bt::format_diagnostics_json(cli_diags, false, grade_path));
           else std::fprintf(stderr, "Grade error: %s\n", err.c_str());
           return kExitGradeRejected;
         }
@@ -710,10 +719,12 @@ int run_render(int argc, char** argv) {
               ? std::string("blazingtable models install")
               : ("blazingtable models install --model " + model_id);
           if (log_json) {
-            std::cout << "{\"ok\":false,\"code\":\"MODEL_NOT_INSTALLED\""
-                      << ",\"model_id\":\"" << bt::json_escape(model_id) << "\""
-                      << ",\"install_cmd\":\"" << bt::json_escape(install_cmd) << "\""
-                      << ",\"error\":\"" << bt::json_escape(err) << "\"}\n";
+            std::ostringstream merr;
+            merr << "{\"ok\":false,\"code\":\"MODEL_NOT_INSTALLED\""
+                 << ",\"model_id\":\"" << bt::json_escape(model_id) << "\""
+                 << ",\"install_cmd\":\"" << bt::json_escape(install_cmd) << "\""
+                 << ",\"error\":\"" << bt::json_escape(err) << "\"}\n";
+            emit_json(merr.str());
           } else {
             std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", err.c_str());
           }
@@ -769,6 +780,18 @@ int run_render(int argc, char** argv) {
       const double total_ms = (inputs.size() == 1) ? (now_ms() - t_boot) : (now_ms() - t_item0);
 
       for (const auto& d : state.diagnostics) cli_diags.push_back(d);
+      if (state.lens.auto_lens && !info.is_rgb_input && !info.has_verified_optical_profile) {
+        bt::DiagnosticIssue w;
+        w.severity = "warning";
+        w.code = "OPTICS_PROFILE_UNAVAILABLE";
+        w.operation = "lens";
+        w.message = "No embedded optical correction opcodes (DNG OpcodeList3 / Sony SubIFD / MakerNote) found for '" +
+                    info.lens_name + "'; distortion/vignetting k1=k2=vig=0 (sharpness-only).";
+        cli_diags.push_back(std::move(w));
+        if (!log_json) {
+          std::fprintf(stderr, "warning[OPTICS_PROFILE_UNAVAILABLE]: %s\n", cli_diags.back().message.c_str());
+        }
+      }
 
       if (log_json) {
         std::ostringstream os;
@@ -819,9 +842,12 @@ int run_render(int argc, char** argv) {
            << ",\"solve_ms\":" << ml_rep.solve_ms << "}"
            << ",\"optics\":{\"auto_lens\":" << (state.lens.auto_lens ? "true" : "false")
            << ",\"verified_profile\":" << (info.has_verified_optical_profile ? "true" : "false")
+           << ",\"opcodes_available\":" << (info.has_verified_optical_profile ? "true" : "false")
            << ",\"source\":\"" << bt::json_escape(info.auto_lens_source) << "\""
            << ",\"k1\":" << info.auto_lens_k1
            << ",\"k2\":" << info.auto_lens_k2
+           << ",\"tca_r\":" << info.auto_lens_tca_r
+           << ",\"tca_b\":" << info.auto_lens_tca_b
            << ",\"vig_corr\":" << info.auto_lens_vig
            << ",\"lens_sharpness\":" << info.auto_lens_sharpness
            << ",\"focal_mm\":" << info.focal_mm
@@ -853,16 +879,17 @@ int run_render(int argc, char** argv) {
 
     if (log_json) {
       if (batch_jsons.size() == 1) {
-        std::cout << batch_jsons[0] << "\n";
+        emit_json(batch_jsons[0] + "\n");
       } else {
-        std::cout << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION << "\",\"count\":" << batch_jsons.size() << ",\"items\":[";
+        std::ostringstream all;
+        all << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION << "\",\"count\":" << batch_jsons.size() << ",\"items\":[";
         for (size_t i = 0; i < batch_jsons.size(); ++i) {
-          if (i) std::cout << ",";
-          std::cout << batch_jsons[i];
+          if (i) all << ",";
+          all << batch_jsons[i];
         }
-        std::cout << "]}\n";
+        all << "]}\n";
+        emit_json(all.str());
       }
-      std::cout.flush();
     }
     return kExitOk;
   }

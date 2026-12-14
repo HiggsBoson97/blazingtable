@@ -3157,7 +3157,9 @@ void LibRaw::identify_finetune_dcr(char head[64], INT64 fsize, INT64 flen)
 			}
             else if (raw_width == 7040) // FF compressed/compressedHQ
             {
-              width -= 12;
+              // Active sensor area is 7030x4688 (10 right padding cols), matching
+              // Adobe DNG ActiveArea=[0, 0, 4688, 7030] and keeping 2400x1600 / 2400x3599 parity.
+              width = 7030;
             }
 			else if (raw_width == 5120 && raw_height == 3584) // APS-C, lossless
 			{
