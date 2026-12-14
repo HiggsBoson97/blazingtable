@@ -110,6 +110,7 @@ MaskShapeKind to_studio_kind(bt::MaskShapeKind k) {
 GradeMask capture_mask(const ModuleMask& m) {
   GradeMask out;
   out.enabled = m.enabled;
+  out.space = m.space.empty() ? "upright" : m.space;
   out.opacity = m.blend.opacity > 0.0f ? m.blend.opacity : 100.0f;
   out.invert = m.invert;
   out.combine = (m.blend.mask_combine & 2u) ? "inclusive" : "exclusive";
@@ -155,6 +156,7 @@ GradeMask capture_mask(const ModuleMask& m) {
   if (m.ai.enabled) {
     out.ai.enabled = true;
     out.ai.mode = m.ai.mode;
+    out.ai.prompt = m.ai.prompt;
     out.ai.feather = m.ai.feather;
     out.ai.invert = m.ai.invert;
     for (const auto& p : m.ai.points) out.ai.points.push_back({{p.x, p.y}});
@@ -239,7 +241,7 @@ std::string points_value_json(const std::vector<float>& flat) {
 std::string mask_to_json(const GradeMask& m) {
   std::ostringstream os;
   os << "{\"enabled\":" << (m.enabled ? "true" : "false");
-  os << ",\"space\":\"sensor\"";
+  os << ",\"space\":" << q(m.space.empty() ? "upright" : m.space);
   os << ",\"opacity\":" << fnum(m.opacity);
   os << ",\"invert\":" << (m.invert ? "true" : "false");
   os << ",\"combine\":" << q(m.combine);
@@ -306,7 +308,11 @@ std::string mask_to_json(const GradeMask& m) {
        << ",\"id\":" << m.raster.id << ",\"invert\":" << (m.raster.invert ? "true" : "false") << "}";
   }
   if (m.ai.enabled) {
-    os << ",\"ai\":{\"mode\":" << q(m.ai.mode) << ",\"feather\":" << fnum(m.ai.feather)
+    os << ",\"ai\":{\"mode\":" << q(m.ai.mode);
+    if (!m.ai.prompt.empty()) {
+      os << ",\"prompt\":" << q(m.ai.prompt);
+    }
+    os << ",\"feather\":" << fnum(m.ai.feather)
        << ",\"invert\":" << (m.ai.invert ? "true" : "false");
     if (!m.ai.points.empty()) {
       os << ",\"points\":[";

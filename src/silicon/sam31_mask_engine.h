@@ -1,0 +1,118 @@
+#pragma once
+
+#include "core/types.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
+namespace bt {
+
+// Explicit model paths for the native CoreML SAM 3.1 + BiRefNet v2 mask engine.
+// Phase 3 passes paths resolved by ModelManager; Island B stays standalone with
+// zero dependency on `silicon/model_manager.h`.
+struct Sam31ModelPaths {
+  std::string models_root;                // root directory for [MODEL_NOT_INSTALLED] diagnostics
+  std::string image_encoder_mlmodelc;     // SAM3.1_ImageEncoder_FP16.mlmodelc
+  std::string text_encoder_mlmodelc;      // SAM3.1_TextEncoder_FP16.mlmodelc
+  std::string detector_mlmodelc;          // SAM3.1_Detector_FP16.mlmodelc
+  std::string geometry_encoder_mlmodelc;  // optional SAM3.1_GeometryEncoder_FP16.mlmodelc
+  std::string bpe_vocab_gz;               // bpe_simple_vocab_16e6.txt.gz
+  std::string birefnet_v2_mlmodelc;       // birefnet_v2_lite_1024_fp16.mlmodelc
+
+  // Populates paths following the canonical v0.9.0 layout under `models_root`:
+  //   <root>/sam31/{SAM3.1_ImageEncoder_FP16,SAM3.1_TextEncoder_FP16,SAM3.1_Detector_FP16}.mlmodelc
+  //   <root>/sam31/bpe_simple_vocab_16e6.txt.gz
+  //   <root>/birefnet_v2/birefnet_v2_lite_1024_fp16.mlmodelc
+  static Sam31ModelPaths from_models_root(const std::string& models_root);
+};
+
+struct Sam31MaskResult {
+  std::vector<float> sensor_mask;   // row-major [0..1], size = sensor_w * sensor_h
+  std::vector<float> upright_mask;  // optional upright [0..1], size = upright_w * upright_h (populated if requested)
+  uint32_t sensor_w = 0;
+  uint32_t sensor_h = 0;
+  uint32_t upright_w = 0;
+  uint32_t upright_h = 0;
+  std::string backend;              // e.g. "coreml_sam31_birefnet_gpu"
+  double image_encoder_ms = 0.0;    // 0.0 on per-frame cache hit
+  double birefnet_ms = 0.0;         // 0.0 on cache hit or unused
+  double prompt_ms = 0.0;           // TextEncoder + Detector / FPN exemplar matching
+  double total_ms = 0.0;
+  bool image_cache_hit = false;
+  int32_t detection_count = 0;
+  float max_score = 0.0f;
+};
+
+// 100% native Apple Silicon CoreML (MLComputeUnitsCPUAndGPU) SAM 3.1 + BiRefNet v2
+// semantic, open-vocabulary text, and visual exemplar/box/point mask engine.
+// Zero Apple Vision, zero ONNX Runtime, zero Python runtime dependency.
+class Sam31MaskEngine {
+ public:
+  explicit Sam31MaskEngine(Sam31ModelPaths paths);
+  ~Sam31MaskEngine();
+
+  Sam31MaskEngine(const Sam31MaskEngine&) = delete;
+  Sam31MaskEngine& operator=(const Sam31MaskEngine&) = delete;
+
+  // Validates required `.mlmodelc` bundles and CLIP BPE vocab on disk.
+  // Fails loudly with exact `[MODEL_NOT_INSTALLED]` diagnostic if anything is missing.
+  bool validate_installed(std::string& err) const;
+
+  // Lazily loads CoreML models (`MLComputeUnitsCPUAndGPU`) and CLIP BPE vocab.
+  // Fails loudly with `[MODEL_NOT_INSTALLED]` if any required artifact is missing.
+  bool ensure_loaded(std::string& err);
+
+  // Clears cached per-frame ImageEncoder / BiRefNet features.
+  void clear_frame_cache();
+
+  // Computes a float [0..1] matte from an upright 8-bit RGB/RGBA/BGRA image and outputs
+  // the mask in exact sensor orientation (`out_sensor_w x out_sensor_h`) for EXIF 1/3/6/8.
+  //   - `channels`: 3 (RGB) or 4 (RGBA if !is_bgra, BGRA if is_bgra).
+  //   - `frame_key`: optional caller cache key (0 => auto content-hash of input image).
+  //   - `out_sensor_w/h`: desired sensor-space output dimensions (0 => derived from upright dims + EXIF).
+  //   - `keep_upright_mask`: if true, also populates `out.upright_mask`.
+  bool compute_mask_upright_u8(const uint8_t* upright_pixels,
+                               uint32_t upright_w,
+                               uint32_t upright_h,
+                               uint32_t channels,
+                               bool is_bgra,
+                               uint32_t exif_orientation,
+                               uint32_t out_sensor_w,
+                               uint32_t out_sensor_h,
+                               const AiMaskSpec& spec,
+                               Sam31MaskResult& out,
+                               std::string& err,
+                               uint64_t frame_key = 0,
+                               bool keep_upright_mask = false);
+
+#ifdef __OBJC__
+  // Zero-copy Metal overload: writes exact sensor-space float [0..1] matte into a
+  // `MTLResourceStorageModeShared` buffer ready for Metal GPU mask composition.
+  bool compute_mask_metal_zero_copy(id<MTLDevice> device,
+                                    const uint8_t* upright_pixels,
+                                    uint32_t upright_w,
+                                    uint32_t upright_h,
+                                    uint32_t channels,
+                                    bool is_bgra,
+                                    uint32_t exif_orientation,
+                                    uint32_t out_sensor_w,
+                                    uint32_t out_sensor_h,
+                                    const AiMaskSpec& spec,
+                                    id<MTLBuffer> __strong& out_mask_buf,
+                                    Sam31MaskResult& out_meta,
+                                    std::string& err,
+                                    uint64_t frame_key = 0);
+#endif
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace bt
