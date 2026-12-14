@@ -165,8 +165,11 @@ can be fed straight back to `render --edit-json`, `render --validate`,
 - `parametric`: `Jz`/`Cz`/`hz`/`gray`/`red`/`green`/`blue`. **`hz` bounds (`min`/`low`/`high`/`max`)
   MUST be normalized in `[0.0, 1.0]` (`degrees / 360.0`)**; degree values fail validation with
   `INVALID_PARAMETRIC_HZ_RANGE`.
-- `raster`: references `rasterfile` op (`path` accepts a single full file path or split `path`+`file`;
-  `space: "sensor"|"upright"` rotates upright rasters internally across EXIF 1/3/6/8; empty path fails
+- `raster`: strictly `{source, instance, id, invert}` (unknown keys such as `path`/`space` fail with
+  `INVALID_RASTER_MASK_REF`). Must reference an enabled `op: "rasterfile"` producer with matching `instance`
+  in the same grade (orphan or disabled producer references fail with exit `3` `INVALID_RASTER_MASK_REF` in
+  both CLI and `agent` RPC). The `rasterfile` producer op accepts a single full file `path` (or split `path`+`file`)
+  and `space: "sensor"|"upright"` (rotates upright rasters internally across EXIF 1/3/6/8; empty path fails
   with `RASTER_PATH_EMPTY`).
 - `ai` (CoreML SAM 3.1 + BiRefNet v2 — 12 modes, zero Vision fallback):
   `subject|background|sky|skin|hair|eyes|teeth|clothes|point|box|text|exemplar`. `mode: "text"` requires
@@ -184,7 +187,12 @@ can be fed straight back to `render --edit-json`, `render --validate`,
 | `GRADE_UNSUPPORTED_OP` | a known op with no engine pipe equivalent |
 | `GRADE_UNSUPPORTED_CONSTRUCT` | graph has constructs `.btgrade` cannot express (strict export refuses; `allow_lossy` drops) |
 | `INVALID_PARAMETRIC_HZ_RANGE` | `parametric.hz` bound outside `[0.0, 1.0]` (`deg/360`) |
-| `MISSING_AI_PROMPT` | `ai.mode == "text"` missing non-empty `prompt` |
-| `MISSING_EXEMPLAR_BOX` | `ai.mode == "exemplar"` missing normalized `box` |
+| `MISSING_AI_PROMPT` | `ai.mode == "text"` (or CLI `--ai-mask text:`) missing non-empty `prompt` |
+| `MISSING_EXEMPLAR_BOX` | `ai.mode == "exemplar"` missing normalized `box` `[x0,y0,x1,y1]` |
+| `UNKNOWN_AI_MODE` | unsupported AI mask mode in CLI `--ai-mask`, `mask.ai.mode`, or `op: "ai_mask"` (exit `3`) |
+| `INVALID_AI_MASK_ARG` | malformed CLI `--ai-mask` coordinates, out-of-range/non-finite values, inverted box, or bare mode (exit `3`) |
+| `INVALID_RASTER_MASK_REF` | unknown key in `mask.raster` (e.g. misplaced `path`/`space`) or missing/disabled `rasterfile` producer op (exit `3`) |
 | `RASTER_PATH_EMPTY` | `rasterfile` has neither `path` nor `file` |
+| `UPSCALE_HIGH_ISO_NO_DENOISE` | runtime warning (`stderr` + JSON `warnings[]`) when `--ai-upscale 4` runs on `ISO >= 1600` RAW without active denoise |
+| `OPTICS_PROFILE_UNAVAILABLE` | runtime warning (`stderr` + JSON `warnings[]`) when `--auto-lens` runs on a RAW without embedded DNG/Sony SubIFD optics |
 | `MODEL_NOT_INSTALLED` | required CoreML weight missing (CLI exit `4`, RPC code `42205`; run `blazingtable models install`) |
