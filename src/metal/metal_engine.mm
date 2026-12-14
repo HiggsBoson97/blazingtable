@@ -1950,8 +1950,8 @@ bool MetalEngine::execute(const PipeState& state,
         } else {
           alu.k1 = run_lens ? (state.lens.k1 != 0.0f ? state.lens.k1 : (state.lens.auto_lens ? raw_.info.auto_lens_k1 : 0.0f)) : 0.0f;
           alu.k2 = run_lens ? (state.lens.k2 != 0.0f ? state.lens.k2 : (state.lens.auto_lens ? raw_.info.auto_lens_k2 : 0.0f)) : 0.0f;
-          alu.tca_r = run_lens ? state.lens.tca_r : 1.0f;
-          alu.tca_b = run_lens ? state.lens.tca_b : 1.0f;
+          alu.tca_r = run_lens ? (std::fabs(state.lens.tca_r - 1.0f) > 1e-6f ? state.lens.tca_r : (state.lens.auto_lens ? raw_.info.auto_lens_tca_r : 1.0f)) : 1.0f;
+          alu.tca_b = run_lens ? (std::fabs(state.lens.tca_b - 1.0f) > 1e-6f ? state.lens.tca_b : (state.lens.auto_lens ? raw_.info.auto_lens_tca_b : 1.0f)) : 1.0f;
           alu.vig_corr = run_lens ? (state.lens.vignette_corr != 0.0f ? state.lens.vignette_corr : (state.lens.auto_lens ? raw_.info.auto_lens_vig : 0.0f)) : 0.0f;
           alu.lens_sharpness = run_lens ? (state.lens.lens_sharpness > 0.0f ? state.lens.lens_sharpness : (state.lens.auto_lens ? raw_.info.auto_lens_sharpness : 0.0f)) : 0.0f;
         }

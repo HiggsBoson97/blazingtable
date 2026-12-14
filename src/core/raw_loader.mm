@@ -541,6 +541,12 @@ static uint32_t rd_u32(const uint8_t* p, bool le) {
   return le ? (uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24))
             : ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]));
 }
+static float rd_be_f32(const uint8_t* p) {
+  uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
 static double rd_be_f64(const uint8_t* p) {
   uint64_t u = (uint64_t(p[0]) << 56) | (uint64_t(p[1]) << 48) | (uint64_t(p[2]) << 40) | (uint64_t(p[3]) << 32) |
                (uint64_t(p[4]) << 24) | (uint64_t(p[5]) << 16) | (uint64_t(p[6]) << 8) | uint64_t(p[7]);
@@ -549,7 +555,18 @@ static double rd_be_f64(const uint8_t* p) {
   return d;
 }
 
-static bool parse_dng_opcode_list3(const uint8_t* data, size_t len, RawImageInfo& info) {
+struct ParsedOptics {
+  bool has_dist = false;
+  bool has_vig = false;
+  bool has_tca = false;
+  float k1 = 0.0f;
+  float k2 = 0.0f;
+  float tca_r = 1.0f;
+  float tca_b = 1.0f;
+  float vig = 0.0f;
+};
+
+static bool parse_dng_opcode_list(const uint8_t* data, size_t len, ParsedOptics& out) {
   if (len < 4) return false;
   uint32_t count = rd_u32(data, false);
   if (count == 0 || count > 64) return false;
@@ -562,12 +579,12 @@ static bool parse_dng_opcode_list3(const uint8_t* data, size_t len, RawImageInfo
     // uint32_t flags = rd_u32(data + pos + 8, false);
     uint32_t param_bytes = rd_u32(data + pos + 12, false);
     pos += 16;
-    if (pos + param_bytes > len) break;
+    if (param_bytes > len - pos) break;
 
     if (opcode_id == 1u && param_bytes >= 4 + 48 + 16) {
       // DNG WarpRectilinear: uint32 num_planes, [6 doubles per plane], double cx, double cy
       uint32_t nplanes = rd_u32(data + pos, false);
-      if (nplanes >= 1 && nplanes <= 4 && size_t(4 + nplanes * 48 + 16) <= param_bytes) {
+      if (nplanes >= 1 && nplanes <= 4 && size_t(4) + size_t(nplanes) * 48 + 16 <= param_bytes) {
         double kr0[4] = {1, 1, 1, 1}, kr1[4] = {}, kr2[4] = {};
         for (uint32_t pl = 0; pl < nplanes; ++pl) {
           const uint8_t* pp = data + pos + 4 + pl * 48;
@@ -577,21 +594,74 @@ static bool parse_dng_opcode_list3(const uint8_t* data, size_t len, RawImageInfo
         }
         uint32_t gpl = (nplanes >= 3) ? 1u : 0u;
         if (std::isfinite(kr1[gpl]) && std::isfinite(kr2[gpl])) {
-          info.auto_lens_k1 = std::clamp(float(kr1[gpl]), -0.35f, 0.35f);
-          info.auto_lens_k2 = std::clamp(float(kr2[gpl]), -0.35f, 0.35f);
-          if (nplanes >= 3 && std::fabs(kr0[1]) > 1e-4) {
-            info.auto_lens_tca_r = std::clamp(float(kr0[0] / kr0[1]), 0.985f, 1.015f);
-            info.auto_lens_tca_b = std::clamp(float(kr0[2] / kr0[1]), 0.985f, 1.015f);
+          // Adobe DNG Converter emits CA-only WarpRectilinear with green kr1=kr2=0.
+          // Only mark geometric distortion present when the green (or mono) plane is non-zero.
+          if (!out.has_dist && (std::fabs(kr1[gpl]) > 1e-6 || std::fabs(kr2[gpl]) > 1e-6)) {
+            out.k1 = std::clamp(float(kr1[gpl]), -0.35f, 0.35f);
+            out.k2 = std::clamp(float(kr2[gpl]), -0.35f, 0.35f);
+            out.has_dist = true;
+            found_any = true;
           }
-          found_any = true;
+          if (!out.has_tca && nplanes >= 3 && std::fabs(kr0[1]) > 1e-4 &&
+              std::isfinite(kr0[0]) && std::isfinite(kr0[2])) {
+            out.tca_r = std::clamp(float(kr0[0] / kr0[1]), 0.985f, 1.015f);
+            out.tca_b = std::clamp(float(kr0[2] / kr0[1]), 0.985f, 1.015f);
+            if (std::fabs(out.tca_r - 1.0f) > 1e-6f || std::fabs(out.tca_b - 1.0f) > 1e-6f) {
+              out.has_tca = true;
+              found_any = true;
+            }
+          }
         }
       }
     } else if (opcode_id == 3u && param_bytes >= 56) {
       // DNG FixVignetteRadial: 5 doubles k0..k4 + double cx, cy
       double k0 = rd_be_f64(data + pos + 0);
-      if (std::isfinite(k0)) {
-        info.auto_lens_vig = std::clamp(float(k0), -0.5f, 1.5f);
+      if (!out.has_vig && std::isfinite(k0) && std::fabs(k0) > 1e-6) {
+        out.vig = std::clamp(float(k0), -0.5f, 1.5f);
+        out.has_vig = true;
         found_any = true;
+      }
+    } else if (opcode_id == 9u && param_bytes >= 76) {
+      // DNG GainMap: fit radial falloff if uniform vignette grid is present
+      uint32_t mv = rd_u32(data + pos + 32, false);
+      uint32_t mh = rd_u32(data + pos + 36, false);
+      uint32_t mp = rd_u32(data + pos + 72, false);
+      if (!out.has_vig && mv >= 3 && mh >= 3 && mv <= 256 && mh <= 256 && mp >= 1 && mp <= 4) {
+        const size_t nvals = size_t(mv) * size_t(mh) * size_t(mp);
+        if (76u + nvals * 4u <= param_bytes) {
+          const uint8_t* gp = data + pos + 76;
+          auto sample_avg = [&](uint32_t iy, uint32_t ix) -> double {
+            double s = 0.0;
+            size_t base = (size_t(iy) * mh + ix) * mp;
+            for (uint32_t p = 0; p < mp; ++p) s += double(rd_be_f32(gp + (base + p) * 4u));
+            return s / double(mp);
+          };
+          const double g_center = sample_avg(mv / 2u, mh / 2u);
+          if (std::isfinite(g_center) && g_center > 1e-4) {
+            double s4 = 0.0, sy2 = 0.0;
+            for (uint32_t iy = 0; iy < mv; ++iy) {
+              const double v = (2.0 * double(iy) / double(mv - 1u)) - 1.0;
+              for (uint32_t ix = 0; ix < mh; ++ix) {
+                const double u = (2.0 * double(ix) / double(mh - 1u)) - 1.0;
+                const double r2 = u * u + v * v;
+                if (r2 < 0.05) continue;
+                const double g = sample_avg(iy, ix);
+                if (!std::isfinite(g)) continue;
+                const double y = g / g_center - 1.0;
+                s4 += r2 * r2;
+                sy2 += y * r2;
+              }
+            }
+            if (s4 > 1e-6) {
+              const double vig_fit = sy2 / s4;
+              if (std::isfinite(vig_fit) && vig_fit > 0.01 && vig_fit < 1.5) {
+                out.vig = std::clamp(float(vig_fit), -0.5f, 1.5f);
+                out.has_vig = true;
+                found_any = true;
+              }
+            }
+          }
+        }
       }
     }
     pos += param_bytes;
@@ -600,17 +670,20 @@ static bool parse_dng_opcode_list3(const uint8_t* data, size_t len, RawImageInfo
 }
 
 static bool parse_sony_optics_tag(uint16_t tag, uint16_t type, uint32_t cnt, uint32_t val_off,
-                                  const uint8_t* buf, size_t fsize, bool le, RawImageInfo& info) {
+                                  int64_t off_bias, const uint8_t* buf, size_t fsize, bool le,
+                                  ParsedOptics& out) {
   if ((type != 3 && type != 8) || cnt < 17 || cnt > 64) return false;
-  if (size_t(val_off) + size_t(cnt) * 2 > fsize) return false;
+  const int64_t rel_off = int64_t(val_off) - off_bias;
+  if (rel_off < 0 || uint64_t(rel_off) + uint64_t(cnt) * 2ULL > uint64_t(fsize)) return false;
+  const size_t base_off = size_t(rel_off);
   auto rd_s16 = [&](uint32_t idx) -> int16_t {
-    return int16_t(rd_u16(buf + val_off + idx * 2, le));
+    return int16_t(rd_u16(buf + base_off + idx * 2, le));
   };
 
-  if (tag == 0x7037 && rd_s16(0) == 16 && cnt >= 17) {
-    // Sony DistortionCorrParams: 16 radial knots r = (k+1)/16, scale = 1 + v/32768.
-    // ashift_lens_warp_f4 evaluates (1 + k1*r2 + k2*r2^2) where corner r2 = 2.0,
-    // so fit y = k1 * (2*r^2) for exact corner-matched radial scaling.
+  if ((tag == 0x7037u || tag == 0x7982u) && rd_s16(0) == 16 && cnt >= 17) {
+    // Sony DistortionCorrParams (0x7037 / SR2SubIFD 0x7982): 16 radial knots r = (k+1)/16,
+    // scale = 1 + v/32768. ashift_lens_warp_f4 evaluates (1 + k1*r2 + k2*r2^2) where
+    // corner r2 = 2.0, so fit y = k1 * (2*r^2) for exact corner-matched radial scaling.
     double s4 = 0.0, sy2 = 0.0;
     for (int k = 0; k < 16; ++k) {
       const double r = double(k + 1) / 16.0;
@@ -620,12 +693,14 @@ static bool parse_sony_optics_tag(uint16_t tag, uint16_t type, uint32_t cnt, uin
       sy2 += y * r2;
     }
     if (s4 > 1e-6) {
-      info.auto_lens_k1 = std::clamp(float(sy2 / s4), -0.35f, 0.35f);
+      out.k1 = std::clamp(float(sy2 / s4), -0.35f, 0.35f);
+      out.k2 = 0.0f;
+      out.has_dist = true;
       return true;
     }
-  } else if (tag == 0x7032 && rd_s16(0) == 16 && cnt >= 17) {
-    // Sony VignettingCorrParams: 16 radial knots, EV falloff encoded in 1/16384 stops
-    // (gain(r) = 2^(v/16384)); fit (gain - 1) = vig_corr * (2*r^2).
+  } else if ((tag == 0x7032u || tag == 0x797du) && rd_s16(0) == 16 && cnt >= 17) {
+    // Sony VignettingCorrParams (0x7032 / SR2SubIFD 0x797d): 16 radial knots, EV falloff
+    // encoded in 1/16384 stops (gain(r) = 2^(v/16384)); fit (gain - 1) = vig_corr * (2*r^2).
     double s4 = 0.0, sy2 = 0.0;
     for (int k = 0; k < 16; ++k) {
       const double r = double(k + 1) / 16.0;
@@ -635,13 +710,13 @@ static bool parse_sony_optics_tag(uint16_t tag, uint16_t type, uint32_t cnt, uin
       sy2 += g * r2;
     }
     if (s4 > 1e-6) {
-      info.auto_lens_vig = std::clamp(float(sy2 / s4), -0.5f, 1.5f);
+      out.vig = std::clamp(float(sy2 / s4), -0.5f, 1.5f);
+      out.has_vig = true;
       return true;
     }
-  } else if (tag == 0x7035 && rd_s16(0) == 32 && cnt >= 33) {
-    // Sony ChromaticAberrationCorrParams: 16 R knots (indices 1..16) + 16 B knots
-    // (indices 17..32), scaled by 2^21 (2097152.0) — verified against Adobe DNG
-    // Converter OpcodeList3 WarpRectilinear kr0 on Sony A7 V .ARW/.dng pairs.
+  } else if ((tag == 0x7035u || tag == 0x7980u) && rd_s16(0) == 32 && cnt >= 33) {
+    // Sony ChromaticAberrationCorrParams (0x7035 / SR2SubIFD 0x7980): 16 R knots (1..16)
+    // + 16 B knots (17..32), scaled by 2^21 (2097152.0).
     double sum_r = 0.0, sum_b = 0.0;
     for (int k = 0; k < 16; ++k) {
       sum_r += double(rd_s16(uint32_t(1 + k)));
@@ -649,33 +724,155 @@ static bool parse_sony_optics_tag(uint16_t tag, uint16_t type, uint32_t cnt, uin
     }
     const double dr = (sum_r / 16.0) / 2097152.0;
     const double db = (sum_b / 16.0) / 2097152.0;
-    info.auto_lens_tca_r = std::clamp(float(1.0 + dr), 0.985f, 1.015f);
-    info.auto_lens_tca_b = std::clamp(float(1.0 + db), 0.985f, 1.015f);
+    out.tca_r = std::clamp(float(1.0 + dr), 0.985f, 1.015f);
+    out.tca_b = std::clamp(float(1.0 + db), 0.985f, 1.015f);
+    out.has_tca = true;
     return true;
   }
   return false;
 }
 
-static bool parse_sony_makernote_optics(const uint8_t* buf, size_t fsize, size_t mn_off, size_t mn_len, bool le, RawImageInfo& info) {
-  if (mn_off + 12 > fsize || mn_len < 12) return false;
+static bool parse_sony_makernote_optics(const uint8_t* buf, size_t buf_len, size_t mn_off, size_t mn_len,
+                                        int64_t off_bias, bool le, ParsedOptics& out) {
+  if (mn_off + 12 > buf_len || mn_len < 12) return false;
   // Sony MakerNote starts either immediately with IFD count or after "SONY DSC \0\0\0" (12 bytes)
   size_t ifd_off = mn_off;
   if (mn_len >= 14 && std::memcmp(buf + mn_off, "SONY DSC", 8) == 0) ifd_off = mn_off + 12;
-  if (ifd_off + 2 > fsize) return false;
+  if (ifd_off + 2 > buf_len) return false;
   uint16_t nent = rd_u16(buf + ifd_off, le);
   if (nent == 0 || nent > 512) return false;
   bool found = false;
 
   for (uint16_t i = 0; i < nent; ++i) {
     size_t eoff = ifd_off + 2 + size_t(i) * 12;
-    if (eoff + 12 > fsize) break;
+    if (eoff + 12 > buf_len) break;
     uint16_t tag = rd_u16(buf + eoff, le);
     uint16_t type = rd_u16(buf + eoff + 2, le);
     uint32_t cnt = rd_u32(buf + eoff + 4, le);
     uint32_t val_off = rd_u32(buf + eoff + 8, le);
-    if (parse_sony_optics_tag(tag, type, cnt, val_off, buf, fsize, le, info)) {
+    if (parse_sony_optics_tag(tag, type, cnt, val_off, off_bias, buf, buf_len, le, out)) {
       found = true;
     }
+  }
+  return found;
+}
+
+static void sony_decrypt_bytes(uint8_t* data, size_t byte_len, uint32_t key) {
+  uint32_t pad[128] = {};
+  uint64_t k = key;
+  for (int p = 0; p < 4; ++p) {
+    k = k * 48828125ULL + 1ULL;
+    pad[p] = uint32_t(k);
+  }
+  pad[3] = (pad[3] << 1) | ((pad[0] ^ pad[2]) >> 31);
+  for (int p = 4; p < 127; ++p) {
+    pad[p] = ((pad[p - 4] ^ pad[p - 2]) << 1) | ((pad[p - 3] ^ pad[p - 1]) >> 31);
+  }
+  uint8_t pad_be[128][4] = {};
+  for (int p = 0; p < 127; ++p) {
+    const uint32_t v = pad[p];
+    pad_be[p][0] = uint8_t((v >> 24) & 0xFFu);
+    pad_be[p][1] = uint8_t((v >> 16) & 0xFFu);
+    pad_be[p][2] = uint8_t((v >> 8) & 0xFFu);
+    pad_be[p][3] = uint8_t(v & 0xFFu);
+  }
+  const size_t nwords = byte_len / 4u;
+  int p = 127;
+  for (size_t i = 0; i < nwords; ++i) {
+    const int d = p & 127;
+    const int a = (p + 1) & 127;
+    const int b = (p + 65) & 127;
+    for (int kbyte = 0; kbyte < 4; ++kbyte) {
+      pad_be[d][kbyte] = pad_be[a][kbyte] ^ pad_be[b][kbyte];
+      data[i * 4u + kbyte] ^= pad_be[d][kbyte];
+    }
+    ++p;
+  }
+}
+
+static bool parse_dng_private_sony_optics(const uint8_t* blob, size_t len, ParsedOptics& out) {
+  // Adobe DNGPrivateData (tag 50740) wraps original MakerNote ("MakN") and Sony SR2 ("SR2 ")
+  // sub-blocks when converting Sony .ARW to .dng.
+  if (len < 16 || std::memcmp(blob, "Adobe\0", 6) != 0) return false;
+  size_t pos = 6;
+  bool found = false;
+
+  while (pos + 8 <= len) {
+    const uint8_t* sig = blob + pos;
+    uint32_t block_len = rd_u32(blob + pos + 4, false);
+    pos += 8;
+    if (block_len > len - pos) break;
+    const uint8_t* blk = blob + pos;
+
+    if (std::memcmp(sig, "SR2 ", 4) == 0 && block_len >= 12) {
+      const bool le = (blk[0] == 'I' && blk[1] == 'I');
+      const bool mm = (blk[0] == 'M' && blk[1] == 'M');
+      if (le || mm) {
+        const uint32_t orig_off = rd_u32(blk + 2, false);  // Always big-endian in Adobe header
+        const uint16_t nent = rd_u16(blk + 6, le);
+        if (nent > 0 && nent <= 512 && size_t(8) + size_t(nent) * 12 <= block_len) {
+          uint32_t sub_off = 0, sub_len = 0, sub_key = 0;
+          bool have_off = false, have_len = false, have_key = false;
+          for (uint16_t i = 0; i < nent; ++i) {
+            const size_t eo = 8u + size_t(i) * 12u;
+            const uint16_t tag = rd_u16(blk + eo, le);
+            const uint16_t type = rd_u16(blk + eo + 2, le);
+            const uint32_t cnt = rd_u32(blk + eo + 4, le);
+            const uint32_t val = rd_u32(blk + eo + 8, le);
+            if (tag == 0x7200u) { sub_off = val; have_off = true; }
+            else if (tag == 0x7201u) { sub_len = val; have_len = true; }
+            else if (tag == 0x7221u) { sub_key = val; have_key = true; }
+            else if ((tag == 0x7037u || tag == 0x7032u || tag == 0x7035u)) {
+              const int64_t bias = int64_t(orig_off) - 6;
+              if (parse_sony_optics_tag(tag, type, cnt, val, bias, blk, block_len, le, out)) {
+                found = true;
+              }
+            }
+          }
+          if (have_off && have_len && sub_len >= 14u && sub_len <= 10u * 1024u * 1024u) {
+            const int64_t rel = int64_t(sub_off) - int64_t(orig_off) + 6;
+            const size_t avail = (rel >= 6 && uint64_t(rel) < uint64_t(block_len)) ? (size_t(block_len) - size_t(rel)) : 0u;
+            const size_t dec_len = std::min<size_t>(size_t(sub_len), avail);
+            if (dec_len >= 14u) {
+              std::vector<uint8_t> dec(blk + rel, blk + rel + dec_len);
+              if (have_key) {
+                sony_decrypt_bytes(dec.data(), dec.size(), sub_key);
+              }
+              const uint16_t sn = rd_u16(dec.data(), le);
+              if (sn > 0 && sn <= 512 && size_t(2) + size_t(sn) * 12 <= dec.size()) {
+                for (uint16_t j = 0; j < sn; ++j) {
+                  const size_t eo = 2u + size_t(j) * 12u;
+                  const uint16_t tag = rd_u16(dec.data() + eo, le);
+                  const uint16_t type = rd_u16(dec.data() + eo + 2, le);
+                  const uint32_t cnt = rd_u32(dec.data() + eo + 4, le);
+                  const uint32_t val = rd_u32(dec.data() + eo + 8, le);
+                  if (tag == 0x797du || tag == 0x7980u || tag == 0x7982u ||
+                      tag == 0x7032u || tag == 0x7035u || tag == 0x7037u) {
+                    if (parse_sony_optics_tag(tag, type, cnt, val, int64_t(sub_off),
+                                              dec.data(), dec.size(), le, out)) {
+                      found = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (std::memcmp(sig, "MakN", 4) == 0 && block_len >= 18) {
+      const bool le = (blk[0] == 'I' && blk[1] == 'I');
+      const bool mm = (blk[0] == 'M' && blk[1] == 'M');
+      if (le || mm) {
+        const uint32_t orig_off = rd_u32(blk + 2, false);
+        if (parse_sony_makernote_optics(blk + 6, block_len - 6, 0, block_len - 6,
+                                        int64_t(orig_off), le, out)) {
+          found = true;
+        }
+      }
+    }
+
+    pos += block_len;
+    if ((pos & 1u) && pos < len) ++pos;
   }
   return found;
 }
@@ -686,7 +883,7 @@ static bool extract_embedded_raw_optical_profile(const std::string& path, RawIma
   std::fseek(fp, 0, SEEK_END);
   long fsz = std::ftell(fp);
   if (fsz < 16) { std::fclose(fp); return false; }
-  // Read up to 4 MB header/metadata window (TIFF IFDs, OpcodeList3, and MakerNotes sit in metadata header;
+  // Read up to 4 MB header/metadata window (TIFF IFDs, OpcodeLists, DNGPrivateData, and MakerNotes sit in metadata header;
   // for small/medium DNGs read the full file so trailing IFDs are also covered).
   const size_t read_len = (fsz <= 16 * 1024 * 1024) ? size_t(fsz) : size_t(4 * 1024 * 1024);
   std::vector<uint8_t> buf(read_len);
@@ -707,6 +904,11 @@ static bool extract_embedded_raw_optical_profile(const std::string& path, RawIma
   if (ifd0 >= 8 && ifd0 < got) ifd_queue.push_back(ifd0);
 
   uint32_t exif_ifd = 0;
+  uint32_t dng_priv_off = 0, dng_priv_len = 0;
+  struct BlobSpan { uint32_t off = 0, len = 0; };
+  BlobSpan op_list1, op_list2, op_list3;
+
+  ParsedOptics sony_subifd;
   bool found_sony_subifd = false;
   size_t visited = 0;
   while (visited < ifd_queue.size() && visited < 16) {
@@ -721,24 +923,26 @@ static bool extract_embedded_raw_optical_profile(const std::string& path, RawIma
       uint16_t type = rd_u16(buf.data() + eoff + 2, le);
       uint32_t cnt = rd_u32(buf.data() + eoff + 4, le);
       uint32_t val = rd_u32(buf.data() + eoff + 8, le);
-      if (tag == 51022u && cnt >= 4 && size_t(val) + cnt <= got) {
-        // DNG OpcodeList3 (0xC74E)
-        if (parse_dng_opcode_list3(buf.data() + val, cnt, info)) {
-          info.has_verified_optical_profile = true;
-          info.auto_lens_source = "dng_opcode_list3";
-          return true;
-        }
+      if (tag == 51022u && cnt >= 4 && cnt <= got && size_t(val) <= got - cnt) {
+        op_list3 = {val, cnt};
+      } else if (tag == 51009u && cnt >= 4 && cnt <= got && size_t(val) <= got - cnt) {
+        op_list2 = {val, cnt};
+      } else if (tag == 51008u && cnt >= 4 && cnt <= got && size_t(val) <= got - cnt) {
+        op_list1 = {val, cnt};
+      } else if (tag == 50740u && cnt >= 16 && cnt <= got && size_t(val) <= got - cnt) {
+        dng_priv_off = val;
+        dng_priv_len = cnt;
       } else if (tag == 0x7037u || tag == 0x7032u || tag == 0x7035u) {
         // Native Sony ARW SubIFD embedded optical correction tables (unencrypted
         // DistortionCorrParams 0x7037, VignettingCorrParams 0x7032, CA 0x7035).
-        if (parse_sony_optics_tag(tag, type, cnt, val, buf.data(), got, le, info)) {
+        if (parse_sony_optics_tag(tag, type, cnt, val, 0, buf.data(), got, le, sony_subifd)) {
           found_sony_subifd = true;
         }
       } else if (tag == 330u) {
         // SubIFDs
         if (cnt == 1 && val >= 8 && val < got) {
           ifd_queue.push_back(val);
-        } else if (cnt > 1 && cnt <= 8 && size_t(val) + cnt * 4 <= got) {
+        } else if (cnt > 1 && cnt <= 8 && size_t(cnt) * 4 <= got && size_t(val) <= got - size_t(cnt) * 4) {
           for (uint32_t s = 0; s < cnt; ++s) {
             uint32_t sub = rd_u32(buf.data() + val + s * 4, le);
             if (sub >= 8 && sub < got) ifd_queue.push_back(sub);
@@ -749,26 +953,85 @@ static bool extract_embedded_raw_optical_profile(const std::string& path, RawIma
       }
     }
   }
-  if (found_sony_subifd) {
-    info.has_verified_optical_profile = true;
-    info.auto_lens_source = "sony_arw_subifd";
+
+  auto commit_optics = [&](const ParsedOptics& opt, const char* src) {
+    info.auto_lens_k1 = opt.k1;
+    info.auto_lens_k2 = opt.k2;
+    info.auto_lens_tca_r = opt.tca_r;
+    info.auto_lens_tca_b = opt.tca_b;
+    info.auto_lens_vig = opt.vig;
+    info.has_verified_optical_profile = (opt.has_dist || opt.has_vig);
+    info.auto_lens_source = info.has_verified_optical_profile ? src : "none_sharpness_only";
+  };
+
+  if (found_sony_subifd && (sony_subifd.has_dist || sony_subifd.has_vig)) {
+    commit_optics(sony_subifd, "sony_arw_subifd");
     return true;
+  }
+
+  ParsedOptics dng_opt;
+  const char* op_src = nullptr;
+  if (op_list3.len && parse_dng_opcode_list(buf.data() + op_list3.off, op_list3.len, dng_opt)) {
+    if (dng_opt.has_dist || dng_opt.has_vig) op_src = "dng_opcode_list3";
+  }
+  if (op_list2.len && (!dng_opt.has_dist || !dng_opt.has_vig)) {
+    const bool had_dv = (dng_opt.has_dist || dng_opt.has_vig);
+    if (parse_dng_opcode_list(buf.data() + op_list2.off, op_list2.len, dng_opt) && !had_dv &&
+        (dng_opt.has_dist || dng_opt.has_vig)) {
+      op_src = "dng_opcode_list2";
+    }
+  }
+  if (op_list1.len && (!dng_opt.has_dist || !dng_opt.has_vig)) {
+    const bool had_dv = (dng_opt.has_dist || dng_opt.has_vig);
+    if (parse_dng_opcode_list(buf.data() + op_list1.off, op_list1.len, dng_opt) && !had_dv &&
+        (dng_opt.has_dist || dng_opt.has_vig)) {
+      op_src = "dng_opcode_list1";
+    }
+  }
+
+  if (dng_priv_len > 0 && (!dng_opt.has_dist || !dng_opt.has_vig)) {
+    ParsedOptics sr2_opt;
+    if (parse_dng_private_sony_optics(buf.data() + dng_priv_off, dng_priv_len, sr2_opt)) {
+      if (!dng_opt.has_dist && sr2_opt.has_dist) {
+        dng_opt.k1 = sr2_opt.k1;
+        dng_opt.k2 = sr2_opt.k2;
+        dng_opt.has_dist = true;
+      }
+      if (!dng_opt.has_vig && sr2_opt.has_vig) {
+        dng_opt.vig = sr2_opt.vig;
+        dng_opt.has_vig = true;
+      }
+      if (sr2_opt.has_tca && (sr2_opt.has_dist || sr2_opt.has_vig)) {
+        dng_opt.tca_r = sr2_opt.tca_r;
+        dng_opt.tca_b = sr2_opt.tca_b;
+        dng_opt.has_tca = true;
+      }
+      if (!op_src && (dng_opt.has_dist || dng_opt.has_vig)) {
+        op_src = "dng_private_sr2";
+      }
+    }
+  }
+
+  if (dng_opt.has_dist || dng_opt.has_vig || dng_opt.has_tca) {
+    commit_optics(dng_opt, op_src ? op_src : "none_sharpness_only");
+    if (info.has_verified_optical_profile) return true;
   }
 
   // Fallback: inspect EXIF MakerNote for Sony ARW optical correction tables (0x7032/0x7035/0x7037)
   if (exif_ifd >= 8 && size_t(exif_ifd) + 2 <= got) {
     uint16_t nent = rd_u16(buf.data() + exif_ifd, le);
     if (nent > 0 && nent <= 512) {
+      ParsedOptics mn_opt;
       for (uint16_t i = 0; i < nent; ++i) {
         size_t eoff = size_t(exif_ifd) + 2 + size_t(i) * 12;
         if (eoff + 12 > got) break;
         uint16_t tag = rd_u16(buf.data() + eoff, le);
         uint32_t cnt = rd_u32(buf.data() + eoff + 4, le);
         uint32_t val = rd_u32(buf.data() + eoff + 8, le);
-        if (tag == 0x927Cu && cnt >= 12 && size_t(val) + cnt <= got) {
-          if (parse_sony_makernote_optics(buf.data(), got, val, cnt, le, info)) {
-            info.has_verified_optical_profile = true;
-            info.auto_lens_source = "makernote_sony";
+        if (tag == 0x927Cu && cnt >= 12 && cnt <= got && size_t(val) <= got - cnt) {
+          if (parse_sony_makernote_optics(buf.data(), got, val, cnt, 0, le, mn_opt) &&
+              (mn_opt.has_dist || mn_opt.has_vig)) {
+            commit_optics(mn_opt, "makernote_sony");
             return true;
           }
         }
