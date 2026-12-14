@@ -302,13 +302,17 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
     const float eff_str = str * (0.12f + 0.88f * low_iso);
     // Calibrate Ansel's per-pixel noise sigma channel so midtone (norm ~ 0.18)
     // matches real high-ISO sensor shot+read noise within Ansel's trained [0, 0.05] range
-    // while staying near-identity at ISO 100 and cast-free on asymmetric black lanes.
+    // while keeping deep shadows free of over-estimated read-noise floor collapse.
     const float sigma_scale = std::clamp(
         0.00038f * std::sqrt(std::max(iso_eff, 100.0f)) * eff_str * 2.0f,
         0.0005f, 0.052f);
-    const float sigma_floor_sq = (0.35f * sigma_scale) * (0.35f * sigma_scale);
+    const float sigma_floor_sq = (0.20f * sigma_scale) * (0.20f * sigma_scale);
     const float sigma_gain_sq = sigma_scale * sigma_scale;
     const int64_t cfa_period = raw_info.is_xtrans ? 6 : 2;
+    // Interior pedestal keeps sub-black negative Gaussian read noise strictly inside
+    // Ansel's trained interior [0.05, 1.0] instead of zero-clamping into a half-normal
+    // distribution (which caused asymmetric dark-shadow rectification and color cast).
+    constexpr float kPedestal = 0.05f;
 
     const size_t total_px = size_t(raw_w) * raw_h;
     std::vector<float> acc(total_px, 0.0f);
@@ -327,13 +331,15 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
             const float bk = black_at(raw_info, sx, sy);
             const float range = std::max(1.0f, white - bk);
             const float raw_val = float(raw_in[size_t(sy) * raw_w + sx]);
-            const float norm = std::clamp((raw_val - bk) / range, 0.0f, 1.0f);
+            const float orig_norm = (raw_val - bk) / range;
+            const float norm_sig = std::clamp(orig_norm, 0.0f, 1.0f);
+            const float norm_in = std::clamp(orig_norm + kPedestal, 0.0f, 1.0f);
             const int col = cfa_color_at(raw_info, sx, sy);
-            inPtr[0 * in_s1 + row_off] = norm;
+            inPtr[0 * in_s1 + row_off] = norm_in;
             inPtr[1 * in_s1 + row_off] = (col == 0) ? 1.0f : 0.0f;
             inPtr[2 * in_s1 + row_off] = (col == 1) ? 1.0f : 0.0f;
             inPtr[3 * in_s1 + row_off] = (col == 2) ? 1.0f : 0.0f;
-            inPtr[4 * in_s1 + row_off] = std::sqrt(norm * sigma_gain_sq + sigma_floor_sq);
+            inPtr[4 * in_s1 + row_off] = std::sqrt(norm_sig * sigma_gain_sq + sigma_floor_sq);
           }
         }
 
@@ -385,53 +391,103 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
       }
     }
 
-    // Enforce strict zero per-phase DC bias (E[noise] == 0 per CFA lane) so the
-    // neural denoiser can never inject a white-balance or black-lane colour cast.
-    double phase_sum_diff[4] = {0.0, 0.0, 0.0, 0.0};
-    uint64_t phase_cnt[4] = {0, 0, 0, 0};
+    // Enforce strict local per-CFA-phase zero DC bias (E[den_norm - orig_norm] == 0
+    // locally per R/G1/G2/B lane across shadows, midtones, and highlights) so Ansel's
+    // FP16 residual can never shift dark-shadow chromaticity or inject a WB cast.
+    // Computed on a coarse 32x32-sensor-pixel grid per CFA phase (O(N), < 5 ms,
+    // zero impact on high-frequency noise suppression or micro-detail).
+    constexpr uint32_t kCell = 32u;
+    const uint32_t gw = std::max(1u, (raw_w + kCell - 1u) / kCell);
+    const uint32_t gh = std::max(1u, (raw_h + kCell - 1u) / kCell);
+    const size_t gsz = size_t(gw) * gh;
+    std::vector<double> cell_sum(gsz * 4u, 0.0);
+    std::vector<uint32_t> cell_cnt(gsz * 4u, 0u);
     auto phase_of = [&](uint32_t sx, uint32_t sy) -> int {
       if (raw_info.is_xtrans) return std::clamp(cfa_color_at(raw_info, sx, sy), 0, 2);
       const int bx = (int(sx) - int(raw_info.crop_left)) & 1;
       const int by = (int(sy) - int(raw_info.crop_top)) & 1;
       return (by << 1) | bx;
     };
+
     for (uint32_t sy = 0; sy < raw_h; ++sy) {
+      const uint32_t gy = std::min(gh - 1u, sy / kCell);
       for (uint32_t sx = 0; sx < raw_w; ++sx) {
         const size_t gi = size_t(sy) * raw_w + sx;
         if (wsum[gi] <= 1e-6f) continue;
         const float bk = black_at(raw_info, sx, sy);
         const float range = std::max(1.0f, white - bk);
         const float orig_norm = (float(raw_in[gi]) - bk) / range;
-        if (orig_norm > 0.01f && orig_norm < 0.95f) {
-          const float den_norm = std::clamp(acc[gi] / wsum[gi], 0.0f, 1.0f);
+        if (orig_norm < (1.0f - kPedestal - 0.05f)) {
+          const float den_raw = (acc[gi] / wsum[gi]) - kPedestal;
           const int ph = phase_of(sx, sy);
-          phase_sum_diff[ph] += double(den_norm - orig_norm);
-          phase_cnt[ph] += 1;
+          const uint32_t gx = std::min(gw - 1u, sx / kCell);
+          const size_t ci = (size_t(gy) * gw + gx) * 4u + size_t(ph);
+          cell_sum[ci] += double(den_raw - orig_norm);
+          cell_cnt[ci] += 1u;
         }
       }
     }
-    float phase_dc_bias[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int ph = 0; ph < 4; ++ph) {
-      if (phase_cnt[ph] >= 64u) {
-        phase_dc_bias[ph] = std::clamp(float(phase_sum_diff[ph] / double(phase_cnt[ph])), -0.04f, 0.04f);
+
+    // Smooth the coarse per-phase bias grid with a 3x3 weighted pass for seamless continuity.
+    std::vector<float> bias_grid(gsz * 4u, 0.0f);
+    for (uint32_t gy = 0; gy < gh; ++gy) {
+      for (uint32_t gx = 0; gx < gw; ++gx) {
+        for (int ph = 0; ph < 4; ++ph) {
+          double s = 0.0, w = 0.0;
+          for (int dy = -1; dy <= 1; ++dy) {
+            const uint32_t ny = clamp_coord(int64_t(gy) + dy, gh);
+            for (int dx = -1; dx <= 1; ++dx) {
+              const uint32_t nx = clamp_coord(int64_t(gx) + dx, gw);
+              const size_t ci = (size_t(ny) * gw + nx) * 4u + size_t(ph);
+              const uint32_t c = cell_cnt[ci];
+              if (c > 0u) {
+                const double kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+                s += (cell_sum[ci] / double(c)) * kw;
+                w += kw;
+              }
+            }
+          }
+          bias_grid[(size_t(gy) * gw + gx) * 4u + size_t(ph)] =
+              (w > 0.0) ? std::clamp(float(s / w), -0.04f, 0.04f) : 0.0f;
+        }
       }
     }
 
     for (uint32_t sy = 0; sy < raw_h; ++sy) {
+      const float fy_g = (float(sy) + 0.5f) / float(kCell) - 0.5f;
+      const int64_t gy0 = int64_t(std::floor(fy_g));
+      const float ty_f = std::clamp(fy_g - float(gy0), 0.0f, 1.0f);
+      const uint32_t y0 = clamp_coord(gy0, gh);
+      const uint32_t y1 = clamp_coord(gy0 + 1, gh);
       for (uint32_t sx = 0; sx < raw_w; ++sx) {
         const size_t gi = size_t(sy) * raw_w + sx;
         const float bk = black_at(raw_info, sx, sy);
         const float range = std::max(1.0f, white - bk);
         const float raw_val = float(raw_in[gi]);
         const float orig_norm = (raw_val - bk) / range;
-        const float orig_clamped = std::clamp(orig_norm, 0.0f, 1.0f);
         const int ph = phase_of(sx, sy);
+
+        const float fx_g = (float(sx) + 0.5f) / float(kCell) - 0.5f;
+        const int64_t gx0 = int64_t(std::floor(fx_g));
+        const float tx_f = std::clamp(fx_g - float(gx0), 0.0f, 1.0f);
+        const uint32_t x0 = clamp_coord(gx0, gw);
+        const uint32_t x1 = clamp_coord(gx0 + 1, gw);
+        const float b00 = bias_grid[(size_t(y0) * gw + x0) * 4u + size_t(ph)];
+        const float b10 = bias_grid[(size_t(y0) * gw + x1) * 4u + size_t(ph)];
+        const float b01 = bias_grid[(size_t(y1) * gw + x0) * 4u + size_t(ph)];
+        const float b11 = bias_grid[(size_t(y1) * gw + x1) * 4u + size_t(ph)];
+        const float local_dc = (b00 * (1.0f - tx_f) + b10 * tx_f) * (1.0f - ty_f) +
+                               (b01 * (1.0f - tx_f) + b11 * tx_f) * ty_f;
+
         const float den_norm = (wsum[gi] > 1e-6f)
-            ? std::clamp(acc[gi] / wsum[gi] - phase_dc_bias[ph], 0.0f, 1.0f)
-            : orig_clamped;
-        // Preserve highlight headroom above `white` cleanly without clipping.
-        const float hl_fade = (orig_norm > 1.0f) ? std::clamp(1.0f - (orig_norm - 1.0f) * 4.0f, 0.0f, 1.0f) : 1.0f;
-        const float final_norm = orig_norm + (den_norm - orig_clamped) * bl * hl_fade;
+            ? ((acc[gi] / wsum[gi]) - kPedestal - local_dc)
+            : orig_norm;
+        // Preserve highlight headroom above `1.0 - kPedestal` cleanly without clipping.
+        const float hl_start = 1.0f - kPedestal - 0.05f;
+        const float hl_fade = (orig_norm > hl_start)
+            ? std::clamp(1.0f - (orig_norm - hl_start) * 10.0f, 0.0f, 1.0f)
+            : 1.0f;
+        const float final_norm = orig_norm + (den_norm - orig_norm) * bl * hl_fade;
         const float out_val = final_norm * range + bk;
         raw_out[gi] = uint16_t(std::clamp(out_val, 0.0f, 65535.0f) + 0.5f);
       }

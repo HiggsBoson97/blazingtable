@@ -787,9 +787,27 @@ int run_render(int argc, char** argv) {
         w.operation = "lens";
         w.message = "No embedded optical correction opcodes (DNG OpcodeList3 / Sony SubIFD / MakerNote) found for '" +
                     info.lens_name + "'; distortion/vignetting k1=k2=vig=0 (sharpness-only).";
+        std::fprintf(stderr, "warning[OPTICS_PROFILE_UNAVAILABLE]: %s\n", w.message.c_str());
         cli_diags.push_back(std::move(w));
-        if (!log_json) {
-          std::fprintf(stderr, "warning[OPTICS_PROFILE_UNAVAILABLE]: %s\n", cli_diags.back().message.c_str());
+      }
+      if (state.ane.upscale.enabled && state.ane.upscale.scale == 4u &&
+          !info.is_rgb_input && info.iso >= 1600.0f) {
+        const bool has_denoise =
+            (state.ane.raw_denoise.enabled && state.ane.raw_denoise.strength > 1e-6f && state.ane.raw_denoise.blend > 1e-6f) ||
+            (state.ane.rgb_denoise.enabled && state.ane.rgb_denoise.strength > 1e-6f) ||
+            (state.denoiseprofile.enabled && state.denoiseprofile.strength > 1e-6f) ||
+            state.rawdenoise.enabled || state.nlmeans.enabled;
+        if (!has_denoise) {
+          bt::DiagnosticIssue w;
+          w.severity = "warning";
+          w.code = "UPSCALE_HIGH_ISO_NO_DENOISE";
+          w.operation = "ai_upscale";
+          w.message = "Running ai_upscale 4x on high-ISO RAW (ISO " +
+                      std::to_string(int(std::lround(info.iso))) +
+                      ") without active denoise can amplify sensor noise into wormy artifacts and warp small text. "
+                      "Recommended: pair with --ai-raw-denoise 0.8 (Ansel ANE) or --ai-denoise 0.8 (SCUNet).";
+          std::fprintf(stderr, "warning[UPSCALE_HIGH_ISO_NO_DENOISE]: %s\n", w.message.c_str());
+          cli_diags.push_back(std::move(w));
         }
       }
 
