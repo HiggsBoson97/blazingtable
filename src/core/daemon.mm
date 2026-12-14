@@ -464,6 +464,7 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         st.ane.enabled = true; st.ane.mask.enabled = true;
         st.ane.mask.export_png_path = ai_mask_out;
         st.ane.mask.export_overlay_path = ai_mask_overlay;
+        st.ane.mask.export_match_output_size = (vp_w > 0 || vp_h > 0);
         if (ai_mask_arg.rfind("point:", 0) == 0) {
           st.ane.mask.mode = "point"; float px = 0.5f, py = 0.5f;
           std::sscanf(ai_mask_arg.c_str() + 6, "%f,%f", &px, &py);

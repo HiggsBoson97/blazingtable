@@ -106,7 +106,14 @@ kernel void ai_preview_bgra8_from_f4(device const float4* src [[buffer(0)]],
   uint sx = min(uint((float(gid.x) + 0.5f) * (float(u.src_w) / float(u.dst_w))), u.src_w - 1u);
   uint sy = min(uint((float(gid.y) + 0.5f) * (float(u.src_h) / float(u.dst_h))), u.src_h - 1u);
   float3 rgb = max(src[sy * u.src_w + sx].rgb * u.exposure, 0.0f);
-  rgb = rgb / (1.0f + rgb * 0.5f);
+  // Highlight-preserving chromaticity-intact luminance Reinhard (asymptote = 1.0):
+  // prevents exposure-lifted glowing sheet music & floodlit bricks from hard-clipping
+  // to flat (255,255,255) while keeping saturated fabrics (e.g. red scarves) vivid.
+  const float y_in = max(0.2627f * rgb.r + 0.6780f * rgb.g + 0.0593f * rgb.b, 0.0f);
+  const float y_out = y_in / (1.0f + y_in);
+  rgb = (y_in > 1e-6f) ? (rgb * (y_out / y_in)) : float3(0.0f);
+  // Soft per-channel shoulder only for out-of-gamut spikes > 1.0 so no channel clips flat.
+  rgb = rgb / max(float3(1.0f), 0.15f + 0.85f * max(rgb, float3(1.0f)));
   float3 srgb = rec2020_to_srgb_approx(rgb);
   dst_bgra[gid.y * u.dst_w + gid.x] = uchar4(
       uchar(srgb.b * 255.0f + 0.5f),
@@ -145,19 +152,25 @@ static inline float ai_mask_refine_value(device const float4* img,
   (void)bg_color;
 
   const uint idx = gid.y * w + gid.x;
-  float3 c_rgb = img[idx].rgb;
-  // 5x5 Joint Bilateral Guided Filter: snaps SAM 3.1 / BiRefNet v2 matte edges to full-res image edges
+  auto to_perceptual = [](float3 lin) -> float3 {
+    float3 c = max(lin, 0.0f);
+    return c / (c + 0.10f);
+  };
+  float3 c_perc = to_perceptual(img[idx].rgb);
+  // 5x5 Perceptual Joint Bilateral Guided Filter (1px step): snaps SAM 3.1 / BiRefNet v2
+  // edges cleanly to high-contrast boundaries (e.g. bright fingers over dark headwear)
+  // without blurring across narrow inter-finger gaps.
   float acc = 0.0f;
   float wsum = 0.0f;
-  const float inv_col = 1.0f / 0.015f;
+  const float inv_col = 1.0f / 0.008f;
   for (int dy = -2; dy <= 2; ++dy) {
-    int ny = clamp(int(gid.y) + dy * 2, 0, int(h) - 1);
+    int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
     for (int dx = -2; dx <= 2; ++dx) {
-      int nx = clamp(int(gid.x) + dx * 2, 0, int(w) - 1);
-      float3 nb_rgb = img[uint(ny) * w + uint(nx)].rgb;
-      float3 dc = nb_rgb - c_rgb;
-      float wgt = exp(-float(dx * dx + dy * dy) * 0.2f - dot(dc, dc) * inv_col);
-      float2 tap_uv = uv + uv_step_x * float(dx * 2) + uv_step_y * float(dy * 2);
+      int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+      float3 nb_perc = to_perceptual(img[uint(ny) * w + uint(nx)].rgb);
+      float3 dc = nb_perc - c_perc;
+      float wgt = exp(-float(dx * dx + dy * dy) * 0.25f - dot(dc, dc) * inv_col);
+      float2 tap_uv = uv + uv_step_x * float(dx) + uv_step_y * float(dy);
       float m = sample_coarse(tap_uv);
       acc += m * wgt;
       wsum += wgt;

@@ -660,6 +660,7 @@ int run_render(int argc, char** argv) {
         state.ane.enabled = true; state.ane.mask.enabled = true;
         state.ane.mask.export_png_path = cli_ai_mask_out;
         state.ane.mask.export_overlay_path = cli_ai_mask_overlay;
+        state.ane.mask.export_match_output_size = (vp_w > 0 || vp_h > 0);
         if (cli_ai_mask_arg.rfind("point:", 0) == 0) {
           state.ane.mask.mode = "point"; float px = 0.5f, py = 0.5f;
           std::sscanf(cli_ai_mask_arg.c_str() + 6, "%f,%f", &px, &py);

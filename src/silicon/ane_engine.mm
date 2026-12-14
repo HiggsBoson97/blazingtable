@@ -66,22 +66,44 @@ bool export_mask_overlay_image(const std::string& out_path,
                                const float* mask_f32,
                                uint32_t mask_w,
                                uint32_t mask_h,
-                               std::string& err) {
+                               std::string& err,
+                               uint32_t req_out_w,
+                               uint32_t req_out_h) {
   if (!bgra8_preview || !mask_f32 || preview_w == 0 || preview_h == 0 || mask_w == 0 || mask_h == 0) {
     err = "Invalid buffers for mask overlay export";
     return false;
   }
+  const uint32_t ow = (req_out_w > 0 && req_out_h > 0) ? req_out_w : preview_w;
+  const uint32_t oh = (req_out_w > 0 && req_out_h > 0) ? req_out_h : preview_h;
   @autoreleasepool {
-    std::vector<uint8_t> rgba(size_t(preview_w) * preview_h * 4);
-    for (uint32_t y = 0; y < preview_h; ++y) {
-      uint32_t my = std::min(mask_h - 1u, uint32_t((uint64_t(y) * mask_h) / preview_h));
-      for (uint32_t x = 0; x < preview_w; ++x) {
-        uint32_t mx = std::min(mask_w - 1u, uint32_t((uint64_t(x) * mask_w) / preview_w));
-        float m = std::clamp(mask_f32[size_t(my) * mask_w + mx], 0.0f, 1.0f);
-        size_t idx = (size_t(y) * preview_w + x) * 4;
-        float r = bgra8_preview[idx + 2];
-        float g = bgra8_preview[idx + 1];
-        float b = bgra8_preview[idx + 0];
+    std::vector<uint8_t> rgba(size_t(ow) * oh * 4);
+    const float sx_scale = float(preview_w) / float(ow);
+    const float sy_scale = float(preview_h) / float(oh);
+    for (uint32_t y = 0; y < oh; ++y) {
+      const float py_f = std::clamp((float(y) + 0.5f) * sy_scale - 0.5f, 0.0f, float(preview_h - 1u));
+      const uint32_t py0 = uint32_t(std::floor(py_f));
+      const uint32_t py1 = std::min(py0 + 1u, preview_h - 1u);
+      const float fy = py_f - float(py0);
+      const uint32_t my = std::min(mask_h - 1u, uint32_t((uint64_t(y) * mask_h) / oh));
+      for (uint32_t x = 0; x < ow; ++x) {
+        const float px_f = std::clamp((float(x) + 0.5f) * sx_scale - 0.5f, 0.0f, float(preview_w - 1u));
+        const uint32_t px0 = uint32_t(std::floor(px_f));
+        const uint32_t px1 = std::min(px0 + 1u, preview_w - 1u);
+        const float fx = px_f - float(px0);
+        const uint32_t mx = std::min(mask_w - 1u, uint32_t((uint64_t(x) * mask_w) / ow));
+        const float m = std::clamp(mask_f32[size_t(my) * mask_w + mx], 0.0f, 1.0f);
+        const size_t i00 = (size_t(py0) * preview_w + px0) * 4;
+        const size_t i10 = (size_t(py0) * preview_w + px1) * 4;
+        const size_t i01 = (size_t(py1) * preview_w + px0) * 4;
+        const size_t i11 = (size_t(py1) * preview_w + px1) * 4;
+        const float w00 = (1.0f - fx) * (1.0f - fy), w10 = fx * (1.0f - fy);
+        const float w01 = (1.0f - fx) * fy, w11 = fx * fy;
+        const float r = w00 * bgra8_preview[i00 + 2] + w10 * bgra8_preview[i10 + 2] +
+                        w01 * bgra8_preview[i01 + 2] + w11 * bgra8_preview[i11 + 2];
+        const float g = w00 * bgra8_preview[i00 + 1] + w10 * bgra8_preview[i10 + 1] +
+                        w01 * bgra8_preview[i01 + 1] + w11 * bgra8_preview[i11 + 1];
+        const float b = w00 * bgra8_preview[i00 + 0] + w10 * bgra8_preview[i10 + 0] +
+                        w01 * bgra8_preview[i01 + 0] + w11 * bgra8_preview[i11 + 0];
         // Semi-transparent ruby overlay + crisp contour rim at mask transition
         float alpha = 0.50f * m;
         bool rim = (m > 0.28f && m < 0.72f);
@@ -89,6 +111,7 @@ bool export_mask_overlay_image(const std::string& out_path,
         float og_ = rim ? 55.0f : 32.0f;
         float ob_ = rim ? 95.0f : 72.0f;
         float a = rim ? 0.85f : alpha;
+        const size_t idx = (size_t(y) * ow + x) * 4;
         rgba[idx + 0] = uint8_t(std::clamp(r * (1.0f - a) + or_ * a, 0.0f, 255.0f));
         rgba[idx + 1] = uint8_t(std::clamp(g * (1.0f - a) + og_ * a, 0.0f, 255.0f));
         rgba[idx + 2] = uint8_t(std::clamp(b * (1.0f - a) + ob_ * a, 0.0f, 255.0f));
@@ -98,7 +121,7 @@ bool export_mask_overlay_image(const std::string& out_path,
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
     CGBitmapInfo bi = CGBitmapInfo(uint32_t(kCGImageAlphaNoneSkipLast) | uint32_t(kCGBitmapByteOrderDefault));
-    CGImageRef img = CGImageCreate(preview_w, preview_h, 8, 32, size_t(preview_w) * 4,
+    CGImageRef img = CGImageCreate(ow, oh, 8, 32, size_t(ow) * 4,
                                    cs, bi, prov, nullptr, false, kCGRenderingIntentPerceptual);
     CGDataProviderRelease(prov);
     CGColorSpaceRelease(cs);
