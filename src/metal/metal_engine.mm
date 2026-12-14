@@ -267,6 +267,11 @@ struct AiMaskPreviewSampleUniformsGPU {
   float row0[4], row1[4], row2[4];  // cam_to_rec2020 (identity for RGB input)
   float exposure;
   float _pad3, _pad4, _pad5;
+  // Stage 2.5 ashift+lens warp, filled from the shared build_ashift_lens_uniforms
+  // output so ai_mask_preview_sample_f4 samples the exact render geometry.
+  uint32_t has_geo_warp, _pad6, _pad7, _pad8;
+  float geo_row0[4], geo_row1[4], geo_row2[4];
+  float par, k1, k2, _pad9;
 };
 
 struct AiMaskRefineUniformsGPU {
@@ -283,16 +288,15 @@ struct AiMaskSensorRefineUniformsGPU {
   uint32_t flip_mode, invert, has_box, has_fg_seed;
   float feather, _pad0;
   float crop[4], box[4], fg_color[4], bg_color[4];
+  // Inverse Stage 2.5 geometry (geo_row0..2 = H^-1) for the canonical sensor matte.
+  uint32_t has_geo_warp, _pad1;
+  float geo_row0[4], geo_row1[4], geo_row2[4];
+  float par, k1, k2, _pad2;
 };
 
 // v0.4.0 Modern IOP Uniforms
 struct HotPixelsUniformsGPU { uint32_t raw_width, raw_height; float threshold, strength; };
 struct CaCorrectRgbUniformsGPU { uint32_t width, height; float radius, strength; };
-struct AShiftLensUniformsGPU {
-  uint32_t src_w, src_h, dst_w, dst_h;
-  float h_row0[4], h_row1[4], h_row2[4];
-  float k1, k2, tca_r, tca_b, vig_corr, par, lens_sharpness, _pad1;
-};
 struct LensSharpUniformsGPU { uint32_t width, height; float strength, _pad0; };
 struct HazeUniformsGPU { uint32_t width, height; float strength, distance; float airlight[4]; };
 struct Lut3DUniformsGPU {
@@ -557,6 +561,62 @@ static void set_mat3_rows(float r0[4], float r1[4], float r2[4], const float m[9
   r0[0] = m[0]; r0[1] = m[1]; r0[2] = m[2]; r0[3] = 0.0f;
   r1[0] = m[3]; r1[1] = m[4]; r1[2] = m[5]; r1[3] = 0.0f;
   r2[0] = m[6]; r2[1] = m[7]; r2[2] = m[8]; r2[3] = 0.0f;
+}
+
+// ============================================================================
+// Stage 2.5 shared geometry builder - the ONE source of truth for the ashift
+// homography H, Brown-Conrady k1/k2 and pixel aspect par used by BOTH the
+// render pipeline (ashift_lens_warp_f4, Stage 2.5) and the AI mask snapshot /
+// canonical sensor export (ai_mask_preview_sample_f4 / ai_mask_sensor_refine_f4),
+// so AI masks can never drift from the render geometry again (v0.9.3 fix).
+// Returns need_geo (the Stage 2.5 dispatch condition) and identity_geo (the
+// ashift_lens_warp_f4 is_identity_geo fast path, mirrored host-side).
+// ============================================================================
+static bool build_ashift_lens_uniforms(const PipeState& state,
+                                       const LoadedRaw& raw,
+                                       uint32_t work_w, uint32_t work_h,
+                                       AShiftLensUniformsGPU& alu,
+                                       bool& need_geo,
+                                       bool& identity_geo) {
+  alu.src_w = work_w; alu.src_h = work_h; alu.dst_w = work_w; alu.dst_h = work_h;
+  float rad = -state.ashift.rotation * 3.14159265f / 180.0f;
+  float ca = std::cos(rad), sa = std::sin(rad);
+  float shx = state.ashift.enabled ? state.ashift.shear : 0.0f;
+  float kv = state.ashift.enabled ? state.ashift.lensshift_v * 0.35f : 0.0f;
+  float kh = state.ashift.enabled ? state.ashift.lensshift_h * 0.35f : 0.0f;
+  float H[9] = { ca, -sa + shx, 0.0f, sa, ca, 0.0f, kh, kv, 1.0f };
+  set_mat3_rows(alu.h_row0, alu.h_row1, alu.h_row2, H);
+  const bool run_lens = state.lens.enabled || state.lens.auto_lens;
+  if (state.lens.auto_lens && raw.info.has_auto_lens && !state.lens.enabled) {
+    alu.k1 = raw.info.auto_lens_k1;
+    alu.k2 = raw.info.auto_lens_k2;
+    alu.tca_r = raw.info.auto_lens_tca_r;
+    alu.tca_b = raw.info.auto_lens_tca_b;
+    alu.vig_corr = raw.info.auto_lens_vig;
+    alu.lens_sharpness = raw.info.auto_lens_sharpness;
+  } else {
+    alu.k1 = run_lens ? (state.lens.k1 != 0.0f ? state.lens.k1 : (state.lens.auto_lens ? raw.info.auto_lens_k1 : 0.0f)) : 0.0f;
+    alu.k2 = run_lens ? (state.lens.k2 != 0.0f ? state.lens.k2 : (state.lens.auto_lens ? raw.info.auto_lens_k2 : 0.0f)) : 0.0f;
+    alu.tca_r = run_lens ? (std::fabs(state.lens.tca_r - 1.0f) > 1e-6f ? state.lens.tca_r : (state.lens.auto_lens ? raw.info.auto_lens_tca_r : 1.0f)) : 1.0f;
+    alu.tca_b = run_lens ? (std::fabs(state.lens.tca_b - 1.0f) > 1e-6f ? state.lens.tca_b : (state.lens.auto_lens ? raw.info.auto_lens_tca_b : 1.0f)) : 1.0f;
+    alu.vig_corr = run_lens ? (state.lens.vignette_corr != 0.0f ? state.lens.vignette_corr : (state.lens.auto_lens ? raw.info.auto_lens_vig : 0.0f)) : 0.0f;
+    alu.lens_sharpness = run_lens ? (state.lens.lens_sharpness > 0.0f ? state.lens.lens_sharpness : (state.lens.auto_lens ? raw.info.auto_lens_sharpness : 0.0f)) : 0.0f;
+  }
+  alu.par = state.scalepixels.enabled ? std::max(0.25f, state.scalepixels.pixel_aspect_ratio) : 1.0f;
+  need_geo =
+      state.ashift.enabled || state.scalepixels.enabled ||
+      std::fabs(alu.k1) > 1e-6f || std::fabs(alu.k2) > 1e-6f ||
+      std::fabs(alu.tca_r - 1.0f) > 1e-6f || std::fabs(alu.tca_b - 1.0f) > 1e-6f ||
+      std::fabs(alu.vig_corr) > 1e-6f;
+  identity_geo =
+      (alu.src_w == alu.dst_w && alu.src_h == alu.dst_h) &&
+      std::fabs(alu.k1) < 1e-6f && std::fabs(alu.k2) < 1e-6f &&
+      std::fabs(alu.tca_r - 1.0f) < 1e-6f && std::fabs(alu.tca_b - 1.0f) < 1e-6f &&
+      std::fabs(alu.par - 1.0f) < 1e-6f &&
+      std::fabs(alu.h_row0[0] - 1.0f) < 1e-6f && std::fabs(alu.h_row0[1]) < 1e-6f && std::fabs(alu.h_row0[2]) < 1e-6f &&
+      std::fabs(alu.h_row1[0]) < 1e-6f && std::fabs(alu.h_row1[1] - 1.0f) < 1e-6f && std::fabs(alu.h_row1[2]) < 1e-6f &&
+      std::fabs(alu.h_row2[0]) < 1e-6f && std::fabs(alu.h_row2[1]) < 1e-6f && std::fabs(alu.h_row2[2] - 1.0f) < 1e-6f;
+  return need_geo;
 }
 
 static void set_mat3_packed12(float dst[12], const float m[9]) {
@@ -1046,7 +1106,9 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                            uint32_t sensor_src_w,
                                            uint32_t sensor_src_h,
                                            uint32_t flip_mode,
-                                           const CropParams& crop) {
+                                           const CropParams& crop,
+                                           const AShiftLensUniformsGPU* geo_alu,
+                                           bool geo_has_warp) {
   const double t0 = now_ms();
   // 1280 keeps ~2.1x the linear detail of the old 768 preview: faces that only
   // occupy 2-3% of a wide stage shot stay inside Vision's reliable range.
@@ -1088,7 +1150,33 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
       ai_preview_valid_ = false;
   ai_preview_exposure_ = 1.0f;
     }
-    if (!ai_preview_valid_) {
+    // Geometry-change guard: the snapshot must be rebuilt whenever the Stage 2.5
+      // ashift/lens/crop/flip geometry (or the source) changed on this engine
+      // instance, even if a future refactor skips the per-render reset above.
+      uint64_t geo_key = 14695981039346656037ULL;
+      geo_key = fnv_val(geo_key, raw_generation_);
+      geo_key = fnv_val(geo_key, flip_mode);
+      geo_key = fnv_val(geo_key, crop.enabled);
+      geo_key = fnv_val(geo_key, crop.cx); geo_key = fnv_val(geo_key, crop.cy);
+      geo_key = fnv_val(geo_key, crop.cw); geo_key = fnv_val(geo_key, crop.ch);
+      geo_key = fnv_val(geo_key, pw); geo_key = fnv_val(geo_key, ph);
+      geo_key = fnv_val(geo_key, sensor_src_w); geo_key = fnv_val(geo_key, sensor_src_h);
+      geo_key = fnv_val(geo_key, uint32_t(geo_alu && geo_has_warp ? 1 : 0));
+      if (geo_alu) {
+      for (int i = 0; i < 4; ++i) {
+        geo_key = fnv_val(geo_key, geo_alu->h_row0[i]);
+        geo_key = fnv_val(geo_key, geo_alu->h_row1[i]);
+        geo_key = fnv_val(geo_key, geo_alu->h_row2[i]);
+      }
+      geo_key = fnv_val(geo_key, geo_alu->k1);
+      geo_key = fnv_val(geo_key, geo_alu->k2);
+      geo_key = fnv_val(geo_key, geo_alu->par);
+      }
+      if (ai_preview_geo_key_ != geo_key) {
+      ai_preview_geo_key_ = geo_key;
+      ai_preview_valid_ = false;
+      }
+      if (!ai_preview_valid_) {
       AiMaskPreviewSampleUniformsGPU su{};
       su.dst_w = pw; su.dst_h = ph;
       su.src_w = sensor_src_w ? sensor_src_w : sensor_w;
@@ -1096,6 +1184,18 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
       su.flip_mode = flip_mode;
       su.crop[0] = crop.enabled ? crop.cx : 0.0f; su.crop[1] = crop.enabled ? crop.cy : 0.0f;
       su.crop[2] = crop.enabled ? crop.cw : 1.0f; su.crop[3] = crop.enabled ? crop.ch : 1.0f;
+      su.has_geo_warp = (geo_alu && geo_has_warp) ? 1u : 0u;
+      if (geo_alu) {
+        for (int i = 0; i < 4; ++i) {
+          su.geo_row0[i] = geo_alu->h_row0[i];
+          su.geo_row1[i] = geo_alu->h_row1[i];
+          su.geo_row2[i] = geo_alu->h_row2[i];
+        }
+        su.par = geo_alu->par; su.k1 = geo_alu->k1; su.k2 = geo_alu->k2;
+      } else {
+        for (int i = 0; i < 4; ++i) { su.geo_row0[i] = 0.0f; su.geo_row1[i] = 0.0f; su.geo_row2[i] = 0.0f; }
+        su.par = 1.0f; su.k1 = 0.0f; su.k2 = 0.0f;
+      }
       static constexpr float kIdentity3[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
       const float* cm = raw_.info.is_rgb_input ? kIdentity3 : cam_to_rec2020_active_;
       for (int c = 0; c < 4; ++c) { su.row0[c] = 0.0f; su.row1[c] = 0.0f; su.row2[c] = 0.0f; }
@@ -1162,6 +1262,20 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
   frame_key = fnv_val(frame_key, crop.cw);
   frame_key = fnv_val(frame_key, crop.ch);
   frame_key = fnv_val(frame_key, can_snapshot ? ai_preview_exposure_ : 1.0f);
+  // Stage 2.5 geometry MUST be part of the ANE feature-cache key: an ashift/lens
+  // change repositions the preview content even though the pixels came from the
+  // same RAW, so cached SAM 3.1 detections would land misaligned without this.
+  frame_key = fnv_val(frame_key, uint32_t(geo_alu && geo_has_warp ? 1 : 0));
+  if (geo_alu) {
+    for (int i = 0; i < 4; ++i) {
+      frame_key = fnv_val(frame_key, geo_alu->h_row0[i]);
+      frame_key = fnv_val(frame_key, geo_alu->h_row1[i]);
+      frame_key = fnv_val(frame_key, geo_alu->h_row2[i]);
+    }
+    frame_key = fnv_val(frame_key, geo_alu->k1);
+    frame_key = fnv_val(frame_key, geo_alu->k2);
+    frame_key = fnv_val(frame_key, geo_alu->par);
+  }
 
   // `pbytes` is already in cropped upright orientation (ai_mask_preview_sample_f4 applied flip_mode),
   // and ai_mask_guided_refine_f4 / ai_mask_sensor_refine_f4 expect upright coarse_buf.
@@ -1225,6 +1339,35 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
         su.feather = ru.feather;
         su.crop[0] = crop.enabled ? crop.cx : 0.0f; su.crop[1] = crop.enabled ? crop.cy : 0.0f;
         su.crop[2] = crop.enabled ? crop.cw : 1.0f; su.crop[3] = crop.enabled ? crop.ch : 1.0f;
+        // Canonical sensor matte: apply the INVERSE of the Stage 2.5 warp so the
+        // exported sensor-space matte aligns with the same warped content the
+        // render (and the AI preview) saw. H is inverted host-side below.
+        su.has_geo_warp = (geo_alu && geo_has_warp) ? 1u : 0u;
+        float geo_hinv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        if (geo_alu && geo_has_warp) {
+          const float* m = &geo_alu->h_row0[0];
+          const float a = m[0], b = m[1], c = m[2];
+          const float d = m[4], e = m[5], f = m[6];
+          const float g = m[8], h = m[9], i2 = m[10];
+          const float A =  (e * i2 - f * h), B = -(d * i2 - f * g), C =  (d * h - e * g);
+          const float D = -(b * i2 - c * h), E =  (a * i2 - c * g), F = -(a * h - b * g);
+          const float G =  (b * f - c * e), H2 = -(a * f - c * d), I =  (a * e - b * d);
+          float det = a * A + b * B + c * C;
+          if (std::fabs(det) < 1e-12f) det = 1e-12f * (det >= 0.0f ? 1.0f : -1.0f);
+          const float invdet = 1.0f / det;
+          geo_hinv[0] = A * invdet; geo_hinv[1] = D * invdet; geo_hinv[2] = G * invdet;
+          geo_hinv[3] = B * invdet; geo_hinv[4] = E * invdet; geo_hinv[5] = H2 * invdet;
+          geo_hinv[6] = C * invdet; geo_hinv[7] = F * invdet; geo_hinv[8] = I * invdet;
+        }
+        for (int i = 0; i < 3; ++i) {
+          su.geo_row0[i] = geo_hinv[i];
+          su.geo_row1[i] = geo_hinv[3 + i];
+          su.geo_row2[i] = geo_hinv[6 + i];
+        }
+        su.geo_row0[3] = su.geo_row1[3] = su.geo_row2[3] = 0.0f;
+        su.par = geo_alu ? geo_alu->par : 1.0f;
+        su.k1 = geo_alu ? geo_alu->k1 : 0.0f;
+        su.k2 = geo_alu ? geo_alu->k2 : 0.0f;
         for (int i = 0; i < 4; ++i) { su.box[i] = ru.box[i]; su.fg_color[i] = ru.fg_color[i]; su.bg_color[i] = ru.bg_color[i]; }
         id<MTLCommandBuffer> ecb = [queue_ commandBuffer];
         id<MTLComputeCommandEncoder> eenc = [ecb computeCommandEncoder];
@@ -1936,37 +2079,11 @@ bool MetalEngine::execute(const PipeState& state,
       // Stage 2.5: Geometry & Lens (ashift homography + native Brown-Conrady / --auto-lens + Lens Sharpness Opt)
       const bool run_lens = state.lens.enabled || state.lens.auto_lens;
       if (state.ashift.enabled || run_lens || state.scalepixels.enabled) {
-        AShiftLensUniformsGPU alu{};
-        alu.src_w = work_w; alu.src_h = work_h; alu.dst_w = work_w; alu.dst_h = work_h;
-        float rad = -state.ashift.rotation * 3.14159265f / 180.0f;
-        float ca = std::cos(rad), sa = std::sin(rad);
-        float shx = state.ashift.enabled ? state.ashift.shear : 0.0f;
-        float kv = state.ashift.enabled ? state.ashift.lensshift_v * 0.35f : 0.0f;
-        float kh = state.ashift.enabled ? state.ashift.lensshift_h * 0.35f : 0.0f;
-        float H[9] = { ca, -sa + shx, 0.0f, sa, ca, 0.0f, kh, kv, 1.0f };
-        set_mat3_rows(alu.h_row0, alu.h_row1, alu.h_row2, H);
-        if (state.lens.auto_lens && raw_.info.has_auto_lens && !state.lens.enabled) {
-          alu.k1 = raw_.info.auto_lens_k1;
-          alu.k2 = raw_.info.auto_lens_k2;
-          alu.tca_r = raw_.info.auto_lens_tca_r;
-          alu.tca_b = raw_.info.auto_lens_tca_b;
-          alu.vig_corr = raw_.info.auto_lens_vig;
-          alu.lens_sharpness = raw_.info.auto_lens_sharpness;
-        } else {
-          alu.k1 = run_lens ? (state.lens.k1 != 0.0f ? state.lens.k1 : (state.lens.auto_lens ? raw_.info.auto_lens_k1 : 0.0f)) : 0.0f;
-          alu.k2 = run_lens ? (state.lens.k2 != 0.0f ? state.lens.k2 : (state.lens.auto_lens ? raw_.info.auto_lens_k2 : 0.0f)) : 0.0f;
-          alu.tca_r = run_lens ? (std::fabs(state.lens.tca_r - 1.0f) > 1e-6f ? state.lens.tca_r : (state.lens.auto_lens ? raw_.info.auto_lens_tca_r : 1.0f)) : 1.0f;
-          alu.tca_b = run_lens ? (std::fabs(state.lens.tca_b - 1.0f) > 1e-6f ? state.lens.tca_b : (state.lens.auto_lens ? raw_.info.auto_lens_tca_b : 1.0f)) : 1.0f;
-          alu.vig_corr = run_lens ? (state.lens.vignette_corr != 0.0f ? state.lens.vignette_corr : (state.lens.auto_lens ? raw_.info.auto_lens_vig : 0.0f)) : 0.0f;
-          alu.lens_sharpness = run_lens ? (state.lens.lens_sharpness > 0.0f ? state.lens.lens_sharpness : (state.lens.auto_lens ? raw_.info.auto_lens_sharpness : 0.0f)) : 0.0f;
-        }
-        alu.par = state.scalepixels.enabled ? std::max(0.25f, state.scalepixels.pixel_aspect_ratio) : 1.0f;
-        const bool need_geo_or_vig =
-            state.ashift.enabled || state.scalepixels.enabled ||
-            std::fabs(alu.k1) > 1e-6f || std::fabs(alu.k2) > 1e-6f ||
-            std::fabs(alu.tca_r - 1.0f) > 1e-6f || std::fabs(alu.tca_b - 1.0f) > 1e-6f ||
-            std::fabs(alu.vig_corr) > 1e-6f;
-        if (need_geo_or_vig) {
+        AShiftLensUniformsGPU alu{};   // filled by the ONE shared Stage 2.5 helper
+        bool stage25_need_geo = false, stage25_identity_geo = false;
+        build_ashift_lens_uniforms(state, raw_, work_w, work_h, alu,
+                                     stage25_need_geo, stage25_identity_geo);
+        if (stage25_need_geo) {
           [enc setBuffer:cur offset:0 atIndex:0];
           [enc setBuffer:nxt offset:0 atIndex:1];
           [enc setBytes:&alu length:sizeof(alu) atIndex:2];
@@ -2048,11 +2165,14 @@ bool MetalEngine::execute(const PipeState& state,
             enc = [cb computeCommandEncoder];
             const float d_op = dm.has_blend ? std::clamp(dm.blend.opacity / 100.0f, 0.0f, 1.0f)
                                            : dm.opacity;
-            if (!compute_ai_mask_into_buf(cur, dm.ai, d_has_non_ai ? 1.0f : d_op,
+            AShiftLensUniformsGPU d_geo{}; bool d_need = false, d_ident = false;
+              build_ashift_lens_uniforms(state, raw_, work_w, work_h, d_geo, d_need, d_ident);
+              if (!compute_ai_mask_into_buf(cur, dm.ai, d_has_non_ai ? 1.0f : d_op,
                                           d_has_non_ai ? false : dm.invert,
                                           work_w, work_h, stats, err,
                                           ai_preview_sensor_frame(), full_w, full_h, full_w, full_h,
-                                          flip_mode, state.crop)) {
+                                          flip_mode, state.crop,
+                                          &d_geo, d_need && !d_ident)) {
               [enc endEncoding];
               return abort_render(err);
             }
@@ -2393,9 +2513,12 @@ bool MetalEngine::execute(const PipeState& state,
         // orientation (what `rasterfile` re-imports), independent of the render
         // size/orientation: hand the pre-flip sensor frame to the exporter.
         id<MTLBuffer> sensor_frame = ai_preview_sensor_frame();
-        if (!compute_ai_mask_into_buf(cur, top_spec, state.ane.ai_mask_strength, false, work_w, work_h,
+        AShiftLensUniformsGPU s_geo{}; bool s_need = false, s_ident = false;
+          build_ashift_lens_uniforms(state, raw_, work_w, work_h, s_geo, s_need, s_ident);
+          if (!compute_ai_mask_into_buf(cur, top_spec, state.ane.ai_mask_strength, false, work_w, work_h,
                                       stats, err, sensor_frame,
-                                      full_w, full_h, full_w, full_h, flip_mode, state.crop)) {
+                                      full_w, full_h, full_w, full_h, flip_mode, state.crop,
+                                      &s_geo, s_need && !s_ident)) {
           [enc endEncoding];
           return abort_render(err);
         }
@@ -2418,11 +2541,14 @@ bool MetalEngine::execute(const PipeState& state,
         const float op = m.has_blend ? std::clamp(m.blend.opacity / 100.0f, 0.0f, 1.0f) : m.opacity;
         if (uses_ai) {
           flush_for_sync();
-          if (!compute_ai_mask_into_buf(cur, m.ai, has_non_ai ? 1.0f : op,
+          AShiftLensUniformsGPU m_geo{}; bool m_need = false, m_ident = false;
+            build_ashift_lens_uniforms(state, raw_, work_w, work_h, m_geo, m_need, m_ident);
+            if (!compute_ai_mask_into_buf(cur, m.ai, has_non_ai ? 1.0f : op,
                                         has_non_ai ? false : m.invert,
                                         work_w, work_h, stats, err,
                                         ai_preview_sensor_frame(), full_w, full_h, full_w, full_h,
-                                        flip_mode, state.crop)) {
+                                        flip_mode, state.crop,
+                                        &m_geo, m_need && !m_ident)) {
             return false;
           }
           if (has_non_ai) {

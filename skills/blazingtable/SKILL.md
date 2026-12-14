@@ -72,6 +72,10 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   `[MISSING_AI_PROMPT]` and zero output file written), `--ai-mask-out <png>` and `--ai-mask-overlay <jpg|png>`
   (honor `--width`/`--height` to match rendered geometry; default preview scale when omitted; `op: "ai_mask"`
   `export_png` in grades stays canonical sensor-sized), `--ane`.
+- AI masks are `ashift`/`lens`-aligned (v0.9.3): the SAM/BiRefNet preview snapshot and the
+  canonical sensor matte share the Stage 2.5 geometry (rotation/shear/lensshift + Brown-Conrady
+  k1/k2 + pixel aspect), so `ai.*`, `text:` and `exemplar:` masks stay pixel-tight on the
+  graded composition; renders without geometry warp are bit-identical to v0.9.2.
 - Mixed-light architectural surfaces: prefer an open-vocabulary `text:` mask over whole-scene
   `ai.background` (e.g. `text:floodlit brick wall` cleanly isolates the floodlit wall while
   `ai.background` also grabs the dark wooden door and blue-lit stone steps beside it).
@@ -100,7 +104,7 @@ Multi-instance ops: `exposure`, `colorbalancergb`, `toneequal`, `rasterfile`.
 Workflow: `render --write-grade` (or `grade.apply`/`grade.patch` over RPC) → edit JSON → replay with
 `render input.btgrade out` → `--dump-grade-json` to inspect resolved defaults. Writes are atomic.
 Boundary codes: `GRADE_COERCED` (value clamped), `GRADE_DROPPED` (unknown op dropped),
-`GRADE_UNSUPPORTED_OP`, `GRADE_UNSUPPORTED_CONSTRUCT` (strict export refuses).
+`GRADE_UNSUPPORTED_OP` (also the `--validate` diagnostic code for unknown ops in an edit spec), `GRADE_UNSUPPORTED_CONSTRUCT` (strict export refuses).
 
 ## Agent (persistent JSONL RPC)
 

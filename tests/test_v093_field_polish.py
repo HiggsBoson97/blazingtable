@@ -11,6 +11,9 @@ BT_V093_FIXTURE_DIR / $HOME auto-discovery and are skipped gracefully when absen
   - Item 5: skills/blazingtable mixed-light text: mask guidance + CLI/RPC notes
   - Item 1: DSC01437 right-edge profile-face ai.skin recall regression guard and
     DSC01401/DSC01503 zero brick-wall leak guards (serial CoreML, <= 2 concurrent renders)
+  - Phase 1b: ashift/lens-aligned AI masks (Stage 2.5 geometry shared with
+    ai_mask_preview_sample_f4 / ai_mask_sensor_refine_f4) + GRADE_UNSUPPORTED_OP
+    diagnostic code closing the P6 --validate regression
 """
 
 from __future__ import annotations
@@ -273,6 +276,20 @@ def main() -> int:
 
                 r = run([binary, "render", "--validate", bad])
                 check("V3_standalone_invalid_exit3", r.returncode == 3, f"rc={r.returncode}")
+                # P6 regression: the diagnostic must name itself in the GRADE_
+                # namespace while still containing UNSUPPORTED_OP (P1 grep).
+                try:
+                    vdoc = json.loads(r.stdout)
+                    vdiags = vdoc.get("diagnostics") or []
+                except Exception:
+                    vdiags = []
+                codes = [d.get("code", "") for d in vdiags if isinstance(d, dict)]
+                check(
+                    "V3_unsupported_op_grade_code",
+                    bool(codes) and any(c == "GRADE_UNSUPPORTED_OP" for c in codes) and
+                    all("UNSUPPORTED_OP" in c for c in codes),
+                    f"codes={codes}",
+                )
 
                 r = run([binary, "render", "--validate", tmp / "v093_missing.btgrade"])
                 check(
@@ -458,6 +475,118 @@ def main() -> int:
                     f"face cov50={cov_face:.2f}% (v0.9.2 baseline measured 62.9%)",
                 )
                 check("V1_01437_brick_zero_leak", cov_wall <= 0.1, f"top15 leak={cov_wall:.3f}%")
+
+                # ---------- Phase 1b: ashift-aligned AI mask geometry ----------
+                # Photo Editor's real v8 grade = ashift rotation 1.5 + crop
+                # .043/.9139. With the un-rotated (v0.9.2) mask the flat-cap
+                # man's brim / pom-pom beanie band soak up false mask spill
+                # while the lower chins stay unmasked; the ashift-aligned mask
+                # must invert that (measured on the real v8 fixture: brim
+                # 51.5% -> 37.8%, face 15.8% -> 22.8%, jaw 0.95% -> 4.7%).
+                def _grade_with(rotation: float) -> Path:
+                    g = tmp / f"v093_ashift_{rotation}.btgrade"
+                    ops = []
+                    if rotation is not None:
+                        ops.append({"op": "ashift", "instance": 0, "enabled": True,
+                                    "params": {"rotation": rotation}})
+                    ops.append({"op": "crop", "instance": 0, "enabled": True,
+                                "params": {"cx": 0.043, "cy": 0.043, "cw": 0.9139, "ch": 0.9139}})
+                    g.write_text(json.dumps({"format": "blazingtable-grade", "version": 1, "ops": ops}))
+                    return g
+
+                def _mask_for(grade: Path, name: str):
+                    mpath = tmp / f"v093_{name}.png"
+                    rr = run(
+                        [binary, "render", arw, grade,
+                         "--width", "1200", "--ai-mask", "skin", "--ai-mask-out", mpath,
+                         "--overwrite", tmp / f"v093_{name}.jpg"],
+                        timeout=600, nice=True,
+                    )
+                    if rr.returncode != 0 or not mpath.exists():
+                        return None
+                    mw, mh, mvals = read_png_gray_f32(mpath)
+                    return (mw, mh, mvals, mpath)
+
+                rot0 = _mask_for(_grade_with(0.0), "ashift_rot0")
+                v8 = _mask_for(_grade_with(1.5), "ashift_rot15")
+                cropW = _mask_for(crop_grade, "crop_w1200")
+                if rot0 is None or v8 is None or cropW is None:
+                    skip("V1_01437_ashift_alignment", "AI render failed (models installed?)")
+                else:
+                    (w0, h0, v0, p0), (w8, h8, v8v, p8) = rot0, v8
+                    # Zero-rotation identity: ashift enabled but rotation 0 must
+                    # take the identity-geometry path and reproduce the crop-only
+                    # mask bit-exactly (0 LSB) at the same output geometry.
+                    check(
+                        "V1_01437_ashift_zero_identity",
+                        p0.read_bytes() == cropW[3].read_bytes(),
+                        "rot0 mask != crop-only mask (same --width geometry)",
+                    )
+                    brim0, _ = zone_cov50(v0, w0, h0, 0.830, 0.405, 0.905, 0.455)
+                    brim8, _ = zone_cov50(v8v, w8, h8, 0.830, 0.405, 0.905, 0.455)
+                    face0, _ = zone_cov50(v0, w0, h0, 0.836, 0.462, 0.901, 0.580)
+                    face8, _ = zone_cov50(v8v, w8, h8, 0.836, 0.462, 0.901, 0.580)
+                    jaw0, _ = zone_cov50(v0, w0, h0, 0.840, 0.500, 0.900, 0.560)
+                    jaw8, _ = zone_cov50(v8v, w8, h8, 0.840, 0.500, 0.900, 0.560)
+                    wall8, _ = zone_cov50(v8v, w8, h8, 0.0, 0.0, 1.0, 0.15)
+                    check(
+                        "V1_01437_ashift_cap_brim_spill_drops",
+                        brim8 <= brim0 - 5.0,
+                        f"aligned={brim8:.2f}% unrotated={brim0:.2f}% (v8 fixture measured 51.5->37.8)",
+                    )
+                    check(
+                        "V1_01437_ashift_face_coverage_rises",
+                        face8 >= face0 + 3.0 and jaw8 >= jaw0 + 2.0,
+                        f"face {face0:.2f}->{face8:.2f}% jaw {jaw0:.2f}->{jaw8:.2f}% (measured 15.8->22.8 / 0.95->4.7)",
+                    )
+                    check("V1_01437_ashift_brick_zero_leak", wall8 <= 0.1, f"top15 leak={wall8:.3f}%")
+
+            # ---------- Phase 1b: synthetic ashift rotation response ----------
+            # Fast engine-level check that the AI preview snapshot actually
+            # follows Stage 2.5 rotation: the rot-6 mask must differ from the
+            # rot-0 mask well beyond SAM jitter, and rot-0 must be byte-stable
+            # across two renders of the same grade (cache determinism).
+            if probe is not None:
+                def _probe_mask(rotation):
+                    g = tmp / f"v093_probe_ashift_{rotation}.btgrade"
+                    ops = []
+                    if rotation is not None:
+                        ops.append({"op": "ashift", "instance": 0, "enabled": True,
+                                    "params": {"rotation": rotation}})
+                    g.write_text(json.dumps({"format": "blazingtable-grade", "version": 1, "ops": ops}))
+                    mpath = tmp / f"v093_probe_ashift_{rotation}.png"
+                    rr = run(
+                        [binary, "render", probe, g,
+                         "--width", "640", "--ai-mask", "subject", "--ai-mask-out", mpath,
+                         "--overwrite", tmp / f"v093_probe_ashift_{rotation}.jpg"],
+                        timeout=600, nice=True,
+                    )
+                    if rr.returncode != 0 or not mpath.exists():
+                        return None
+                    return mpath.read_bytes()
+
+                pm0 = _probe_mask(0.0)
+                pm6 = _probe_mask(6.0)
+                if pm0 is None or pm6 is None:
+                    skip("V1_synth_ashift_rotation_response", "AI render failed (models installed?)")
+                else:
+                    wsm, hsm, sm0 = read_png_gray_f32(tmp / "v093_probe_ashift_0.0.png")
+                    _, _, sm6 = read_png_gray_f32(tmp / "v093_probe_ashift_6.0.png")
+                    mass0 = sum(sm0) / max(len(sm0), 1)
+                    if mass0 < 0.001 and sum(sm6) / max(len(sm6), 1) < 0.001:
+                        skip("V1_synth_ashift_rotation_response", "probe DNG has no subject detection")
+                    else:
+                        diff = sum(abs(a - b) for a, b in zip(sm0, sm6)) / max(len(sm0), 1)
+                        check(
+                            "V1_synth_ashift_rotation_response",
+                            diff >= 0.005,
+                            f"mean|mask6-mask0|={diff:.4f} (0 would mean the preview ignored ashift)",
+                        )
+                        check(
+                            "V1_synth_ashift_rot0_determinism",
+                            pm0 == _probe_mask(0.0),
+                            "same grade+geo must reproduce the identical mask (geo key + frame key stable)",
+                        )
 
             # 01401 / 01503 guards mirror the locked v0.9.1 zone semantics
             # (collar exclusion, fingertips recall); the brick-wall top-15%
