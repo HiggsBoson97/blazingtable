@@ -4,7 +4,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
   kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
   agent-driven editing sessions, and cull ranking.
-version: 0.9.2
+version: 0.9.3
 ---
 
 # blazingtable
@@ -22,8 +22,11 @@ blazingtable schema  [edit-spec|grade|masks|ops|all]
 blazingtable docs    [--skill] [--reference <name>]
 blazingtable models  list|verify|install [--model <id|all>] [--dir <path>] [--json]
 blazingtable list-ai-models
-blazingtable version | help [grade|icc-type|icc-intent]
+blazingtable version | help [render|grade|icc-type|icc-intent]
 ```
+
+`blazingtable render --help` (and `render -h`, `help render`) prints the render-specific
+flag list instead of top-level usage.
 
 Exit codes: `0` ok · `1` IO/decode/render/export failure · `2` bad command line · `3` grade or edit
 spec rejected · `4` Metal/AI backend unavailable or `[MODEL_NOT_INSTALLED]`. Add `--log-json` to any
@@ -42,8 +45,14 @@ blazingtable render shot.dng out.png                        # auto-loads shot.dn
 blazingtable render --edit-json draft.json shot.dng out.png # unsaved draft
 blazingtable render shot.dng out.jpg --write-grade shot.btgrade
 blazingtable render --validate shot.btgrade                 # no Metal init, exit 3 on error
+blazingtable render --validate shot.btgrade --log-json      # same, strict JSON diagnostics on stdout
+blazingtable render in.dng shot.btgrade out.jpg --validate --log-json   # validate grade pre-Metal, then render (exit 3 + zero output if invalid)
 blazingtable render --dump-grade-json shot.btgrade          # resolved params incl. defaults
 ```
+
+`--validate` never eats a following flag: `--validate --log-json`, `--log-json --validate` and
+`render in grade out --validate` all parse cleanly (flag order does not matter); bare
+`render --validate` with no file and no positional grade exits `2 MISSING_ARG`.
 
 - `<input>.btgrade` is auto-loaded when present; disable with `--no-grade-autoload`.
 - Sizing: `--width`/`--height`/`--vp WxH` (aspect-fit, never upscale unless `--upscale`).
@@ -63,6 +72,13 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   `[MISSING_AI_PROMPT]` and zero output file written), `--ai-mask-out <png>` and `--ai-mask-overlay <jpg|png>`
   (honor `--width`/`--height` to match rendered geometry; default preview scale when omitted; `op: "ai_mask"`
   `export_png` in grades stays canonical sensor-sized), `--ane`.
+- AI masks are `ashift`/`lens`-aligned (v0.9.3): the SAM/BiRefNet preview snapshot and the
+  canonical sensor matte share the Stage 2.5 geometry (rotation/shear/lensshift + Brown-Conrady
+  k1/k2 + pixel aspect), so `ai.*`, `text:` and `exemplar:` masks stay pixel-tight on the
+  graded composition; renders without geometry warp are bit-identical to v0.9.2.
+- Mixed-light architectural surfaces: prefer an open-vocabulary `text:` mask over whole-scene
+  `ai.background` (e.g. `text:floodlit brick wall` cleanly isolates the floodlit wall while
+  `ai.background` also grabs the dark wooden door and blue-lit stone steps beside it).
 - Native RAW & optics: vendored LibRaw 0.23+ decodes Sony A7 V (`ILCE-7M5`, `ARW 6.0` compression `32766`)
   natively at exact active sensor dimensions (`7030×4688`) with built-in dual-illuminant calibration and
   native `SubIFD` optical correction tables (`optics.source = "sony_arw_subifd"` on `.ARW`, matched seamlessly across DNG `OpcodeList1/2/3`, `GainMap`, and embedded `DNGPrivateData` Sony SR2 tables when `--auto-lens` is enabled; `opcodes_available` JSON
@@ -88,7 +104,7 @@ Multi-instance ops: `exposure`, `colorbalancergb`, `toneequal`, `rasterfile`.
 Workflow: `render --write-grade` (or `grade.apply`/`grade.patch` over RPC) → edit JSON → replay with
 `render input.btgrade out` → `--dump-grade-json` to inspect resolved defaults. Writes are atomic.
 Boundary codes: `GRADE_COERCED` (value clamped), `GRADE_DROPPED` (unknown op dropped),
-`GRADE_UNSUPPORTED_OP`, `GRADE_UNSUPPORTED_CONSTRUCT` (strict export refuses).
+`GRADE_UNSUPPORTED_OP` (also the `--validate` diagnostic code for unknown ops in an edit spec), `GRADE_UNSUPPORTED_CONSTRUCT` (strict export refuses).
 
 ## Agent (persistent JSONL RPC)
 
@@ -109,7 +125,11 @@ Rules an agent must respect:
   neutral baseline) but `render` fails with `COMMIT_NOT_FOUND` until `grade.apply` lands the first
   commit. Use `expect_head: "*"` for the first commit, then the returned `commit` hash.
 - `grade.patch` entries need `action`: `set|add_instance|remove|enable|disable`.
-- `render.compare` takes two refs (`a`, `b`) and reports `identical` plus both `pixels_sha256`.
+- `render.compare` takes two refs (`a`, `b`) plus an optional `output` sub-object
+  (`{"output": {"width": ..., "height": ..., "format": ..., "quality": ..., "roi": [...],
+  "color_space": ..., "bit_depth": ..., "icc_path": ...}}`) and reports `identical` plus both
+  `pixels_sha256`. Top-level output fields are rejected with `UNKNOWN_FIELD`; the error names
+  `output.<field>` (e.g. pass `width` as `{"output": {"width": 2048}}`).
 - `doc.close` releases the doc and its unreferenced decoded source.
 - `--max-cached-sources N` (0 = unlimited) and `--cache-mb N` bound memory for big shoots.
 

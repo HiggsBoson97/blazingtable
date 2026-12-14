@@ -67,6 +67,20 @@ struct AiMaskPreviewSampleUniforms {
   float _pad3;
   float _pad4;
   float _pad5;
+  // Stage 2.5 ashift+lens warp (filled from the SAME AShiftLensUniforms the render
+  // pipeline dispatches ashift_lens_warp_f4 with, via build_ashift_lens_uniforms).
+  // has_geo_warp == 0 reproduces the pre-v0.9.3 un-warped sampling bit-exactly.
+  uint has_geo_warp;
+  uint _pad6;
+  uint _pad7;
+  uint _pad8;
+  float4 geo_row0;
+  float4 geo_row1;
+  float4 geo_row2;
+  float par;
+  float k1;
+  float k2;
+  float _pad9;
 };
 
 kernel void ai_mask_preview_sample_f4(device const float4* src [[buffer(0)]],
@@ -75,7 +89,26 @@ kernel void ai_mask_preview_sample_f4(device const float4* src [[buffer(0)]],
                                       uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.dst_w || gid.y >= u.dst_h) return;
   const float2 out_uv = (float2(gid) + 0.5f) / float2(float(u.dst_w), float(u.dst_h));
-  const float2 up_uv = float2(mix(u.crop.x, u.crop.z, out_uv.x), mix(u.crop.y, u.crop.w, out_uv.y));
+  // The AI preview must show the SAME composition the graded render shows: when
+  // Stage 2.5 warped the work frame (ashift homography H + Brown-Conrady k1/k2 +
+  // pixel aspect), map out_uv through the identical inverse sampling geometry
+  // (line-for-line with ashift_lens_warp_f4) so AI masks stay pixel-tight on the
+  // warped content. Identity warp takes the un-warped fast path (bit-exact v0.9.2).
+  float2 up_uv;
+  if (u.has_geo_warp != 0u) {
+    float2 p = out_uv * 2.0f - 1.0f;
+    p.x *= u.par;
+    float3 hp = float3(dot(u.geo_row0.xyz, float3(p, 1.0f)),
+                       dot(u.geo_row1.xyz, float3(p, 1.0f)),
+                       dot(u.geo_row2.xyz, float3(p, 1.0f)));
+    float2 q = hp.xy / max(fabs(hp.z), 1e-5f) * sign(hp.z);
+    float r2 = dot(q, q);
+    float dist = 1.0f + u.k1 * r2 + u.k2 * r2 * r2;
+    float2 uv_g = (q * dist) * 0.5f + 0.5f;
+    up_uv = float2(mix(u.crop.x, u.crop.z, uv_g.x), mix(u.crop.y, u.crop.w, uv_g.y));
+  } else {
+    up_uv = float2(mix(u.crop.x, u.crop.z, out_uv.x), mix(u.crop.y, u.crop.w, out_uv.y));
+  }
   float2 sen_uv = up_uv;
   if (u.flip_mode == 3u) sen_uv = float2(1.0f - up_uv.x, 1.0f - up_uv.y);
   else if (u.flip_mode == 6u) sen_uv = float2(up_uv.y, 1.0f - up_uv.x);
@@ -224,7 +257,48 @@ struct AiMaskSensorRefineUniforms {
   float4 box;
   float4 fg_color;
   float4 bg_color;
+  // Stage 2.5 inverse geometry (only filled when has_geo_warp != 0): geo_row0..2
+  // hold the INVERSE of the ashift homography H (host-computed), par/k1/k2 match
+  // the forward AShiftLensUniforms so the canonical sensor matte tracks the same
+  // warp the render (and the AI preview) applied. Identity warp = legacy path.
+  uint has_geo_warp;
+  uint _pad1;
+  // Explicit pads so Metal matches the C++ AiMaskSensorRefineUniformsGPU
+  // field-for-field (zero implicit padding): geo_row0 sits at byte 128 in both.
+  uint _pad1a;
+  uint _pad1b;
+  float4 geo_row0;
+  float4 geo_row1;
+  float4 geo_row2;
+    float par;
+    float k1;
+    float k2;
+    float _pad2;
 };
+
+// Inverse of the Stage 2.5 forward map (out_uv -> unwarped crop uv): given an
+// UNWARPED crop-region uv, recover the warped out_uv whose ashift_lens_warp_f4
+// sample landed there. Radial k1/k2 is inverted with 2 fixed-point iterations
+// (converges to <0.01 px at photographic distortion and stays finite and bounded
+// even under extreme warp, thanks to the max(|dist|,1e-6)/max(|v.z|,1e-5) guards),
+// H with the host-computed inverse homography (par is un-multiplied after H^-1,
+// mirroring p.x *= par).
+static inline float2 ai_geo_warp_inverse_uv(float2 s_uv,
+                                            constant AiMaskSensorRefineUniforms& u) {
+  float2 p_g = s_uv * 2.0f - 1.0f;
+  float2 q = p_g;
+  for (int it = 0; it < 2; ++it) {
+    float r2 = dot(q, q);
+    float dist = 1.0f + u.k1 * r2 + u.k2 * r2 * r2;
+    q = p_g / max(fabs(dist), 1e-6f);
+  }
+  float3 v = float3(dot(u.geo_row0.xyz, float3(q, 1.0f)),
+                    dot(u.geo_row1.xyz, float3(q, 1.0f)),
+                    dot(u.geo_row2.xyz, float3(q, 1.0f)));
+  float2 pj = v.xy / max(fabs(v.z), 1e-5f) * sign(v.z);
+  float2 p = float2(pj.x / max(u.par, 1e-6f), pj.y);
+  return p * 0.5f + 0.5f;
+}
 
 kernel void ai_mask_sensor_refine_f4(device const float4* img [[buffer(0)]],
                                      device const float* coarse_mask [[buffer(1)]],
@@ -250,9 +324,19 @@ kernel void ai_mask_sensor_refine_f4(device const float4* img [[buffer(0)]],
     up_step_y = float2(up_step_y.y, 0.0f);
   }
   const float2 crop_dim = max(u.crop.zw - u.crop.xy, float2(1e-5f));
-  const float2 uv = clamp((up_uv - u.crop.xy) / crop_dim, 0.0f, 1.0f);
-  const float2 uv_step_x = up_step_x / crop_dim;
-  const float2 uv_step_y = up_step_y / crop_dim;
+  float2 uv = clamp((up_uv - u.crop.xy) / crop_dim, 0.0f, 1.0f);
+  float2 uv_step_x = up_step_x / crop_dim;
+  float2 uv_step_y = up_step_y / crop_dim;
+  if (u.has_geo_warp != 0u) {
+    // The coarse matte lives in the WARPED photo space; map the unwarped
+    // crop uv (and its feather derivative probes) through the inverse warp.
+    const float2 uv0 = ai_geo_warp_inverse_uv(uv, u);
+    uv_step_x = ai_geo_warp_inverse_uv(uv + uv_step_x, u) - uv0;
+    uv_step_y = ai_geo_warp_inverse_uv(uv + uv_step_y, u) - uv0;
+    uv_step_x = float2(clamp(uv0.x + uv_step_x.x, 0.0f, 1.0f), clamp(uv0.y + uv_step_x.y, 0.0f, 1.0f)) - uv0;
+    uv_step_y = float2(clamp(uv0.x + uv_step_y.x, 0.0f, 1.0f), clamp(uv0.y + uv_step_y.y, 0.0f, 1.0f)) - uv0;
+    uv = uv0;
+  }
   const uint2 gg = uint2(min(u.src_w - 1u, uint(sen_uv.x * float(u.src_w))),
                          min(u.src_h - 1u, uint(sen_uv.y * float(u.src_h))));
   mask_out[gid.y * u.width + gid.x] =

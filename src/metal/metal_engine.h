@@ -21,6 +21,14 @@ namespace bt {
 std::string resolve_metallib_path(const std::string& explicit_hint = "");
 
 #ifdef __OBJC__
+// Stage 2.5 ashift+lens warp params (shared with the Metal kernel struct
+// AShiftLensUniforms; also drives the AI mask preview/sensor geometry).
+struct AShiftLensUniformsGPU {
+  uint32_t src_w, src_h, dst_w, dst_h;
+  float h_row0[4], h_row1[4], h_row2[4];
+  float k1, k2, tca_r, tca_b, vig_corr, par, lens_sharpness, _pad1;
+};
+
 class MetalEngine {
  public:
   MetalEngine();
@@ -149,6 +157,8 @@ class MetalEngine {
   }
   // `sensor_img` / `sensor_w/h` (optional) is the pre-flip sensor frame used as
   // the guide for a canonical `export_png` matte at rawprepare dimensions.
+  // `geo_alu` / `geo_has_warp` carry the shared Stage 2.5 ashift+lens geometry
+  // (build_ashift_lens_uniforms) so AI masks stay aligned with the warped render.
   bool compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                 const AiMaskSpec& spec,
                                 float opacity,
@@ -163,7 +173,9 @@ class MetalEngine {
                                 uint32_t sensor_src_w = 0,
                                 uint32_t sensor_src_h = 0,
                                 uint32_t flip_mode = 1,
-                                const CropParams& crop = CropParams{});
+                                const CropParams& crop = CropParams{},
+                                const AShiftLensUniformsGPU* geo_alu = nullptr,
+                                bool geo_has_warp = false);
   // Rebuilds the camera -> Rec2020 matrix for the WB the render will actually
   // apply. On a DNG with two calibrations an overridden white balance must move
   // the matrix to the illuminant that override implies, not stay pinned at the
@@ -222,6 +234,7 @@ class MetalEngine {
   id<MTLBuffer> buf_ai_preview_f4_ = nil;
   uint32_t ai_preview_w_ = 0, ai_preview_h_ = 0;
   bool ai_preview_valid_ = false;
+  uint64_t ai_preview_geo_key_ = 0;  // Stage 2.5 ashift/lens/crop/flip geometry guard
   float ai_preview_exposure_ = 1.0f;
   id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_sensor_refine_ = nil;

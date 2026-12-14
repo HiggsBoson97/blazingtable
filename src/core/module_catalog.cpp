@@ -2285,7 +2285,10 @@ bool lower_edit_spec(const std::string& json_text,
     } else if (enabled) {
       DiagnosticIssue d;
       d.severity = "error";
-      d.code = "UNSUPPORTED_OP";
+      // GRADE_-prefixed like btgrade_boundary's BoundaryError::UnsupportedOp so
+    // `render --validate` diagnostics name themselves in the GRADE_ namespace
+    // (still contains UNSUPPORTED_OP for the P1 contract greps).
+    d.code = "GRADE_UNSUPPORTED_OP";
       d.operation = op;
       d.instance = inst;
       d.json_pointer = ptr;

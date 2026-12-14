@@ -77,6 +77,7 @@ int run_render(int argc, char** argv) {
     std::vector<std::string> import_paths;
     std::string dump_grade_path;
     std::string validate_path;
+    bool validate_flag = false;
     std::string edit_json_path;
     std::string icc_type_str;
     std::string icc_file_path;
@@ -165,7 +166,7 @@ int run_render(int argc, char** argv) {
           print_help_subtopic(argv[i + 1]);
           return kExitOk;
         }
-        print_usage(stdout);
+        print_render_usage(stdout);
         return kExitOk;
       } else if (a == "--print-schema") {
         print_schema = true;
@@ -174,7 +175,14 @@ int run_render(int argc, char** argv) {
       } else if (a == "--dump-grade-json") {
         if (!next_val(dump_grade_path)) return fail_fast(kExitUsage, "MISSING_ARG", "--dump-grade-json requires a .btgrade path");
       } else if (a == "--validate") {
-        if (!next_val(validate_path)) return fail_fast(kExitUsage, "MISSING_ARG", "--validate requires a file path");
+        // A following flag-like token is never a file argument, so
+        // "--validate --log-json" combines both flags instead of trying to
+        // validate a file named "--log-json".
+        if (i + 1 < argc && argv[i + 1][0] != '-') {
+          validate_path = argv[++i];
+        } else {
+          validate_flag = true;
+        }
       } else if (a == "--edit-json") {
         if (!next_val(edit_json_path)) return fail_fast(kExitUsage, "MISSING_ARG", "--edit-json requires a file path");
       } else if (a == "--import") {
@@ -373,6 +381,18 @@ int run_render(int argc, char** argv) {
         return fail_fast(kExitGradeRejected, "GRADE_DUMP_FAILED", err);
       emit_json(bt::emit_btgrade_document(st, meta));
       return kExitOk;
+    }
+    // Bare "--validate" (no file token follows it): validate the single
+    // positional .btgrade/.json sidecar, or the positional grade of a full
+    // render command pre-Metal; with neither, it is a usage error.
+    if (validate_flag && validate_path.empty()) {
+      if (pos.size() == 1) {
+        validate_path = pos[0];
+      } else if (pos.empty()) {
+        return fail_fast(kExitUsage, "MISSING_ARG", "--validate requires a file path");
+      }
+      // pos.size() >= 2: render command; the explicit grade is validated
+      // pre-Metal below and the render proceeds when it passes.
     }
     if (!validate_path.empty()) {
       if (!std::filesystem::exists(validate_path))

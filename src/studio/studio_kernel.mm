@@ -2056,8 +2056,17 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     for (NSString* key_obj in p) {
       const std::string ks = jstr(key_obj);
       if (!kernel_field_known(canon, ks)) {
-        return fail(RpcError::UnknownField,
-                    "UNKNOWN_FIELD: " + canon + " has no field '" + ks + "'",
+        std::string msg = "UNKNOWN_FIELD: " + canon + " has no field '" + ks + "'";
+        // Strict top-level schema stays strict, but callers who pass a
+        // top-level output field on render.compare get an actionable hint
+        // pointing at the documented output.<field> sub-object shape.
+        if (canon == "render.compare" &&
+            (ks == "width" || ks == "height" || ks == "format" || ks == "quality" ||
+             ks == "roi" || ks == "color_space" || ks == "bit_depth" || ks == "icc_path")) {
+          msg += "; '" + ks + "' is an output field - pass it inside 'output' (e.g. {\"output\": {\"" +
+                 ks + "\": ...}})";
+        }
+        return fail(RpcError::UnknownField, msg,
                     {"accepted fields: " + join_list(method_fields(canon))});
       }
     }

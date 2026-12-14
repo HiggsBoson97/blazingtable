@@ -50,6 +50,7 @@ int run_models_cli(int argc, char** argv);
 
 // Shared, engine-free usage/help printing (no Metal init).
 void print_usage(FILE* out = stderr);
+void print_render_usage(FILE* out = stderr);
 void print_help_subtopic(const std::string& topic);
 
 // Shared helpers (defined in main.mm).

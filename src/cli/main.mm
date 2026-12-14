@@ -93,7 +93,9 @@ void collect_images_from_path(const std::string& p_str, std::vector<std::string>
 }
 
 void print_help_subtopic(const std::string& topic) {
-  if (topic == "icc-type") {
+  if (topic == "render") {
+    print_render_usage(stdout);
+  } else if (topic == "icc-type") {
     std::printf(
         "Supported --icc-type values:\n"
         "  SRGB        sRGB (IEC 61966-2-1) — default\n"
@@ -155,6 +157,42 @@ void print_usage(FILE* out) {
       "  3  grade or edit spec rejected by validation\n"
       "  4  Metal / AI backend unavailable or MODEL_NOT_INSTALLED\n",
       BLAZINGTABLE_VERSION);
+}
+
+void print_render_usage(FILE* out) {
+  std::fprintf(
+      out,
+      "blazingtable render — RAW/RGB renderer (Metal 4 FP32, CoreML AI masks)\n"
+      "\n"
+      "Usage:\n"
+      "  blazingtable render <input> [<grade.btgrade>] <output> [flags]\n"
+      "  blazingtable render --import <path>... [<grade.btgrade>] <output_dir>\n"
+      "\n"
+      "Standalone inspection / validation (no render):\n"
+      "  --validate <file>          Validate a .btgrade sidecar or .json edit spec; exit 3 on rejection\n"
+      "  --dump-grade-json <file>   Print a .btgrade document as JSON\n"
+      "  --print-schema             Print the declarative edit-spec schema\n"
+      "  --list-ai-models           List installed / missing CoreML models\n"
+      "\n"
+      "Key flags:\n"
+      "  --width N --height N --vp WxH   Output resize / viewport\n"
+      "  --edit-json <file>             Apply a declarative JSON edit spec\n"
+      "  --write-grade <path>           Write the resulting grade sidecar\n"
+      "  --ai-mask skin|subject|...     AI mask (text:<prompt>, point:x,y, box:.., exemplar:..)\n"
+      "  --ai-mask-out <png>            Export the AI mask matte\n"
+      "  --ai-mask-overlay <jpg|png>    Export a mask overlay preview\n"
+      "  --ai-raw-denoise [str] --ai-denoise [str] --ai-detail --ai-upscale 2|4\n"
+      "  --auto-lens                    Neural optics correction\n"
+      "  --icc-type SRGB|DISPLAYP3|ADOBERGB|REC2020|LIN_REC2020 --icc-intent ...\n"
+      "  --bpp 8|16 --quality F --out-ext jpg|png|tif\n"
+      "  --overwrite --verbose/-d --no-grade-autoload --p3 --hdr-gainmap\n"
+      "\n"
+      "Combined validation: render <in> <grade> <out> --validate --log-json validates the\n"
+      "grade pre-Metal (exit 3, no output on failure) and renders with a strict JSON log.\n"
+      "\n"
+      "Help topics: blazingtable render --help grade | icc-type | icc-intent\n"
+      "\n"
+      "Exit codes: 0 success | 1 IO/render failure | 2 usage | 3 grade rejected | 4 model missing\n");
 }
 
 int run_cull(int argc, char** argv) {
