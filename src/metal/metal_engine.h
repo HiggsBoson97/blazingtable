@@ -134,59 +134,90 @@ class MetalEngine {
   void invalidate_cache_state();
   bool ensure_rasters(const PipeState& state, std::string& err);
   bool ensure_lut3d(const Lut3DParams& p, std::string& err);
-  void encode_mask_f4(id<MTLComputeCommandEncoder> enc,
+  struct RenderCtx {
+    id<MTLCommandBuffer> __strong cb = nil;
+    id<MTLComputeCommandEncoder> __strong enc = nil;
+    bool cb_has_work = false;
+    bool sync_failed = false;
+    std::string sync_err;
+    uint32_t full_w = 0, full_h = 0, work_w = 0, work_h = 0;
+    uint32_t rp_l = 0, rp_t = 0, flip_mode = 0, fcu_aa_mode = 0;
+    uint64_t sh = 0;
+    bool fusion_allowed = true;
+    CacheCommit commit;
+    PipeStats& stats;
+    std::string& err;
+    RenderCtx(PipeStats& s, std::string& e) : stats(s), err(e) {}
+  };
+
+  void encode_mask_f4(RenderCtx& ctx,
                       id<MTLBuffer> img_buf,
                       id<MTLBuffer> dst_mask_buf,
                       const ModuleMask& mask,
-                      uint32_t w,
-                      uint32_t h,
-                      uint32_t flip_mode,
-                      const CropParams& crop,
-                      uint32_t& dispatch_count,
-                      uint32_t& mask_passes);
+                      const CropParams& crop);
   // The pre-flip sensor frame (post-demosaic / RGB input) every AI mask shares:
   // ANE preview source + canonical `export_png` matte guide.
   id<MTLBuffer> ai_preview_sensor_frame() const {
     return raw_.info.is_rgb_input ? raw_.raw_buffer : buf_demosaic_f4_;
   }
-  // `sensor_img` / `sensor_w/h` (optional) is the pre-flip sensor frame used as
-  // the guide for a canonical `export_png` matte at rawprepare dimensions.
-  // `geo_alu` / `geo_has_warp` carry the shared Stage 2.5 ashift+lens geometry
-  // (build_ashift_lens_uniforms) so AI masks stay aligned with the warped render.
-  bool compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
+  bool compute_ai_mask_into_buf(RenderCtx& ctx,
+                                id<MTLBuffer> img_buf,
                                 const AiMaskSpec& spec,
                                 float opacity,
                                 bool invert_override,
-                                uint32_t w,
-                                uint32_t h,
-                                PipeStats& stats,
-                                std::string& err,
-                                id<MTLBuffer> sensor_img = nil,
-                                uint32_t sensor_w = 0,
-                                uint32_t sensor_h = 0,
-                                uint32_t sensor_src_w = 0,
-                                uint32_t sensor_src_h = 0,
-                                uint32_t flip_mode = 1,
-                                const CropParams& crop = CropParams{},
+                                const CropParams& crop,
                                 const AShiftLensUniforms* geo_alu = nullptr,
                                 bool geo_has_warp = false);
+  bool encode_module_mask(RenderCtx& ctx,
+                          const PipeState& state,
+                          id<MTLBuffer> img_buf,
+                          const ModuleMask& m,
+                          const std::string& op_name,
+                          int32_t inst,
+                          id<MTLBuffer> dst_mask_buf,
+                          bool& out_needs_mask);
+  bool encode_cached_mask(RenderCtx& ctx,
+                          const PipeState& state,
+                          id<MTLBuffer> img_buf,
+                          const ModuleMask& m,
+                          const char* op_name,
+                          int32_t priority,
+                          uint64_t content_hash,
+                          bool cache_slot,
+                          id<MTLBuffer> cache_buf,
+                          uint64_t cached_hash,
+                          bool& commit_flag,
+                          uint64_t& commit_hash,
+                          id<MTLBuffer> __strong& out_mask_buf,
+                          bool& out_needs_mask);
+  void encode_toneequal_map(RenderCtx& ctx,
+                            id<MTLBuffer> src,
+                            float boost,
+                            float black,
+                            float smoothing);
+  bool encode_pointwise_segment(RenderCtx& ctx,
+                                uint32_t sbits,
+                                uint32_t mbits,
+                                const FusedPointwiseUniforms& fu,
+                                id<MTLBuffer> __strong& cur,
+                                id<MTLBuffer> __strong& nxt,
+                                id<MTLBuffer> custom_dst,
+                                id<MTLTexture> drawable_tex,
+                                id<MTLBuffer> exp_mask,
+                                id<MTLBuffer> cb_mask,
+                                bool advance_after);
+  bool encode_spatial_stages(RenderCtx& ctx, const PipeState& state);
+  void resolve_colorout_mats(const PipeState& state,
+                             bool allow_hdr_pq,
+                             OutputColorSpace& ocs,
+                             const float*& omat,
+                             uint32_t& transfer_mode) const;
   // Rebuilds the camera -> Rec2020 matrix for the WB the render will actually
   // apply. On a DNG with two calibrations an overridden white balance must move
   // the matrix to the illuminant that override implies, not stay pinned at the
   // shot illuminant (a fixed matrix turns a tungsten frame into yellow-green
   // skin the moment the user nudges temperature).
   void update_active_color_matrix(const PipeState& state);
-  void fill_fused_fp32_uniforms(const PipeState& state,
-                                uint32_t w,
-                                uint32_t h,
-                                bool include_colorin,
-                                bool has_exp_mask,
-                                bool has_cb_mask,
-                                bool pack_16bit,
-                                uint32_t out_mode_bit,
-                                uint32_t& out_stage_bits,
-                                uint32_t& out_mask_bits,
-                                FusedPointwiseUniforms& u) const;
   void fill_colorin_stage(FusedPointwiseUniforms& u) const;
   void fill_exposure_stage(const ExposureParams& ep, bool has_mask, FusedPointwiseUniforms& u) const;
   void fill_toneequal_stage(const ToneEqualParams& te, FusedPointwiseUniforms& u) const;
@@ -195,7 +226,7 @@ class MetalEngine {
   void fill_colorbalancergb_stage(const ColorBalanceRGBParams& cb, bool has_mask, FusedPointwiseUniforms& u) const;
   uint32_t fill_creative_tail_stages(const PipeState& state, bool allow_tonemappers, FusedPointwiseUniforms& u) const;
   void fill_grain_dither_stage(const PipeState& state, bool pack_16bit, FusedPointwiseUniforms& u) const;
-  void fill_colorout_stage(const PipeState& state, uint32_t out_mode_bit, FusedPointwiseUniforms& u) const;
+  void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u) const;
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
@@ -208,10 +239,10 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_rcd_f4_ = nil;
   id<MTLComputePipelineState> pso_xtrans_f4_ = nil;
   id<MTLComputePipelineState> pso_flip_crop_f4_ = nil;
+  id<MTLComputePipelineState> pso_flip_transpose_f4_ = nil;
   id<MTLComputePipelineState> pso_mask_eval_f4_ = nil;
   id<MTLComputePipelineState> pso_mask_blur_sep_f4_ = nil;
   id<MTLComputePipelineState> pso_combine_ai_drawn_mask_ = nil;
-  id<MTLComputePipelineState> pso_colorin_f4_ = nil;
   id<MTLComputePipelineState> pso_exposure_f4_ = nil;
   id<MTLComputePipelineState> pso_te_ext_f4_ = nil;
   id<MTLComputePipelineState> pso_te_q4_h_ = nil;
@@ -221,10 +252,6 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_diffuse_f4_ = nil;
   id<MTLComputePipelineState> pso_chmix_f4_ = nil;
   id<MTLComputePipelineState> pso_colorequal_f4_ = nil;
-  id<MTLComputePipelineState> pso_cbrgb_f4_ = nil;
-  id<MTLComputePipelineState> pso_agx_f4_ = nil;
-  id<MTLComputePipelineState> pso_sigmoid_f4_ = nil;
-  id<MTLComputePipelineState> pso_filmic_f4_ = nil;
   id<MTLComputePipelineState> pso_pack16_f4_ = nil;
   id<MTLComputePipelineState> pso_pack8_f4_ = nil;
   id<MTLComputePipelineState> pso_blit_f4_ = nil;
@@ -256,8 +283,8 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_hazeremoval_f4_ = nil;
   id<MTLComputePipelineState> pso_lut3d_f4_ = nil;
   id<MTLComputePipelineState> pso_local_contrast_f4_ = nil;
+  id<MTLComputePipelineState> pso_bilat_f4_ = nil;
   id<MTLComputePipelineState> pso_blurs_censor_f4_ = nil;
-  id<MTLComputePipelineState> pso_grain_dither_f4_ = nil;
   id<MTLComputePipelineState> pso_borders_f4_ = nil;
 
   LoadedRaw raw_;
@@ -278,12 +305,9 @@ class MetalEngine {
   id<MTLBuffer> buf_orig_f4_ = nil;
   id<MTLBuffer> buf_mask_f32_ = nil;          // Shared work-res float
   id<MTLBuffer> buf_mask_drawn_f32_ = nil;    // Scratch work-res float for AI + drawn/parametric/raster combination
-  // Scratch ping/pong for the parametric-mask separable refinement
+  // Scratch buffer for the parametric-mask separable refinement
   // (blendop v14 feathering_radius / blur_radius). Lazily sized to work_w*work_h.
   id<MTLBuffer> buf_mask_scratch_a_f32_ = nil;
-  id<MTLBuffer> buf_mask_scratch_b_f32_ = nil;
-  size_t buf_mask_scratch_a_bytes_ = 0;
-  size_t buf_mask_scratch_b_bytes_ = 0;
   id<MTLBuffer> buf_mask_exp_f32_ = nil;      // Cached exposure mask for fused path
   id<MTLBuffer> buf_mask_cb_f32_ = nil;       // Cached colorbalancergb mask for fused path
   id<MTLBuffer> buf_dummy_f32_ = nil;
@@ -299,11 +323,9 @@ class MetalEngine {
   id<MTLBuffer> buf_audit_ = nil;
   id<MTLBuffer> buf_scopes_hist_ = nil;
   id<MTLBuffer> buf_hdr_linear_f4_ = nil;
-  size_t alloc_hdr_linear_bytes_ = 0;
   id<MTLBuffer> buf_hdr_gainmap_u8_ = nil;
-  size_t alloc_hdr_gainmap_bytes_ = 0;
   id<MTLBuffer> buf_out_pack_ = nil;
-  size_t alloc_out_pack_bytes_ = 0;
+  id<MTLBuffer> buf_sr_out_ = nil;
 
   // 1/4-res Tone Equalizer guided map
   uint32_t te_map_w_ = 0, te_map_h_ = 0;

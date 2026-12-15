@@ -437,6 +437,88 @@ kernel void local_contrast_f4(device const float4* src [[buffer(0)]],
   dst[idx] = float4(max(out, 0.0f), 1.0f);
 }
 
+// Exact 2D Bilateral Filter: zero-SRAM, unit-stride SIMD coalesced 1x2 vertical
+// tiling with interior unclipped fast-path and single-exp2 spatial+range weight.
+static inline float4 bilat_finish_px(float3 c, float3 bacc, float bw, constant LocalContrastUniforms& u) {
+  const float3 base = bacc / max(bw, 1e-6f);
+  float3 out;
+  if (u.radius >= 2u) {
+    out = clamp(c + (c - base) * u.f0, 0.0f, 4.0f);
+  } else {
+    const float fulcrum = clamp(u.f1, 0.0f, 1.0f);
+    const float lum = dot(clamp(c, 0.0f, 1.0f), float3(0.2126f, 0.7152f, 0.0722f));
+    const float lo = fulcrum * 0.5f;
+    const float hi = max(lo + 0.05f, fulcrum * 2.0f);
+    const float gate = smoothstep(lo, hi, lum);
+    const float gain = 1.0f + u.f0 * mix(1.0f - fulcrum, 1.0f + fulcrum, gate);
+    out = clamp(base + (c - base) * gain, 0.0f, 4.0f);
+  }
+  return float4(max(out, 0.0f), 1.0f);
+}
+
+kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
+                            device float4* dst [[buffer(1)]],
+                            constant LocalContrastUniforms& u [[buffer(2)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+  const uint gx = gid.x, gy0 = gid.y * 2u;
+  if (gx >= u.width || gy0 >= u.height) return;
+  const int W = int(u.width), H = int(u.height);
+  const float sig_s = clamp(u.f3, 0.25f, 12.0f), sig_r = clamp(u.f2, 0.01f, 4.0f);
+  const int rs = clamp(int(ceil(2.0f * sig_s)), 1, 12);
+  const uint gy1 = min(gy0 + 1u, u.height - 1u);
+  const float3 c0 = src[gy0 * u.width + gx].rgb;
+  const float3 c1 = src[gy1 * u.width + gx].rgb;
+  constexpr float kLog2E = 1.4426950408889634f;
+  const float inv2ss_l2 = kLog2E / (2.0f * sig_s * sig_s);
+  const float inv2sr_l2 = kLog2E / (2.0f * sig_r * sig_r);
+  float3 b0 = 0.0f, b1 = 0.0f; float w0 = 0.0f, w1 = 0.0f;
+  const bool interior = (int(gx) >= rs && int(gx) + rs < W && int(gy0) >= rs && int(gy0) + rs + 1 < H);
+  if (interior) {
+    const float rs2 = float(rs * rs) * inv2ss_l2;
+    device const float4* rp = src + uint(int(gy0) - rs) * u.width + gx;
+    for (int dx = -rs; dx <= rs; ++dx) {
+      const float3 p = rp[dx].rgb;
+      const float3 d = p - c0;
+      const float w = exp2(-rs2 - float(dx * dx) * inv2ss_l2 - dot(d, d) * inv2sr_l2);
+      b0 += p * w; w0 += w;
+    }
+    rp += u.width;
+    for (int sy = -rs + 1; sy <= rs; ++sy, rp += u.width) {
+      const float ndy0 = -float(sy * sy) * inv2ss_l2;
+      const float ndy1 = -float((sy - 1) * (sy - 1)) * inv2ss_l2;
+      for (int dx = -rs; dx <= rs; ++dx) {
+        const float3 p = rp[dx].rgb;
+        const float ndx2 = float(dx * dx) * inv2ss_l2;
+        const float3 d0 = p - c0, d1 = p - c1;
+        const float k0 = exp2(ndy0 - ndx2 - dot(d0, d0) * inv2sr_l2);
+        const float k1 = exp2(ndy1 - ndx2 - dot(d1, d1) * inv2sr_l2);
+        b0 += p * k0; w0 += k0; b1 += p * k1; w1 += k1;
+      }
+    }
+    for (int dx = -rs; dx <= rs; ++dx) {
+      const float3 p = rp[dx].rgb;
+      const float3 d = p - c1;
+      const float w = exp2(-rs2 - float(dx * dx) * inv2ss_l2 - dot(d, d) * inv2sr_l2);
+      b1 += p * w; w1 += w;
+    }
+  } else {
+    for (int dy = -rs; dy <= rs + 1; ++dy) {
+      const uint row = uint(clamp(int(gy0) + dy, 0, H - 1)) * u.width;
+      const float ndy0 = -float(dy * dy) * inv2ss_l2;
+      const float ndy1 = -float((dy - 1) * (dy - 1)) * inv2ss_l2;
+      const bool r0 = (dy <= rs), r1 = (dy >= -rs + 1);
+      for (int dx = -rs; dx <= rs; ++dx) {
+        const float3 p = src[row + uint(clamp(int(gx) + dx, 0, W - 1))].rgb;
+        const float ndx2 = float(dx * dx) * inv2ss_l2;
+        if (r0) { const float3 d0 = p - c0; const float k0 = exp2(ndy0 - ndx2 - dot(d0, d0) * inv2sr_l2); b0 += p * k0; w0 += k0; }
+        if (r1) { const float3 d1 = p - c1; const float k1 = exp2(ndy1 - ndx2 - dot(d1, d1) * inv2sr_l2); b1 += p * k1; w1 += k1; }
+      }
+    }
+  }
+  dst[gy0 * u.width + gx] = bilat_finish_px(c0, b0, w0, u);
+  if (gy0 + 1u < u.height) dst[(gy0 + 1u) * u.width + gx] = bilat_finish_px(c1, b1, w1, u);
+}
+
 // =============================================================================
 // 7. BLURS (Gaussian/Bokeh/Motion) & CENSORIZE (Pixelate + Blur)
 // =============================================================================
