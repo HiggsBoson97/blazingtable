@@ -4,7 +4,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
   kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
   agent-driven editing sessions, and cull ranking.
-version: 0.9.4
+version: 0.9.5
 ---
 
 # blazingtable
@@ -59,11 +59,14 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
 - Export: `--out-ext jpg|png|tiff|heic`, `--quality 1..100`, `--bpp 8|16`,
   `--icc-type SRGB|DISPLAYP3|ADOBERGB|REC2020|LIN_REC2020`, `--icc-file <icc>`,
   `--icc-intent PERCEPTUAL|RELATIVE_COLORIMETRIC|SATURATION|ABSOLUTE_COLORIMETRIC`,
-  `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom <n>`.
+  `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom <n>`. PNG8/PNG16 uses an ARM64 NEON Sub row filter
+  and parallel RFC 1951 fast-Huffman encoder with full `iCCP` + `eXIf` chunks and atomic disk writes.
 - AI (CoreML, zero fallbacks — install weights once with `blazingtable models install`, else exit `4`
-  `MODEL_NOT_INSTALLED`; cross-process CoreML/E5RT access is serialized via `flock` and `--json` stdout
+  `MODEL_NOT_INSTALLED`; cross-process CoreML/E5RT access is serialized via `flock`, CPU RAW decode
+  overlaps with background CoreML prewarm, SAM 3.1 caches verified fixed-prompt text embeddings on
+  disk under `$HOME/.local/share/blazingtable/cache/sam31_text_v1`, and `--json` stdout
   is isolated from Apple framework diagnostics): `--ai-raw-denoise [s]` (Ansel Bayer+X-Trans ANE,
-  tone-banded CFA zero-DC shadow neutrality + high-frequency edge detail preservation), `--ai-raw-blend [b]`, `--ai-denoise [s]` (SCUNet RGB GPU),
+  3-slot async pipelined tiled inference, tone-banded CFA zero-DC shadow neutrality + high-frequency edge detail preservation), `--ai-raw-blend [b]`, `--ai-denoise [s]` (SCUNet RGB GPU),
   `--ai-detail [d]`, `--ai-upscale 2|4` (RealPLKSR print-safe SR with anti-aliased Lanczos-2 downscale prefilter and exact base output geometry on odd portrait heights — always runs after denoise; on high-ISO
   RAW `ISO >= 1600` without active denoise, 4× emits `[UPSCALE_HIGH_ISO_NO_DENOISE]` warning — recommended
   high-ISO print recipe: `--ai-raw-denoise 0.8 --ai-upscale 4`), `--ai-upscale-sharpness [s]` (default `0.0`),
@@ -147,8 +150,10 @@ blazingtable batch shots/*.dng ./out --out-ext jpg --quality 92 --parallel 4 --w
 blazingtable cull shots/ --json
 ```
 
-`batch` uses each `<input>.btgrade` when present, validates every grade before Metal init, and names
-every failure in its JSON report (exit 1 if any input failed). `cull` is read-only and ranks by ANE
+`batch` runs a byte-bounded 3-stage streaming pipeline (decoded RAW + output ring backpressure),
+honors `--bpp 8|16`, `--quality`, ICC profile/intent, and EXIF metadata across both serial and
+parallel paths, uses each `<input>.btgrade` when present, validates every grade before Metal init,
+and names every failure in its JSON report (exit 1 if any input failed). `cull` is read-only and ranks by ANE
 face/eye + focus + exposure/WB telemetry; undecodable files appear with `ok: false` and a typed
 `error`, never a crash.
 

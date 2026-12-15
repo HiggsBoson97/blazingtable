@@ -6,7 +6,7 @@ image engine built directly on Metal 4 FP32 compute, Apple Silicon CoreML / ANE 
 hardware Media Engine — with zero third-party editor code, zero cheap fallbacks, zero legacy UI toolkits,
 and zero ONNX Runtime.
 
-- **Engine version:** `0.9.4` (Canonical Mask Validation, Radical Codebase Simplification & Build Perf: strict pre-coercion `validate_mask_json` across CLI `--validate`/`render`/`batch` (exit `3` + zero outputs) and `StudioKernel` RPC (`INVALID_MASK_SHAPE_TYPE` incl. `"box"`→4-point `path` hint, `INVALID_MASK_SHAPE_OP`, `INVALID_MASK_COMBINE`, `INVALID_MASK_BLEND_MODE`, `INVALID_MASK_NUMERIC`, `INVALID_MASK_BRUSH_POINT`), honor `brush` `width`/`rx`/`radius`/default `0.01`, unified op catalog / codec / bridge / consolidated SwiftUI darkroom shell, and parallelized incremental `swiftc` builds)
+- **Engine version:** `0.9.5` (Silicon Zero-Copy Leap & Single-Source Hydration: Metal 4 roofline RCD 12 KB SRAM + SOA denoise + zero-SRAM `bilat` + spatial-cache buffer-handle swap + `metal_engine.mm` deduplication, 3-slot async pipelined CoreML `Ansel` RAW denoise + overlapped decode/prewarm + CRC32-verified SAM 3.1 text-embedding cache (`MLComputeUnitsCPUAndGPU`), ARM64 NEON + RFC 1951 fast-Huffman parallel PNG16/PNG8 export, byte-bounded 3-stage streaming `batch` honoring `--bpp 16`/quality/ICC/EXIF, and dynamic C ABI `bt_get_op_catalog_json()` Swift `ModuleCatalog` hydration)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format
@@ -108,7 +108,8 @@ blazingtable batch shots/*.dng ./out --out-ext jpg --quality 92 --parallel 4 --j
 blazingtable cull shots/ --json
 ```
 
-`batch` overlaps N-thread decode, two alternating Metal queues, and N-thread Media Engine export;
+`batch` runs a byte-bounded 3-stage streaming pipeline (N-thread decode, two alternating Metal queues,
+and N-thread async export honoring `--bpp`, `--quality`, ICC profile/intent, and EXIF metadata);
 each input uses its own `<input>.btgrade`. `cull` is strictly read-only (it never writes to the
 source tree): parallel ANE face/eye + focus + histogram scoring, ranked JSON output, and every file
 that cannot be decoded is reported with a typed `error` instead of aborting the run. The
@@ -164,7 +165,7 @@ through `render --edit-json`, `render --validate`, `render --dump-grade-json`, a
 | **Masks** | Parametric (`hz` strictly `[0.0, 1.0]` = `deg/360`), drawn (circle/ellipse/gradient/`brush` with `width`/`rx`/`radius` + default half-width `0.01`/closed-polygon `path`, `mask.space: "upright"|"sensor"` across EXIF 1/3/6/8), strict fail-loud `INVALID_MASK_*` validation before coercion, oriented `rasterfile` (`path` full path + `space: "sensor"|"upright"`), and 12-mode CoreML AI masking (`subject|background|sky|skin|hair|eyes|teeth|clothes|point|box|text|exemplar`) with `combine_ai_and_drawn_mask_f32` composition |
 | **Fusion** | Runtime MSL codegen collapses contiguous pointwise stages into one dispatch; DAG + dirty-region caching drives interactive scrubbing |
 | **AI (Zero Fallbacks)** | Native CoreML (`~/.local/share/blazingtable/models/` via `blazingtable models install`): `SAM 3.1 + BiRefNet v2` (`coreml_sam31_birefnet_gpu`), `Ansel` Bayer+X-Trans RAW denoise (`coreml_ansel_raw_ane`), `SCUNet` RGB denoise (`coreml_scunet_rgb_gpu`), `RealPLKSR` 2×/4× print-safe SR (`coreml_realplksr_2x_gpu`/`4x`). Missing weights fail loudly with `[MODEL_NOT_INSTALLED]` (exit `4`) |
-| **Export** | Media Engine HEIC, NEON jpeg-turbo, 8/16-bit PNG and TIFF, ColorSync ICC embedding, EXIF/IPTC passthrough |
+| **Export** | Media Engine HEIC, NEON jpeg-turbo, ARM64 NEON + parallel RFC 1951 fast-Huffman 8/16-bit PNG, TIFF, ColorSync ICC embedding, EXIF/IPTC passthrough |
 | **Studio Kernel** | `grade_graph` (schema v3) + hash-chained `edit_ledger` + atomic content-addressed `studio_store`, shared by CLI, RPC and the SwiftUI app through one C ABI |
 
 **Hard invariant:** `otool -L build/blazingtable` and
