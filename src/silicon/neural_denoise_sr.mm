@@ -441,20 +441,11 @@ static void binomial_3x3_strided_f32(const float* src,
       const float* rc = src + size_t(sy) * w;
       const float* rd = src + size_t(sy_d) * w;
       float* out = dst + size_t(sy) * w;
-      const uint32_t x_hi = (w > step) ? (w - step) : 0u;
-      for (uint32_t sx = 0; sx < std::min(step, w); ++sx) {
-        const uint32_t sx_l = sx;
-        const uint32_t sx_r = (sx + step < w) ? (sx + step) : sx;
-        out[sx] = (4.0f * rc[sx] + 2.0f * (rc[sx_l] + rc[sx_r] + ru[sx] + rd[sx]) +
-                   (ru[sx_l] + ru[sx_r] + rd[sx_l] + rd[sx_r])) * (1.0f / 16.0f);
-      }
-      for (uint32_t sx = step; sx < x_hi; ++sx) {
-        out[sx] = (4.0f * rc[sx] + 2.0f * (rc[sx - step] + rc[sx + step] + ru[sx] + rd[sx]) +
-                   (ru[sx - step] + ru[sx + step] + rd[sx - step] + rd[sx + step])) * (1.0f / 16.0f);
-      }
-      for (uint32_t sx = std::max(step, x_hi); sx < w; ++sx) {
+      // Keep scalar FP tree identical to v0.9.4 under -ffast-math while scaling across cores.
+      #pragma clang loop vectorize(disable)
+      for (uint32_t sx = 0; sx < w; ++sx) {
         const uint32_t sx_l = (sx >= step) ? (sx - step) : sx;
-        const uint32_t sx_r = sx;
+        const uint32_t sx_r = (sx + step < w) ? (sx + step) : sx;
         out[sx] = (4.0f * rc[sx] + 2.0f * (rc[sx_l] + rc[sx_r] + ru[sx] + rd[sx]) +
                    (ru[sx_l] + ru[sx_r] + rd[sx_l] + rd[sx_r])) * (1.0f / 16.0f);
       }
@@ -904,10 +895,14 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
     float* struct_map = struct_b.get();
 
     parallel_for_size(raw_h, 64u, [&](size_t y0_s, size_t y1_s) {
+      // Preserve v0.9.4 (right+up)+(left+down) FP pairing under -ffast-math for 0-LSB golden parity.
+      #pragma clang fp reassociate(off)
       for (uint32_t sy = uint32_t(y0_s); sy < uint32_t(y1_s); ++sy) {
         const uint8_t yp = cfa.y_phase[sy];
         const uint32_t sy_u = (sy > 0u) ? (sy - 1u) : sy, sy_d = (sy + 1u < raw_h) ? (sy + 1u) : sy;
         const size_t row_off = size_t(sy) * raw_w;
+        const size_t u_off = size_t(sy_u) * raw_w;
+        const size_t d_off = size_t(sy_d) * raw_w;
         for (uint32_t sx = 0; sx < raw_w; ++sx) {
           const size_t gi = row_off + sx;
           if (cfa.color[yp][cfa.x_phase[sx]] == 1u) {
@@ -915,10 +910,10 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
             g_den[gi] = acc_ptr[gi];
           } else {
             const uint32_t sx_l = (sx > 0u) ? (sx - 1u) : sx, sx_r = (sx + 1u < raw_w) ? (sx + 1u) : sx;
-            g_orig[gi] = 0.25f * (orig_ptr[row_off + sx_l] + orig_ptr[row_off + sx_r] +
-                                  orig_ptr[size_t(sy_u) * raw_w + sx] + orig_ptr[size_t(sy_d) * raw_w + sx]);
-            g_den[gi] = 0.25f * (acc_ptr[row_off + sx_l] + acc_ptr[row_off + sx_r] +
-                                 acc_ptr[size_t(sy_u) * raw_w + sx] + acc_ptr[size_t(sy_d) * raw_w + sx]);
+            g_orig[gi] = 0.25f * ((orig_ptr[row_off + sx_r] + orig_ptr[u_off + sx]) +
+                                  (orig_ptr[row_off + sx_l] + orig_ptr[d_off + sx]));
+            g_den[gi] = 0.25f * ((acc_ptr[row_off + sx_r] + acc_ptr[u_off + sx]) +
+                                 (acc_ptr[row_off + sx_l] + acc_ptr[d_off + sx]));
           }
         }
       }
@@ -952,6 +947,7 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
 
     const float keep_scale = std::clamp(0.96f - 0.04f * eff_str, 0.88f, 0.96f);
     parallel_for_size(total_px, 262144u, [&](size_t i0, size_t i1) {
+      const float ks = keep_scale;
       for (size_t gi = i0; gi < i1; ++gi) {
         const float gg = g_guide[gi], sigma_true_px = sigma_at(gg), s_val = struct_map[gi];
         const float detail_gate = smoothstep_f(0.50f * sigma_true_px, 1.08f * sigma_true_px, s_val);
@@ -967,7 +963,7 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
             target_hp = raw_hp + crisp_gate * (clamped_den_hp - raw_hp);
           }
         }
-        const float luma_delta = detail_gate * keep_scale * ((g_lpf[gi] - gg) + (target_hp - den_hp)) +
+        const float luma_delta = detail_gate * ks * ((g_lpf[gi] - gg) + (target_hp - den_hp)) +
                                  edge_gate * 0.15f * (g_orig[gi] - g_smooth[gi]);
         const float ch_scale = (gg > 2e-4f) ? std::clamp(std::max(0.0f, wsum_ptr[gi]) / gg, 0.25f, 3.0f) : 1.0f;
         acc_ptr[gi] += luma_delta * ch_scale * smoothstep_f(0.001f, 0.005f, gg);
@@ -1005,6 +1001,7 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
 
     const float keep_scale = std::clamp(1.0f - 0.06f * eff_str, 0.88f, 1.0f);
     parallel_for_size(total_px, 262144u, [&](size_t i0, size_t i1) {
+      const float ks = keep_scale;
       for (size_t gi = i0; gi < i1; ++gi) {
         const float den_unbiased = acc_ptr[gi];
         const float sigma_true_px = sigma_at(wsum_ptr[gi]);
@@ -1012,7 +1009,7 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
         const float detail_gate = smoothstep_f(0.28f * sigma_true_px, 0.72f * sigma_true_px, s_val);
         const float edge_gate = smoothstep_f(1.40f * sigma_true_px, 3.20f * sigma_true_px, s_val);
         acc_ptr[gi] = den_unbiased
-            + detail_gate * keep_scale * (orig_smooth_ptr[gi] - den_unbiased)
+            + detail_gate * ks * (orig_smooth_ptr[gi] - den_unbiased)
             + edge_gate * 0.35f * (orig_ptr[gi] - orig_smooth_ptr[gi]);
       }
     });
@@ -1373,20 +1370,20 @@ static bool run_tiled_coreml_inference(MLModel* model,
       return false;
     }
 
-    // Immediately submit pre-packed tile i+2 so CoreML queue stays saturated while CPU runs OLA.
-    if (i + 2u < tiles.size()) {
-      const size_t s_next = (i + 2u) % n_slots;
-      if (i == 0u ? slot2_packed : true) {
-        submit_slot(s_next);
-      }
-    }
-
     @autoreleasepool {
       if (!consume_pred(pred, tiles[i])) {
         drain_inflight();
         return false;
       }
       pred = nil;
+    }
+
+    // Consume and release `pred` before submitting `i+2` while `i+1` remains in flight on CoreML.
+    if (i + 2u < tiles.size()) {
+      const size_t s_next = (i + 2u) % n_slots;
+      if (i == 0u ? slot2_packed : true) {
+        submit_slot(s_next);
+      }
     }
 
     // Pre-pack tile i+3 into the newly freed slot `s` while CoreML runs i+1 & i+2.

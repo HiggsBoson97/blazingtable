@@ -1925,124 +1925,6 @@ struct Sam31MaskEngine::Impl {
     return true;
   }
 
-  // Pipelined multi-prompt Detector execution (max 2 in-flight CoreML async calls)
-  // overlapping CoreML GPU execution of prompt k+1 with CPU NEON/vDSP decoding of prompt k.
-  bool prefetch_sam_text_prompts_locked(const std::vector<std::pair<std::string, float>>& prompts,
-                                        std::string& err) {
-    std::vector<std::pair<std::string, float>> pending;
-    std::unordered_map<std::string, size_t> seen;
-    for (const auto& [p, thr] : prompts) {
-      if (auto it_p = frame_cache.prompt_cache.find(p);
-          it_p != frame_cache.prompt_cache.end() && it_p->second.min_cached_thresh <= thr) {
-        continue;
-      }
-      auto it_s = seen.find(p);
-      if (it_s != seen.end()) {
-        pending[it_s->second].second = std::min(pending[it_s->second].second, thr);
-      } else {
-        seen[p] = pending.size();
-        pending.emplace_back(p, thr);
-      }
-    }
-    if (pending.size() <= 1) return true;
-
-    struct AsyncPromptSlot {
-      std::string prompt;
-      float thresh = 0.35f;
-      CachedText txt;
-      dispatch_semaphore_t done = nil;
-      id<MLFeatureProvider> out = nil;
-      NSError* err = nil;
-    };
-
-    const size_t m = pending.size();
-    std::vector<AsyncPromptSlot> slots(m);
-    for (size_t i = 0; i < m; ++i) {
-      slots[i].prompt = pending[i].first;
-      slots[i].thresh = pending[i].second;
-      if (!encode_text_locked(slots[i].prompt, slots[i].txt, err)) return false;
-      slots[i].done = dispatch_semaphore_create(0);
-    }
-
-    @autoreleasepool {
-      dispatch_semaphore_t inflight = dispatch_semaphore_create(2);
-      dispatch_group_t grp = dispatch_group_create();
-      dispatch_queue_t submit_q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-      __block bool submit_ok = true;
-      __block std::string submit_err;
-
-      AsyncPromptSlot* slots_ptr = slots.data();
-      MLModel* det = detector;
-      MLMultiArray* f0 = frame_cache.fpn0;
-      MLMultiArray* f1 = frame_cache.fpn1;
-      MLMultiArray* f2 = frame_cache.fpn2;
-      MLMultiArray* vp = frame_cache.vis_pos;
-
-      dispatch_group_async(grp, submit_q, ^{
-        @autoreleasepool {
-          for (size_t i = 0; i < m; ++i) {
-            dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
-            AsyncPromptSlot* s = &slots_ptr[i];
-            NSError* nserr = nil;
-            NSDictionary* dict = @{
-              @"fpn_feat0" : [MLFeatureValue featureValueWithMultiArray:f0],
-              @"fpn_feat1" : [MLFeatureValue featureValueWithMultiArray:f1],
-              @"fpn_feat2" : [MLFeatureValue featureValueWithMultiArray:f2],
-              @"vis_pos" : [MLFeatureValue featureValueWithMultiArray:vp],
-              @"text_features" : [MLFeatureValue featureValueWithMultiArray:s->txt.features],
-              @"text_mask" : [MLFeatureValue featureValueWithMultiArray:s->txt.mask],
-            };
-            MLDictionaryFeatureProvider* inp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:dict error:&nserr];
-            if (!inp || nserr) {
-              if (submit_ok) {
-                submit_ok = false;
-                submit_err = "Failed to build SAM3.1 Detector input provider";
-              }
-              dispatch_semaphore_signal(s->done);
-              dispatch_semaphore_signal(inflight);
-              continue;
-            }
-            dispatch_group_enter(grp);
-            [det predictionFromFeatures:inp completionHandler:^(id<MLFeatureProvider> out_res, NSError* out_err) {
-              s->out = out_res;
-              s->err = out_err;
-              dispatch_semaphore_signal(s->done);
-              dispatch_semaphore_signal(inflight);
-              dispatch_group_leave(grp);
-            }];
-          }
-        }
-      });
-
-      bool decode_ok = true;
-      for (size_t i = 0; i < m; ++i) {
-        dispatch_semaphore_wait(slots[i].done, DISPATCH_TIME_FOREVER);
-        if (!decode_ok) continue;
-        if (!slots[i].out || slots[i].err) {
-          decode_ok = false;
-          if (err.empty()) {
-            err = "SAM3.1 Detector inference failed for prompt '" + slots[i].prompt + "': " +
-                  std::string(slots[i].err ? slots[i].err.localizedDescription.UTF8String : "unknown");
-          }
-          continue;
-        }
-        if (!decode_and_cache_detector_output_locked(slots[i].prompt, slots[i].thresh, slots[i].out,
-                                                   nullptr, nullptr, nullptr, err)) {
-          decode_ok = false;
-        }
-        slots[i].out = nil;
-      }
-
-      dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
-      if (!submit_ok) {
-        if (err.empty()) err = submit_err;
-        return false;
-      }
-      if (!decode_ok) return false;
-    }
-    return true;
-  }
-
   // Runs SAM3.1_Detector for a text prompt and unions detections above `score_thresh` into mask_288.
   // Caches per-(frame_key, prompt) detections inside `frame_cache.prompt_cache` so repeated
   // prompts across multi-mask renders (e.g. skin + hair + clothes) skip CoreML Detector runs.
@@ -2687,9 +2569,6 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
       }
     }
   } else if (spec.mode == "skin") {
-    if (!impl_->prefetch_sam_text_prompts_locked(fixed_prompts_for_mode("skin"), err)) {
-      return false;
-    }
     // Multi-prompt union catches faces, hands, and raised fingertips while avoiding
     // dark garment collars ("neck" previously bled onto jacket collars behind beards)
     // and winter gloves (which SAM detects under "hand" unless explicitly subtracted).
@@ -2713,9 +2592,6 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
   } else if (spec.mode == "hair") {
     if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
                                        out.birefnet_ms, err)) {
-      return false;
-    }
-    if (!impl_->prefetch_sam_text_prompts_locked(fixed_prompts_for_mode("hair"), err)) {
       return false;
     }
     std::vector<float> sam_hair, sam_headwear, sam_fg_excl;
@@ -2752,9 +2628,6 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
   } else if (spec.mode == "clothes") {
     if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
                                        out.birefnet_ms, err)) {
-      return false;
-    }
-    if (!impl_->prefetch_sam_text_prompts_locked(fixed_prompts_for_mode("clothes"), err)) {
       return false;
     }
     std::vector<float> sam_clothes, sam_headwear, sam_person;
