@@ -4,13 +4,21 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <sys/uio.h>
 #include <turbojpeg.h>
+#include <unistd.h>
 #include <zlib.h>
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace bt {
@@ -23,8 +31,8 @@ static double now_ms() {
 
 // EXIF wants "YYYY:MM:DD HH:MM:SS"; the kernel speaks ISO-8601. Convert when the
 // input is ISO-8601, otherwise pass the caller's string through untouched.
-static NSString* exif_datetime(const std::string& ts) {
-  if (ts.empty()) return nil;
+static std::string exif_datetime_str(const std::string& ts) {
+  if (ts.empty()) return {};
   std::string s = ts;
   if (s.size() >= 19 && s[4] == '-' && s[7] == '-') {
     s[4] = ':';
@@ -32,9 +40,14 @@ static NSString* exif_datetime(const std::string& ts) {
     s[10] = ' ';
     const auto dot = s.find('.');
     if (dot != std::string::npos) s = s.substr(0, dot);
-    if (s.back() == 'Z') s.pop_back();
+    if (!s.empty() && s.back() == 'Z') s.pop_back();
   }
-  return [NSString stringWithUTF8String:s.c_str()];
+  return s;
+}
+
+static NSString* exif_datetime(const std::string& ts) {
+  const std::string s = exif_datetime_str(ts);
+  return s.empty() ? nil : [NSString stringWithUTF8String:s.c_str()];
 }
 
 // Builds the ImageIO property dictionary carrying source EXIF + the target
@@ -194,15 +207,10 @@ static bool load_target_icc(OutputColorSpace cs, const std::string& icc_file_pat
   return !out.empty();
 }
 
-static bool inject_jpeg_icc(std::vector<uint8_t>& b, const std::vector<uint8_t>& icc) {
-  if (b.size() < 2 || b[0] != 0xFF || b[1] != 0xD8) return false;
+static void append_jpeg_icc_segments(std::vector<uint8_t>& out, const std::vector<uint8_t>& icc) {
   constexpr size_t kMaxPayload = 65519;  // 65535 - 2 len - 12 signature - 2 seq/total
   const size_t chunks = std::max<size_t>(1, (icc.size() + kMaxPayload - 1) / kMaxPayload);
-  if (chunks > 255) return false;
-  std::vector<uint8_t> out;
-  out.reserve(b.size() + icc.size() + 32 * chunks);
-  out.push_back(0xFF);
-  out.push_back(0xD8);
+  if (chunks > 255) return;
   size_t off = 0;
   for (size_t seq = 1; seq <= chunks; ++seq) {
     const size_t len = std::min(kMaxPayload, icc.size() - off);
@@ -215,23 +223,62 @@ static bool inject_jpeg_icc(std::vector<uint8_t>& b, const std::vector<uint8_t>&
     out.insert(out.end(), sig, sig + 12);
     out.push_back(uint8_t(seq));
     out.push_back(uint8_t(chunks));
-    out.insert(out.end(), icc.begin() + off, icc.begin() + off + len);
+    out.insert(out.end(), icc.begin() + long(off), icc.begin() + long(off + len));
     off += len;
   }
+}
+
+static bool inject_jpeg_icc(std::vector<uint8_t>& b, const std::vector<uint8_t>& icc) {
+  if (b.size() < 2 || b[0] != 0xFF || b[1] != 0xD8) return false;
+  constexpr size_t kMaxPayload = 65519;
+  const size_t chunks = std::max<size_t>(1, (icc.size() + kMaxPayload - 1) / kMaxPayload);
+  if (chunks > 255) return false;
+  std::vector<uint8_t> out;
+  out.reserve(b.size() + icc.size() + 32 * chunks);
+  out.push_back(0xFF);
+  out.push_back(0xD8);
+  append_jpeg_icc_segments(out, icc);
   out.insert(out.end(), b.begin() + 2, b.end());
   b.swap(out);
   return true;
 }
 
+static void put_be32_ptr(uint8_t* p, uint32_t v) {
+  p[0] = uint8_t(v >> 24);
+  p[1] = uint8_t(v >> 16);
+  p[2] = uint8_t(v >> 8);
+  p[3] = uint8_t(v);
+}
+
 static void put_be32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
-  b[at + 0] = uint8_t(v >> 24);
-  b[at + 1] = uint8_t(v >> 16);
-  b[at + 2] = uint8_t(v >> 8);
-  b[at + 3] = uint8_t(v);
+  put_be32_ptr(b.data() + at, v);
 }
 
 static uint32_t get_be32(const uint8_t* p) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+static bool build_png_iccp_chunk(const std::vector<uint8_t>& icc, std::vector<uint8_t>& chunk) {
+  uLongf comp_len = compressBound(uLong(icc.size()));
+  std::vector<uint8_t> comp(comp_len);
+  if (compress2(comp.data(), &comp_len, icc.data(), uLong(icc.size()), Z_BEST_COMPRESSION) != Z_OK) return false;
+  comp.resize(comp_len);
+
+  std::vector<uint8_t> data;
+  static const char kName[] = "ICC Profile";
+  data.reserve(sizeof(kName) + 1 + comp.size());
+  data.insert(data.end(), kName, kName + sizeof(kName));  // includes trailing NUL
+  data.push_back(0);                                      // compression method: deflate
+  data.insert(data.end(), comp.begin(), comp.end());
+
+  chunk.resize(4 + 4 + data.size() + 4);
+  put_be32(chunk, 0, uint32_t(data.size()));
+  std::memcpy(chunk.data() + 4, "iCCP", 4);
+  std::memcpy(chunk.data() + 8, data.data(), data.size());
+  uLong crc = crc32(0L, Z_NULL, 0);
+  crc = crc32(crc, chunk.data() + 4, uInt(4 + data.size()));
+  put_be32(chunk, 4 + 4 + data.size(), uint32_t(crc));
+  return true;
 }
 
 static bool inject_png_icc(std::vector<uint8_t>& b, const std::vector<uint8_t>& icc) {
@@ -243,26 +290,531 @@ static bool inject_png_icc(std::vector<uint8_t>& b, const std::vector<uint8_t>& 
   const size_t insert_at = size_t(8) + 8 + ihdr_len + 4;  // sig + len/type + data + crc
   if (insert_at > b.size()) return false;
 
-  uLongf comp_len = compressBound(uLong(icc.size()));
-  std::vector<uint8_t> comp(comp_len);
-  if (compress2(comp.data(), &comp_len, icc.data(), uLong(icc.size()), Z_BEST_COMPRESSION) != Z_OK) return false;
-  comp.resize(comp_len);
-
-  std::vector<uint8_t> data;
-  static const char kName[] = "ICC Profile";
-  data.insert(data.end(), kName, kName + sizeof(kName));  // includes trailing NUL
-  data.push_back(0);                                      // compression method: deflate
-  data.insert(data.end(), comp.begin(), comp.end());
-
-  std::vector<uint8_t> chunk(4 + 4 + data.size() + 4);
-  put_be32(chunk, 0, uint32_t(data.size()));
-  std::memcpy(chunk.data() + 4, "iCCP", 4);
-  std::memcpy(chunk.data() + 8, data.data(), data.size());
-  uLong crc = crc32(0L, Z_NULL, 0);
-  crc = crc32(crc, chunk.data() + 4, uInt(4 + data.size()));
-  put_be32(chunk, 4 + 4 + data.size(), uint32_t(crc));
-
+  std::vector<uint8_t> chunk;
+  if (!build_png_iccp_chunk(icc, chunk)) return false;
   b.insert(b.begin() + long(insert_at), chunk.begin(), chunk.end());
+  return true;
+}
+
+struct CachedStandardIcc {
+  std::vector<uint8_t> raw_icc;
+  std::vector<uint8_t> png_iccp_chunk;
+  std::vector<uint8_t> jpeg_app2_segs;
+  bool valid = false;
+};
+
+static const CachedStandardIcc* get_cached_standard_icc(OutputColorSpace cs) {
+  static std::array<CachedStandardIcc, 4> cache;
+  static std::array<std::once_flag, 4> once;
+  size_t idx = 0;
+  switch (cs) {
+    case OutputColorSpace::DisplayP3: idx = 1; break;
+    case OutputColorSpace::AdobeRGB: idx = 2; break;
+    case OutputColorSpace::Rec2020: idx = 3; break;
+    case OutputColorSpace::SRGB:
+    default: idx = 0; cs = OutputColorSpace::SRGB; break;
+  }
+  std::call_once(once[idx], [idx, cs]() {
+    std::string err;
+    CachedStandardIcc& c = cache[idx];
+    if (!load_target_icc(cs, std::string(), c.raw_icc, err)) return;
+    if (!build_png_iccp_chunk(c.raw_icc, c.png_iccp_chunk)) return;
+    append_jpeg_icc_segments(c.jpeg_app2_segs, c.raw_icc);
+    c.valid = !c.raw_icc.empty() && !c.png_iccp_chunk.empty() && !c.jpeg_app2_segs.empty();
+  });
+  return cache[idx].valid ? &cache[idx] : nullptr;
+}
+
+// Builds a standard little-endian TIFF EXIF blob (IFD0 + ExifIFD) shared
+// directly by PNG `eXIf` chunks and JPEG `APP1` ("Exif\0\0" + blob) segments.
+static std::vector<uint8_t> build_exif_tiff_blob(const ExportMetadata* meta,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 OutputColorSpace cs) {
+  if (meta == nullptr || meta->empty()) return {};
+
+  struct Entry {
+    uint16_t tag;
+    uint16_t type;   // 2=ASCII, 3=SHORT, 4=LONG, 5=RATIONAL
+    uint32_t count;
+    std::vector<uint8_t> data;
+  };
+  auto push_u16 = [](std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(uint8_t(v));
+    b.push_back(uint8_t(v >> 8));
+  };
+  auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(uint8_t(v));
+    b.push_back(uint8_t(v >> 8));
+    b.push_back(uint8_t(v >> 16));
+    b.push_back(uint8_t(v >> 24));
+  };
+  auto make_ascii = [](uint16_t tag, const std::string& s) {
+    Entry e{tag, 2, uint32_t(s.size() + 1), {}};
+    e.data.assign(s.begin(), s.end());
+    e.data.push_back(0);
+    return e;
+  };
+  auto make_u16 = [&](uint16_t tag, uint16_t v) {
+    Entry e{tag, 3, 1, {}};
+    push_u16(e.data, v);
+    return e;
+  };
+  auto make_u32 = [&](uint16_t tag, uint32_t v) {
+    Entry e{tag, 4, 1, {}};
+    push_u32(e.data, v);
+    return e;
+  };
+  auto make_rat = [&](uint16_t tag, uint32_t num, uint32_t den) {
+    Entry e{tag, 5, 1, {}};
+    push_u32(e.data, num);
+    push_u32(e.data, den);
+    return e;
+  };
+
+  const std::string dt = exif_datetime_str(meta->timestamp);
+  const uint16_t orient = uint16_t(meta->orientation > 0 ? meta->orientation : 1);
+
+  std::vector<Entry> ifd0;
+  if (!meta->make.empty()) ifd0.push_back(make_ascii(0x010F, meta->make));
+  if (!meta->model.empty()) ifd0.push_back(make_ascii(0x0110, meta->model));
+  ifd0.push_back(make_u16(0x0112, orient));
+  if (!meta->software.empty()) ifd0.push_back(make_ascii(0x0131, meta->software));
+  if (!dt.empty()) ifd0.push_back(make_ascii(0x0132, dt));
+
+  std::vector<Entry> exif;
+  if (meta->shutter > 0.0f && std::isfinite(meta->shutter)) {
+    const double s = double(meta->shutter);
+    if (s >= 1.0) {
+      const long long num = std::clamp<long long>(std::llround(s * 1000.0), 1LL, 0xFFFFFFFFLL);
+      exif.push_back(make_rat(0x829A, uint32_t(num), 1000u));
+    } else {
+      const long long num = std::clamp<long long>(std::llround(s * 1000000.0), 1LL, 0xFFFFFFFFLL);
+      exif.push_back(make_rat(0x829A, uint32_t(num), 1000000u));
+    }
+  }
+  if (meta->aperture > 0.0f && std::isfinite(meta->aperture)) {
+    const long long num = std::clamp<long long>(std::llround(double(meta->aperture) * 100.0), 1LL, 0xFFFFFFFFLL);
+    exif.push_back(make_rat(0x829D, uint32_t(num), 100u));
+  }
+  if (meta->iso > 0.0f && std::isfinite(meta->iso)) {
+    const long iso_val = std::lround(meta->iso);
+    exif.push_back(make_u16(0x8827, uint16_t(std::clamp(iso_val, 1L, 65535L))));
+    if (iso_val > 65535L) {
+      exif.push_back(make_u32(0x8833, uint32_t(iso_val)));
+    }
+  }
+  if (!dt.empty()) {
+    exif.push_back(make_ascii(0x9003, dt));
+    exif.push_back(make_ascii(0x9004, dt));
+  }
+  exif.push_back(make_u16(0xA001, (cs == OutputColorSpace::SRGB) ? 1u : 0xFFFFu));
+  exif.push_back(make_u32(0xA002, width));
+  exif.push_back(make_u32(0xA003, height));
+  if (!meta->lens.empty()) exif.push_back(make_ascii(0xA434, meta->lens));
+
+  // Reserve ExifIFD pointer slot in IFD0 (updated once offset is known)
+  ifd0.push_back(make_u32(0x8769, 0));
+
+  auto by_tag = [](const Entry& a, const Entry& b) { return a.tag < b.tag; };
+  std::sort(ifd0.begin(), ifd0.end(), by_tag);
+  std::sort(exif.begin(), exif.end(), by_tag);
+
+  // Layout: [8B TIFF hdr] [IFD0] [IFD0 overflow data] [ExifIFD] [ExifIFD overflow data]
+  const uint32_t ifd0_off = 8u;
+  const uint32_t ifd0_bytes = 2u + uint32_t(ifd0.size()) * 12u + 4u;
+  uint32_t cursor = ifd0_off + ifd0_bytes;
+
+  std::vector<uint32_t> ifd0_val_offs(ifd0.size(), 0);
+  for (size_t i = 0; i < ifd0.size(); ++i) {
+    if (ifd0[i].data.size() > 4) {
+      ifd0_val_offs[i] = cursor;
+      cursor += uint32_t(ifd0[i].data.size());
+      if (cursor & 1u) ++cursor;
+    }
+  }
+  const uint32_t exif_off = cursor;
+  for (auto& e : ifd0) {
+    if (e.tag == 0x8769) {
+      e.data.clear();
+      push_u32(e.data, exif_off);
+      break;
+    }
+  }
+
+  const uint32_t exif_bytes = 2u + uint32_t(exif.size()) * 12u + 4u;
+  cursor += exif_bytes;
+  std::vector<uint32_t> exif_val_offs(exif.size(), 0);
+  for (size_t i = 0; i < exif.size(); ++i) {
+    if (exif[i].data.size() > 4) {
+      exif_val_offs[i] = cursor;
+      cursor += uint32_t(exif[i].data.size());
+      if (cursor & 1u) ++cursor;
+    }
+  }
+
+  std::vector<uint8_t> out;
+  out.reserve(cursor);
+  out.push_back('I'); out.push_back('I');
+  push_u16(out, 42);
+  push_u32(out, ifd0_off);
+
+  auto emit_ifd = [&](const std::vector<Entry>& list, const std::vector<uint32_t>& offs) {
+    push_u16(out, uint16_t(list.size()));
+    for (size_t i = 0; i < list.size(); ++i) {
+      push_u16(out, list[i].tag);
+      push_u16(out, list[i].type);
+      push_u32(out, list[i].count);
+      if (list[i].data.size() <= 4) {
+        for (size_t k = 0; k < 4; ++k) out.push_back(k < list[i].data.size() ? list[i].data[k] : 0);
+      } else {
+        push_u32(out, offs[i]);
+      }
+    }
+    push_u32(out, 0);
+    for (size_t i = 0; i < list.size(); ++i) {
+      if (list[i].data.size() > 4) {
+        out.insert(out.end(), list[i].data.begin(), list[i].data.end());
+        if (out.size() & 1u) out.push_back(0);
+      }
+    }
+  };
+
+  emit_ifd(ifd0, ifd0_val_offs);
+  emit_ifd(exif, exif_val_offs);
+  return out;
+}
+
+static bool write_all_fd(int fd, const uint8_t* p, size_t len) {
+  size_t off = 0;
+  while (off < len) {
+    const ssize_t n = ::write(fd, p + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    off += size_t(n);
+  }
+  return true;
+}
+
+static bool write_png_chunk_fp(FILE* fp, const char tag[4],
+                               const uint8_t* p0, size_t n0,
+                               const uint8_t* p1 = nullptr, size_t n1 = 0,
+                               const uint8_t* p2 = nullptr, size_t n2 = 0) {
+  const uint64_t total_len = uint64_t(n0) + n1 + n2;
+  if (total_len > 0x7FFFFFFFULL) return false;
+  uint8_t hdr[8];
+  put_be32_ptr(hdr, uint32_t(total_len));
+  std::memcpy(hdr + 4, tag, 4);
+  if (std::fwrite(hdr, 1, 8, fp) != 8) return false;
+  uLong crc = crc32(0L, Z_NULL, 0);
+  crc = crc32(crc, hdr + 4, 4);
+  if (n0 > 0) {
+    if (std::fwrite(p0, 1, n0, fp) != n0) return false;
+    crc = crc32(crc, p0, uInt(n0));
+  }
+  if (n1 > 0) {
+    if (std::fwrite(p1, 1, n1, fp) != n1) return false;
+    crc = crc32(crc, p1, uInt(n1));
+  }
+  if (n2 > 0) {
+    if (std::fwrite(p2, 1, n2, fp) != n2) return false;
+    crc = crc32(crc, p2, uInt(n2));
+  }
+  uint8_t crc_be[4];
+  put_be32_ptr(crc_be, uint32_t(crc));
+  return std::fwrite(crc_be, 1, 4, fp) == 4;
+}
+
+// Direct single-pass parallel zlib PNG8 / PNG16 encoder (Sub row filter +
+// GCD-parallel raw deflate + single atomic disk write with iCCP + eXIf).
+static bool write_png_direct_fast(const std::string& out_path,
+                                  bool is16,
+                                  const void* pixels,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  OutputColorSpace cs,
+                                  const ExportMetadata* metadata,
+                                  bool* out_icc_embedded,
+                                  std::string& err) {
+  if (!pixels || width == 0 || height == 0) {
+    err = "Invalid pixel buffer for PNG export";
+    return false;
+  }
+  const CachedStandardIcc* icc = get_cached_standard_icc(cs);
+  if (!icc) {
+    err = "Failed to load standard ICC profile for PNG";
+    return false;
+  }
+
+  const size_t bpp = is16 ? 6u : 3u;
+  const size_t row_payload = size_t(width) * bpp;
+  const size_t row_stride = 1u + row_payload;
+  const uint64_t total_raw = uint64_t(height) * uint64_t(row_stride);
+  const uint32_t slices = (total_raw >= 512ULL * 1024ULL)
+      ? std::min<uint32_t>(height, std::clamp<uint32_t>(uint32_t(total_raw / (512ULL * 1024ULL)), 8u, 32u))
+      : 1u;
+
+  struct SliceOut {
+    std::vector<uint8_t> comp;
+    uLong adler = 1;
+    size_t raw_len = 0;
+    bool ok = false;
+  };
+  std::vector<SliceOut> res(slices);
+  SliceOut* res_ptr = res.data();
+
+  auto encode_slice = [&](size_t si) {
+    const uint32_t y0 = uint32_t((uint64_t(si) * height) / slices);
+    const uint32_t y1 = uint32_t((uint64_t(si + 1) * height) / slices);
+    const uint32_t nh = y1 - y0;
+    const size_t raw_len = size_t(nh) * row_stride;
+    std::unique_ptr<uint8_t[]> raw(new uint8_t[raw_len]);
+
+    if (is16) {
+      const uint16_t* base16 = static_cast<const uint16_t*>(pixels);
+      for (uint32_t ry = 0; ry < nh; ++ry) {
+        const uint16_t* sp = base16 + size_t(y0 + ry) * width * 4u;
+        uint8_t* dp = raw.get() + size_t(ry) * row_stride;
+        dp[0] = 1;  // PNG Sub filter
+        uint8_t* dst = dp + 1;
+        uint8_t pr_hi = 0, pr_lo = 0, pg_hi = 0, pg_lo = 0, pb_hi = 0, pb_lo = 0;
+        for (uint32_t x = 0; x < width; ++x) {
+          const uint16_t r = sp[0], g = sp[1], b = sp[2];
+          sp += 4;
+          const uint8_t r_hi = uint8_t(r >> 8), r_lo = uint8_t(r);
+          const uint8_t g_hi = uint8_t(g >> 8), g_lo = uint8_t(g);
+          const uint8_t b_hi = uint8_t(b >> 8), b_lo = uint8_t(b);
+          dst[0] = uint8_t(r_hi - pr_hi); pr_hi = r_hi;
+          dst[1] = uint8_t(r_lo - pr_lo); pr_lo = r_lo;
+          dst[2] = uint8_t(g_hi - pg_hi); pg_hi = g_hi;
+          dst[3] = uint8_t(g_lo - pg_lo); pg_lo = g_lo;
+          dst[4] = uint8_t(b_hi - pb_hi); pb_hi = b_hi;
+          dst[5] = uint8_t(b_lo - pb_lo); pb_lo = b_lo;
+          dst += 6;
+        }
+      }
+    } else {
+      const uint8_t* base8 = static_cast<const uint8_t*>(pixels);
+      for (uint32_t ry = 0; ry < nh; ++ry) {
+        const uint8_t* sp = base8 + size_t(y0 + ry) * width * 4u;
+        uint8_t* dp = raw.get() + size_t(ry) * row_stride;
+        dp[0] = 1;  // PNG Sub filter
+        uint8_t* dst = dp + 1;
+        uint8_t pr = 0, pg = 0, pb = 0;
+        for (uint32_t x = 0; x < width; ++x) {
+          const uint8_t r = sp[0], g = sp[1], b = sp[2];
+          sp += 4;
+          dst[0] = uint8_t(r - pr); pr = r;
+          dst[1] = uint8_t(g - pg); pg = g;
+          dst[2] = uint8_t(b - pb); pb = b;
+          dst += 3;
+        }
+      }
+    }
+
+    SliceOut& so = res_ptr[si];
+    so.raw_len = raw_len;
+    uLong ad = adler32(0L, Z_NULL, 0);
+    for (size_t off = 0; off < raw_len;) {
+      const size_t chunk = std::min<size_t>(raw_len - off, 1u << 30);
+      ad = adler32_z(ad, raw.get() + off, chunk);
+      off += chunk;
+    }
+    so.adler = ad;
+
+    z_stream zs{};
+    if (deflateInit2(&zs, /*level=*/1, Z_DEFLATED, -15, 9, Z_DEFAULT_STRATEGY) != Z_OK) return;
+    const bool is_last = (si + 1 == slices);
+    const size_t init_cap = size_t(deflateBound(&zs, uLong(std::min<size_t>(raw_len, 1u << 30)))) + 256u;
+    so.comp.resize(init_cap);
+    size_t in_off = 0;
+    size_t out_off = 0;
+    bool ok = true;
+    while (true) {
+      const size_t rem_in = raw_len - in_off;
+      const uInt take = uInt(std::min<size_t>(rem_in, 1u << 29));
+      const bool final_piece = (in_off + take == raw_len);
+      const int flush = final_piece ? (is_last ? Z_FINISH : Z_FULL_FLUSH) : Z_NO_FLUSH;
+      zs.next_in = raw.get() + in_off;
+      zs.avail_in = take;
+      while (true) {
+        if (out_off == so.comp.size()) {
+          so.comp.resize(so.comp.size() + std::max<size_t>(65536u, so.comp.size() / 4u));
+        }
+        zs.next_out = so.comp.data() + out_off;
+        zs.avail_out = uInt(std::min<size_t>(so.comp.size() - out_off, 1u << 29));
+        const uInt prev_out = zs.avail_out;
+        const int rc = deflate(&zs, flush);
+        out_off += size_t(prev_out - zs.avail_out);
+        if (rc == Z_STREAM_ERROR) { ok = false; break; }
+        if (rc == Z_BUF_ERROR && zs.avail_out > 0) {
+          if (zs.avail_in == 0) break;
+          ok = false;
+          break;
+        }
+        if (zs.avail_in == 0 && zs.avail_out > 0) {
+          if (flush == Z_FINISH && rc != Z_STREAM_END) continue;
+          break;
+        }
+      }
+      in_off += take;
+      if (!ok || in_off == raw_len) break;
+    }
+    deflateEnd(&zs);
+    if (ok) {
+      so.comp.resize(out_off);
+      so.ok = true;
+    }
+  };
+
+  if (slices == 1) {
+    encode_slice(0);
+  } else {
+    dispatch_apply(slices, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t si) {
+      encode_slice(si);
+    });
+  }
+
+  for (const auto& s : res) {
+    if (!s.ok) {
+      err = "zlib PNG deflate failed";
+      return false;
+    }
+  }
+
+  const std::vector<uint8_t> exif_blob = build_exif_tiff_blob(metadata, width, height, cs);
+  const std::string tmp = out_path + ".bt.tmp";
+  FILE* fp = std::fopen(tmp.c_str(), "wb");
+  if (!fp) {
+    err = "Cannot open temporary PNG output: " + tmp;
+    return false;
+  }
+  std::unique_ptr<char[]> io_buf(new char[256u * 1024u]);
+  std::setvbuf(fp, io_buf.get(), _IOFBF, 256u * 1024u);
+
+  static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  uint8_t ihdr[13];
+  put_be32_ptr(ihdr + 0, width);
+  put_be32_ptr(ihdr + 4, height);
+  ihdr[8] = is16 ? 16 : 8;
+  ihdr[9] = 2;   // RGB
+  ihdr[10] = 0;  // deflate
+  ihdr[11] = 0;  // adaptive filtering
+  ihdr[12] = 0;  // non-interlaced
+
+  bool ok = std::fwrite(kSig, 1, 8, fp) == 8 &&
+            write_png_chunk_fp(fp, "IHDR", ihdr, 13) &&
+            std::fwrite(icc->png_iccp_chunk.data(), 1, icc->png_iccp_chunk.size(), fp) == icc->png_iccp_chunk.size();
+
+  if (ok && !exif_blob.empty()) {
+    ok = write_png_chunk_fp(fp, "eXIf", exif_blob.data(), exif_blob.size());
+  }
+
+  uLong total_adler = adler32(0L, Z_NULL, 0);
+  for (uint32_t si = 0; ok && si < slices; ++si) {
+    total_adler = adler32_combine(total_adler, res[si].adler, z_off_t(res[si].raw_len));
+    const uint8_t zhdr[2] = {0x78, 0x01};
+    uint8_t adler_be[4];
+    put_be32_ptr(adler_be, uint32_t(total_adler));
+    const uint8_t* p0 = (si == 0) ? zhdr : res[si].comp.data();
+    const size_t n0 = (si == 0) ? 2u : res[si].comp.size();
+    const uint8_t* p1 = (si == 0) ? res[si].comp.data() : ((si + 1 == slices) ? adler_be : nullptr);
+    const size_t n1 = (si == 0) ? res[si].comp.size() : ((si + 1 == slices) ? 4u : 0u);
+    const uint8_t* p2 = (si == 0 && slices == 1) ? adler_be : nullptr;
+    const size_t n2 = (si == 0 && slices == 1) ? 4u : 0u;
+    ok = write_png_chunk_fp(fp, "IDAT", p0, n0, p1, n1, p2, n2);
+  }
+  if (ok) ok = write_png_chunk_fp(fp, "IEND", nullptr, 0);
+
+  if (std::fclose(fp) != 0 || !ok) {
+    std::remove(tmp.c_str());
+    err = "Failed writing PNG output: " + out_path;
+    return false;
+  }
+  if (std::rename(tmp.c_str(), out_path.c_str()) != 0) {
+    std::remove(tmp.c_str());
+    err = "Cannot replace output PNG: " + out_path;
+    return false;
+  }
+  if (out_icc_embedded) *out_icc_embedded = true;
+  return true;
+}
+
+static bool write_jpeg_turbo_fast(const std::string& out_path,
+                                  const void* pixels,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  OutputColorSpace cs,
+                                  float quality,
+                                  const ExportMetadata* metadata,
+                                  bool* out_icc_embedded,
+                                  std::string& err) {
+  if (!pixels || width == 0 || height == 0) {
+    err = "Invalid pixel buffer for JPEG export";
+    return false;
+  }
+  const CachedStandardIcc* icc = get_cached_standard_icc(cs);
+  if (!icc) {
+    err = "Failed to load standard ICC profile for JPEG";
+    return false;
+  }
+  thread_local tjhandle tj = tjInitCompress();
+  if (!tj) return false;
+
+  unsigned char* jpegBuf = nullptr;
+  unsigned long jpegSize = 0;
+  const int q = std::clamp(int(quality * 100.0f + 0.5f), 1, 100);
+  const int rc = tjCompress2(tj, static_cast<const unsigned char*>(pixels),
+                             int(width), int(width * 4), int(height),
+                             TJPF_RGBX, &jpegBuf, &jpegSize, TJSAMP_420, q,
+                             TJFLAG_FASTDCT);
+  if (rc != 0 || !jpegBuf || jpegSize < 2 || jpegBuf[0] != 0xFF || jpegBuf[1] != 0xD8) {
+    if (jpegBuf) tjFree(jpegBuf);
+    return false;
+  }
+
+  std::vector<uint8_t> head;
+  const std::vector<uint8_t> exif_blob = build_exif_tiff_blob(metadata, width, height, cs);
+  head.reserve(2 + (exif_blob.empty() ? 0 : (10 + exif_blob.size())) + icc->jpeg_app2_segs.size());
+  head.push_back(0xFF);
+  head.push_back(0xD8);
+  if (!exif_blob.empty() && exif_blob.size() <= 65527u) {
+    const uint16_t app1_len = uint16_t(8u + exif_blob.size());
+    head.push_back(0xFF);
+    head.push_back(0xE1);
+    head.push_back(uint8_t(app1_len >> 8));
+    head.push_back(uint8_t(app1_len & 0xFF));
+    static const char kExifHdr[6] = {'E', 'x', 'i', 'f', 0, 0};
+    head.insert(head.end(), kExifHdr, kExifHdr + 6);
+    head.insert(head.end(), exif_blob.begin(), exif_blob.end());
+  }
+  head.insert(head.end(), icc->jpeg_app2_segs.begin(), icc->jpeg_app2_segs.end());
+
+  const std::string tmp = out_path + ".bt.tmp";
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
+    tjFree(jpegBuf);
+    err = "Cannot open temporary JPEG output: " + tmp;
+    return false;
+  }
+
+  bool ok = write_all_fd(fd, head.data(), head.size()) &&
+            write_all_fd(fd, jpegBuf + 2, size_t(jpegSize - 2));
+  const int close_rc = ::close(fd);
+  tjFree(jpegBuf);
+  if (close_rc != 0 || !ok) {
+    std::remove(tmp.c_str());
+    err = "Failed writing JPEG output: " + out_path;
+    return false;
+  }
+  if (std::rename(tmp.c_str(), out_path.c_str()) != 0) {
+    std::remove(tmp.c_str());
+    err = "Cannot replace output JPEG: " + out_path;
+    return false;
+  }
+  if (out_icc_embedded) *out_icc_embedded = true;
   return true;
 }
 
@@ -401,32 +953,29 @@ bool export_image_media_engine(const std::string& out_path,
                                const ExportMetadata* metadata,
                                bool* out_icc_embedded) {
   const double t0 = now_ms();
-  const bool has_metadata = (metadata != nullptr && !metadata->empty());
   if (out_icc_embedded) *out_icc_embedded = false;
 
-  // ARM64 NEON SIMD libjpeg-turbo fast path for sRGB JPEG; use ImageIO when non-sRGB / custom ICC / metadata must be embedded
-  if (fmt == ExportFormat::JPEG_HW && color_space == OutputColorSpace::SRGB && icc_file_path.empty() &&
-      !has_metadata) {
-    thread_local tjhandle tj = tjInitCompress();
-    if (tj) {
-      unsigned char* jpegBuf = nullptr;
-      unsigned long jpegSize = 0;
-      const int q = std::clamp(int(quality * 100.0f + 0.5f), 1, 100);
-      int rc = tjCompress2(tj, static_cast<const unsigned char*>(pixels),
-                           int(width), int(width * 4), int(height),
-                           TJPF_RGBX, &jpegBuf, &jpegSize, TJSAMP_420, q,
-                           TJFLAG_FASTDCT);
-      if (rc == 0 && jpegBuf) {
-        FILE* fp = std::fopen(out_path.c_str(), "wb");
-        bool ok = fp && std::fwrite(jpegBuf, 1, jpegSize, fp) == jpegSize;
-        if (fp) std::fclose(fp);
-        tjFree(jpegBuf);
-        if (ok) ok = finalize_icc(fmt, out_path, color_space, icc_file_path, out_icc_embedded, err);
+  // Fast native paths when pixels are already rendered in a standard target
+  // color space (sRGB / DisplayP3 / AdobeRGB / Rec2020) without a custom ICC file.
+  const bool standard_space = icc_file_path.empty() && color_space != OutputColorSpace::CustomICC;
+  if (standard_space) {
+    if (fmt == ExportFormat::PNG8 || fmt == ExportFormat::PNG16) {
+      const bool ok = write_png_direct_fast(out_path, fmt == ExportFormat::PNG16,
+                                            pixels, width, height, color_space,
+                                            metadata, out_icc_embedded, err);
+      out_ms = now_ms() - t0;
+      return ok;
+    }
+    if (fmt == ExportFormat::JPEG_HW) {
+      if (write_jpeg_turbo_fast(out_path, pixels, width, height, color_space, quality,
+                                metadata, out_icc_embedded, err)) {
         out_ms = now_ms() - t0;
-        if (!ok && err.empty()) err = "fwrite JPEG failed";
-        return ok;
+        return true;
       }
-      if (jpegBuf) tjFree(jpegBuf);
+      if (!err.empty()) {
+        out_ms = now_ms() - t0;
+        return false;
+      }
     }
   }
 
@@ -479,12 +1028,14 @@ bool export_image_media_engine(const std::string& out_path,
     CFRelease(dest);
     CGImageRelease(cgImg);
 
-    out_ms = now_ms() - t0;
     if (!ok) {
       err = "CGImageDestinationFinalize failed";
+      out_ms = now_ms() - t0;
       return false;
     }
-    return finalize_icc(fmt, out_path, color_space, icc_file_path, out_icc_embedded, err);
+    const bool finalized = finalize_icc(fmt, out_path, color_space, icc_file_path, out_icc_embedded, err);
+    out_ms = now_ms() - t0;
+    return finalized;
   }
 }
 

@@ -114,6 +114,54 @@ float dng_illuminant_cct(int32_t light_source);
 // Returns true when a usable ColorMatrix1 was found. Never throws.
 bool dng_read_tiff_color(const std::string& path, DngColorProfile& out);
 
+// Embedded lens optical correction profile parsed from DNG OpcodeLists (1/2/3),
+// Adobe DNGPrivateData ("SR2 " / "MakN"), Sony ARW SubIFD (0x7032/0x7035/0x7037),
+// or Exif MakerNote (0x927C).
+struct TiffOpticsData {
+  bool has_dist = false;
+  bool has_vig = false;
+  bool has_tca = false;
+  float k1 = 0.0f;
+  float k2 = 0.0f;
+  float tca_r = 1.0f;
+  float tca_b = 1.0f;
+  float vig = 0.0f;
+  std::string source;
+};
+
+// Single-pass TIFF/IFD header scan result: extracts camera identity, EXIF
+// metadata, diagnostic compression tag (from the largest sensor IFD), DNG 1.4
+// colour calibration, and embedded Sony/DNG optical correction profiles in
+// one open() + buffered header read (<1 ms).
+struct TiffHeaderScan {
+  bool is_tiff = false;
+  bool little_endian = true;
+  uint16_t magic = 0;
+
+  std::string make;
+  std::string model;
+  std::string unique_model;
+  int64_t compression = -1;
+  uint64_t compression_pixels = 0;
+  bool any_diag = false;
+
+  int32_t orientation = 0;
+  std::string datetime;
+  std::string lens_model;
+  float iso = 0.0f;
+  float exposure_time = 0.0f;
+  float f_number = 0.0f;
+  float focal_length = 0.0f;
+
+  DngColorProfile dng_color;
+  TiffOpticsData optics;
+};
+
+bool tiff_scan_header(const std::string& path,
+                      TiffHeaderScan& out,
+                      bool want_dng_color = true,
+                      bool want_optics = true);
+
 // Camera RGB -> linear Rec2020 (D65) for the frame white given by `neutral`
 // (camera-space as-shot neutral, any positive scale). `neutral` is the value
 // the pipeline will *drive to white* after the white-balance gains are applied,
