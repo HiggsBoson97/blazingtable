@@ -1195,8 +1195,7 @@ public struct VisualHSLEqualizerView: View {
                 .foregroundStyle(BTTheme.accentAmber)
                 .padding(.horizontal, 8)
                 .frame(height: 22)
-                .background(Capsule().fill(BTTheme.accentAmber.opacity(0.13)))
-                .overlay(Capsule().strokeBorder(BTTheme.accentAmber.opacity(0.42), lineWidth: 0.75))
+                .btCapsule(fill: BTTheme.accentAmber.opacity(0.13), stroke: BTTheme.accentAmber.opacity(0.42))
             }
             .buttonStyle(.plain)
             .help("Gentle warm polish across the Orange and Red bands")
@@ -1213,8 +1212,7 @@ public struct VisualHSLEqualizerView: View {
                     .fixedSize()
                     .padding(.horizontal, 8)
                     .frame(height: 22)
-                    .background(Capsule().fill(BTTheme.controlSurface))
-                    .overlay(Capsule().strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+                    .btCapsule(fill: BTTheme.controlSurface)
             }
             .buttonStyle(.plain)
             .help("Reset \(Self.bandNames[min(max(0, selectedBand), Self.bandNames.count - 1)]) to neutral")
@@ -1229,8 +1227,7 @@ public struct VisualHSLEqualizerView: View {
                     .fixedSize()
                     .padding(.horizontal, 8)
                     .frame(height: 22)
-                    .background(Capsule().fill(BTTheme.controlSurface.opacity(0.7)))
-                    .overlay(Capsule().strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+                    .btCapsule(fill: BTTheme.controlSurface.opacity(0.7))
             }
             .buttonStyle(.plain)
             .help("Reset all 8 color bands")

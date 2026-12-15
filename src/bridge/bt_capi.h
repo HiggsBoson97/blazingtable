@@ -54,6 +54,7 @@ bool bt_apply_json(bt_engine_t* eng,
 void bt_reset_state(bt_engine_t* eng);
 char* bt_get_state_json(bt_engine_t* eng);   // free with bt_free_string
 char* bt_get_schema_json(void);              // free with bt_free_string
+char* bt_get_op_catalog_json(void);          // free with bt_free_string
 // Writes the ONE native `.btgrade` sidecar (atomic temp + rename).
 bool bt_save_btgrade(bt_engine_t* eng,
                      const char* out_path,

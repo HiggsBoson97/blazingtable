@@ -270,876 +270,539 @@ public struct ModuleSpec: Identifiable, Equatable, Sendable {
     }
 }
 
-// MARK: - Complete 46 Native Metal IOP Catalog
+// MARK: - Complete Dynamic Single-Source Native Metal IOP Catalog
+
+private struct ParamUI {
+    var label: String
+    var min = 0.0, max = 1.0, unit = "", precision = 2
+    var kindOverride: ParamKind? = nil
+    var choices: [(String, Int)]? = nil
+    var gradient: SliderGradient? = nil
+
+    static func s(_ l: String, _ lo: Double = 0.0, _ hi: Double = 1.0, _ u: String = "", _ p: Int = 2, grad: SliderGradient? = nil) -> ParamUI {
+        ParamUI(label: l, min: lo, max: hi, unit: u, precision: p, gradient: grad)
+    }
+    static func c(_ l: String, _ opts: [(String, Int)]) -> ParamUI { ParamUI(label: l, choices: opts) }
+    static func k(_ l: String, _ kind: ParamKind, min: Double = 0.0, max: Double = 1.0, unit: String = "", precision: Int = 2) -> ParamUI {
+        ParamUI(label: l, min: min, max: max, unit: unit, precision: precision, kindOverride: kind)
+    }
+    static func t(_ l: String) -> ParamUI { ParamUI(label: l) }
+    static func p(_ l: String) -> ParamUI { ParamUI(label: l, kindOverride: .stringPath) }
+}
+
+private struct OpOverlay {
+    var op: String, displayName: String, technicalName: String? = nil
+    var category: IntentCategory, tier: Int
+    var summary: String, synonyms: [String]
+    var params: [(String, ParamUI)] = []
+    var presets: [OpPreset] = []
+    var paramOrder: [String] { params.map(\.0) }
+    var paramMap: [String: ParamUI] { Dictionary(uniqueKeysWithValues: params) }
+}
+
+private struct NativeParamSchema {
+    var key: String, type: String, count: Int, enumValues: [Int], aliasOf: String?, effect: String, defaultValue: Double
+}
+
+private struct NativeOpSchema {
+    var op: String, supportsMask: Bool, supportsMultiInstance: Bool, params: [NativeParamSchema]
+}
 
 public enum ModuleCatalog {
-    public static let all: [ModuleSpec] = [
-        // ═══════════════════════════════════════════════════════════════
-        // TIER 1 — Core 8 Everyday Darkroom Controls
-        // ═══════════════════════════════════════════════════════════════
-        ModuleSpec(
-            op: "exposure",
-            displayName: "Exposure",
-            technicalName: "exposure",
-            category: .light,
-            tier: 1,
-            summary: "Set overall scene brightness in stops and anchor the black point.",
-            synonyms: ["brightness", "stops", "ev", "black level", "dodge", "burn", "light"],
-            supportsMask: true,
-            supportsMultiInstance: true,
-            params: [
-                ParamSpec(id: "exposure", label: "Exposure", min: -5.0, max: 5.0, defaultValue: 0.0, unit: " EV", precision: 2),
-                ParamSpec(id: "black", label: "Black Level", min: -0.1, max: 0.1, defaultValue: 0.0, unit: "", precision: 4),
-                ParamSpec(id: "compensate_exposure_bias", label: "Compensate Camera Bias", defaultValue: 0, kind: .toggle),
-                ParamSpec(id: "compensate_hilite_pres", label: "Highlight Protection", defaultValue: 1, kind: .toggle)
-            ],
-            presets: [
-                OpPreset(id: "exp_bright", name: "+0.5 EV Lift", params: ["exposure": .double(0.5), "black": .double(0.0)]),
-                OpPreset(id: "exp_moody", name: "-0.7 EV Moody", params: ["exposure": .double(-0.7), "black": .double(0.004)]),
-                OpPreset(id: "exp_reset", name: "Neutral", params: ["exposure": .double(0.0), "black": .double(0.0)])
-            ]
-        ),
+    private static func ov(
+        _ op: String, _ name: String, tech: String? = nil, _ cat: IntentCategory, _ tier: Int,
+        _ summary: String, _ syns: [String], _ params: [(String, ParamUI)] = [], _ presets: [OpPreset] = []
+    ) -> OpOverlay {
+        OpOverlay(op: op, displayName: name, technicalName: tech, category: cat, tier: tier,
+                  summary: summary, synonyms: syns, params: params, presets: presets)
+    }
 
-        ModuleSpec(
-            op: "channelmixerrgb",
-            displayName: "White Balance & Color",
-            technicalName: "channelmixerrgb (Color Calibration)",
-            category: .color,
-            tier: 1,
-            summary: "Modern CAT16 white balance, temperature, tint, and gamut compression.",
-            synonyms: ["white balance", "wb", "temperature", "kelvin", "tint", "color calibration", "cat16", "warmth", "cool"],
-            supportsMask: true,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "temperature", label: "Temperature", min: 2000.0, max: 12000.0, defaultValue: 5003.0, unit: " K", precision: 0),
-                ParamSpec(id: "illuminant", label: "Illuminant", defaultValue: 5, kind: .choice([
-                    ("As Shot", 5), ("Daylight (D)", 1), ("Blackbody", 2), ("Custom", 4), ("Invalid/Bypass", 0)
-                ])),
-                ParamSpec(id: "adaptation", label: "CAT Adaptation", defaultValue: 1, kind: .choice([
-                    ("Linear Bradford", 0), ("CAT16", 1), ("XYZ", 2), ("None", 3)
-                ])),
-                ParamSpec(id: "gamut", label: "Gamut Compression", min: 0.0, max: 5.0, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "x", label: "Chromaticity X", min: 0.15, max: 0.65, defaultValue: 0.3127, precision: 4),
-                ParamSpec(id: "y", label: "Chromaticity Y", min: 0.15, max: 0.65, defaultValue: 0.3290, precision: 4),
-                ParamSpec(id: "clip", label: "Clip Negatives", defaultValue: 1, kind: .toggle)
-            ],
-            presets: [
-                OpPreset(id: "wb_daylight", name: "Daylight 5500K", params: ["temperature": .double(5500.0), "illuminant": .int(1)]),
-                OpPreset(id: "wb_golden", name: "Golden Hour 6500K", params: ["temperature": .double(6500.0), "illuminant": .int(1)]),
-                OpPreset(id: "wb_tungsten", name: "Tungsten 3200K", params: ["temperature": .double(3200.0), "illuminant": .int(2)])
-            ]
-        ),
+    private static let uiOverlaysList: [OpOverlay] = [
+        // TIER 1 — Core Everyday Darkroom Controls
+        ov("exposure", "Exposure", .light, 1,
+           "Set overall scene brightness in stops and anchor the black point.",
+           ["brightness", "stops", "ev", "black level", "dodge", "burn", "light"],
+           [("exposure", .s("Exposure", -5, 5, " EV", 2)), ("black", .s("Black Level", -0.1, 0.1, "", 4))],
+           [OpPreset(id: "exp_bright", name: "+0.5 EV Lift", params: ["exposure": .double(0.5), "black": .double(0)]),
+            OpPreset(id: "exp_moody", name: "-0.7 EV Moody", params: ["exposure": .double(-0.7), "black": .double(0.004)]),
+            OpPreset(id: "exp_reset", name: "Neutral", params: ["exposure": .double(0), "black": .double(0)])]),
+        ov("channelmixerrgb", "White Balance & Color", tech: "channelmixerrgb (Color Calibration)", .color, 1,
+           "Modern CAT16 white balance, chromaticity, tint, and negative clipping.",
+           ["white balance", "wb", "temperature", "kelvin", "tint", "color calibration", "cat16", "warmth", "cool"],
+           [("x", .s("Chromaticity X (Warm/Cool)", 0.15, 0.65, "", 4, grad: .temp)),
+            ("y", .s("Chromaticity Y (Tint)", 0.15, 0.65, "", 4, grad: .tint)),
+            ("illuminant", .c("Illuminant", [("Custom (xy)", 7)])),
+            ("adaptation", .c("CAT Adaptation", [("CAT16", 1), ("None", 4)])),
+            ("clip", .t("Clip Negatives"))],
+           [OpPreset(id: "wb_daylight", name: "Daylight 5500K", params: ["x": .double(0.3324), "y": .double(0.3474), "illuminant": .int(7)]),
+            OpPreset(id: "wb_golden", name: "Golden Hour", params: ["x": .double(0.365), "y": .double(0.37), "illuminant": .int(7)]),
+            OpPreset(id: "wb_tungsten", name: "Tungsten 3200K", params: ["x": .double(0.4234), "y": .double(0.399), "illuminant": .int(7)])]),
+        ov("agx", "Filmic Tone (AgX)", .tone, 1,
+           "Scene-referred AgX tone mapper with smooth highlight rolloff and natural saturation.",
+           ["tone mapper", "filmic", "contrast", "highlights", "rolloff", "dynamic range", "hdr", "look"],
+           [("curve_contrast_around_pivot", .s("Contrast", 1, 5)),
+            ("range_white_relative_ev", .s("White Relative EV", 2, 14, " EV")),
+            ("range_black_relative_ev", .s("Black Relative EV", -16, -2, " EV")),
+            ("look_brightness", .s("Brightness", 0.5, 1.6)), ("look_saturation", .s("Look Saturation", 0, 1.8)),
+            ("look_lift", .s("Lift", -0.2, 0.2, "", 3)), ("look_slope", .s("Slope", 0.5, 1.6)),
+            ("curve_toe_power", .s("Shadow Toe", 0.5, 4)), ("curve_shoulder_power", .s("Highlight Shoulder", 1, 6)),
+            ("look_original_hue_mix_ratio", .s("Hue Preservation", 0, 1)), ("look_chroma_gain_limit", .s("Chroma Ceiling", 0, 2)),
+            ("base_primaries", .c("Base Primaries", [("Work Profile", 0), ("Rec.2020 (AgX)", 1), ("Rec.709 / sRGB", 2)])),
+            ("curve_gamma", .s("Curve Gamma", 1.5, 3)), ("curve_pivot_x", .s("Pivot Input", 0.05, 0.9, "", 3)),
+            ("curve_pivot_y_linear_output", .s("Pivot Output", 0.02, 0.6, "", 3)),
+            ("curve_target_display_black_ratio", .s("Display Black Ratio", 0, 0.05, "", 4)),
+            ("curve_target_display_white_ratio", .s("Display White Ratio", 0.5, 2)),
+            ("disable_primaries_adjustments", .t("Disable Primaries Matrix")),
+            ("red_inset", .s("Red Inset", 0, 1, "", 3)), ("red_rotation", .s("Red Rotation", -15, 15, "°")),
+            ("green_inset", .s("Green Inset", 0, 1, "", 3)), ("green_rotation", .s("Green Rotation", -15, 15, "°")),
+            ("blue_inset", .s("Blue Inset", 0, 1, "", 3)), ("blue_rotation", .s("Blue Rotation", -15, 15, "°")),
+            ("master_outset_ratio", .s("Master Outset Ratio", 0, 1.5)),
+            ("red_outset", .s("Red Outset", 0, 1, "", 3)), ("red_unrotation", .s("Red Unrotation", -15, 15, "°")),
+            ("green_outset", .s("Green Outset", 0, 1, "", 3)), ("green_unrotation", .s("Green Unrotation", -15, 15, "°")),
+            ("blue_outset", .s("Blue Outset", 0, 1, "", 3)), ("blue_unrotation", .s("Blue Unrotation", -15, 15, "°"))],
+           [OpPreset(id: "agx_natural", name: "Natural", params: ["curve_contrast_around_pivot": .double(2.6), "look_saturation": .double(1)]),
+            OpPreset(id: "agx_punchy", name: "Punchy Editorial", params: ["curve_contrast_around_pivot": .double(3.25), "look_saturation": .double(1.12), "curve_toe_power": .double(1.8)]),
+            OpPreset(id: "agx_soft", name: "Soft Cinema", params: ["curve_contrast_around_pivot": .double(2.1), "look_lift": .double(0.02), "curve_shoulder_power": .double(2.6)])]),
+        ov("toneequal", "Shadows & Highlights", tech: "toneequal (Tone Equalizer)", .light, 1,
+           "9-zone edge-preserving shadow lift and highlight recovery without halos.",
+           ["shadows", "highlights", "blacks", "whites", "zones", "hdr", "recovery", "dodge and burn", "dynamic range"],
+           [("ev", .k("9-Zone EV Curve", .evBands9, min: -2, max: 2, unit: " EV")),
+            ("smoothing", .s("Zone Smoothing", 0.5, 3)), ("exposure_boost", .s("Mask Exposure Bias", -4, 4, " EV"))],
+           [OpPreset(id: "te_compress", name: "Compress Dynamic Range", params: ["ev": .array([0.6, 0.8, 0.5, 0.1, 0, -0.1, -0.5, -0.8, -0.9].map(JSONVal.double))]),
+            OpPreset(id: "te_shadow_lift", name: "Gentle Shadow Lift", params: ["ev": .array([0.45, 0.65, 0.4, 0.1, 0, 0, 0, 0, 0].map(JSONVal.double))]),
+            OpPreset(id: "te_highlight_save", name: "Highlight Recovery", params: ["ev": .array([0, 0, 0, 0, 0, -0.2, -0.6, -1.0, -1.2].map(JSONVal.double))])]),
+        ov("colorbalancergb", "Color Grading", tech: "colorbalancergb (Color Balance RGB)", .color, 1,
+           "Perceptual vibrance, saturation, contrast, and 4-way shadow/mid/highlight color wheels.",
+           ["vibrance", "saturation", "contrast", "color wheels", "grading", "lift gamma gain", "chroma", "skin", "look"],
+           [("contrast", .s("Perceptual Contrast", -0.5, 0.6)), ("vibrance", .s("Vibrance", -0.5, 0.8)),
+            ("saturation_global", .s("Saturation", -1, 1)), ("chroma_global", .s("Chroma", -0.5, 0.5)),
+            ("shadows_Y", .s("Shadows Lift", -0.5, 0.5)), ("midtones_Y", .s("Midtones Power", -0.5, 0.5)),
+            ("highlights_Y", .s("Highlights Gain", -0.5, 0.5)), ("global_Y", .s("Global Offset", -0.3, 0.3)),
+            ("shadows_C", .s("Shadows Tint Chroma", 0, 0.5)), ("shadows_H", .s("Shadows Tint Hue", 0, 360, "°", 0)),
+            ("midtones_C", .s("Midtones Tint Chroma", 0, 0.5)), ("midtones_H", .s("Midtones Tint Hue", 0, 360, "°", 0)),
+            ("highlights_C", .s("Highlights Tint Chroma", 0, 0.5)), ("highlights_H", .s("Highlights Tint Hue", 0, 360, "°", 0)),
+            ("global_C", .s("Global Tint Chroma", 0, 0.5)), ("global_H", .s("Global Tint Hue", 0, 360, "°", 0)),
+            ("chroma_shadows", .s("Shadows Chroma", -0.5, 0.5)), ("chroma_midtones", .s("Midtones Chroma", -0.5, 0.5)),
+            ("chroma_highlights", .s("Highlights Chroma", -0.5, 0.5)), ("saturation_shadows", .s("Shadows Saturation", -0.5, 0.5)),
+            ("saturation_midtones", .s("Midtones Saturation", -0.5, 0.5)), ("saturation_highlights", .s("Highlights Saturation", -0.5, 0.5)),
+            ("brilliance_shadows", .s("Shadows Brilliance", -0.5, 0.5)), ("brilliance_midtones", .s("Midtones Brilliance", -0.5, 0.5)),
+            ("brilliance_highlights", .s("Highlights Brilliance", -0.5, 0.5)), ("brilliance_global", .s("Global Brilliance", -0.5, 0.5)),
+            ("shadows_weight", .s("Shadows Falloff", 0.2, 3)), ("highlights_weight", .s("Highlights Falloff", 0.2, 3)),
+            ("mask_grey_fulcrum", .s("Mask Grey Fulcrum", 0.05, 0.5, "", 3)), ("grey_fulcrum", .s("Contrast Pivot", 0.05, 0.5, "", 3)),
+            ("hue_angle", .s("Global Hue Shift", -180, 180, "°", 0)), ("saturation_formula", .s("Saturation Formula", 0, 2, "", 0))],
+           [OpPreset(id: "cb_basic", name: "Basic Colorfulness", params: ["contrast": .double(0.08), "vibrance": .double(0.16), "saturation_global": .double(0.06)]),
+            OpPreset(id: "cb_teal_orange", name: "Cinema Teal & Warm", params: ["shadows_H": .double(215), "shadows_C": .double(0.08), "highlights_H": .double(42), "highlights_C": .double(0.07), "contrast": .double(0.12)]),
+            OpPreset(id: "cb_muted", name: "Editorial Muted", params: ["vibrance": .double(-0.1), "saturation_global": .double(-0.14), "contrast": .double(0.06)])]),
+        ov("colorequal", "HSL Color Mixer", tech: "colorequal (Color Equalizer)", .color, 1,
+           "Adjust hue, saturation, and luminance across 8 targeted color bands.",
+           ["hsl", "hue", "saturation", "luminance", "skin tones", "sky blue", "foliage", "greens", "reds", "mixer"],
+           [("hue_shift", .s("Global Hue Shift", -180, 180, "°", 0)),
+            ("smoothing_hue", .s("Band Feathering", 0.2, 2.5)), ("threshold", .s("Neutral Guard", 0, 0.5))],
+           [OpPreset(id: "ce_sky", name: "Deepen Sky Blues", params: [
+                "sat": .array([0, 0, 0, 0, 0.18, 0.28, 0, 0].map(JSONVal.double)),
+                "bright": .array([0, 0, 0, 0, -0.12, -0.22, 0, 0].map(JSONVal.double))]),
+            OpPreset(id: "ce_foliage", name: "Moody Autumn Foliage", params: [
+                "hue": .array([0, -0.1, -0.25, -0.35, 0, 0, 0, 0].map(JSONVal.double)),
+                "sat": .array([0.1, 0.15, -0.1, -0.25, 0, 0, 0, 0].map(JSONVal.double))])]),
+        ov("crop", "Crop & Frame", .optics, 1,
+           "Non-destructive framing and aspect ratio composition.",
+           ["framing", "aspect ratio", "trim", "composition", "16:9", "4:5", "square"],
+           [("cx", .s("Left Edge", 0, 0.9, "", 3)), ("cy", .s("Top Edge", 0, 0.9, "", 3)),
+            ("cw", .s("Width", 0.1, 1, "", 3)), ("ch", .s("Height", 0.1, 1, "", 3))]),
+        ov("ai_denoise", "AI Noise Reduction", tech: "ai_denoise (SCUNet CoreML)", .detailAI, 1,
+           "Apple Silicon neural noise removal with fine texture preservation.",
+           ["denoise", "noise", "iso", "clean", "grain removal", "ai", "neural", "ane"],
+           [("strength", .s("Denoise Strength")), ("detail_recovery", .s("Detail Recovery")), ("chroma_strength", .s("Color Noise"))],
+           [OpPreset(id: "aidn_subtle", name: "Subtle ISO 1600", params: ["strength": .double(0.35), "detail_recovery": .double(0.55), "chroma_strength": .double(0.8)]),
+            OpPreset(id: "aidn_high", name: "High ISO 12800", params: ["strength": .double(0.8), "detail_recovery": .double(0.3), "chroma_strength": .double(0.95)])]),
 
-        ModuleSpec(
-            op: "agx",
-            displayName: "Filmic Tone (AgX)",
-            technicalName: "agx",
-            category: .tone,
-            tier: 1,
-            summary: "Scene-referred AgX tone mapper with smooth highlight rolloff and natural saturation.",
-            synonyms: ["tone mapper", "filmic", "contrast", "highlights", "rolloff", "dynamic range", "hdr", "look"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "curve_contrast_around_pivot", label: "Contrast", min: 1.0, max: 5.0, defaultValue: 2.65, precision: 2),
-                ParamSpec(id: "range_white_relative_ev", label: "White Relative EV", min: 2.0, max: 14.0, defaultValue: 6.5, unit: " EV", precision: 2),
-                ParamSpec(id: "range_black_relative_ev", label: "Black Relative EV", min: -16.0, max: -2.0, defaultValue: -10.0, unit: " EV", precision: 2),
-                ParamSpec(id: "look_brightness", label: "Brightness", min: 0.5, max: 1.6, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "look_saturation", label: "Look Saturation", min: 0.0, max: 1.8, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "look_lift", label: "Lift", min: -0.2, max: 0.2, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "look_slope", label: "Slope", min: 0.5, max: 1.6, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "curve_toe_power", label: "Shadow Toe", min: 0.5, max: 4.0, defaultValue: 1.15, precision: 2),
-                ParamSpec(id: "curve_shoulder_power", label: "Highlight Shoulder", min: 1.0, max: 6.0, defaultValue: 3.3, precision: 2),
-                ParamSpec(id: "look_original_hue_mix_ratio", label: "Hue Preservation", min: 0.0, max: 1.0, defaultValue: 0.70, precision: 2),
-                ParamSpec(id: "look_chroma_gain_limit", label: "Chroma Ceiling", min: 0.0, max: 2.0, defaultValue: 0.25, precision: 2),
-                ParamSpec(id: "base_primaries", label: "Base Primaries", min: 0, max: 2, defaultValue: 1, precision: 0, kind: .choice([("Rec2020 (AgX)", 1), ("Rec709 / sRGB", 2)])),
-                ParamSpec(id: "curve_gamma", label: "Curve Gamma", min: 1.5, max: 3.0, defaultValue: 2.2, precision: 2)
-            ],
-            presets: [
-                OpPreset(id: "agx_natural", name: "Natural", params: ["curve_contrast_around_pivot": .double(2.6), "look_saturation": .double(1.0)]),
-                OpPreset(id: "agx_punchy", name: "Punchy Editorial", params: ["curve_contrast_around_pivot": .double(3.25), "look_saturation": .double(1.12), "curve_toe_power": .double(1.8)]),
-                OpPreset(id: "agx_soft", name: "Soft Cinema", params: ["curve_contrast_around_pivot": .double(2.1), "look_lift": .double(0.02), "curve_shoulder_power": .double(2.6)])
-            ]
-        ),
+        // TIER 2 — Specialized Darkroom & AI Tools
+        ov("sigmoid", "Smooth Tone (Sigmoid)", .tone, 2,
+           "Alternative S-curve tone mapper with clean highlight saturation and zero clipping artifacts.",
+           ["tone mapper", "curve", "s-curve", "contrast", "smooth", "highlights"],
+           [("middle_grey_contrast", .s("Contrast", 0.5, 3.5)), ("contrast_skewness", .s("Skew (Shadow/Highlight)", -1, 1)),
+            ("display_white_target", .s("White Target", 50, 200, "%", 1)), ("display_black_target", .s("Black Target", 0, 2, "%", 3)),
+            ("color_processing", .c("Color Mode", [("Per-Channel", 0), ("RGB Ratio", 1)])),
+            ("hue_preservation", .s("Preserve Hue", 0, 100, "%", 0)),
+            ("red_inset", .s("Red Inset", 0, 0.5, "", 3)), ("green_inset", .s("Green Inset", 0, 0.5, "", 3)), ("blue_inset", .s("Blue Inset", 0, 0.5, "", 3))]),
+        ov("filmicrgb", "Classic Filmic Tone", .tone, 2,
+           "Classic scene-referred filmic tone curve, kept for legacy grades.",
+           ["filmic", "tone mapper", "legacy", "dynamic range"],
+           [("contrast", .s("Contrast", 0.5, 2.5)), ("saturation", .s("Midtone Saturation", -50, 50, "%", 1)),
+            ("black_ev", .s("Black Relative EV", -14, -2, " EV")), ("white_ev", .s("White Relative EV", 1.5, 10, " EV")),
+            ("grey_source", .s("Mid-Grey Fulcrum", 0.05, 0.5, "", 4))]),
+        ov("ashift", "Straighten & Perspective", tech: "ashift (Rotate and Perspective)", .optics, 2,
+           "Level horizons and fix converging architectural verticals.",
+           ["horizon", "level", "rotate", "straighten", "keystone", "tilt", "architecture", "geometry"],
+           [("rotation", .s("Straighten", -45, 45, "°")), ("lensshift_v", .s("Vertical Keystone", -1, 1, "", 3)),
+            ("lensshift_h", .s("Horizontal Keystone", -1, 1, "", 3)), ("shear", .s("Shear", -0.5, 0.5, "", 3))]),
+        ov("flip", "Rotate & Flip", tech: "flip (Orientation)", .optics, 2,
+           "90-degree rotations and horizontal/vertical mirror flips.",
+           ["orientation", "mirror", "rotate 90", "portrait", "landscape"],
+           [("orientation", .k("Orientation", .choice([
+                ("Auto (EXIF)", -1), ("Normal (0°)", 0), ("Flip Horizontal", 1),
+                ("Flip Vertical", 2), ("Rotate 180°", 3), ("Rotate 90° CCW", 5), ("Rotate 90° CW", 6)])))]),
+        ov("lens", "Lens Corrections", .optics, 2,
+           "Fix barrel/pincushion distortion, lateral chromatic aberration, and lens vignetting.",
+           ["distortion", "barrel", "pincushion", "optics", "tca", "fringing", "profile", "auto lens"],
+           [("auto_lens", .t("Auto Lens Profile")), ("k1", .s("Distortion (k1)", -0.4, 0.4, "", 3)),
+            ("k2", .s("Edge Distortion (k2)", -0.4, 0.4, "", 3)), ("tca_r", .s("Red/Cyan Fringe", 0.995, 1.005, "", 4)),
+            ("tca_b", .s("Blue/Yellow Fringe", 0.995, 1.005, "", 4)), ("vignette_corr", .s("Vignette Removal", -1, 1)),
+            ("lens_sharpness", .s("Optical Micro-Sharp"))]),
+        ov("hazeremoval", "Dehaze", .light, 2,
+           "Cut through atmospheric mist, fog, and veiled contrast in landscapes.",
+           ["haze", "fog", "mist", "atmosphere", "clarity", "punch", "sky"],
+           [("strength", .s("Dehaze Strength", -0.5, 1)), ("distance", .s("Depth Reach", 0.02, 1))],
+           [OpPreset(id: "haze_light", name: "Clear Air", params: ["strength": .double(0.25), "distance": .double(0.2)]),
+            OpPreset(id: "haze_strong", name: "Cut Heavy Mist", params: ["strength": .double(0.65), "distance": .double(0.35)])]),
+        ov("diffuse", "Deconvolution Sharpen", tech: "diffuse (Diffuse or Sharpen)", .detailAI, 2,
+           "Physics-based PDE deconvolution to undo lens softness and demosaicing blur.",
+           ["sharpen", "deblur", "microcontrast", "lens sharpness", "crisp", "acutance", "aa filter"],
+           [("sharpness", .s("Sharpness", -0.5, 1)), ("iterations", .s("Iterations", 1, 32, "", 0))],
+           [OpPreset(id: "diff_demosaic", name: "Sharpen Demosaicing", params: ["sharpness": .double(0.22), "iterations": .int(6)]),
+            OpPreset(id: "diff_deblur", name: "Lens Deblur Medium", params: ["sharpness": .double(0.42), "iterations": .int(12)])]),
+        ov("contrastntexture", "Clarity & Texture", .detailAI, 2,
+           "Multi-scale coarse clarity and fine surface texture.",
+           ["clarity", "texture", "structure", "detail", "microcontrast", "punch", "skin soften"],
+           [("gain_coarse", .s("Coarse Clarity", 0.4, 1.8)), ("gain_fine", .s("Fine Texture", 0.4, 1.8))],
+           [OpPreset(id: "cnt_crisp", name: "Crisp Landscape", params: ["gain_coarse": .double(1.18), "gain_fine": .double(1.1)]),
+            OpPreset(id: "cnt_portrait", name: "Soft Portrait Skin", params: ["gain_coarse": .double(1.05), "gain_fine": .double(0.95)])]),
+        ov("denoiseprofile", "Profiled Denoise", .detailAI, 2,
+           "Sensor Poisson-Gaussian wavelet noise reduction.",
+           ["denoise", "noise", "wavelet", "iso"], [("strength", .s("Strength", 0, 3))]),
+        ov("ai_raw_denoise", "AI RAW Denoise (ANE)", .detailAI, 2,
+           "Pre-demosaic Bayer & Fuji X-Trans RAW neural denoise on the Apple Neural Engine (Ansel CoreML).",
+           ["raw denoise", "bayer", "xtrans", "pure raw", "deepprime", "ai", "ane", "high iso"],
+           [("strength", .s("Strength")), ("blend", .s("Mix"))]),
+        ov("ai_upscale", "AI Super Resolution", tech: "ai_upscale (RealPLKSR)", .detailAI, 2,
+           "Print-safe CoreML RealPLKSR 2x or 4x super-resolution upscaling.",
+           ["upscale", "super resolution", "enlarge", "realplksr", "2x", "4x", "print"],
+           [("scale", .c("Scale Factor", [("2× Super Res", 2), ("4× Super Res", 4)])), ("sharpness", .s("Post-Upscale Crispness"))]),
+        ov("ai_mask", "AI Smart Mask", .detailAI, 2,
+           "CoreML SAM 3.1 + BiRefNet v2 segmentation for Subject, Sky, Skin, Text prompts, or Visual Exemplars.",
+           ["mask", "subject", "sky", "skin", "text", "exemplar", "sam3", "select", "segmentation", "ai", "local"],
+           [("mode", .p("Target Class")), ("prompt", .p("Text Prompt")),
+            ("feather", .s("Edge Feather", 0, 0.15, "", 3)), ("invert", .t("Invert Mask"))]),
+        ov("lut3d", "3D LUT Film Look", .creative, 2,
+           "Apply tetrahedral-interpolated .cube 3D color grading LUTs.",
+           ["lut", "cube", "film", "cinema", "grade", "preset", "color look"],
+           [("filepath", .p(".cube LUT File")), ("colorspace", .c("LUT Color Space", [("sRGB", 0), ("AdobeRGB", 1), ("Rec.2020", 2)]))]),
+        ov("vignette", "Vignette", .creative, 2,
+           "Subtle edge darkening or bright framing to draw the eye to the subject.",
+           ["edges", "corners", "darken", "frame", "focus", "lens falloff"],
+           [("brightness", .s("Strength", -1.5, 1)), ("scale", .s("Inner Radius", 20, 120, "%", 0)),
+            ("falloff_scale", .s("Feather", 10, 100, "%", 0)), ("ratio", .s("Aspect Ratio", 0.5, 2)),
+            ("cx", .s("Center X", -0.5, 0.5)), ("cy", .s("Center Y", -0.5, 0.5))],
+           [OpPreset(id: "vig_subtle", name: "Subtle Focus", params: ["brightness": .double(-0.28), "scale": .double(82), "falloff_scale": .double(55)]),
+            OpPreset(id: "vig_drama", name: "Dramatic Spotlight", params: ["brightness": .double(-0.75), "scale": .double(65), "falloff_scale": .double(45)])]),
+        ov("grain", "Film Grain", .creative, 2,
+           "Organic silver-halide analog film grain weighted toward midtones.",
+           ["film", "analog", "noise", "texture", "35mm", "tri-x", "portra"],
+           [("strength", .s("Amount", 0, 100, "%", 0)), ("scale", .s("ISO Coarseness", 400, 6400, "", 0)),
+            ("midtones_bias", .s("Midtone Bias", 0, 2))],
+           [OpPreset(id: "grain_fine", name: "Fine 35mm (ISO 400)", params: ["strength": .double(15), "scale": .double(800), "midtones_bias": .double(1)]),
+            OpPreset(id: "grain_pushed", name: "Pushed Tri-X (ISO 3200)", params: ["strength": .double(42), "scale": .double(3200), "midtones_bias": .double(1.2)])]),
+        ov("sharpen", "Unsharp Mask", .detailAI, 2,
+           "Classic output edge sharpening with amount and noise threshold.",
+           ["sharpen", "usm", "crisp", "edges", "output"], [("amount", .s("Amount", 0, 2)), ("threshold", .s("Threshold", 0, 5))]),
+        ov("temperature", "Sensor White Balance", tech: "temperature (Channel Gains)", .color, 2,
+           "Direct camera RGB white-balance channel multipliers normalized to green.",
+           ["white balance", "wb", "temperature", "multipliers", "raw wb"],
+           [("red", .s("Red Multiplier", 0.2, 4, "", 3)), ("green", .s("Green Multiplier", 0.2, 4, "", 3)),
+            ("blue", .s("Blue Multiplier", 0.2, 4, "", 3))]),
 
-        ModuleSpec(
-            op: "toneequal",
-            displayName: "Shadows & Highlights",
-            technicalName: "toneequal (Tone Equalizer)",
-            category: .light,
-            tier: 1,
-            summary: "9-zone edge-preserving shadow lift and highlight recovery without halos.",
-            synonyms: ["shadows", "highlights", "blacks", "whites", "zones", "hdr", "recovery", "dodge and burn", "dynamic range"],
-            supportsMask: true,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "ev", label: "9-Zone EV Curve", min: -2.0, max: 2.0, defaultValue: 0.0, unit: " EV", precision: 2, kind: .evBands9),
-                ParamSpec(id: "smoothing", label: "Zone Smoothing", min: 0.5, max: 3.0, defaultValue: 1.41, precision: 2),
-                ParamSpec(id: "feathering", label: "Edge Feathering", min: 0.1, max: 4.0, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "exposure_boost", label: "Mask Exposure Bias", min: -4.0, max: 4.0, defaultValue: 0.0, unit: " EV", precision: 2)
-            ],
-            presets: [
-                OpPreset(id: "te_compress", name: "Compress Dynamic Range", params: [
-                    "ev": .array([.double(0.6), .double(0.8), .double(0.5), .double(0.1), .double(0.0), .double(-0.1), .double(-0.5), .double(-0.8), .double(-0.9)])
-                ]),
-                OpPreset(id: "te_shadow_lift", name: "Gentle Shadow Lift", params: [
-                    "ev": .array([.double(0.45), .double(0.65), .double(0.4), .double(0.1), .double(0.0), .double(0.0), .double(0.0), .double(0.0), .double(0.0)])
-                ]),
-                OpPreset(id: "te_highlight_save", name: "Highlight Recovery", params: [
-                    "ev": .array([.double(0.0), .double(0.0), .double(0.0), .double(0.0), .double(0.0), .double(-0.2), .double(-0.6), .double(-1.0), .double(-1.2)])
-                ])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "colorbalancergb",
-            displayName: "Color Grading",
-            technicalName: "colorbalancergb (Color Balance RGB)",
-            category: .color,
-            tier: 1,
-            summary: "Perceptual vibrance, saturation, contrast, and 4-way shadow/mid/highlight color wheels.",
-            synonyms: ["vibrance", "saturation", "contrast", "color wheels", "grading", "lift gamma gain", "chroma", "skin", "look"],
-            supportsMask: true,
-            supportsMultiInstance: true,
-            params: [
-                ParamSpec(id: "contrast", label: "Perceptual Contrast", min: -0.5, max: 0.6, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "vibrance", label: "Vibrance", min: -0.5, max: 0.8, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "saturation_global", label: "Saturation", min: -1.0, max: 1.0, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "chroma_global", label: "Chroma", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "shadows_Y", label: "Shadows Lift", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "midtones_Y", label: "Midtones Power", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "highlights_Y", label: "Highlights Gain", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "global_Y", label: "Global Offset", min: -0.3, max: 0.3, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "shadows_C", label: "Shadows Tint Chroma", min: 0.0, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "shadows_H", label: "Shadows Tint Hue", min: 0.0, max: 360.0, defaultValue: 0.0, unit: "°", precision: 0),
-                ParamSpec(id: "midtones_C", label: "Midtones Tint Chroma", min: 0.0, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "midtones_H", label: "Midtones Tint Hue", min: 0.0, max: 360.0, defaultValue: 0.0, unit: "°", precision: 0),
-                ParamSpec(id: "highlights_C", label: "Highlights Tint Chroma", min: 0.0, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "highlights_H", label: "Highlights Tint Hue", min: 0.0, max: 360.0, defaultValue: 0.0, unit: "°", precision: 0),
-                ParamSpec(id: "saturation_shadows", label: "Shadows Saturation", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "saturation_midtones", label: "Midtones Saturation", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "saturation_highlights", label: "Highlights Saturation", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "grey_fulcrum", label: "Contrast Pivot", min: 0.05, max: 0.5, defaultValue: 0.1845, precision: 3),
-                ParamSpec(id: "hue_angle", label: "Global Hue Shift", min: -180.0, max: 180.0, defaultValue: 0.0, unit: "°", precision: 0)
-            ],
-            presets: [
-                OpPreset(id: "cb_basic", name: "Basic Colorfulness", params: ["contrast": .double(0.08), "vibrance": .double(0.16), "saturation_global": .double(0.06)]),
-                OpPreset(id: "cb_teal_orange", name: "Cinema Teal & Warm", params: ["shadows_H": .double(215.0), "shadows_C": .double(0.08), "highlights_H": .double(42.0), "highlights_C": .double(0.07), "contrast": .double(0.12)]),
-                OpPreset(id: "cb_muted", name: "Editorial Muted", params: ["vibrance": .double(-0.10), "saturation_global": .double(-0.14), "contrast": .double(0.06)])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "colorequal",
-            displayName: "HSL Color Mixer",
-            technicalName: "colorequal (Color Equalizer)",
-            category: .color,
-            tier: 1,
-            summary: "Adjust hue, saturation, and luminance across 8 targeted color bands.",
-            synonyms: ["hsl", "hue", "saturation", "luminance", "skin tones", "sky blue", "foliage", "greens", "reds", "mixer"],
-            supportsMask: true,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "hsl", label: "8-Band HSL Matrix", min: -1.0, max: 1.0, defaultValue: 0.0, precision: 2, kind: .hsl8),
-                ParamSpec(id: "hue_shift", label: "Global Hue Shift", min: -180.0, max: 180.0, defaultValue: 0.0, unit: "°", precision: 0),
-                ParamSpec(id: "smoothing_hue", label: "Band Feathering", min: 0.2, max: 2.5, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "threshold", label: "Neutral Guard", min: 0.0, max: 0.5, defaultValue: 0.1, precision: 2)
-            ],
-            presets: [
-                OpPreset(id: "ce_sky", name: "Deepen Sky Blues", params: [
-                    "sat": .array([.double(0), .double(0), .double(0), .double(0), .double(0.18), .double(0.28), .double(0), .double(0)]),
-                    "bright": .array([.double(0), .double(0), .double(0), .double(0), .double(-0.12), .double(-0.22), .double(0), .double(0)])
-                ]),
-                OpPreset(id: "ce_foliage", name: "Moody Autumn Foliage", params: [
-                    "hue": .array([.double(0), .double(-0.1), .double(-0.25), .double(-0.35), .double(0), .double(0), .double(0), .double(0)]),
-                    "sat": .array([.double(0.1), .double(0.15), .double(-0.1), .double(-0.25), .double(0), .double(0), .double(0), .double(0)])
-                ])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "crop",
-            displayName: "Crop & Frame",
-            technicalName: "crop",
-            category: .optics,
-            tier: 1,
-            summary: "Non-destructive framing and aspect ratio composition.",
-            synonyms: ["framing", "aspect ratio", "trim", "composition", "16:9", "4:5", "square"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "cx", label: "Left Edge", min: 0.0, max: 0.9, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "cy", label: "Top Edge", min: 0.0, max: 0.9, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "cw", label: "Width", min: 0.1, max: 1.0, defaultValue: 1.0, precision: 3),
-                ParamSpec(id: "ch", label: "Height", min: 0.1, max: 1.0, defaultValue: 1.0, precision: 3)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "ane.rgb_denoise",
-            displayName: "AI Noise Reduction",
-            technicalName: "ane.rgb_denoise (ANE RGB Denoise)",
-            category: .detailAI,
-            tier: 1,
-            summary: "Apple Silicon neural noise removal with fine texture preservation.",
-            synonyms: ["denoise", "noise", "iso", "clean", "grain removal", "ai", "neural", "ane"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "strength", label: "Denoise Strength", min: 0.0, max: 1.0, defaultValue: 0.65, precision: 2),
-                ParamSpec(id: "detail_recovery", label: "Detail Recovery", min: 0.0, max: 1.0, defaultValue: 0.35, precision: 2),
-                ParamSpec(id: "chroma_strength", label: "Color Noise", min: 0.0, max: 1.0, defaultValue: 0.85, precision: 2)
-            ],
-            presets: [
-                OpPreset(id: "aidn_subtle", name: "Subtle ISO 1600", params: ["strength": .double(0.35), "detail_recovery": .double(0.55), "chroma_strength": .double(0.8)]),
-                OpPreset(id: "aidn_high", name: "High ISO 12800", params: ["strength": .double(0.80), "detail_recovery": .double(0.30), "chroma_strength": .double(0.95)])
-            ]
-        ),
-
-        // ═══════════════════════════════════════════════════════════════
-        // TIER 2 — Pro Task Modules
-        // ═══════════════════════════════════════════════════════════════
-        ModuleSpec(
-            op: "sigmoid",
-            displayName: "Smooth Tone (Sigmoid)",
-            technicalName: "sigmoid",
-            category: .tone,
-            tier: 2,
-            summary: "Alternative S-curve tone mapper with clean highlight saturation and zero clipping artifacts.",
-            synonyms: ["tone mapper", "curve", "s-curve", "contrast", "smooth", "highlights"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "middle_grey_contrast", label: "Contrast", min: 0.5, max: 3.5, defaultValue: 1.5, precision: 2),
-                ParamSpec(id: "contrast_skewness", label: "Skew (Shadow/Highlight)", min: -1.0, max: 1.0, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "display_white_target", label: "White Target", min: 50.0, max: 200.0, defaultValue: 100.0, unit: "%", precision: 1),
-                ParamSpec(id: "display_black_target", label: "Black Target", min: 0.0, max: 2.0, defaultValue: 0.0152, unit: "%", precision: 3),
-                ParamSpec(id: "color_processing", label: "Color Mode", defaultValue: 0, kind: .choice([("Per-Channel", 0), ("RGB Ratio", 1)])),
-                ParamSpec(id: "hue_preservation", label: "Preserve Hue", min: 0.0, max: 100.0, defaultValue: 100.0, unit: "%", precision: 0),
-                ParamSpec(id: "purity", label: "Highlight Purity", min: 0.0, max: 1.0, defaultValue: 0.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "filmicrgb",
-            displayName: "Classic Filmic Tone",
-            technicalName: "filmicrgb",
-            category: .tone,
-            tier: 2,
-            summary: "Classic scene-referred filmic tone curve, kept for legacy grades.",
-            synonyms: ["filmic", "tone mapper", "legacy", "dynamic range"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "contrast", label: "Contrast", min: 0.5, max: 2.5, defaultValue: 1.25, precision: 2),
-                ParamSpec(id: "saturation", label: "Midtone Saturation", min: -50.0, max: 50.0, defaultValue: 0.0, unit: "%", precision: 1),
-                ParamSpec(id: "black_ev", label: "Black Relative EV", min: -14.0, max: -2.0, defaultValue: -8.0, unit: " EV", precision: 2),
-                ParamSpec(id: "white_ev", label: "White Relative EV", min: 1.5, max: 10.0, defaultValue: 4.0, unit: " EV", precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "ashift",
-            displayName: "Straighten & Perspective",
-            technicalName: "ashift (Rotate and Perspective)",
-            category: .optics,
-            tier: 2,
-            summary: "Level horizons and fix converging architectural verticals.",
-            synonyms: ["horizon", "level", "rotate", "straighten", "keystone", "tilt", "architecture", "geometry"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "rotation", label: "Straighten", min: -45.0, max: 45.0, defaultValue: 0.0, unit: "°", precision: 2),
-                ParamSpec(id: "lensshift_v", label: "Vertical Keystone", min: -1.0, max: 1.0, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "lensshift_h", label: "Horizontal Keystone", min: -1.0, max: 1.0, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "shear", label: "Shear", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 3)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "flip",
-            displayName: "Rotate & Flip",
-            technicalName: "flip (Orientation)",
-            category: .optics,
-            tier: 2,
-            summary: "90-degree rotations and horizontal/vertical mirror flips.",
-            synonyms: ["orientation", "mirror", "rotate 90", "portrait", "landscape"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "orientation", label: "Orientation", defaultValue: -1, kind: .choice([
-                    ("Auto (EXIF)", -1),
-                    ("Normal (0°)", 0),
-                    ("Flip Horizontal", 1),
-                    ("Flip Vertical", 2),
-                    ("Rotate 180°", 3),
-                    ("Rotate 90° CCW", 5),
-                    ("Rotate 90° CW", 6)
-                ]))
-            ]
-        ),
-
-        ModuleSpec(
-            op: "lens",
-            displayName: "Lens Corrections",
-            technicalName: "lens",
-            category: .optics,
-            tier: 2,
-            summary: "Fix barrel/pincushion distortion, lateral chromatic aberration, and lens vignetting.",
-            synonyms: ["distortion", "barrel", "pincushion", "optics", "tca", "fringing", "profile", "auto lens"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "auto_lens", label: "Auto Lens Profile", defaultValue: 1, kind: .toggle),
-                ParamSpec(id: "k1", label: "Distortion (k1)", min: -0.4, max: 0.4, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "k2", label: "Edge Distortion (k2)", min: -0.4, max: 0.4, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "tca_r", label: "Red/Cyan Fringe", min: 0.995, max: 1.005, defaultValue: 1.0, precision: 4),
-                ParamSpec(id: "tca_b", label: "Blue/Yellow Fringe", min: 0.995, max: 1.005, defaultValue: 1.0, precision: 4),
-                ParamSpec(id: "vignette_corr", label: "Vignette Removal", min: -1.0, max: 1.0, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "lens_sharpness", label: "Optical Micro-Sharp", min: 0.0, max: 1.0, defaultValue: 0.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "hazeremoval",
-            displayName: "Dehaze",
-            technicalName: "hazeremoval",
-            category: .light,
-            tier: 2,
-            summary: "Cut through atmospheric mist, fog, and veiled contrast in landscapes.",
-            synonyms: ["haze", "fog", "mist", "atmosphere", "clarity", "punch", "sky"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "strength", label: "Dehaze Strength", min: -0.5, max: 1.0, defaultValue: 0.35, precision: 2),
-                ParamSpec(id: "distance", label: "Depth Reach", min: 0.02, max: 1.0, defaultValue: 0.2, precision: 2)
-            ],
-            presets: [
-                OpPreset(id: "haze_light", name: "Clear Air", params: ["strength": .double(0.25), "distance": .double(0.2)]),
-                OpPreset(id: "haze_strong", name: "Cut Heavy Mist", params: ["strength": .double(0.65), "distance": .double(0.35)])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "diffuse",
-            displayName: "Deconvolution Sharpen",
-            technicalName: "diffuse (Diffuse or Sharpen)",
-            category: .detailAI,
-            tier: 2,
-            summary: "Physics-based PDE deconvolution to undo lens softness and demosaicing blur.",
-            synonyms: ["sharpen", "deblur", "microcontrast", "lens sharpness", "crisp", "acutance", "aa filter"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "sharpness", label: "Sharpness", min: -0.5, max: 1.0, defaultValue: 0.25, precision: 2),
-                ParamSpec(id: "iterations", label: "Iterations", min: 1.0, max: 32.0, defaultValue: 8.0, precision: 0),
-                ParamSpec(id: "radius", label: "Radius", min: 1.0, max: 16.0, defaultValue: 4.0, unit: " px", precision: 0)
-            ],
-            presets: [
-                OpPreset(id: "diff_demosaic", name: "Sharpen Demosaicing", params: ["sharpness": .double(0.22), "iterations": .int(6), "radius": .int(2)]),
-                OpPreset(id: "diff_deblur", name: "Lens Deblur Medium", params: ["sharpness": .double(0.42), "iterations": .int(12), "radius": .int(5)])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "contrastntexture",
-            displayName: "Clarity & Texture",
-            technicalName: "contrastntexture",
-            category: .detailAI,
-            tier: 2,
-            summary: "Multi-scale coarse clarity, medium structure, and fine surface texture.",
-            synonyms: ["clarity", "texture", "structure", "detail", "microcontrast", "punch", "skin soften"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "gain_coarse", label: "Coarse Clarity", min: 0.4, max: 1.8, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "gain_medium", label: "Medium Structure", min: 0.4, max: 1.8, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "gain_fine", label: "Fine Texture", min: 0.4, max: 1.8, defaultValue: 1.0, precision: 2)
-            ],
-            presets: [
-                OpPreset(id: "cnt_crisp", name: "Crisp Landscape", params: ["gain_coarse": .double(1.18), "gain_medium": .double(1.15), "gain_fine": .double(1.10)]),
-                OpPreset(id: "cnt_portrait", name: "Soft Portrait Skin", params: ["gain_coarse": .double(1.05), "gain_medium": .double(0.88), "gain_fine": .double(0.95)])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "denoiseprofile",
-            displayName: "Profiled Denoise",
-            technicalName: "denoiseprofile",
-            category: .detailAI,
-            tier: 2,
-            summary: "Sensor Poisson-Gaussian wavelet noise reduction.",
-            synonyms: ["denoise", "noise", "wavelet", "iso"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "strength", label: "Strength", min: 0.0, max: 3.0, defaultValue: 1.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "ai_raw_denoise",
-            displayName: "AI RAW Denoise (ANE)",
-            technicalName: "ai_raw_denoise",
-            category: .detailAI,
-            tier: 2,
-            summary: "Pre-demosaic Bayer & Fuji X-Trans RAW neural denoise on the Apple Neural Engine (Ansel CoreML).",
-            synonyms: ["raw denoise", "bayer", "xtrans", "pure raw", "deepprime", "ai", "ane", "high iso"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "strength", label: "Strength", min: 0.0, max: 1.0, defaultValue: 0.30, precision: 2),
-                ParamSpec(id: "blend", label: "Mix", min: 0.0, max: 1.0, defaultValue: 0.70, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "ai_upscale",
-            displayName: "AI Super Resolution",
-            technicalName: "ai_upscale (RealPLKSR)",
-            category: .detailAI,
-            tier: 2,
-            summary: "Print-safe CoreML RealPLKSR 2x or 4x super-resolution upscaling.",
-            synonyms: ["upscale", "super resolution", "enlarge", "realplksr", "2x", "4x", "print"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "scale", label: "Scale Factor", defaultValue: 2, kind: .choice([("2× Super Res", 2), ("4× Super Res", 4)])),
-                ParamSpec(id: "sharpness", label: "Post-Upscale Crispness", min: 0.0, max: 1.0, defaultValue: 0.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "ai_mask",
-            displayName: "AI Smart Mask",
-            technicalName: "ai_mask",
-            category: .detailAI,
-            tier: 2,
-            summary: "CoreML SAM 3.1 + BiRefNet v2 segmentation for Subject, Sky, Skin, Text prompts, or Visual Exemplars.",
-            synonyms: ["mask", "subject", "sky", "skin", "text", "exemplar", "sam3", "select", "segmentation", "ai", "local"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "mode", label: "Target Class", defaultValue: 0, kind: .stringPath),
-                ParamSpec(id: "feather", label: "Edge Feather", min: 0.0, max: 0.15, defaultValue: 0.02, precision: 3),
-                ParamSpec(id: "invert", label: "Invert Mask", defaultValue: 0, kind: .toggle)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "lut3d",
-            displayName: "3D LUT Film Look",
-            technicalName: "lut3d",
-            category: .creative,
-            tier: 2,
-            summary: "Apply tetrahedral-interpolated .cube 3D color grading LUTs.",
-            synonyms: ["lut", "cube", "film", "cinema", "grade", "preset", "color look"],
-            supportsMask: true,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "filepath", label: ".cube LUT File", kind: .stringPath),
-                ParamSpec(id: "colorspace", label: "LUT Color Space", defaultValue: 0, kind: .choice([
-                    ("Linear Rec.709", 0), ("sRGB", 1), ("AdobeRGB", 2), ("Rec.2020", 3)
-                ]))
-            ]
-        ),
-
-        ModuleSpec(
-            op: "vignette",
-            displayName: "Vignette",
-            technicalName: "vignette",
-            category: .creative,
-            tier: 2,
-            summary: "Subtle edge darkening or bright framing to draw the eye to the subject.",
-            synonyms: ["edges", "corners", "darken", "frame", "focus", "lens falloff"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "brightness", label: "Strength", min: -1.5, max: 1.0, defaultValue: -0.35, precision: 2),
-                ParamSpec(id: "scale", label: "Inner Radius", min: 20.0, max: 120.0, defaultValue: 80.0, unit: "%", precision: 0),
-                ParamSpec(id: "falloff_scale", label: "Feather", min: 10.0, max: 100.0, defaultValue: 50.0, unit: "%", precision: 0),
-                ParamSpec(id: "ratio", label: "Aspect Ratio", min: 0.5, max: 2.0, defaultValue: 1.0, precision: 2)
-            ],
-            presets: [
-                OpPreset(id: "vig_subtle", name: "Subtle Focus", params: ["brightness": .double(-0.28), "scale": .double(82.0), "falloff_scale": .double(55.0)]),
-                OpPreset(id: "vig_drama", name: "Dramatic Spotlight", params: ["brightness": .double(-0.75), "scale": .double(65.0), "falloff_scale": .double(45.0)])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "grain",
-            displayName: "Film Grain",
-            technicalName: "grain",
-            category: .creative,
-            tier: 2,
-            summary: "Organic silver-halide analog film grain weighted toward midtones.",
-            synonyms: ["film", "analog", "noise", "texture", "35mm", "tri-x", "portra"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "strength", label: "Amount", min: 0.0, max: 100.0, defaultValue: 22.0, unit: "%", precision: 0),
-                ParamSpec(id: "scale", label: "ISO Coarseness", min: 400.0, max: 6400.0, defaultValue: 1600.0, precision: 0),
-                ParamSpec(id: "midtones_bias", label: "Midtone Bias", min: 0.0, max: 2.0, defaultValue: 1.0, precision: 2)
-            ],
-            presets: [
-                OpPreset(id: "grain_fine", name: "Fine 35mm (ISO 400)", params: ["strength": .double(15.0), "scale": .double(800.0), "midtones_bias": .double(1.0)]),
-                OpPreset(id: "grain_pushed", name: "Pushed Tri-X (ISO 3200)", params: ["strength": .double(42.0), "scale": .double(3200.0), "midtones_bias": .double(1.2)])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "sharpen",
-            displayName: "Unsharp Mask",
-            technicalName: "sharpen",
-            category: .detailAI,
-            tier: 2,
-            summary: "Classic output edge sharpening with radius and noise threshold.",
-            synonyms: ["sharpen", "usm", "crisp", "edges", "output"],
-            supportsMask: false,
-            supportsMultiInstance: false,
-            params: [
-                ParamSpec(id: "amount", label: "Amount", min: 0.0, max: 2.0, defaultValue: 0.5, precision: 2),
-                ParamSpec(id: "radius", label: "Radius", min: 0.5, max: 8.0, defaultValue: 2.0, unit: " px", precision: 1),
-                ParamSpec(id: "threshold", label: "Threshold", min: 0.0, max: 5.0, defaultValue: 0.5, precision: 2)
-            ]
-        ),
-
-        // ═══════════════════════════════════════════════════════════════
-        // TIER 3 — Specialist & Complete 46 Native Metal Catalog
-        // ═══════════════════════════════════════════════════════════════
-        ModuleSpec(
-            op: "primaries",
-            displayName: "RGB Primaries Calibration",
-            technicalName: "primaries",
-            category: .color,
-            tier: 3,
-            summary: "Rotate and purify Red, Green, and Blue primaries like Lightroom Camera Calibration.",
-            synonyms: ["calibration", "camera calibration", "primaries", "rgb", "skin", "teal orange", "hue rotation"],
-            params: [
-                ParamSpec(id: "red_hue", label: "Red Hue", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "red_purity", label: "Red Purity", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "green_hue", label: "Green Hue", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "green_purity", label: "Green Purity", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "blue_hue", label: "Blue Hue", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "blue_purity", label: "Blue Purity", min: -0.5, max: 0.5, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "achromatic_tint_hue", label: "Tint Hue", min: 0.0, max: 360.0, defaultValue: 0.0, unit: "°", precision: 0),
-                ParamSpec(id: "achromatic_tint_purity", label: "Tint Purity", min: 0.0, max: 0.5, defaultValue: 0.0, precision: 3)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "rgblevels",
-            displayName: "RGB Levels",
-            technicalName: "rgblevels",
-            category: .tone,
-            tier: 3,
-            summary: "Classic 3-point black, middle gray, and white tonal remapping.",
-            synonyms: ["levels", "black point", "white point", "gamma", "histogram"],
-            params: [
-                ParamSpec(id: "black", label: "Black Point", min: 0.0, max: 0.45, defaultValue: 0.0, precision: 3),
-                ParamSpec(id: "gray", label: "Midtone Gamma", min: 0.1, max: 0.9, defaultValue: 0.5, precision: 3),
-                ParamSpec(id: "white", label: "White Point", min: 0.55, max: 1.0, defaultValue: 1.0, precision: 3)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "colorharmonizer",
-            displayName: "Color Harmony",
-            technicalName: "colorharmonizer",
-            category: .color,
-            tier: 3,
-            summary: "Pull scattered hues subtly toward a cohesive complementary or analogous palette.",
-            synonyms: ["harmony", "palette", "cohesion", "color scheme", "complementary"],
-            params: [
-                ParamSpec(id: "anchor_hue", label: "Anchor Hue", min: 0.0, max: 360.0, defaultValue: 0.0, unit: "°", precision: 0),
-                ParamSpec(id: "pull_strength", label: "Harmony Pull", min: 0.0, max: 1.0, defaultValue: 0.25, precision: 2),
-                ParamSpec(id: "neutral_protection", label: "Protect Neutrals", min: 0.0, max: 0.5, defaultValue: 0.1, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "negadoctor",
-            displayName: "Film Negative Invert",
-            technicalName: "negadoctor",
-            category: .creative,
-            tier: 3,
-            summary: "Invert scanned color or B&W film negatives with Dmax and paper grade controls.",
-            synonyms: ["negative", "film scan", "invert", "analog", "dslr scan"],
-            params: [
-                ParamSpec(id: "dmax", label: "Film Dmax", min: 0.2, max: 3.0, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "black", label: "Paper Black", min: -0.5, max: 0.5, defaultValue: -0.05, precision: 3),
-                ParamSpec(id: "gamma", label: "Paper Grade", min: 1.0, max: 8.0, defaultValue: 4.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "spektrafilm",
-            displayName: "Spektra Film Print",
-            technicalName: "spektrafilm",
-            category: .creative,
-            tier: 3,
-            summary: "Spectral print-stock density and color dye saturation.",
-            synonyms: ["film", "print", "kodak", "fuji", "emulation", "cinema"],
-            params: [
-                ParamSpec(id: "contrast", label: "Print Contrast", min: 0.6, max: 1.8, defaultValue: 1.15, precision: 2),
-                ParamSpec(id: "saturation", label: "Dye Saturation", min: 0.5, max: 1.6, defaultValue: 1.05, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "monochrome",
-            displayName: "Black & White Filter",
-            technicalName: "monochrome",
-            category: .creative,
-            tier: 3,
-            summary: "Virtual darkroom color filter for expressive black & white conversions.",
-            synonyms: ["bw", "black and white", "grayscale", "mono", "leica", "red filter"],
-            params: [
-                ParamSpec(id: "a", label: "Green–Red Filter (a*)", min: -128.0, max: 128.0, defaultValue: 0.0, precision: 0),
-                ParamSpec(id: "b", label: "Blue–Yellow Filter (b*)", min: -128.0, max: 128.0, defaultValue: 0.0, precision: 0)
-            ],
-            presets: [
-                OpPreset(id: "bw_red", name: "Red Drama Filter", params: ["a": .double(64.0), "b": .double(24.0)]),
-                OpPreset(id: "bw_yellow", name: "Classic Yellow Filter", params: ["a": .double(12.0), "b": .double(56.0)]),
-                OpPreset(id: "bw_neutral", name: "Neutral Pan", params: ["a": .double(0.0), "b": .double(0.0)])
-            ]
-        ),
-
-        ModuleSpec(
-            op: "colorcontrast",
-            displayName: "Color Contrast",
-            technicalName: "colorcontrast",
-            category: .color,
-            tier: 3,
-            summary: "Expand or compress Lab green-magenta and blue-yellow opponent axes.",
-            synonyms: ["lab", "separation", "color pop", "opponent"],
-            params: [
-                ParamSpec(id: "a_steepness", label: "Green–Magenta Steepness", min: 0.2, max: 2.5, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "b_steepness", label: "Blue–Yellow Steepness", min: 0.2, max: 2.5, defaultValue: 1.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "splittoning",
-            displayName: "Split Toning",
-            technicalName: "splittoning",
-            category: .creative,
-            tier: 3,
-            summary: "Tint shadows and highlights with independent hues and crossover balance.",
-            synonyms: ["split tone", "tint", "duotone", "shadows tint", "highlights tint", "vintage"],
-            params: [
-                ParamSpec(id: "shadow_hue", label: "Shadow Hue", min: 0.0, max: 1.0, defaultValue: 0.6, precision: 2),
-                ParamSpec(id: "shadow_saturation", label: "Shadow Saturation", min: 0.0, max: 1.0, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "highlight_hue", label: "Highlight Hue", min: 0.0, max: 1.0, defaultValue: 0.12, precision: 2),
-                ParamSpec(id: "highlight_saturation", label: "Highlight Saturation", min: 0.0, max: 1.0, defaultValue: 0.0, precision: 2),
-                ParamSpec(id: "balance", label: "Balance", min: 0.0, max: 1.0, defaultValue: 0.5, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "graduatednd",
-            displayName: "Graduated ND Filter",
-            technicalName: "graduatednd",
-            category: .light,
-            tier: 3,
-            summary: "Virtual graduated neutral-density filter to darken bright skies.",
-            synonyms: ["gnd", "grad filter", "sky", "neutral density", "landscape"],
-            params: [
-                ParamSpec(id: "density", label: "Density", min: 0.0, max: 4.0, defaultValue: 1.0, unit: " EV", precision: 2),
-                ParamSpec(id: "hardness", label: "Hardness", min: 0.0, max: 100.0, defaultValue: 0.0, unit: "%", precision: 0),
-                ParamSpec(id: "rotation", label: "Angle", min: -180.0, max: 180.0, defaultValue: 0.0, unit: "°", precision: 0),
-                ParamSpec(id: "offset", label: "Vertical Position", min: 0.0, max: 100.0, defaultValue: 50.0, unit: "%", precision: 0)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "blurs",
-            displayName: "Lens & Motion Blur",
-            technicalName: "blurs",
-            category: .creative,
-            tier: 3,
-            summary: "Optical bokeh lens blur, directional motion blur, or Gaussian blur.",
-            synonyms: ["blur", "bokeh", "motion", "gaussian", "depth of field"],
-            params: [
-                ParamSpec(id: "type", label: "Blur Type", defaultValue: 2, kind: .choice([
-                    ("Lens Bokeh", 0), ("Motion", 1), ("Gaussian", 2)
-                ])),
-                ParamSpec(id: "radius", label: "Radius", min: 1.0, max: 32.0, defaultValue: 4.0, unit: " px", precision: 0),
-                ParamSpec(id: "angle", label: "Motion Angle", min: -180.0, max: 180.0, defaultValue: 0.0, unit: "°", precision: 0)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "bilat",
-            displayName: "Local Contrast",
-            technicalName: "bilat",
-            category: .tone,
-            tier: 3,
-            summary: "Local Laplacian contrast boost for architectural and dramatic textures.",
-            synonyms: ["local contrast", "laplacian", "clarity", "punch", "microcontrast"],
-            params: [
-                ParamSpec(id: "detail", label: "Detail", min: -0.5, max: 1.0, defaultValue: 0.25, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "nlmeans",
-            displayName: "Non-Local Means Denoise",
-            technicalName: "nlmeans",
-            category: .detailAI,
-            tier: 3,
-            summary: "Patch-matching classical denoising for smooth flat areas.",
-            synonyms: ["denoise", "smooth", "noise reduction", "patch"],
-            params: [
-                ParamSpec(id: "strength", label: "Strength", min: 0.0, max: 100.0, defaultValue: 50.0, unit: "%", precision: 0)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "highpass",
-            displayName: "High-Pass Detail",
-            technicalName: "highpass",
-            category: .detailAI,
-            tier: 3,
-            summary: "Extract high-frequency edge contrast for crisp micro-detail.",
-            synonyms: ["detail", "sharpen", "edges", "high pass"],
-            params: [
-                ParamSpec(id: "contrast", label: "Contrast", min: 0.0, max: 100.0, defaultValue: 50.0, unit: "%", precision: 0)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "lowpass",
-            displayName: "Low-Pass Glow",
-            technicalName: "lowpass",
-            category: .creative,
-            tier: 3,
-            summary: "Soft dreamy tonal smoothing and highlight bloom.",
-            synonyms: ["glow", "bloom", "soft", "dreamy", "haloing"],
-            params: [
-                ParamSpec(id: "radius", label: "Radius", min: 1.0, max: 50.0, defaultValue: 10.0, unit: " px", precision: 1),
-                ParamSpec(id: "contrast", label: "Contrast", min: 0.0, max: 2.0, defaultValue: 1.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "soften",
-            displayName: "Orton Glow / Soften",
-            technicalName: "soften",
-            category: .creative,
-            tier: 3,
-            summary: "Classic Orton ethereal glow blending sharp detail with luminous haze.",
-            synonyms: ["orton", "glow", "dreamy", "mist", "pro-mist", "halation"],
-            params: [
-                ParamSpec(id: "amount", label: "Glow Mix", min: 0.0, max: 100.0, defaultValue: 50.0, unit: "%", precision: 0)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "hotpixels",
-            displayName: "Hot Pixel Removal",
-            technicalName: "hotpixels",
-            category: .optics,
-            tier: 3,
-            summary: "Suppress stuck and hot sensor pixels in long-exposure RAW files.",
-            synonyms: ["stuck pixels", "astro", "long exposure", "night", "sensor"],
-            params: [
-                ParamSpec(id: "strength", label: "Strength", min: 0.0, max: 1.0, defaultValue: 0.25, precision: 2),
-                ParamSpec(id: "threshold", label: "Threshold", min: 0.005, max: 0.5, defaultValue: 0.05, precision: 3)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "rawdenoise",
-            displayName: "RAW Wavelet Denoise",
-            technicalName: "rawdenoise",
-            category: .detailAI,
-            tier: 3,
-            summary: "Fast pre-demosaic wavelet thresholding on Bayer sensor data.",
-            synonyms: ["bayer", "raw", "wavelet", "noise"],
-            params: [
-                ParamSpec(id: "threshold", label: "Threshold", min: 0.0, max: 0.1, defaultValue: 0.01, precision: 4)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "cacorrect",
-            displayName: "Chromatic Aberration Fix",
-            technicalName: "cacorrect (Raw/RGB CA)",
-            category: .optics,
-            tier: 3,
-            summary: "Eliminate purple and green color fringing on high-contrast backlit edges.",
-            synonyms: ["purple fringe", "fringing", "ca", "chromatic aberration", "optics"],
-            params: [
-                ParamSpec(id: "radius", label: "Search Radius", min: 1.0, max: 16.0, defaultValue: 8.0, unit: " px", precision: 1),
-                ParamSpec(id: "strength", label: "Strength", min: 0.0, max: 3.0, defaultValue: 1.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "censorize",
-            displayName: "Privacy Pixelate",
-            technicalName: "censorize",
-            category: .creative,
-            tier: 3,
-            summary: "Pixelate license plates, faces, or sensitive regions using a mask.",
-            synonyms: ["pixelate", "blur face", "redact", "privacy", "mosaic"],
-            supportsMask: true,
-            params: [
-                ParamSpec(id: "pixelate", label: "Block Size", min: 2.0, max: 64.0, defaultValue: 12.0, unit: " px", precision: 0)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "borders",
-            displayName: "Print Frame Border",
-            technicalName: "borders",
-            category: .creative,
-            tier: 3,
-            summary: "Add a clean gallery mat or colored frame around the exported photo.",
-            synonyms: ["frame", "mat", "gallery", "white border", "instagram"],
-            params: [
-                ParamSpec(id: "size", label: "Border Width", min: 0.0, max: 0.25, defaultValue: 0.05, precision: 3),
-                ParamSpec(id: "r", label: "Red", min: 0.0, max: 1.0, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "g", label: "Green", min: 0.0, max: 1.0, defaultValue: 1.0, precision: 2),
-                ParamSpec(id: "b", label: "Blue", min: 0.0, max: 1.0, defaultValue: 1.0, precision: 2)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "enlargecanvas",
-            displayName: "Canvas Expand",
-            technicalName: "enlargecanvas",
-            category: .optics,
-            tier: 3,
-            summary: "Extend canvas margins asymmetrically by percentage on any edge.",
-            synonyms: ["margins", "pad", "expand", "canvas size"],
-            params: [
-                ParamSpec(id: "percent_left", label: "Left", min: 0.0, max: 50.0, defaultValue: 0.0, unit: "%", precision: 1),
-                ParamSpec(id: "percent_right", label: "Right", min: 0.0, max: 50.0, defaultValue: 0.0, unit: "%", precision: 1),
-                ParamSpec(id: "percent_top", label: "Top", min: 0.0, max: 50.0, defaultValue: 0.0, unit: "%", precision: 1),
-                ParamSpec(id: "percent_bottom", label: "Bottom", min: 0.0, max: 50.0, defaultValue: 0.0, unit: "%", precision: 1)
-            ]
-        ),
-
-        ModuleSpec(
-            op: "dither",
-            displayName: "Output Dithering",
-            technicalName: "dither",
-            category: .optics,
-            tier: 3,
-            summary: "Prevent 8-bit gradient banding in smooth skies during export.",
-            synonyms: ["banding", "8-bit", "sky banding", "export"],
-            params: []
-        )
+        // TIER 3 — Specialist Native Metal Catalog
+        ov("primaries", "RGB Primaries Calibration", .color, 3,
+           "Purify Red, Green, and Blue primaries and shift achromatic tint.",
+           ["calibration", "camera calibration", "primaries", "rgb", "skin", "teal orange"],
+           [("red_purity", .s("Red Purity", -0.5, 0.5, "", 3)), ("green_purity", .s("Green Purity", -0.5, 0.5, "", 3)),
+            ("blue_purity", .s("Blue Purity", -0.5, 0.5, "", 3)), ("achromatic_tint_hue", .s("Tint Hue", 0, 360, "°", 0)),
+            ("achromatic_tint_purity", .s("Tint Purity", 0, 0.5, "", 3))]),
+        ov("rgblevels", "RGB Levels", .tone, 3,
+           "Classic 3-point black, middle gray, and white tonal remapping.",
+           ["levels", "black point", "white point", "gamma", "histogram"],
+           [("black", .s("Black Point", 0, 0.45, "", 3)), ("gray", .s("Midtone Gamma", 0.1, 0.9, "", 3)),
+            ("white", .s("White Point", 0.55, 1, "", 3))]),
+        ov("colorharmonizer", "Color Harmony", .color, 3,
+           "Pull scattered hues subtly toward a cohesive complementary or analogous palette.",
+           ["harmony", "palette", "cohesion", "color scheme", "complementary"],
+           [("anchor_hue", .s("Anchor Hue", 0, 360, "°", 0)), ("pull_strength", .s("Harmony Pull")),
+            ("neutral_protection", .s("Protect Neutrals", 0, 0.5))]),
+        ov("negadoctor", "Film Negative Invert", .creative, 3,
+           "Invert scanned color or B&W film negatives with Dmax and paper grade controls.",
+           ["negative", "film scan", "invert", "analog", "dslr scan"],
+           [("dmax", .s("Film Dmax", 0.2, 3)), ("black", .s("Paper Black", -0.5, 0.5, "", 3)), ("gamma", .s("Paper Grade", 1, 8))]),
+        ov("spektrafilm", "Spektra Film Print", .creative, 3,
+           "Spectral print-stock density and color dye saturation.",
+           ["film", "print", "kodak", "fuji", "emulation", "cinema"],
+           [("contrast", .s("Print Contrast", 0.6, 1.8)), ("saturation", .s("Dye Saturation", 0.5, 1.6))]),
+        ov("monochrome", "Black & White Filter", .creative, 3,
+           "Virtual darkroom color filter for expressive black & white conversions.",
+           ["bw", "black and white", "grayscale", "mono", "leica", "red filter"],
+           [("a", .s("Green–Red Filter (a*)", -128, 128, "", 0)), ("b", .s("Blue–Yellow Filter (b*)", -128, 128, "", 0))],
+           [OpPreset(id: "bw_red", name: "Red Drama Filter", params: ["a": .double(64), "b": .double(24)]),
+            OpPreset(id: "bw_yellow", name: "Classic Yellow Filter", params: ["a": .double(12), "b": .double(56)]),
+            OpPreset(id: "bw_neutral", name: "Neutral Pan", params: ["a": .double(0), "b": .double(0)])]),
+        ov("colorcontrast", "Color Contrast", .color, 3,
+           "Expand or compress Lab green-magenta and blue-yellow opponent axes.",
+           ["lab", "separation", "color pop", "opponent"],
+           [("a_steepness", .s("Green–Magenta Steepness", 0.2, 2.5)), ("b_steepness", .s("Blue–Yellow Steepness", 0.2, 2.5))]),
+        ov("splittoning", "Split Toning", .creative, 3,
+           "Tint shadows and highlights with independent hues and crossover balance.",
+           ["split tone", "tint", "duotone", "shadows tint", "highlights tint", "vintage"],
+           [("shadow_hue", .s("Shadow Hue")), ("shadow_saturation", .s("Shadow Saturation")),
+            ("highlight_hue", .s("Highlight Hue")), ("highlight_saturation", .s("Highlight Saturation")), ("balance", .s("Balance"))]),
+        ov("graduatednd", "Graduated ND Filter", .light, 3,
+           "Virtual graduated neutral-density filter to darken bright skies.",
+           ["gnd", "grad filter", "sky", "neutral density", "landscape"],
+           [("density", .s("Density", 0, 4, " EV")), ("hardness", .s("Hardness", 0, 100, "%", 0)),
+            ("rotation", .s("Angle", -180, 180, "°", 0)), ("offset", .s("Vertical Position", 0, 100, "%", 0))]),
+        ov("blurs", "Lens & Motion Blur", .creative, 3,
+           "Directional motion blur or Gaussian optical blur.",
+           ["blur", "bokeh", "motion", "gaussian", "depth of field"],
+           [("type", .c("Blur Type", [("Motion", 1), ("Gaussian", 2)])),
+            ("radius", .s("Radius", 1, 32, " px", 0)), ("angle", .s("Motion Angle", -180, 180, "°", 0))]),
+        ov("bilat", "Local Contrast", .tone, 3,
+           "Local bilateral contrast boost for architectural and dramatic textures.",
+           ["local contrast", "laplacian", "clarity", "punch", "microcontrast"],
+           [("mode", .c("Response Mode", [("Fulcrum Bilateral", 1), ("Local Detail", 2)])),
+            ("detail", .s("Detail", -0.5, 1)), ("sigma_r", .s("Range Sigma", 0.05, 2)),
+            ("sigma_s", .s("Spatial Sigma", 0.05, 2)), ("midtone", .s("Midtone Guard", 0.05, 0.5))]),
+        ov("nlmeans", "Non-Local Means Denoise", .detailAI, 3,
+           "Patch-matching classical denoising for smooth flat areas.",
+           ["denoise", "smooth", "noise reduction", "patch"], [("strength", .s("Strength", 0, 100, "%", 0))]),
+        ov("highpass", "High-Pass Detail", .detailAI, 3,
+           "Extract high-frequency edge contrast for crisp micro-detail.",
+           ["detail", "sharpen", "edges", "high pass"], [("contrast", .s("Contrast", 0, 100, "%", 0))]),
+        ov("lowpass", "Low-Pass Glow", .creative, 3,
+           "Soft dreamy tonal smoothing and highlight bloom.",
+           ["glow", "bloom", "soft", "dreamy", "haloing"],
+           [("radius", .s("Radius", 1, 50, " px", 1)), ("contrast", .s("Contrast", 0, 2)), ("brightness", .s("Brightness", -1, 1))]),
+        ov("soften", "Orton Glow / Soften", .creative, 3,
+           "Classic Orton ethereal glow blending sharp detail with luminous haze.",
+           ["orton", "glow", "dreamy", "mist", "pro-mist", "halation"], [("amount", .s("Glow Mix", 0, 100, "%", 0))]),
+        ov("hotpixels", "Hot Pixel Removal", .optics, 3,
+           "Suppress stuck and hot sensor pixels in long-exposure RAW files.",
+           ["stuck pixels", "astro", "long exposure", "night", "sensor"],
+           [("strength", .s("Strength")), ("threshold", .s("Threshold", 0.005, 0.5, "", 3))]),
+        ov("rawdenoise", "RAW Wavelet Denoise", .detailAI, 3,
+           "Fast pre-demosaic wavelet pass on Bayer sensor data.", ["bayer", "raw", "wavelet", "noise"]),
+        ov("cacorrectrgb", "Chromatic Aberration Fix", tech: "cacorrectrgb (Raw/RGB CA)", .optics, 3,
+           "Eliminate purple and green color fringing on high-contrast backlit edges.",
+           ["purple fringe", "fringing", "ca", "chromatic aberration", "optics"],
+           [("radius", .s("Search Radius", 1, 16, " px", 1)), ("strength", .s("Strength", 0, 3))]),
+        ov("censorize", "Privacy Pixelate", .creative, 3,
+           "Pixelate license plates, faces, or sensitive regions using a mask.",
+           ["pixelate", "blur face", "redact", "privacy", "mosaic"], [("pixelate", .s("Block Size", 2, 64, " px", 0))]),
+        ov("borders", "Print Frame Border", .creative, 3,
+           "Add a clean gallery mat or colored frame around the exported photo.",
+           ["frame", "mat", "gallery", "white border", "instagram"],
+           [("size", .s("Border Width", 0, 0.25, "", 3)), ("r", .s("Red")), ("g", .s("Green")), ("b", .s("Blue"))]),
+        ov("enlargecanvas", "Canvas Expand", .optics, 3,
+           "Extend canvas margins asymmetrically by percentage on any edge.",
+           ["margins", "pad", "expand", "canvas size"],
+           [("percent_left", .s("Left", 0, 50, "%", 1)), ("percent_right", .s("Right", 0, 50, "%", 1)),
+            ("percent_top", .s("Top", 0, 50, "%", 1)), ("percent_bottom", .s("Bottom", 0, 50, "%", 1))]),
+        ov("dither", "Output Dithering", .optics, 3,
+           "Prevent 8-bit gradient banding in smooth skies during export.", ["banding", "8-bit", "sky banding", "export"]),
+        ov("rasterfile", "Raster Mask Source", .detailAI, 3,
+           "Supply an external matte PNG/TIFF image as a mask producer in sensor or upright space.",
+           ["raster", "matte", "mask file", "alpha", "png mask"],
+           [("mode", .s("Blend Source Mode", 0, 4, "", 0)), ("path", .p("Mask Directory")),
+            ("file", .p("Mask Filename")), ("space", .p("Mask Space"))])
     ]
+
+    private static func decodeNativeCatalog() -> [String: NativeOpSchema] {
+        guard let ptr = bt_get_op_catalog_json() else {
+            fatalError("[ModuleCatalog] bt_get_op_catalog_json() returned NULL")
+        }
+        let jsonString: String
+        do {
+            defer { bt_free_string(ptr) }
+            jsonString = String(cString: ptr)
+        }
+        guard let data = jsonString.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]],
+              !raw.isEmpty else {
+            fatalError("[ModuleCatalog] Failed to decode native op catalog JSON from bt_get_op_catalog_json()")
+        }
+        var result: [String: NativeOpSchema] = [:]
+        result.reserveCapacity(raw.count)
+        for (op, opDict) in raw {
+            guard let supportsMask = opDict["mask"] as? Bool,
+                  let paramDict = opDict["params"] as? [String: [String: Any]] else {
+                fatalError("[ModuleCatalog] Malformed native catalog entry for op '\(op)'")
+            }
+            let supportsMulti = (opDict["multi_instance"] as? Bool) ?? false
+            var params: [NativeParamSchema] = []
+            params.reserveCapacity(paramDict.count)
+            for (key, p) in paramDict {
+                guard let type = p["type"] as? String else {
+                    fatalError("[ModuleCatalog] Missing type for '\(op).\(key)' in native op catalog")
+                }
+                let count = (p["count"] as? Int) ?? 1
+                let enumVals = (p["enum"] as? [Int]) ?? []
+                let aliasOf = p["alias_of"] as? String
+                let effect = (p["effect"] as? String) ?? "pixels"
+                let defVal: Double
+                if let b = p["default"] as? Bool {
+                    defVal = b ? 1.0 : 0.0
+                } else if let n = p["default"] as? NSNumber {
+                    defVal = n.doubleValue
+                } else {
+                    defVal = 0.0
+                }
+                params.append(NativeParamSchema(
+                    key: key, type: type, count: count, enumValues: enumVals,
+                    aliasOf: aliasOf, effect: effect, defaultValue: defVal
+                ))
+            }
+            result[op] = NativeOpSchema(
+                op: op, supportsMask: supportsMask, supportsMultiInstance: supportsMulti, params: params
+            )
+        }
+        return result
+    }
+
+    private static func displayLabel(_ key: String) -> String {
+        key.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+    }
+
+    private static func hydrateParam(op: String, native: NativeParamSchema, ui: ParamUI?) -> ParamSpec? {
+        if native.aliasOf != nil || native.effect == "carried" || native.effect == "writes_file" { return nil }
+        if native.type == "points" { return nil }
+        if native.count > 1 {
+            if op == "toneequal", native.key == "ev", native.count == 9 {
+                return ParamSpec(
+                    id: "ev", label: ui?.label ?? "9-Zone EV Curve",
+                    min: ui?.min ?? -2.0, max: ui?.max ?? 2.0, defaultValue: native.defaultValue,
+                    unit: ui?.unit ?? " EV", precision: ui?.precision ?? 2, kind: .evBands9
+                )
+            }
+            return nil
+        }
+
+        let label = ui?.label ?? displayLabel(native.key)
+        let kind: ParamKind
+        if let explicitKind = ui?.kindOverride {
+            kind = explicitKind
+        } else if native.type == "boolean" {
+            kind = .toggle
+        } else if native.type == "string" {
+            kind = .stringPath
+        } else if let choices = ui?.choices {
+            let filtered = native.enumValues.isEmpty
+                ? choices
+                : choices.filter { native.enumValues.contains($0.1) }
+            if filtered.isEmpty {
+                fatalError("[ModuleCatalog] Choice overlay for '\(op).\(native.key)' has zero overlap with native enum \(native.enumValues)")
+            }
+            kind = .choice(filtered)
+        } else if !native.enumValues.isEmpty {
+            kind = .choice(native.enumValues.map { ("Mode \($0)", $0) })
+        } else {
+            kind = .slider
+        }
+
+        let defMin = min(0.0, native.defaultValue)
+        let defMax = max(1.0, native.defaultValue * 2.0)
+        return ParamSpec(
+            id: native.key,
+            label: label,
+            min: ui?.min ?? defMin,
+            max: ui?.max ?? defMax,
+            defaultValue: native.defaultValue,
+            unit: ui?.unit ?? "",
+            precision: ui?.precision ?? (native.type == "integer" ? 0 : 2),
+            kind: kind,
+            gradient: ui?.gradient
+        )
+    }
+
+    public static let all: [ModuleSpec] = {
+        let native = decodeNativeCatalog()
+        let overlayMap = Dictionary(uniqueKeysWithValues: uiOverlaysList.map { ($0.op, $0) })
+        if overlayMap.count != uiOverlaysList.count {
+            fatalError("[ModuleCatalog] Duplicate op key in UI presentation overlays")
+        }
+        for op in native.keys where overlayMap[op] == nil {
+            fatalError("[ModuleCatalog] Native op '\(op)' missing UI presentation overlay in ModuleCatalog")
+        }
+        for op in overlayMap.keys where native[op] == nil {
+            fatalError("[ModuleCatalog] UI overlay op '\(op)' missing from native C++ catalog")
+        }
+
+        return uiOverlaysList.map { overlay in
+            let op = overlay.op
+            guard let n = native[op] else {
+                fatalError("[ModuleCatalog] Missing native op '\(op)'")
+            }
+            let byKey = Dictionary(uniqueKeysWithValues: n.params.map { ($0.key, $0) })
+            let paramMap = overlay.paramMap
+            for overlayKey in paramMap.keys where byKey[overlayKey] == nil {
+                fatalError("[ModuleCatalog] UI param overlay '\(op).\(overlayKey)' does not exist in native C++ catalog")
+            }
+            for preset in overlay.presets {
+                for pKey in preset.params.keys where byKey[pKey] == nil {
+                    fatalError("[ModuleCatalog] Preset '\(op).\(preset.id)' references unknown C++ param '\(pKey)'")
+                }
+            }
+
+            let canonicalActive = n.params.filter {
+                $0.aliasOf == nil && $0.effect != "carried" && $0.effect != "writes_file"
+            }
+            let orderRank = Dictionary(uniqueKeysWithValues: overlay.paramOrder.enumerated().map { ($0.element, $0.offset) })
+            let orderedNative = canonicalActive.sorted { a, b in
+                let ra = orderRank[a.key] ?? Int.max
+                let rb = orderRank[b.key] ?? Int.max
+                if ra != rb { return ra < rb }
+                return a.key < b.key
+            }
+
+            var uiParams: [ParamSpec] = []
+            for p in orderedNative {
+                if let spec = hydrateParam(op: op, native: p, ui: paramMap[p.key]) {
+                    uiParams.append(spec)
+                }
+            }
+
+            if op == "colorequal" {
+                for bandArr in ["sat", "hue", "bright"] {
+                    guard let b = byKey[bandArr], b.type == "number", b.count == 8 else {
+                        fatalError("[ModuleCatalog] colorequal missing 8-band canonical array '\(bandArr)'")
+                    }
+                }
+                uiParams.insert(
+                    ParamSpec(id: "hsl", label: "8-Band HSL Matrix", min: -1.0, max: 1.0, defaultValue: 0.0, precision: 2, kind: .hsl8),
+                    at: 0
+                )
+            }
+
+            return ModuleSpec(
+                op: op,
+                displayName: overlay.displayName,
+                technicalName: overlay.technicalName ?? op,
+                category: overlay.category,
+                tier: overlay.tier,
+                summary: overlay.summary,
+                synonyms: overlay.synonyms,
+                supportsMask: n.supportsMask,
+                supportsMultiInstance: n.supportsMultiInstance,
+                params: uiParams,
+                presets: overlay.presets
+            )
+        }
+    }()
 
     public static let byOp: [String: ModuleSpec] = {
         Dictionary(uniqueKeysWithValues: all.map { ($0.op, $0) })
     }()
 
     public static func spec(for op: String) -> ModuleSpec? {
-        byOp[op]
+        if let exact = byOp[op] { return exact }
+        if op == "cacorrect" { return byOp["cacorrectrgb"] }
+        if op == "ane.rgb_denoise" { return byOp["ai_denoise"] }
+        return nil
     }
 
     public static func coreModules() -> [ModuleSpec] {

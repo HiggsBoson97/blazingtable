@@ -201,6 +201,10 @@ char* bt_get_schema_json(void) {
   return dup_str(bt::get_edit_spec_schema());
 }
 
+char* bt_get_op_catalog_json(void) {
+  return dup_str(bt::engine_op_catalog_json());
+}
+
 bool bt_save_btgrade(bt_engine_t* eng,
                      const char* out_path,
                      char* err_buf,

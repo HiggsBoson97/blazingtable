@@ -790,14 +790,7 @@ public struct DarkroomBadge: View {
         .foregroundStyle(filled ? BTTheme.canvasWell : tint)
         .padding(.horizontal, 6)
         .padding(.vertical, 2.5)
-        .background(
-            Capsule()
-                .fill(filled ? tint : tint.opacity(0.14))
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(tint.opacity(filled ? 0.0 : 0.35), lineWidth: 0.75)
-        )
+        .btCapsule(fill: filled ? tint : tint.opacity(0.14), stroke: tint.opacity(filled ? 0.0 : 0.35))
     }
 }
 
@@ -840,21 +833,14 @@ public struct CompactIconToggle: View {
                 }
             }
             .foregroundStyle(isOn ? tint : (isHovering ? BTTheme.textPrimary : BTTheme.textSecondary))
-            .padding(.horizontal, label == nil ? 7 : 8)
-            .padding(.vertical, 4)
-            .frame(minHeight: 24)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .fill(
-                        isOn
-                            ? tint.opacity(0.16)
-                            : (isHovering ? BTTheme.controlSurface : BTTheme.panelSurface)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .strokeBorder(isOn ? tint.opacity(0.45) : BTTheme.hairline, lineWidth: 0.75)
-            )
+        .padding(.horizontal, label == nil ? 7 : 8)
+        .padding(.vertical, 4)
+        .frame(minHeight: 24)
+        .btCard(
+            BTRadius.md,
+            fill: isOn ? tint.opacity(0.16) : (isHovering ? BTTheme.controlSurface : BTTheme.panelSurface),
+            stroke: isOn ? tint.opacity(0.45) : BTTheme.hairline
+        )
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
@@ -913,6 +899,7 @@ public struct DarkroomPillButton: View {
     public var systemImage: String?
     public let isActive: Bool
     public let accent: Color
+    public var compact: Bool = false
     public let action: () -> Void
 
     @State private var isHovering = false
@@ -922,45 +909,127 @@ public struct DarkroomPillButton: View {
         systemImage: String? = nil,
         isActive: Bool = false,
         accent: Color = BTTheme.accentAmber,
+        compact: Bool = false,
         action: @escaping () -> Void
     ) {
         self.title = title
         self.systemImage = systemImage
         self.isActive = isActive
         self.accent = accent
+        self.compact = compact
         self.action = action
     }
 
     public var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
+        let hPad: CGFloat = compact ? BTSpace.sm : 11
+        let height: CGFloat = compact ? 24 : 26
+        let fg = isActive ? accent : (isHovering ? BTTheme.textPrimary : BTTheme.textSecondary)
+        let bg = isActive ? accent.opacity(compact ? 0.16 : 0.15)
+            : (isHovering ? BTTheme.controlSurface : (compact ? BTTheme.panelSurface : BTTheme.panelSurface.opacity(0.85)))
+        let stroke = isActive ? accent.opacity(compact ? 0.45 : 0.5) : BTTheme.hairline
+
+        return Button(action: action) {
+            HStack(spacing: compact ? 4 : 5) {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: compact ? 10.5 : 11, weight: .medium))
                 }
                 Text(title)
-                    .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                    .font(.system(size: compact ? 11 : 11.5, weight: isActive ? .semibold : .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(isActive ? accent : (isHovering ? BTTheme.textPrimary : BTTheme.textSecondary))
-            .padding(.horizontal, 11)
-            .frame(height: 26)
+            .foregroundStyle(fg)
+            .padding(.horizontal, hPad)
+            .frame(height: height)
             .background(
-                Capsule()
-                    .fill(
-                        isActive
-                            ? accent.opacity(0.15)
-                            : (isHovering ? BTTheme.controlSurface : BTTheme.panelSurface.opacity(0.85))
-                    )
+                Group {
+                    if compact {
+                        RoundedRectangle(cornerRadius: BTRadius.sm).fill(bg)
+                    } else {
+                        Capsule().fill(bg)
+                    }
+                }
             )
             .overlay(
-                Capsule()
-                    .strokeBorder(isActive ? accent.opacity(0.5) : BTTheme.hairline, lineWidth: 0.75)
+                Group {
+                    if compact {
+                        RoundedRectangle(cornerRadius: BTRadius.sm).strokeBorder(stroke, lineWidth: 0.75)
+                    } else {
+                        Capsule().strokeBorder(stroke, lineWidth: 0.75)
+                    }
+                }
             )
-            .contentShape(Capsule())
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
+    }
+}
+
+public struct DarkroomChipButton: View {
+    public let title: String
+    public var systemImage: String? = nil
+    public let isActive: Bool
+    public var activeText: Color = BTTheme.canvasWell
+    public var inactiveText: Color = BTTheme.textSecondary
+    public var activeFill: Color = BTTheme.accentAmber
+    public var inactiveFill: Color = Color.clear
+    public var activeStroke: Color = Color.clear
+    public var inactiveStroke: Color = Color.clear
+    public var height: CGFloat = 22
+    public var horizontalPadding: CGFloat = 9
+    public var cornerRadius: CGFloat = BTRadius.sm
+    public var fontSize: CGFloat = 11
+    public var weightWhenInactive: Font.Weight = .regular
+    public var fixedSizeLabel: Bool = false
+    public var expand: Bool = false
+    public let action: () -> Void
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: fontSize, weight: .medium))
+                }
+                Text(title)
+                    .font(.system(size: fontSize, weight: isActive ? .semibold : weightWhenInactive))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: fixedSizeLabel, vertical: false)
+            .foregroundStyle(isActive ? activeText : inactiveText)
+            .padding(.horizontal, horizontalPadding)
+            .frame(maxWidth: expand ? .infinity : nil)
+            .frame(height: height)
+            .btCard(
+                cornerRadius,
+                fill: isActive ? activeFill : inactiveFill,
+                stroke: isActive ? activeStroke : inactiveStroke
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+public extension View {
+    func btCard(
+        _ radius: CGFloat = BTRadius.md,
+        fill: Color = BTTheme.panelSurface,
+        stroke: Color = BTTheme.hairline,
+        lineWidth: CGFloat = 0.75
+    ) -> some View {
+        background(RoundedRectangle(cornerRadius: radius).fill(fill))
+            .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(stroke, lineWidth: lineWidth))
+    }
+
+    func btCapsule(
+        fill: Color = BTTheme.panelSurface,
+        stroke: Color = BTTheme.hairline,
+        lineWidth: CGFloat = 0.75
+    ) -> some View {
+        background(Capsule().fill(fill))
+            .overlay(Capsule().strokeBorder(stroke, lineWidth: lineWidth))
     }
 }
 
@@ -998,8 +1067,7 @@ public struct SchemaModuleEditor: View {
                                 .foregroundStyle(BTTheme.textPrimary)
                                 .padding(.horizontal, 8)
                                 .frame(height: 22)
-                                .background(Capsule().fill(BTTheme.controlSurface))
-                                .overlay(Capsule().strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+                                .btCapsule(fill: BTTheme.controlSurface)
                         }
                         .buttonStyle(.plain)
                     }
@@ -1123,8 +1191,7 @@ public struct SchemaModuleEditor: View {
                 .foregroundStyle(BTTheme.accentAmber)
                 .padding(.horizontal, 8)
                 .frame(height: 20)
-                .background(RoundedRectangle(cornerRadius: BTRadius.sm).fill(BTTheme.controlSurface))
-                .overlay(RoundedRectangle(cornerRadius: BTRadius.sm).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+                .btCard(BTRadius.sm, fill: BTTheme.controlSurface)
             }
 
         case .evBands9:
@@ -1143,11 +1210,7 @@ public struct SchemaModuleEditor: View {
     }
 
     private func chooseFile(_ param: ParamSpec) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = PipeDocument.runOpenPanel(title: "Choose File for \(param.label)") {
             doc.setParam(op: spec.op, instance: instance, key: param.id, value: .string(url.path))
         }
     }
@@ -1274,24 +1337,13 @@ public struct ToneMapperSegmentedBar: View {
             chip("Filmic", op: "filmicrgb")
         }
         .padding(2)
-        .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.chromeBase))
-        .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+        .btCard(BTRadius.md, fill: BTTheme.chromeBase)
     }
 
     private func chip(_ title: String, op: String) -> some View {
-        let active = doc.activeToneMapper == op
-        return Button {
+        DarkroomChipButton(title: title, isActive: doc.activeToneMapper == op, expand: true) {
             doc.setToneMapper(op)
-        } label: {
-            Text(title)
-                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? BTTheme.canvasWell : BTTheme.textSecondary)
-                .frame(maxWidth: .infinity)
-                .frame(height: 22)
-                .background(RoundedRectangle(cornerRadius: BTRadius.sm).fill(active ? BTTheme.accentAmber : Color.clear))
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .help("\(title) tone mapping")
     }
 }

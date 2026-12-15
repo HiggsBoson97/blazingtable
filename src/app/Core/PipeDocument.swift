@@ -509,9 +509,7 @@ public final class PipeDocument {
                 instance: 0,
                 params: [
                     "exposure": .double(0.0),
-                    "black": .double(0.0),
-                    "compensate_exposure_bias": .bool(false),
-                    "compensate_hilite_pres": .bool(true)
+                    "black": .double(0.0)
                 ]
             ),
             PipeOpInstance(
@@ -730,6 +728,27 @@ public final class PipeDocument {
         pushToEngine()
     }
 
+    private static func makeAiMask(
+        mode: String,
+        points: [(Float, Float, Int)]?,
+        invert: Bool
+    ) -> [String: JSONVal] {
+        var aiSpec: [String: JSONVal] = ["mode": .string(mode), "invert": .bool(invert)]
+        if let points, !points.isEmpty {
+            aiSpec["points"] = .array(points.map {
+                .object(["x": .double(Double($0.0)), "y": .double(Double($0.1)), "label": .int($0.2)])
+            })
+        }
+        return ["opacity": .double(100.0), "invert": .bool(invert), "ai": .object(aiSpec)]
+    }
+
+    private func nextExposureInstance() -> Int {
+        let used = Set(ops.filter { $0.op == "exposure" }.map(\.instance))
+        var inst = 1
+        while used.contains(inst) { inst += 1 }
+        return inst
+    }
+
     public func upsertAiMaskExposure(
         mode: String,
         points: [(Float, Float, Int)]?,
@@ -737,46 +756,17 @@ public final class PipeDocument {
         invert: Bool
     ) {
         recordUndoSnapshotIfNeeded()
-        var aiSpec: [String: JSONVal] = [
-            "mode": .string(mode),
-            "invert": .bool(invert)
-        ]
-        if let points, !points.isEmpty {
-            aiSpec["points"] = .array(
-                points.map { pt in
-                    .object([
-                        "x": .double(Double(pt.0)),
-                        "y": .double(Double(pt.1)),
-                        "label": .int(pt.2)
-                    ])
-                }
-            )
-        }
-        let maskObj: [String: JSONVal] = [
-            "opacity": .double(100.0),
-            "invert": .bool(invert),
-            "ai": .object(aiSpec)
-        ]
-
+        let maskObj = Self.makeAiMask(mode: mode, points: points, invert: invert)
         if let idx = ops.firstIndex(where: { $0.op == "exposure" && $0.instance >= 1 && $0.mask?["ai"] != nil }) {
             ops[idx].enabled = true
             ops[idx].multiName = "AI \(mode.capitalized)"
             ops[idx].params["exposure"] = .double(boostEv)
             ops[idx].mask = maskObj
         } else {
-            let used = Set(ops.filter { $0.op == "exposure" }.map(\.instance))
-            var inst = 1
-            while used.contains(inst) { inst += 1 }
-            ops.append(
-                PipeOpInstance(
-                    op: "exposure",
-                    enabled: true,
-                    instance: inst,
-                    multiName: "AI \(mode.capitalized)",
-                    params: ["exposure": .double(boostEv)],
-                    mask: maskObj
-                )
-            )
+            ops.append(PipeOpInstance(
+                op: "exposure", enabled: true, instance: nextExposureInstance(),
+                multiName: "AI \(mode.capitalized)", params: ["exposure": .double(boostEv)], mask: maskObj
+            ))
         }
         pushToEngine()
     }
@@ -1375,15 +1365,27 @@ public final class PipeDocument {
             ops.append(PipeOpInstance(op: op, enabled: true, instance: instance))
         }
         for param in spec.params {
-            let value: JSONVal
             switch param.kind {
-            case .toggle:            value = .bool(param.defaultValue != 0)
-            case .choice, .stringPath: value = .int(Int(param.defaultValue))
-            case .slider:            value = .double(param.defaultValue)
-            case .evBands9:          value = .array((0..<9).map { _ in JSONVal.double(param.defaultValue) })
-            case .hsl8:              value = .array((0..<8).map { _ in JSONVal.double(param.defaultValue) })
+            case .toggle:
+                setParam(op: op, instance: instance, key: param.id, value: .bool(param.defaultValue != 0), autoEnable: false)
+            case .choice:
+                setParam(op: op, instance: instance, key: param.id, value: .int(Int(param.defaultValue)), autoEnable: false)
+            case .stringPath:
+                let defStr = (op == "ai_mask" && param.id == "mode") ? "subject"
+                    : (op == "rasterfile" && param.id == "space") ? "sensor" : ""
+                setParam(op: op, instance: instance, key: param.id, value: .string(defStr), autoEnable: false)
+            case .slider:
+                setParam(op: op, instance: instance, key: param.id, value: .double(param.defaultValue), autoEnable: false)
+            case .evBands9:
+                let vals = (0..<9).map { _ in JSONVal.double(param.defaultValue) }
+                setParam(op: op, instance: instance, key: param.id, value: .array(vals), autoEnable: false)
+            case .hsl8:
+                let ones = (0..<8).map { _ in JSONVal.double(1.0) }
+                let zeros = (0..<8).map { _ in JSONVal.double(0.0) }
+                setParam(op: op, instance: instance, key: "sat", value: .array(ones), autoEnable: false)
+                setParam(op: op, instance: instance, key: "hue", value: .array(zeros), autoEnable: false)
+                setParam(op: op, instance: instance, key: "bright", value: .array(ones), autoEnable: false)
             }
-            setParam(op: op, instance: instance, key: param.id, value: value, autoEnable: false)
         }
         endCoalescedEdit()
         pushToEngine()
@@ -1400,45 +1402,21 @@ public final class PipeDocument {
         invert: Bool
     ) -> Int {
         recordUndoSnapshotIfNeeded()
-        let used = Set(ops.filter { $0.op == "exposure" }.map(\.instance))
-        var inst = 1
-        while used.contains(inst) { inst += 1 }
-
-        let aiSpec: [String: JSONVal] = [
-            "mode": .string(mode),
-            "invert": .bool(invert)
-        ]
-        let maskObj: [String: JSONVal] = [
-            "opacity": .double(100.0),
-            "invert": .bool(invert),
-            "ai": .object(aiSpec)
-        ]
-        ops.append(
-            PipeOpInstance(
-                op: "exposure",
-                enabled: true,
-                instance: inst,
-                multiName: name.isEmpty ? "AI \(mode.capitalized)" : name,
-                params: ["exposure": .double(boostEv), "black": .double(0.0)],
-                mask: maskObj
-            )
-        )
+        let inst = nextExposureInstance()
+        let label = name.isEmpty ? "AI \(mode.capitalized)" : name
+        ops.append(PipeOpInstance(
+            op: "exposure", enabled: true, instance: inst, multiName: label,
+            params: ["exposure": .double(boostEv), "black": .double(0.0)],
+            mask: Self.makeAiMask(mode: mode, points: nil, invert: invert)
+        ))
         pushToEngine()
         showToast("Added mask layer \u{201C}\(name.isEmpty ? mode : name)\u{201D}")
         return inst
     }
 
-    public func removeOpInstance(_ op: String, instance: Int) {
-        removeInstance(op: op, instance: instance)
-    }
-
     /// Every masked (instance >= 1) exposure layer, in stack order.
     public func maskedExposureInstances() -> [PipeOpInstance] {
         ops.filter { $0.op == "exposure" && $0.instance >= 1 }
-    }
-
-    public func updateMaskPoint(nx: Float, ny: Float, label: Int) {
-        addAiMaskPoint(nx: nx, ny: ny, label: label)
     }
 
     // MARK: - Capture One Speed Edit (Hold key + Drag / Scroll)
@@ -1471,9 +1449,9 @@ public final class PipeDocument {
             )
         case "1":
             return SpeedEditSpec(
-                key: "1", label: "Temperature", op: "channelmixerrgb", paramKey: "temperature",
-                range: 2000.0...12000.0, neutral: 5003.0, sensitivity: 1400.0, unit: " K",
-                precision: 0
+                key: "1", label: "White Balance X", op: "channelmixerrgb", paramKey: "x",
+                range: 0.15...0.65, neutral: 0.3127, sensitivity: 0.18, unit: "",
+                precision: 4
             )
         case "2":
             return SpeedEditSpec(
@@ -1482,7 +1460,7 @@ public final class PipeDocument {
             )
         case "z":
             return SpeedEditSpec(
-                key: "z", label: "Clarity", op: "contrastntexture", paramKey: "gain_medium",
+                key: "z", label: "Clarity", op: "contrastntexture", paramKey: "gain_coarse",
                 range: 0.4...1.8, neutral: 1.0, sensitivity: 0.6
             )
         default:
@@ -1655,59 +1633,63 @@ public final class PipeDocument {
 
     // MARK: - Native Panels (thin presentations; results route through the typed actions)
 
-    public func openPanelDialog() {
+    public static func runOpenPanel(
+        title: String,
+        allowDirectories: Bool = false,
+        prompt: String? = nil
+    ) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = true
+        panel.canChooseDirectories = allowDirectories
         panel.allowsMultipleSelection = false
-        panel.title = "Open RAW Photo or Shoot Folder"
-        if panel.runModal() == .OK, let url = panel.url {
+        panel.title = title
+        if let prompt { panel.prompt = prompt }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    public static func runSavePanel(
+        title: String? = nil,
+        defaultName: String,
+        directory: URL? = nil,
+        allowedExtension: String? = nil
+    ) -> URL? {
+        let panel = NSSavePanel()
+        if let title { panel.title = title }
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = defaultName
+        if let directory { panel.directoryURL = directory }
+        if let ext = allowedExtension, let type = UTType(filenameExtension: ext) {
+            panel.allowedContentTypes = [type]
+        }
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    public func openPanelDialog() {
+        if let url = Self.runOpenPanel(title: "Open RAW Photo or Shoot Folder", allowDirectories: true) {
             openURL(url)
         }
     }
 
     public func saveGradeDialog() {
-        let panel = NSSavePanel()
         let base = currentPhotoURL?.lastPathComponent ?? "edit"
-        panel.nameFieldStringValue = base + ".btgrade"
-        if let dir = currentPhotoURL?.deletingLastPathComponent() {
-            panel.directoryURL = dir
-        }
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = Self.runSavePanel(defaultName: base + ".btgrade",
+                                       directory: currentPhotoURL?.deletingLastPathComponent()) {
             saveGrade(to: url)
         }
     }
 
     public func exportDialog() {
-        let panel = NSSavePanel()
         let base = currentPhotoURL?.deletingPathExtension().lastPathComponent ?? "export"
-        panel.nameFieldStringValue = base + ".heic"
-        if panel.runModal() == .OK, let url = panel.url {
-            exportFull(to: url)
-        }
+        if let url = Self.runSavePanel(defaultName: base + ".heic") { exportFull(to: url) }
     }
 
     public func exportHdrDialog() {
-        let panel = NSSavePanel()
         let base = currentPhotoURL?.deletingPathExtension().lastPathComponent ?? "export"
-        panel.nameFieldStringValue = base + "_hdr.heic"
-        if panel.runModal() == .OK, let url = panel.url {
-            exportHdrGainMap(to: url)
-        }
-    }
-
-    public func matchLookDialog() {
-        presentMatchLookPanel()
+        if let url = Self.runSavePanel(defaultName: base + "_hdr.heic") { exportHdrGainMap(to: url) }
     }
 
     public func presentMatchLookPanel(impact: Float? = nil) {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Reference Image for Editable Match Look"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Match"
-        if panel.runModal() == .OK, let ref = panel.url {
+        if let ref = Self.runOpenPanel(title: "Choose Reference Image for Editable Match Look", prompt: "Match") {
             runMatchLook(refURL: ref, impact: impact ?? Float(autoGradeImpact))
         }
     }
@@ -1905,48 +1887,6 @@ public final class PipeDocument {
     public var activeEnabledOps: [PipeOpInstance] {
         ops.filter { $0.enabled }
     }
-
-    // MARK: - Unlabelled-op Overloads (contract form)
-
-    public func paramDouble(_ op: String, instance: Int = 0, key: String, fallback: Double) -> Double {
-        paramDouble(op: op, instance: instance, key: key, fallback: fallback)
-    }
-
-    public func paramInt(_ op: String, instance: Int = 0, key: String, fallback: Int) -> Int {
-        paramInt(op: op, instance: instance, key: key, fallback: fallback)
-    }
-
-    public func paramBool(_ op: String, instance: Int = 0, key: String, fallback: Bool) -> Bool {
-        paramBool(op: op, instance: instance, key: key, fallback: fallback)
-    }
-
-    public func paramArray(
-        _ op: String,
-        instance: Int = 0,
-        key: String,
-        count: Int,
-        fallback: Double
-    ) -> [Double] {
-        paramArray(op: op, instance: instance, key: key, count: count, fallback: fallback)
-    }
-
-    public func setParam(
-        _ op: String,
-        instance: Int = 0,
-        key: String,
-        value: JSONVal,
-        autoEnable: Bool = true
-    ) {
-        setParam(op: op, instance: instance, key: key, value: value, autoEnable: autoEnable)
-    }
-
-    public func applyPreset(_ op: String, instance: Int = 0, preset: OpPreset) {
-        applyPreset(op: op, instance: instance, preset: preset)
-    }
-
-    public func resetOp(_ op: String, instance: Int = 0) {
-        resetOp(op: op, instance: instance)
-    }
 }
 
 
@@ -1958,17 +1898,10 @@ public final class PipeDocument {
 // part of `ops`, so they can never reach a commit, a ledger entry or an export.
 
 extension PipeDocument {
-    /// Ops the kernel can represent: named in its vocabulary, not opaque, not masked.
-    private static let kernelOpNames: Set<String> = [
-        "flip", "crop", "temperature", "channelmixerrgb", "colorequal", "toneequal", "agx", "sigmoid",
-        "filmicrgb", "sharpen", "diffuse", "vignette", "hazeremoval", "lut3d", "colorbalancergb",
-        "exposure", "studio_note"
-    ]
-
     private static func opKey(_ o: PipeOpInstance) -> String { "\(o.op)#\(o.instance)" }
 
     private static func isKernelRepresentable(_ o: PipeOpInstance) -> Bool {
-        kernelOpNames.contains(o.op) && !o.opaque && o.mask == nil
+        !o.opaque && o.mask == nil && (ModuleCatalog.spec(for: o.op) != nil || o.op == "studio_note")
     }
 
     private static func kernelSpec(_ o: PipeOpInstance) -> JSONVal {

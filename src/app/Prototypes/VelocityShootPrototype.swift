@@ -157,12 +157,12 @@ public struct VelocityShootPrototype: View {
 
             counters
 
-            VelocityPillButton("Open Folder…", systemImage: "folder") {
-                presentOpenPanel(allowDirectory: true)
+            DarkroomPillButton("Open Folder…", systemImage: "folder", compact: true) {
+                doc.openPanelDialog()
             }
 
             if stage == .cull {
-                VelocityPillButton("Compare \(comparePhotos.count)/2", systemImage: "rectangle.split.2x1", isActive: showingFocusCompare) {
+                DarkroomPillButton("Compare \(comparePhotos.count)/2", systemImage: "rectangle.split.2x1", isActive: showingFocusCompare, compact: true) {
                     if comparePhotos.count == 2 { showingFocusCompare.toggle() }
                 }
                 .disabled(comparePhotos.count != 2)
@@ -232,26 +232,26 @@ public struct VelocityShootPrototype: View {
 
         case .develop:
             HStack(spacing: BTSpace.xs) {
-                VelocityPillButton("Pick", systemImage: "checkmark", isActive: currentFlag == "pick", accent: BTTheme.pickGreen) {
+                DarkroomPillButton("Pick", systemImage: "checkmark", isActive: currentFlag == "pick", accent: BTTheme.pickGreen, compact: true) {
                     doc.setPickFlag("pick")
                 }
-                VelocityPillButton("Review", systemImage: "questionmark", isActive: currentFlag == "review") {
+                DarkroomPillButton("Review", systemImage: "questionmark", isActive: currentFlag == "review", compact: true) {
                     doc.setPickFlag("review")
                 }
-                VelocityPillButton("Reject", systemImage: "xmark", isActive: currentFlag == "reject", accent: BTTheme.rejectRed) {
+                DarkroomPillButton("Reject", systemImage: "xmark", isActive: currentFlag == "reject", accent: BTTheme.rejectRed, compact: true) {
                     doc.setPickFlag("reject")
                 }
                 Rectangle().fill(BTTheme.hairline).frame(width: 1, height: 16)
-                VelocityPillButton("Split", systemImage: "rectangle.lefthalf.inset.filled", isActive: doc.compareMode == .splitWipe) {
+                DarkroomPillButton("Split", systemImage: "rectangle.lefthalf.inset.filled", isActive: doc.compareMode == .splitWipe, compact: true) {
                     doc.compareMode = doc.compareMode == .splitWipe ? .off : .splitWipe
                 }
-                VelocityPillButton("2-Up", systemImage: "rectangle.split.2x1", isActive: doc.compareMode == .sideBySide) {
+                DarkroomPillButton("2-Up", systemImage: "rectangle.split.2x1", isActive: doc.compareMode == .sideBySide, compact: true) {
                     doc.compareMode = doc.compareMode == .sideBySide ? .off : .sideBySide
                 }
-                VelocityPillButton("Crop", systemImage: "crop", isActive: doc.cropModeActive) {
+                DarkroomPillButton("Crop", systemImage: "crop", isActive: doc.cropModeActive, compact: true) {
                     doc.setCropMode(!doc.cropModeActive)
                 }
-                VelocityPillButton("AI Mask", systemImage: "hand.point.up.left", isActive: doc.aiMaskPickMode, accent: BTTheme.accentCyan) {
+                DarkroomPillButton("AI Mask", systemImage: "hand.point.up.left", isActive: doc.aiMaskPickMode, accent: BTTheme.accentCyan, compact: true) {
                     doc.aiMaskPickMode.toggle()
                 }
             }
@@ -274,7 +274,7 @@ public struct VelocityShootPrototype: View {
                 .controlSize(.small)
                 .frame(width: 260)
 
-                VelocityPillButton("Zebras", systemImage: "exclamationmark.triangle", isActive: doc.clippingZebras, accent: BTTheme.rejectRed) {
+                DarkroomPillButton("Zebras", systemImage: "exclamationmark.triangle", isActive: doc.clippingZebras, accent: BTTheme.rejectRed, compact: true) {
                     doc.clippingZebras.toggle()
                     doc.applyDisplayOptions()
                 }
@@ -545,8 +545,8 @@ public struct VelocityShootPrototype: View {
                     .font(BTTheme.fontCaption)
                     .foregroundStyle(BTTheme.textMuted)
             }
-            VelocityPillButton("Open RAW Folder", systemImage: "folder.badge.plus", isActive: true) {
-                presentOpenPanel(allowDirectory: true)
+            DarkroomPillButton("Open RAW Folder", systemImage: "folder.badge.plus", isActive: true, compact: true) {
+                doc.openPanelDialog()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -607,7 +607,7 @@ public struct VelocityShootPrototype: View {
                 .font(BTTheme.fontBadge)
                 .foregroundStyle(BTTheme.textMuted)
 
-            VelocityPillButton(filmstripVisible ? "Hide Strip" : "Show Strip", systemImage: "sidebar.left", isActive: filmstripVisible) {
+            DarkroomPillButton(filmstripVisible ? "Hide Strip" : "Show Strip", systemImage: "sidebar.left", isActive: filmstripVisible, compact: true) {
                 filmstripVisible.toggle()
             }
         }
@@ -729,16 +729,16 @@ public struct VelocityShootPrototype: View {
                     .foregroundStyle(BTTheme.textSecondary)
                 Spacer(minLength: 0)
                 if doc.stats.used_ane {
-                    VelocityBadge("ANE", tint: BTTheme.accentCyan)
+                    DarkroomBadge("ANE", tint: BTTheme.accentCyan)
                 }
             }
 
             HStack(spacing: BTSpace.sm) {
-                VelocityPillButton("Auto-Grade", systemImage: "wand.and.stars", isActive: true) {
+                DarkroomPillButton("Auto-Grade", systemImage: "wand.and.stars", isActive: true, compact: true) {
                     doc.runAutoGrade(impact: Float(impactPercent / 100.0))
                 }
-                VelocityPillButton("Match Look…", systemImage: "eyedropper.halffull") {
-                    matchLookDialog()
+                DarkroomPillButton("Match Look…", systemImage: "eyedropper.halffull", compact: true) {
+                    doc.presentMatchLookPanel(impact: Float(impactPercent / 100.0))
                 }
             }
 
@@ -752,7 +752,7 @@ public struct VelocityShootPrototype: View {
                 gradient: [BTTheme.accentCyan.opacity(0.35), BTTheme.accentAmber]
             )
 
-            VelocityPillButton("Sync to Picks", systemImage: "arrow.triangle.2.circlepath", isActive: pickCount > 0, accent: BTTheme.pickGreen) {
+            DarkroomPillButton("Sync to Picks", systemImage: "arrow.triangle.2.circlepath", isActive: pickCount > 0, accent: BTTheme.pickGreen, compact: true) {
                 doc.syncEditsToPicks()
             }
         }
@@ -795,8 +795,8 @@ public struct VelocityShootPrototype: View {
                 specs: ModuleCatalog.modules(in: .optics) + ModuleCatalog.modules(in: .creative)
             ),
             VelocityGroup(
-                id: "All 46 IOPs",
-                title: "All 46 IOPs",
+                id: "All Modules",
+                title: "All \(ModuleCatalog.all.count) IOPs",
                 symbol: "list.bullet.rectangle",
                 specs: ModuleCatalog.all,
                 searchable: true
@@ -880,7 +880,7 @@ public struct VelocityShootPrototype: View {
                         .foregroundStyle(BTTheme.textSecondary)
                     Spacer(minLength: 0)
                     if pickCount > 0 {
-                        VelocityBadge("\(pickCount) picks", tint: BTTheme.pickGreen)
+                        DarkroomBadge("\(pickCount) picks", tint: BTTheme.pickGreen)
                     }
                 }
 
@@ -953,18 +953,18 @@ public struct VelocityShootPrototype: View {
                         symbol: "doc.text",
                         action: { saveSidecar() }
                     )
-                    VelocityPillButton("Batch Sync .btgrade to All Picks", systemImage: "arrow.triangle.2.circlepath", isActive: pickCount > 0, accent: BTTheme.pickGreen) {
+                    DarkroomPillButton("Batch Sync .btgrade to All Picks", systemImage: "arrow.triangle.2.circlepath", isActive: pickCount > 0, accent: BTTheme.pickGreen, compact: true) {
                         doc.syncEditsToPicks()
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 HStack(spacing: BTSpace.sm) {
-                    VelocityPillButton("EDR", systemImage: "sun.max", isActive: doc.edrEnabled) {
+                    DarkroomPillButton("EDR", systemImage: "sun.max", isActive: doc.edrEnabled, compact: true) {
                         doc.edrEnabled.toggle()
                         doc.applyDisplayOptions()
                     }
-                    VelocityPillButton("Auto Lens", systemImage: "camera.aperture", isActive: doc.autoLensEnabled) {
+                    DarkroomPillButton("Auto Lens", systemImage: "camera.aperture", isActive: doc.autoLensEnabled, compact: true) {
                         doc.autoLensEnabled.toggle()
                         doc.applyDisplayOptions()
                     }
@@ -999,28 +999,6 @@ public struct VelocityShootPrototype: View {
 
     // MARK: - Dialog Actions
 
-    private func presentOpenPanel(allowDirectory: Bool) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = allowDirectory
-        panel.allowsMultipleSelection = false
-        panel.title = "Open RAW Photo or Shoot Folder"
-        if panel.runModal() == .OK, let url = panel.url {
-            doc.openURL(url)
-        }
-    }
-
-    private func matchLookDialog() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.title = "Match Look — Choose Reference Photo"
-        if panel.runModal() == .OK, let url = panel.url {
-            doc.runMatchLook(refURL: url, impact: Float(impactPercent / 100.0))
-        }
-    }
-
     private func exportStill(extension ext: String, quality: Int, bpp: Int) {
         guard let url = saveURL(extension: ext, suffix: bpp == 16 ? "-master" : "") else { return }
         _ = doc.exportFull(to: url, quality: quality, bpp: bpp)
@@ -1038,14 +1016,7 @@ public struct VelocityShootPrototype: View {
 
     private func saveURL(extension ext: String, suffix: String) -> URL? {
         let base = doc.currentPhotoURL?.deletingPathExtension().lastPathComponent ?? "bt_delivery"
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.title = "Deliver"
-        panel.nameFieldStringValue = "\(base)\(suffix).\(ext)"
-        if let type = UTType(filenameExtension: ext) {
-            panel.allowedContentTypes = [type]
-        }
-        return panel.runModal() == .OK ? panel.url : nil
+        return PipeDocument.runSavePanel(title: "Deliver", defaultName: "\(base)\(suffix).\(ext)", allowedExtension: ext)
     }
 }
 
@@ -1329,7 +1300,7 @@ private struct VelocityAccordion: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(BTTheme.textMuted)
-            TextField("Search 46 modules — \"dehaze\", \"sharpen\", \"film\"", text: $query)
+            TextField("Search \(ModuleCatalog.all.count) modules — \"dehaze\", \"sharpen\", \"film\"", text: $query)
                 .textFieldStyle(.plain)
                 .font(BTTheme.fontLabel)
                 .foregroundStyle(BTTheme.textPrimary)
@@ -1395,77 +1366,6 @@ private struct VelocityAccordion: View {
 
 // MARK: - Small Components
 
-private struct VelocityPillButton: View {
-    let title: String
-    let systemImage: String?
-    let isActive: Bool
-    let accent: Color
-    let action: () -> Void
-
-    @State private var isHovering = false
-
-    init(
-        _ title: String,
-        systemImage: String? = nil,
-        isActive: Bool = false,
-        accent: Color = BTTheme.accentAmber,
-        action: @escaping () -> Void
-    ) {
-        self.title = title
-        self.systemImage = systemImage
-        self.isActive = isActive
-        self.accent = accent
-        self.action = action
-    }
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 10.5, weight: .medium))
-                }
-                Text(title)
-                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
-            }
-            .foregroundStyle(isActive ? accent : (isHovering ? BTTheme.textPrimary : BTTheme.textSecondary))
-            .padding(.horizontal, BTSpace.sm)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.sm)
-                    .fill(isActive ? accent.opacity(0.16) : (isHovering ? BTTheme.controlSurface : BTTheme.panelSurface))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.sm)
-                    .strokeBorder(isActive ? accent.opacity(0.45) : BTTheme.hairline, lineWidth: 0.75)
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-    }
-}
-
-private struct VelocityBadge: View {
-    let text: String
-    let tint: Color
-
-    init(_ text: String, tint: Color = BTTheme.accentAmber) {
-        self.text = text
-        self.tint = tint
-    }
-
-    var body: some View {
-        Text(text)
-            .font(BTTheme.fontBadge)
-            .monospacedDigit()
-            .foregroundStyle(tint)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(tint.opacity(0.14)))
-            .overlay(Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 0.75))
-    }
-}
-
 private struct VelocityExportCard: View {
     let title: String
     let subtitle: String
@@ -1500,14 +1400,7 @@ private struct VelocityExportCard: View {
             .padding(.horizontal, BTSpace.md)
             .padding(.vertical, BTSpace.sm)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .fill(isHovering ? BTTheme.controlSurface : BTTheme.panelSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-            )
+            .btCard(BTRadius.md, fill: isHovering ? BTTheme.controlSurface : BTTheme.panelSurface)
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
@@ -1525,7 +1418,7 @@ private struct VelocityScrubChrome: View {
                     .font(.system(size: 10, weight: .medium))
                 Text("Drag vertically to scrub EV")
                     .font(BTTheme.fontCaption)
-                VelocityBadge(String(format: "%+.2f EV", doc.paramDouble(op: "exposure", key: "exposure", fallback: 0)))
+                DarkroomBadge(String(format: "%+.2f EV", doc.paramDouble(op: "exposure", key: "exposure", fallback: 0)))
             }
             .foregroundStyle(BTTheme.textSecondary)
             .padding(.horizontal, BTSpace.md)

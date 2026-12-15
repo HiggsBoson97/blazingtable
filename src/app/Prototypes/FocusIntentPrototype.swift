@@ -14,7 +14,7 @@ fileprivate enum FocusTab: String, CaseIterable, Identifiable {
         case .light: return "Light"
         case .color: return "Color"
         case .masks: return "Masks"
-        case .all:   return "All 46"
+        case .all:   return "All \(ModuleCatalog.all.count)"
         }
     }
 
@@ -32,7 +32,7 @@ fileprivate enum FocusTab: String, CaseIterable, Identifiable {
         case .light: return "Exposure, tone curve, presence and optics"
         case .color: return "White balance, color wheels and HSL equalizer"
         case .masks: return "AI subject, sky, skin and background masks"
-        case .all:   return "Every one of the 46 native Metal IOPs"
+        case .all:   return "Every one of the \(ModuleCatalog.all.count) native Metal IOPs"
         }
     }
 }
@@ -163,7 +163,11 @@ public struct FocusIntentPrototype: View {
 
             soloToggle
 
-            filmstripToggle
+            CompactIconToggle(
+                systemImage: "rectangle.bottomthird.inset.filled",
+                isOn: doc.showFilmstrip,
+                helpText: "Filmstrip (F)"
+            ) { doc.showFilmstrip.toggle() }
         }
         .padding(.horizontal, BTSpace.md)
         .frame(height: 42)
@@ -186,33 +190,15 @@ public struct FocusIntentPrototype: View {
     }
 
     private var soloToggle: some View {
-        Button {
-            withAnimation(.easeOut(duration: 0.18)) {
-                doc.isSoloCanvas.toggle()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "rectangle.center.inset.filled")
-                    .font(.system(size: 11, weight: .medium))
-                Text("Solo")
-                    .font(.system(size: 11, weight: doc.isSoloCanvas ? .semibold : .medium))
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .foregroundStyle(doc.isSoloCanvas ? BTTheme.accentAmber : BTTheme.textSecondary)
-            .padding(.horizontal, 9)
-            .frame(height: 26)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .fill(doc.isSoloCanvas ? BTTheme.accentAmber.opacity(0.16) : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .strokeBorder(doc.isSoloCanvas ? BTTheme.accentAmber.opacity(0.45) : Color.clear, lineWidth: 0.75)
-            )
-            .contentShape(Rectangle())
+        DarkroomChipButton(
+            title: "Solo", systemImage: "rectangle.center.inset.filled",
+            isActive: doc.isSoloCanvas, activeText: BTTheme.accentAmber,
+            inactiveText: BTTheme.textSecondary, activeFill: BTTheme.accentAmber.opacity(0.16),
+            activeStroke: BTTheme.accentAmber.opacity(0.45), height: 26,
+            cornerRadius: BTRadius.md, weightWhenInactive: .medium, fixedSizeLabel: true
+        ) {
+            withAnimation(.easeOut(duration: 0.18)) { doc.isSoloCanvas.toggle() }
         }
-        .buttonStyle(.plain)
         .help("Solo canvas — hide the inspector for a pure full-bleed view (Tab)")
     }
 
@@ -223,123 +209,46 @@ public struct FocusIntentPrototype: View {
             compareSegment("2-Up", mode: .sideBySide)
         }
         .padding(2)
-        .background(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .fill(BTTheme.panelSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-        )
+        .btCard(BTRadius.md, fill: BTTheme.panelSurface)
     }
 
     private func compareSegment(_ title: String, mode: CompareMode) -> some View {
         let active = doc.compareMode == mode
-        return Button {
+        return DarkroomChipButton(title: title, isActive: active) {
             doc.compareMode = active ? .off : mode
-        } label: {
-            Text(title)
-                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? BTTheme.canvasWell : BTTheme.textSecondary)
-                .padding(.horizontal, 9)
-                .frame(height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.sm)
-                        .fill(active ? BTTheme.accentAmber : Color.clear)
-                )
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .help(mode.label)
     }
 
     private var zoomPills: some View {
         HStack(spacing: 2) {
-            zoomPill("Fit", active: doc.zoomScale <= 1.0001) {
-                doc.resetZoom()
-            }
-            zoomPill("100%", active: doc.zoomScale > 1.0001) {
-                doc.zoomTo100()
-            }
+            zoomPill("Fit", active: doc.zoomScale <= 1.0001) { doc.resetZoom() }
+            zoomPill("100%", active: doc.zoomScale > 1.0001) { doc.zoomTo100() }
         }
         .padding(2)
-        .background(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .fill(BTTheme.panelSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-        )
+        .btCard(BTRadius.md, fill: BTTheme.panelSurface)
     }
 
     private func zoomPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? BTTheme.textPrimary : BTTheme.textMuted)
-                .padding(.horizontal, 9)
-                .frame(height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.sm)
-                        .fill(active ? BTTheme.controlSurface : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        DarkroomChipButton(
+            title: title, isActive: active,
+            activeText: BTTheme.textPrimary, inactiveText: BTTheme.textMuted,
+            activeFill: BTTheme.controlSurface, action: action
+        )
     }
 
     private func quickTrigger(
-        _ title: String,
-        symbol: String,
-        isActive: Bool,
-        tint: Color = BTTheme.accentAmber,
-        action: @escaping () -> Void
+        _ title: String, symbol: String, isActive: Bool,
+        tint: Color = BTTheme.accentAmber, action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .medium))
-                Text(title)
-                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
-            }
-            .foregroundStyle(isActive ? tint : BTTheme.textSecondary)
-            .padding(.horizontal, 9)
-            .frame(height: 26)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .fill(isActive ? tint.opacity(0.16) : BTTheme.controlSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .strokeBorder(isActive ? tint.opacity(0.45) : BTTheme.hairline, lineWidth: 0.75)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        DarkroomChipButton(
+            title: title, systemImage: symbol, isActive: isActive,
+            activeText: tint, inactiveText: BTTheme.textSecondary,
+            activeFill: tint.opacity(0.16), inactiveFill: BTTheme.controlSurface,
+            activeStroke: tint.opacity(0.45), inactiveStroke: BTTheme.hairline,
+            height: 26, cornerRadius: BTRadius.md, weightWhenInactive: .medium, action: action
+        )
         .help(title)
-    }
-
-    private var filmstripToggle: some View {
-        Button {
-            doc.showFilmstrip.toggle()
-        } label: {
-            Image(systemName: "rectangle.bottomthird.inset.filled")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(doc.showFilmstrip ? BTTheme.accentAmber : BTTheme.textSecondary)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.md)
-                        .fill(doc.showFilmstrip ? BTTheme.accentAmber.opacity(0.16) : Color.clear)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: BTRadius.md)
-                        .strokeBorder(doc.showFilmstrip ? BTTheme.accentAmber.opacity(0.45) : Color.clear, lineWidth: 0.75)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Filmstrip (F)")
     }
 
     // MARK: Right Inspector Shell
@@ -443,24 +352,12 @@ public struct FocusIntentPrototype: View {
     }
 
     private func scopeModePill(_ mode: ScopeMode) -> some View {
-        let active = scopeMode == mode
-        return Button {
-            scopeMode = mode
-        } label: {
-            Text(mode.shortLabel)
-                .font(.system(size: 9, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? BTTheme.textPrimary : BTTheme.textMuted)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.sm)
-                        .fill(active ? BTTheme.controlSurface : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        DarkroomChipButton(
+            title: mode.shortLabel, isActive: scopeMode == mode,
+            activeText: BTTheme.textPrimary, inactiveText: BTTheme.textMuted,
+            activeFill: BTTheme.controlSurface, height: 18, horizontalPadding: 5,
+            fontSize: 9, weightWhenInactive: .medium, fixedSizeLabel: true
+        ) { scopeMode = mode }
         .help(mode.helpText)
     }
 
@@ -645,43 +542,29 @@ public struct FocusIntentPrototype: View {
             .foregroundStyle(BTTheme.textMuted)
 
         HStack(spacing: BTSpace.xs) {
-            sharpenPreset("Deblur", coarse: 1.06, medium: 1.30, fine: 1.00)
-            sharpenPreset("Crisp", coarse: 1.18, medium: 1.15, fine: 1.10)
-            sharpenPreset("Portrait", coarse: 1.05, medium: 0.88, fine: 0.95)
+            sharpenPreset("Deblur", coarse: 1.06, fine: 1.00)
+            sharpenPreset("Crisp", coarse: 1.18, fine: 1.10)
+            sharpenPreset("Portrait", coarse: 1.05, fine: 0.95)
         }
     }
 
-    private func sharpenPreset(_ title: String, coarse: Double, medium: Double, fine: Double) -> some View {
+    private func sharpenPreset(_ title: String, coarse: Double, fine: Double) -> some View {
         let active =
             abs(doc.paramDouble(op: "contrastntexture", key: "gain_coarse", fallback: 1.0) - coarse) < 0.001 &&
-            abs(doc.paramDouble(op: "contrastntexture", key: "gain_medium", fallback: 1.0) - medium) < 0.001 &&
             abs(doc.paramDouble(op: "contrastntexture", key: "gain_fine", fallback: 1.0) - fine) < 0.001
-        return Button {
+        return DarkroomChipButton(
+            title: title, isActive: active,
+            activeText: BTTheme.accentAmber, inactiveText: BTTheme.textSecondary,
+            activeFill: BTTheme.accentAmber.opacity(0.16), inactiveFill: BTTheme.controlSurface,
+            activeStroke: BTTheme.accentAmber.opacity(0.45), inactiveStroke: BTTheme.hairline,
+            fontSize: 10.5, weightWhenInactive: .medium, fixedSizeLabel: true, expand: true
+        ) {
             doc.beginCoalescedEdit()
             doc.setParam(op: "contrastntexture", key: "gain_coarse", value: .double(coarse))
-            doc.setParam(op: "contrastntexture", key: "gain_medium", value: .double(medium))
             doc.setParam(op: "contrastntexture", key: "gain_fine", value: .double(fine))
             doc.endCoalescedEdit()
             doc.showToast("Sharpen: \(title)")
-        } label: {
-            Text(title)
-                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? BTTheme.accentAmber : BTTheme.textSecondary)
-                .lineLimit(1)
-                .fixedSize()
-                .frame(maxWidth: .infinity)
-                .frame(height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.sm)
-                        .fill(active ? BTTheme.accentAmber.opacity(0.16) : BTTheme.controlSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: BTRadius.sm)
-                        .strokeBorder(active ? BTTheme.accentAmber.opacity(0.45) : BTTheme.hairline, lineWidth: 0.75)
-                )
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .help("\(title) capture sharpening")
     }
 
@@ -876,14 +759,7 @@ public struct FocusIntentPrototype: View {
             }
             .padding(.horizontal, BTSpace.sm)
             .frame(height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .fill(BTTheme.chromeBase)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-            )
+            .btCard(BTRadius.md, fill: BTTheme.chromeBase)
 
             categoryFilterRow
 
@@ -932,11 +808,9 @@ public struct FocusIntentPrototype: View {
                 .fixedSize()
                 .padding(.horizontal, 8)
                 .frame(height: 22)
-                .background(
-                    Capsule().fill(active ? BTTheme.accentAmber.opacity(0.16) : BTTheme.controlSurface)
-                )
-                .overlay(
-                    Capsule().strokeBorder(active ? BTTheme.accentAmber.opacity(0.45) : BTTheme.hairline, lineWidth: 0.75)
+                .btCapsule(
+                    fill: active ? BTTheme.accentAmber.opacity(0.16) : BTTheme.controlSurface,
+                    stroke: active ? BTTheme.accentAmber.opacity(0.45) : BTTheme.hairline
                 )
                 .contentShape(Capsule())
         }
@@ -1002,26 +876,11 @@ public struct FocusIntentPrototype: View {
     }
 
     private func stackOrderChip(_ order: FocusStackOrder) -> some View {
-        let active = stackOrder == order
-        return Button {
-            stackOrder = order
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: order.symbol)
-                    .font(.system(size: 9.5, weight: .semibold))
-                Text(order.title)
-                    .font(.system(size: 10.5, weight: active ? .semibold : .regular))
-            }
-            .foregroundStyle(active ? BTTheme.textPrimary : BTTheme.textMuted)
-            .frame(maxWidth: .infinity)
-            .frame(height: 22)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.sm)
-                    .fill(active ? BTTheme.controlSurface : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        DarkroomChipButton(
+            title: order.title, systemImage: order.symbol, isActive: stackOrder == order,
+            activeText: BTTheme.textPrimary, inactiveText: BTTheme.textMuted,
+            activeFill: BTTheme.controlSurface, fontSize: 10.5, expand: true
+        ) { stackOrder = order }
         .help(order.hint)
     }
 
@@ -1063,7 +922,7 @@ public struct FocusIntentPrototype: View {
                 Button("Move Earlier in Pipeline") { moveOp(item, by: -1) }
                 Button("Move Later in Pipeline") { moveOp(item, by: 1) }
                 Divider()
-                Button("Open in All 46") {
+                Button("Open in All \(ModuleCatalog.all.count)") {
                     doc.activeDevelopTab = FocusTab.all.rawValue
                     catalogQuery = name
                 }
@@ -1147,7 +1006,7 @@ public struct FocusIntentPrototype: View {
 
     /// Exact order `serialize_pipestate_to_json()` emits, i.e. the real Metal pixelpipe.
     private static let pixelpipeOrder: [String] = [
-        "flip", "hotpixels", "rawdenoise", "cacorrect", "cacorrectrgb",
+        "temperature", "flip", "hotpixels", "rawdenoise", "cacorrectrgb", "cacorrect",
         "ashift", "exposure", "crop", "toneequal", "denoiseprofile",
         "diffuse", "hazeremoval", "lens", "channelmixerrgb", "primaries",
         "rgblevels", "colorequal", "colorharmonizer", "contrastntexture",
@@ -1156,7 +1015,7 @@ public struct FocusIntentPrototype: View {
         "grain", "bilat", "nlmeans", "sharpen", "highpass", "lowpass",
         "soften", "censorize", "borders", "enlargecanvas", "dither",
         "sigmoid", "agx", "filmicrgb", "ai_raw_denoise", "ai_denoise",
-        "ai_mask", "ai_upscale"
+        "ai_mask", "rasterfile", "ai_upscale"
     ]
 
     private func moveOp(_ item: PipeOpInstance, by delta: Int) {
@@ -1270,14 +1129,7 @@ public struct FocusIntentPrototype: View {
                     .padding(.bottom, BTSpace.sm)
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .fill(isExpanded ? BTTheme.chromeBase : Color.clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .strokeBorder(isExpanded ? BTTheme.hairline : Color.clear, lineWidth: 0.75)
-        )
+        .btCard(BTRadius.md, fill: isExpanded ? BTTheme.chromeBase : Color.clear, stroke: isExpanded ? BTTheme.hairline : Color.clear)
     }
 
     private func sectionLabel(_ text: String) -> some View {
@@ -1346,12 +1198,11 @@ fileprivate struct DarkroomWhiteBalanceSliders: View {
 
     var body: some View {
         OpticalSlider(
-            label: "Temperature",
-            value: doc.doubleBinding(op: "channelmixerrgb", key: "temperature", fallback: 5003.0),
-            range: 2000.0...12000.0,
-            defaultValue: 5003.0,
-            unit: " K",
-            precision: 0,
+            label: "Warmth (X)",
+            value: doc.doubleBinding(op: "channelmixerrgb", key: "x", fallback: 0.3127),
+            range: 0.15...0.65,
+            defaultValue: 0.3127,
+            precision: 4,
             gradient: SliderGradient.temp.colors,
             onEditingChanged: doc.coalesceHandler
         )
@@ -1554,8 +1405,7 @@ fileprivate struct DarkroomAiMaskPanel: View {
             .foregroundStyle(BTTheme.textPrimary)
             .padding(.horizontal, BTSpace.sm)
             .frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.controlSurface))
-            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+            .btCard(BTRadius.md, fill: BTTheme.controlSurface)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1602,7 +1452,7 @@ fileprivate struct DarkroomAiMaskPanel: View {
             .buttonStyle(.plain)
 
             Button {
-                doc.removeOpInstance("exposure", instance: layer.instance)
+                doc.removeInstance(op: "exposure", instance: layer.instance)
                 if selectedMaskInstance == layer.instance {
                     selectedMaskInstance = nil
                 }
@@ -1636,7 +1486,7 @@ fileprivate enum ApertureIntent: String, CaseIterable, Identifiable {
         case .aiMask:  return "AI Mask"
         case .crop:    return "Crop"
         case .detail:  return "Detail"
-        case .catalog: return "All 46"
+        case .catalog: return "All \(ModuleCatalog.all.count)"
         }
     }
     var symbol: String {
@@ -1843,19 +1693,13 @@ public struct ApertureCanvasPrototype: View {
     }
 
     private func dockButton(title: String, symbol: String, isActive: Bool, accent: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: symbol).font(.system(size: 12, weight: .medium))
-                Text(title).font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
-            }
-            .foregroundStyle(isActive ? accent : BTTheme.textSecondary)
-            .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(isActive ? accent.opacity(0.16) : Color.clear))
-            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(isActive ? accent.opacity(0.42) : Color.clear, lineWidth: 0.75))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        DarkroomChipButton(
+            title: title, systemImage: symbol, isActive: isActive,
+            activeText: accent, inactiveText: BTTheme.textSecondary,
+            activeFill: accent.opacity(0.16), activeStroke: accent.opacity(0.42),
+            height: 34, horizontalPadding: 10, cornerRadius: BTRadius.md,
+            fontSize: 11.5, weightWhenInactive: .medium, action: action
+        )
         .help(title)
     }
 
@@ -2003,8 +1847,7 @@ public struct ApertureCanvasPrototype: View {
                         Button { doc.applyPreset(op: spec.op, instance: 0, preset: preset) } label: {
                             Text(preset.name).font(.system(size: 10.5, weight: .medium)).foregroundStyle(BTTheme.textPrimary)
                                 .padding(.horizontal, 8).frame(height: 22)
-                                .background(Capsule().fill(BTTheme.controlSurface))
-                                .overlay(Capsule().strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+                                .btCapsule(fill: BTTheme.controlSurface)
                         }.buttonStyle(.plain)
                     }
                 }
@@ -2054,8 +1897,7 @@ public struct ApertureCanvasPrototype: View {
                 }
             }
             .padding(2)
-            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.chromeBase))
-            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+            .btCard(BTRadius.md, fill: BTTheme.chromeBase)
 
             switch colorDeck {
             case .wheels: FourWayColorWheelsView(doc: doc)
@@ -2090,8 +1932,7 @@ public struct ApertureCanvasPrototype: View {
         Button { doc.applyCropAspect(ratio) } label: {
             Text(title).font(.system(size: 10.5, weight: .medium)).foregroundStyle(BTTheme.textSecondary)
                 .padding(.horizontal, 7).frame(height: 22)
-                .background(Capsule().fill(BTTheme.controlSurface))
-                .overlay(Capsule().strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+                .btCapsule(fill: BTTheme.controlSurface)
         }.buttonStyle(.plain)
     }
 
@@ -2121,7 +1962,7 @@ public struct ApertureCanvasPrototype: View {
         return VStack(alignment: .leading, spacing: BTSpace.sm) {
             HStack(spacing: BTSpace.xs) {
                 Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(BTTheme.textMuted)
-                TextField("Search 46 tools", text: $catalogQuery).textFieldStyle(.plain).font(.system(size: 11.5)).foregroundStyle(BTTheme.textPrimary)
+                TextField("Search \(ModuleCatalog.all.count) tools", text: $catalogQuery).textFieldStyle(.plain).font(.system(size: 11.5)).foregroundStyle(BTTheme.textPrimary)
             }
             .padding(.horizontal, BTSpace.sm).frame(height: 28)
             .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.controlSurface))

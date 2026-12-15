@@ -1366,7 +1366,13 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
         pm.optional = p.optional;
         pm.effect = p.native_only ? "carried" : p.effect;
         pm.allowed = p.allowed;
-        if (!p.alias_of.empty()) pm.alias_of = p.alias_of;
+        if (!p.alias_of.empty()) {
+          pm.alias_of = p.alias_of;
+        } else if (p.kind == ParamKind::Float || p.kind == ParamKind::Int ||
+                   p.kind == ParamKind::UInt || p.kind == ParamKind::Bool) {
+          pm.default_value = p.def;
+          pm.has_default = true;
+        }
         // A ParamSpec alias ("gray" -> grey_source, "ev" -> exposure) is published
         // as its own entry pointing at the canonical key.
         const char* alias = p.alias;
@@ -1376,6 +1382,7 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
           EngineParamMeta am = canonical;
           am.key = alias;
           am.alias_of = canonical.key;
+          am.has_default = false;
           m.params.push_back(std::move(am));
         }
       }
@@ -1478,6 +1485,16 @@ std::string engine_op_catalog_json() {
       if (!p.alias_of.empty()) os << ",\"alias_of\":\"" << json_escape(p.alias_of) << "\"";
       if (p.optional) os << ",\"optional\":true";
       if (p.effect != "pixels") os << ",\"effect\":\"" << json_escape(p.effect) << "\"";
+      if (p.has_default) {
+        os << ",\"default\":";
+        if (p.type == "boolean") {
+          os << (p.default_value != 0.0 ? "true" : "false");
+        } else if (p.type == "integer") {
+          os << int64_t(std::llround(p.default_value));
+        } else {
+          os << (std::isfinite(p.default_value) ? p.default_value : 0.0);
+        }
+      }
       os << "}";
     }
     os << "}}";
