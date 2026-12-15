@@ -77,6 +77,81 @@ bool engine_applies_op(const std::string& op);
 // Escapes a string for JSON emission.
 std::string json_escape(const std::string& s);
 
+// =============================================================================
+// Canonical mask schema constants & validation (ONE source of truth).
+//
+// Shared by:
+//   * `engine_mask_schema_json()`    (`blazingtable schema masks` / `all`)
+//   * `get_edit_spec_schema()`       (`blazingtable schema edit-spec`)
+//   * `validate_mask_json()`         (called BEFORE coercion by parse_json_mask,
+//                                     lower_edit_spec, btgrade_codec, and
+//                                     StudioKernel via mask_from_json_object)
+//   * `bt::studio::validate_graph()` (`src/studio/grade_graph.cpp`)
+// =============================================================================
+inline constexpr const char* kSupportedMaskSpaces[] = {"upright", "sensor"};
+inline constexpr std::size_t kSupportedMaskSpaceCount =
+    sizeof(kSupportedMaskSpaces) / sizeof(kSupportedMaskSpaces[0]);
+
+inline constexpr const char* kSupportedMaskShapeTypes[] = {
+    "ellipse", "circle", "gradient", "brush", "path"};
+inline constexpr std::size_t kSupportedMaskShapeTypeCount =
+    sizeof(kSupportedMaskShapeTypes) / sizeof(kSupportedMaskShapeTypes[0]);
+
+inline constexpr const char* kSupportedMaskShapeOps[] = {
+    "union", "intersect", "intersection", "diff", "difference"};
+inline constexpr std::size_t kSupportedMaskShapeOpCount =
+    sizeof(kSupportedMaskShapeOps) / sizeof(kSupportedMaskShapeOps[0]);
+
+inline constexpr const char* kSupportedMaskCombines[] = {"exclusive", "inclusive"};
+inline constexpr std::size_t kSupportedMaskCombineCount =
+    sizeof(kSupportedMaskCombines) / sizeof(kSupportedMaskCombines[0]);
+
+inline constexpr const char* kSupportedMaskBlendModes[] = {
+    "normal", "multiply", "luminance", "lightness", "chroma"};
+inline constexpr std::size_t kSupportedMaskBlendModeCount =
+    sizeof(kSupportedMaskBlendModes) / sizeof(kSupportedMaskBlendModes[0]);
+
+inline constexpr float kDefaultBrushHalfWidth = 0.01f;
+
+inline bool is_in_string_table(const std::string& value, const char* const* table, std::size_t count) {
+  for (std::size_t i = 0; i < count; ++i) {
+    if (value == table[i]) return true;
+  }
+  return false;
+}
+
+inline bool is_supported_mask_space(const std::string& space) {
+  return is_in_string_table(space, kSupportedMaskSpaces, kSupportedMaskSpaceCount);
+}
+inline bool is_supported_mask_shape_type(const std::string& type) {
+  return is_in_string_table(type, kSupportedMaskShapeTypes, kSupportedMaskShapeTypeCount);
+}
+inline bool is_supported_mask_shape_op(const std::string& op) {
+  return is_in_string_table(op, kSupportedMaskShapeOps, kSupportedMaskShapeOpCount);
+}
+inline bool is_supported_mask_combine(const std::string& combine) {
+  return is_in_string_table(combine, kSupportedMaskCombines, kSupportedMaskCombineCount);
+}
+inline bool is_supported_mask_blend_mode(const std::string& mode) {
+  return is_in_string_table(mode, kSupportedMaskBlendModes, kSupportedMaskBlendModeCount);
+}
+
+// Strict pre-coercion mask JSON validator. Fails loudly with typed boundary
+// codes (`INVALID_MASK_SHAPE_TYPE`, `INVALID_MASK_SHAPE_OP`,
+// `INVALID_MASK_COMBINE`, `INVALID_MASK_BLEND_MODE`, `INVALID_MASK_NUMERIC`,
+// `INVALID_MASK_BRUSH_POINT`, `INVALID_PARAMETRIC_HZ_RANGE`,
+// `EMPTY_PARAMETRIC_MASK`, `INVALID_RASTER_MASK_REF`, `UNKNOWN_AI_MODE`,
+// `MISSING_AI_PROMPT`, `MISSING_EXEMPLAR_BOX`, `INVALID_PARAM_VALUE`).
+bool validate_mask_json(const JsonVal& jmask,
+                        std::vector<DiagnosticIssue>& diags,
+                        const std::string& ptr = "/mask",
+                        const std::string& op = "",
+                        int32_t inst = 0);
+
+// Canonical mask JSON object serializer shared by `serialize_pipestate_to_json`
+// and `src/studio/btgrade_boundary.cpp`.
+std::string emit_mask_json_text(const ModuleMask& mask);
+
 // Transform upright [0..1] normalized coordinates + angle (deg) to sensor space
 // for standard EXIF orientations (1=normal, 3=180, 6=90CW, 8=90CCW).
 void upright_to_sensor_point(float ux, float uy, int32_t exif_orient, float& sx, float& sy);

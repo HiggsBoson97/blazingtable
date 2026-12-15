@@ -1,5 +1,4 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "gpu_uniforms.h"
 
 // =============================================================================
 // Blazingtable — Native Fujifilm X-Trans (6x6 CFA) demosaic, pure FP32 Metal 4.
@@ -20,26 +19,6 @@ using namespace metal;
 // so threadgroup SRAM stays ~5 KB and 60+ MP sensors are dispatched in a single
 // pass with no host round-trips.
 // =============================================================================
-
-// Mirrors `XTransPrepUniformsGPU` in src/metal/metal_engine.mm (byte-identical).
-struct XTransPrepUniforms {
-  uint raw_width;
-  uint raw_height;
-  uint crop_left;
-  uint crop_top;
-  uint out_width;
-  uint out_height;
-  uint hl_enabled;
-  uint _pad0;
-  float4 black;      // per channel: x=R, y=G, z=B
-  float4 wb_mul;     // per channel: x=R, y=G, z=B
-  float white;
-  float hl_clip;
-  float rcd_inv_scale;  // unused here, kept for parity of the shared uniform layout
-  float _pad1;
-  uchar xtrans[36];  // 6x6 CFA tags: 0 = R, 1 = G, 2 = B
-  uchar _pad2[12];
-};
 
 #define XT_TW 24                 // threadgroup patch width (16 core + 2*4 halo)
 #define XT_TN (XT_TW * XT_TW)    // 576

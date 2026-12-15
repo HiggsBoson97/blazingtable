@@ -1,8 +1,7 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "pointwise_math.h"
 
 // =============================================================================
-// Blazingtable v0.4.0 — Complete Modern Spatial/Geo/LUT FP32 Kernels
+// Blazingtable v0.9.4 — Complete Modern Spatial/Geo/LUT FP32 Kernels
 // Pure FP32 scene-linear Metal 4 kernels for:
 //   - hotpixels (pre-demosaic Bayer median outlier removal)
 //   - rawdenoise (pre-demosaic Bayer threshold)
@@ -18,104 +17,6 @@ using namespace metal;
 //   - grain + dither (deterministic hash photographic grain + TPDF dither)
 //   - borders + enlargecanvas (framing & canvas expansion)
 // =============================================================================
-
-struct HotPixelsUniforms {
-  uint raw_width;
-  uint raw_height;
-  float threshold;
-  float strength;
-};
-
-struct CaCorrectRgbUniforms {
-  uint width;
-  uint height;
-  float radius;
-  float strength;
-};
-
-struct AShiftLensUniforms {
-  uint src_w;
-  uint src_h;
-  uint dst_w;
-  uint dst_h;
-  float4 h_row0;   // inverse 3x3 homography row 0
-  float4 h_row1;
-  float4 h_row2;
-  float k1;        // Brown-Conrady radial k1
-  float k2;        // Brown-Conrady radial k2
-  float tca_r;
-  float tca_b;
-  float vig_corr;
-  float par;            // scalepixels aspect ratio
-  float lens_sharpness; // v0.7.0 spatially-varying corner-to-center lens sharpness opt (0..1)
-  float _pad1;
-};
-
-struct HazeUniforms {
-  uint width;
-  uint height;
-  float strength;
-  float distance;
-  float4 airlight;
-};
-
-struct Lut3DUniforms {
-  uint width;
-  uint height;
-  uint colorspace;  // 0=sRGB, 1=AdobeRGB, 2=Rec2020
-  uint has_mask;
-  float opacity;
-  float _pad0;
-  float _pad1;
-  float _pad2;
-  float4 dom_min;
-  float4 dom_max;
-};
-
-struct LocalContrastUniforms {
-  uint width;
-  uint height;
-  uint mode;        // 0=contrastntexture, 1=bilat, 2=sharpen, 3=highpass, 4=lowpass, 5=soften
-  uint radius;
-  float f0;
-  float f1;
-  float f2;
-  float f3;
-};
-
-struct BlurCensorUniforms {
-  uint width;
-  uint height;
-  uint mode;        // 0=gaussian/lens, 1=motion, 2=censorize
-  uint radius;
-  float angle_rad;
-  float pixelate;
-  uint has_mask;
-  float opacity;
-};
-
-struct GrainDitherUniforms {
-  uint width;
-  uint height;
-  uint grain_en;
-  uint dither_en;
-  float grain_strength;  // 0..1
-  float grain_scale;
-  float midtones_bias;
-  float dither_amp;
-};
-
-struct BordersUniforms {
-  uint src_w;
-  uint src_h;
-  uint dst_w;
-  uint dst_h;
-  uint off_x;
-  uint off_y;
-  uint _pad0;
-  uint _pad1;
-  float4 fill_color;
-};
 
 static inline float3 lin_rec2020_to_srgb_oetf(float3 rgb) {
   float r =  1.6604910f * rgb.r - 0.5876411f * rgb.g - 0.0728499f * rgb.b;
@@ -285,13 +186,6 @@ kernel void ashift_lens_warp_f4(device const float4* src [[buffer(0)]],
 
 // 2-Pass Separable Multi-Scale Luminance Radial Optical Deconvolution / USM (sigma=1.35 + 2.85 px)
 // with Adaptive Noise-Floor Coring & 5x5 Local Anti-Halo Clamping (<1% overshoot, zero color fringe)
-struct LensSharpUniforms {
-  uint width;
-  uint height;
-  float strength;
-  float _pad0;
-};
-
 static inline float rec2020_y(float3 rgb) {
   return dot(max(rgb, 0.0f), float3(0.2627f, 0.6780f, 0.0593f));
 }
@@ -598,32 +492,15 @@ kernel void blurs_censor_f4(device const float4* src [[buffer(0)]],
 // =============================================================================
 // 8. DETERMINISTIC FILM GRAIN & TPDF DITHER (Bit-Identical Across Runs!)
 // =============================================================================
-static inline float hash12(uint2 p, uint seed) {
-  uint h = p.x * 374761393u + p.y * 668265263u + seed * 1442695041u;
-  h = (h ^ (h >> 13)) * 1274126177u;
-  return float(h ^ (h >> 16)) * (1.0f / 4294967296.0f);
-}
-
 kernel void grain_dither_f4(device const float4* src [[buffer(0)]],
                             device float4* dst [[buffer(1)]],
                             constant GrainDitherUniforms& u [[buffer(2)]],
                             uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
-  float3 rgb = src[idx].rgb;
-  if (u.grain_en) {
-    uint2 cell = gid / max(uint(round(u.grain_scale / 1600.0f)), 1u);
-    float n = (hash12(cell, 11u) + hash12(cell, 29u) - 1.0f);
-    float y = max(dot(rgb, float3(0.2627f, 0.6780f, 0.0593f)), 0.0f);
-    // Midtone bell envelope (strongest in midtones, gentle in shadows/highlights)
-    float mid_env = 4.0f * clamp(y, 0.0f, 1.0f) * (1.0f - clamp(y, 0.0f, 1.0f));
-    float amp = u.grain_strength * 0.14f * mix(0.35f, 1.0f, pow(mid_env, max(u.midtones_bias, 0.25f)));
-    rgb = max(rgb + float3(n * amp), 0.0f);
-  }
-  if (u.dither_en) {
-    float tpdf = (hash12(gid, 97u) - hash12(gid, 131u)) * u.dither_amp;
-    rgb = max(rgb + float3(tpdf), 0.0f);
-  }
+  float3 rgb = pw_grain_dither(src[idx].rgb, gid, u.grain_en, u.dither_en,
+                               u.grain_strength, u.grain_scale,
+                               u.midtones_bias, u.dither_amp);
   dst[idx] = float4(rgb, 1.0f);
 }
 

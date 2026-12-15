@@ -316,9 +316,8 @@ struct BlazingtableRootView: View {
                 .animation(.easeOut(duration: 0.16), value: doc.statusToast)
             }
 
-            // Global ⌘K palette — identical behaviour from Develop, Canvas and Cull.
-            // (Develop paints its own richer palette, so only Canvas/Cull need this one.)
-            if doc.showCommandPalette, doc.activePrototype != .focus {
+            // Global ⌘K palette — shared across Develop, Canvas, and Cull.
+            if doc.showCommandPalette {
                 GlobalCommandPaletteOverlay(doc: doc)
                     .transition(.opacity)
                     .zIndex(40)
@@ -342,16 +341,16 @@ struct BlazingtableRootView: View {
         case .aperture:
             ApertureCanvasPrototype(doc: doc)
         case .focus:
-            FocusIntentPrototype(doc: doc, showCommandPalette: $doc.showCommandPalette)
+            FocusIntentPrototype(doc: doc)
         case .velocity:
             VelocityShootPrototype(doc: doc)
         }
     }
 }
 
-// MARK: - Global ⌘K Command Palette (Canvas + Cull workspaces)
+// MARK: - Global ⌘K Command & Module Palette (Develop + Canvas + Cull)
 
-/// Hosted at the root so ⌘K behaves identically outside Develop.
+/// Hosted at the root so ⌘K searches both workspace actions and all 46 native IOPs uniformly.
 struct GlobalCommandPaletteOverlay: View {
     @Bindable var doc: PipeDocument
 
@@ -362,43 +361,138 @@ struct GlobalCommandPaletteOverlay: View {
     private struct Command: Identifiable {
         let id: String
         let title: String
+        let subtitle: String
         let hint: String
         let icon: String
+        let badge: String?
         let run: (PipeDocument) -> Void
     }
 
-    private var commands: [Command] {
+    private var actionCommands: [Command] {
         [
-            Command(id: "develop", title: "Go to Develop", hint: "⌘1", icon: "slider.horizontal.3") { $0.activePrototype = .focus },
-            Command(id: "canvas", title: "Go to Canvas", hint: "⌘2", icon: "viewfinder") { $0.activePrototype = .aperture },
-            Command(id: "cull", title: "Go to Cull", hint: "⌘3", icon: "square.grid.2x2") { $0.activePrototype = .velocity },
-            Command(id: "light", title: "Inspector · Light", hint: "", icon: "sun.max") { $0.activePrototype = .focus; $0.activeDevelopTab = "light" },
-            Command(id: "color", title: "Inspector · Color", hint: "", icon: "paintpalette") { $0.activePrototype = .focus; $0.activeDevelopTab = "color" },
-            Command(id: "masks", title: "Inspector · Masks", hint: "", icon: "circle.lefthalf.filled") { $0.activePrototype = .focus; $0.activeDevelopTab = "masks" },
-            Command(id: "all", title: "Inspector · All 46 IOPs", hint: "", icon: "square.grid.2x2") { $0.activePrototype = .focus; $0.activeDevelopTab = "all" },
-            Command(id: "export", title: "Export & Proof…", hint: "⌘E", icon: "square.and.arrow.up") { $0.showExportDrawer = true },
-            Command(id: "zebras", title: "Toggle Clipping Zebras", hint: "J", icon: "exclamationmark.triangle") { $0.clippingZebras.toggle(); $0.applyDisplayOptions() },
-            Command(id: "optics", title: "Toggle Auto-Optics", hint: "", icon: "camera.aperture") { $0.toggleAutoOptics() },
-            Command(id: "split", title: "Toggle Split Wipe", hint: "\\", icon: "rectangle.lefthalf.inset.filled") { doc in
-                doc.compareMode = doc.compareMode == .off ? .splitWipe : .off
+            Command(id: "action.autograde", title: "Auto-Grade",
+                    subtitle: "Solve exposure, tone and color into editable modules",
+                    hint: "", icon: "wand.and.stars", badge: "Action") {
+                $0.runAutoGrade(impact: Float($0.autoGradeImpact))
             },
-            Command(id: "filmstrip", title: "Toggle Filmstrip", hint: "F", icon: "film") { $0.showFilmstrip.toggle() },
-            Command(id: "solo", title: "Toggle Solo Canvas", hint: "Tab", icon: "rectangle.inset.filled") { $0.isSoloCanvas.toggle() },
-            Command(id: "save", title: "Save .btgrade Grade", hint: "⌘S", icon: "doc.text") { $0.saveGradeDialog() },
-            Command(id: "undo", title: "Undo", hint: "⌘Z", icon: "arrow.uturn.backward") { $0.undo() },
-            Command(id: "redo", title: "Redo", hint: "⇧⌘Z", icon: "arrow.uturn.forward") { $0.redo() }
+            Command(id: "action.matchlook", title: "Match Look…",
+                    subtitle: "Copy the look of a reference photo or .btgrade",
+                    hint: "", icon: "square.on.square.dashed", badge: "Action") {
+                $0.presentMatchLookPanel()
+            },
+            Command(id: "develop", title: "Go to Develop",
+                    subtitle: "Progressive-disclosure darkroom studio",
+                    hint: "⌘1", icon: "slider.horizontal.3", badge: nil) { $0.activePrototype = .focus },
+            Command(id: "canvas", title: "Go to Canvas",
+                    subtitle: "Full-bleed direct-scrub canvas studio",
+                    hint: "⌘2", icon: "viewfinder", badge: nil) { $0.activePrototype = .aperture },
+            Command(id: "cull", title: "Go to Cull",
+                    subtitle: "Contact sheet, bursts, sharpness & eye checks",
+                    hint: "⌘3", icon: "square.grid.2x2", badge: nil) { $0.activePrototype = .velocity },
+            Command(id: "light", title: "Inspector · Light",
+                    subtitle: "Exposure, tone curve, clarity & denoise",
+                    hint: "", icon: "sun.max", badge: nil) { $0.activePrototype = .focus; $0.activeDevelopTab = "light" },
+            Command(id: "color", title: "Inspector · Color",
+                    subtitle: "White balance, 4-way wheels & HSL equalizer",
+                    hint: "", icon: "paintpalette", badge: nil) { $0.activePrototype = .focus; $0.activeDevelopTab = "color" },
+            Command(id: "masks", title: "Inspector · Masks",
+                    subtitle: "AI subject/sky/skin and local exposure layers",
+                    hint: "", icon: "circle.lefthalf.filled", badge: nil) { $0.activePrototype = .focus; $0.activeDevelopTab = "masks" },
+            Command(id: "all", title: "Inspector · All 46 IOPs",
+                    subtitle: "Browse every native Metal operation in pipeline order",
+                    hint: "", icon: "square.grid.2x2", badge: nil) { $0.activePrototype = .focus; $0.activeDevelopTab = "all" },
+            Command(id: "action.split", title: "Toggle Split Compare",
+                    subtitle: "Draggable before/after curtain across the canvas",
+                    hint: "\\", icon: "rectangle.lefthalf.inset.filled",
+                    badge: doc.compareMode == .splitWipe ? "On" : nil) { d in
+                d.compareMode = d.compareMode == .splitWipe ? .off : .splitWipe
+            },
+            Command(id: "action.sidebyside", title: "Toggle Side-by-Side",
+                    subtitle: "Original and edited frames side by side",
+                    hint: "", icon: "rectangle.split.2x1",
+                    badge: doc.compareMode == .sideBySide ? "On" : nil) { d in
+                d.compareMode = d.compareMode == .sideBySide ? .off : .sideBySide
+            },
+            Command(id: "action.crop", title: "Toggle Crop",
+                    subtitle: "On-canvas crop and straighten with aspect pills",
+                    hint: "", icon: "crop", badge: doc.cropModeActive ? "On" : nil) {
+                $0.setCropMode(!$0.cropModeActive)
+            },
+            Command(id: "action.subjectmask", title: "AI Subject Mask",
+                    subtitle: "One-click Neural Engine subject selection with exposure boost",
+                    hint: "", icon: "person.fill", badge: "AI") { d in
+                _ = d.addMaskedExposureLayer(name: "AI Subject", mode: "subject", boostEv: 0.55, invert: false)
+                d.activePrototype = .focus
+                d.activeDevelopTab = "masks"
+            },
+            Command(id: "action.skymask", title: "AI Sky Mask",
+                    subtitle: "Select the sky and grade it independently",
+                    hint: "", icon: "cloud.sun.fill", badge: "AI") { d in
+                _ = d.addMaskedExposureLayer(name: "AI Sky", mode: "sky", boostEv: 0.55, invert: false)
+                d.activePrototype = .focus
+                d.activeDevelopTab = "masks"
+            },
+            Command(id: "export", title: "Export & Proof…",
+                    subtitle: "Apple Media Engine HEIC/JPEG or 16-bit PNG/TIFF",
+                    hint: "⌘E", icon: "square.and.arrow.up", badge: "Action") { $0.showExportDrawer = true },
+            Command(id: "zebras", title: "Toggle Clipping Zebras",
+                    subtitle: "Highlight crushed/clipped highlights on canvas",
+                    hint: "J", icon: "exclamationmark.triangle", badge: nil) { $0.clippingZebras.toggle(); $0.applyDisplayOptions() },
+            Command(id: "optics", title: "Toggle Auto-Optics",
+                    subtitle: "Zero-click lens, distortion and vignette correction",
+                    hint: "", icon: "camera.aperture", badge: nil) { $0.toggleAutoOptics() },
+            Command(id: "filmstrip", title: "Toggle Filmstrip",
+                    subtitle: "Show or hide shoot filmstrip along bottom edge",
+                    hint: "F", icon: "film", badge: nil) { $0.showFilmstrip.toggle() },
+            Command(id: "solo", title: "Toggle Solo Canvas",
+                    subtitle: "Hide the inspector for a pure full-bleed canvas",
+                    hint: "Tab", icon: "rectangle.center.inset.filled",
+                    badge: doc.isSoloCanvas ? "On" : nil) {
+                $0.isSoloCanvas.toggle()
+            },
+            Command(id: "save", title: "Save .btgrade Grade",
+                    subtitle: "Native .btgrade sidecar for this photo",
+                    hint: "⌘S", icon: "doc.text", badge: "Action") { $0.saveGradeDialog() },
+            Command(id: "action.sync", title: "Sync Edits to All Picks",
+                    subtitle: "Batch-write the current look to every picked photo",
+                    hint: "", icon: "square.stack.3d.up", badge: "Batch") { $0.syncEditsToPicks() },
+            Command(id: "action.reset", title: "Reset All Edits",
+                    subtitle: "Return the pipeline to its neutral baseline",
+                    hint: "", icon: "arrow.counterclockwise", badge: "Action") { $0.resetEdits() },
+            Command(id: "undo", title: "Undo", subtitle: "Revert last pipeline edit",
+                    hint: "⌘Z", icon: "arrow.uturn.backward", badge: nil) { $0.undo() },
+            Command(id: "redo", title: "Redo", subtitle: "Re-apply reverted pipeline edit",
+                    hint: "⇧⌘Z", icon: "arrow.uturn.forward", badge: nil) { $0.redo() }
         ]
     }
 
     private var results: [Command] {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return commands }
-        return commands.filter { $0.title.lowercased().contains(q) }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filteredActions = actionCommands.filter { item in
+            q.isEmpty || item.title.lowercased().contains(q) || item.subtitle.lowercased().contains(q)
+        }
+        let moduleCommands = ModuleCatalog.search(q).prefix(q.isEmpty ? 8 : 24).map { spec in
+            Command(
+                id: "module.\(spec.op)",
+                title: spec.displayName,
+                subtitle: spec.summary,
+                hint: "",
+                icon: spec.category.symbolName,
+                badge: spec.tier == 1 ? "Core" : "Module"
+            ) { d in
+                d.setOpEnabled(spec.op, true)
+                d.activePrototype = .focus
+                d.activeDevelopTab = "all"
+                d.requestedExpandedOp = spec.op
+                d.showToast("\(spec.displayName) active")
+            }
+        }
+        return filteredActions + moduleCommands
     }
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.45)
+            Color.black.opacity(0.50)
                 .ignoresSafeArea()
                 .onTapGesture { close() }
 
@@ -407,12 +501,13 @@ struct GlobalCommandPaletteOverlay: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(BTTheme.textMuted)
-                    TextField("Search commands…", text: $query)
+                    TextField("Search commands and all 46 modules…", text: $query)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(BTTheme.textPrimary)
                         .focused($focused)
-                    Text("esc")
+                        .onSubmit { runSelected() }
+                    Text("ESC")
                         .font(BTTheme.fontBadge)
                         .foregroundStyle(BTTheme.textMuted)
                         .padding(.horizontal, 5)
@@ -424,44 +519,87 @@ struct GlobalCommandPaletteOverlay: View {
 
                 Rectangle().fill(BTTheme.hairline).frame(height: 0.75)
 
-                ScrollView(.vertical) {
-                    VStack(spacing: 1) {
-                        ForEach(Array(results.enumerated()), id: \.element.id) { index, command in
-                            let active = index == selection
-                            Button {
-                                command.run(doc)
-                                close()
-                            } label: {
-                                HStack(spacing: BTSpace.sm) {
-                                    Image(systemName: command.icon)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(active ? BTTheme.accentAmber : BTTheme.textSecondary)
-                                        .frame(width: 16)
-                                    Text(command.title)
-                                        .font(.system(size: 12, weight: active ? .semibold : .regular))
-                                        .foregroundStyle(BTTheme.textPrimary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: BTSpace.sm)
-                                    if !command.hint.isEmpty {
-                                        Text(command.hint)
-                                            .font(BTTheme.fontBadge)
-                                            .foregroundStyle(BTTheme.textMuted)
-                                    }
-                                }
-                                .padding(.horizontal, BTSpace.md)
-                                .frame(height: 30)
-                                .background(active ? BTTheme.controlSurface : Color.clear)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
+                let list = results
+                if list.isEmpty {
+                    VStack(spacing: BTSpace.xs) {
+                        Image(systemName: "questionmark.circle")
+                            .font(.system(size: 16))
+                            .foregroundStyle(BTTheme.textMuted)
+                        Text("No match for “\(query)”")
+                            .font(BTTheme.fontLabel)
+                            .foregroundStyle(BTTheme.textMuted)
+                        Text("Try “dehaze”, “sharpen”, “film”, “noise” or “exposure”.")
+                            .font(BTTheme.fontCaption)
+                            .foregroundStyle(BTTheme.textMuted)
                     }
-                    .padding(.vertical, BTSpace.xs)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, BTSpace.xl)
+                } else {
+                    ScrollView(.vertical) {
+                        VStack(spacing: 1) {
+                            ForEach(Array(list.prefix(20).enumerated()), id: \.element.id) { index, command in
+                                let active = index == selection
+                                Button {
+                                    command.run(doc)
+                                    close()
+                                } label: {
+                                    HStack(spacing: BTSpace.sm) {
+                                        Image(systemName: command.icon)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(active ? BTTheme.accentAmber : BTTheme.textSecondary)
+                                            .frame(width: 16)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(command.title)
+                                                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                                .foregroundStyle(BTTheme.textPrimary)
+                                                .lineLimit(1)
+                                            Text(command.subtitle)
+                                                .font(BTTheme.fontCaption)
+                                                .foregroundStyle(BTTheme.textMuted)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: BTSpace.sm)
+                                        if let badge = command.badge {
+                                            DarkroomBadge(
+                                                badge,
+                                                tint: (badge == "Action" || badge == "On" || badge == "Core") ? BTTheme.accentAmber : BTTheme.accentCyan
+                                            )
+                                        }
+                                        if !command.hint.isEmpty {
+                                            Text(command.hint)
+                                                .font(BTTheme.fontBadge)
+                                                .foregroundStyle(BTTheme.textMuted)
+                                        }
+                                    }
+                                    .padding(.horizontal, BTSpace.md)
+                                    .frame(height: 36)
+                                    .background(active ? BTTheme.controlSurface : Color.clear)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, BTSpace.xs)
+                    }
+                    .scrollIndicators(.never)
+                    .frame(maxHeight: 340)
                 }
-                .scrollIndicators(.never)
-                .frame(maxHeight: 340)
+
+                Rectangle().fill(BTTheme.hairline).frame(height: 0.75)
+
+                HStack(spacing: BTSpace.md) {
+                    Text("↩ Run · ⌘K Toggle · Esc Close")
+                        .font(BTTheme.fontCaption)
+                        .foregroundStyle(BTTheme.textMuted)
+                    Spacer(minLength: 0)
+                    Text("\(list.count) result\(list.count == 1 ? "" : "s")")
+                        .font(BTTheme.fontCaption)
+                        .foregroundStyle(BTTheme.textMuted)
+                }
+                .padding(.horizontal, BTSpace.md)
+                .frame(height: 28)
             }
-            .frame(width: 460)
+            .frame(width: 540)
             .background(
                 RoundedRectangle(cornerRadius: BTRadius.lg)
                     .fill(BTTheme.panelSurface)
@@ -473,7 +611,16 @@ struct GlobalCommandPaletteOverlay: View {
             .shadow(color: Color.black.opacity(0.5), radius: 26, y: 10)
         }
         .onAppear { focused = true }
+        .onExitCommand { close() }
         .onChange(of: query) { _, _ in selection = 0 }
+    }
+
+    private func runSelected() {
+        let list = results
+        let idx = list.indices.contains(selection) ? selection : 0
+        guard list.indices.contains(idx) else { return }
+        list[idx].run(doc)
+        close()
     }
 
     private func close() {

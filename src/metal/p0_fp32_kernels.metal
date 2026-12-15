@@ -1,281 +1,12 @@
-#include <metal_stdlib>
-using namespace metal;
+#define BT_DEFINE_FUSED_KERNELS 1
+#include "pointwise_math.h"
 
 // =============================================================================
-// Blazingtable v0.2.0 — Pure FP32 Scene-Linear P0 Metal 4 Kernels
+// Blazingtable v0.9.4 — Pure FP32 Scene-Linear P0 Metal 4 Kernels
 // Zero FP16 quantization, zero early [0,1] clamping before view transform,
 // full multi-instance blendop v14 (drawn + JzAzBz parametric + raster masks),
-// and explicit atomic GPU NaN/Inf audit counters.
+// precompiled function-constant graph fusion, and explicit atomic GPU NaN/Inf audit.
 // =============================================================================
-
-struct RawPrepFP32Uniforms {
-  uint raw_width;
-  uint raw_height;
-  uint crop_left;
-  uint crop_top;
-  uint out_width;
-  uint out_height;
-  uint cfa_pattern;
-  uint hl_enabled;
-  float4 black;
-  float4 wb_mul;
-  float white;
-  float hl_clip;
-  float rcd_inv_scale;
-  float _pad;
-};
-
-struct FlipCropUniforms {
-  uint src_w;
-  uint src_h;
-  uint dst_w;
-  uint dst_h;
-  uint flip_mode;   // 0=none, 3=180, 5=90CCW(EXIF 8), 6=90CW(EXIF 6)
-  uint aa_mode;     // 0=2x2 bilinear (fast default), 1=anti-aliased Lanczos-2 prefilter (for SR downscales)
-  float cx;         // normalized crop [0..1] in upright space
-  float cy;
-  float cw;
-  float ch;
-};
-
-struct MaskShapeF32 {
-  uint kind;        // 0=Circle, 1=Ellipse, 2=Gradient, 3=Brush, 4=Path
-  uint pt_offset;
-  uint pt_count;
-  uint state;       // bit2=INVERSE, bit3=UNION, bit4=INTERSECT, bit5=DIFF
-  float cx;
-  float cy;
-  float rx;
-  float ry;
-  float rotation;
-  float feather;
-  float opacity;
-  float _pad;
-};
-
-struct MaskEvalUniforms {
-  uint width;
-  uint height;
-  uint mask_mode;       // bit1=drawn, bit2=parametric, bit3=raster
-  uint mask_combine;    // bit0=invert_output, bit1=inclusive(OR)
-  uint shape_count;
-  uint blendif;         // bitmask of active parametric channels
-  uint raster_w;
-  uint raster_h;
-  uint raster_invert;
-  uint flip_mode;
-  float opacity;        // 0..1
-  float crop_cx;
-  float crop_cy;
-  float crop_cw;
-  float crop_ch;
-  float feather_radius; // blendop v14 feathering_radius (px, guided)
-  float blur_radius;    // blendop v14 blur_radius (px, plain)
-  float4 blendif_params[16];  // [min, low, high, max] per channel
-  float blendif_boost[16];
-};
-
-// Separable spatial refinement of an already-evaluated mask (`mask_blur_sep_f4`
-// below). One dispatch per axis. `guided` = 1 turns it into a joint bilateral
-// pass against the module input: that is how the edge-aware
-// `feathering_radius` differs from a plain
-// `blur_radius` box/gauss blur of the mask.
-struct MaskBlurUniforms {
-  uint width;
-  uint height;
-  int radius;      // px, already clamped by the host
-  uint dir;        // 0 = horizontal, 1 = vertical
-  uint guided;     // 1 = guided by the guide image (feathering_radius)
-  float inv_sigma_s;
-  float inv_sigma_r;
-  float _pad;
-};
-
-struct CombineAiDrawnMaskUniforms {
-  uint width;
-  uint height;
-  uint combine_op;  // 0=union, 1=intersection, 2=difference(ai-drawn), 3=exclusion(|ai-drawn|)
-  uint invert_out;  // 1=invert result before opacity
-  float opacity;    // final opacity multiplier [0..1]
-  float _pad0;
-  float _pad1;
-  float _pad2;
-};
-
-struct ExposureInstUniforms {
-  uint width;
-  uint height;
-  uint has_mask;
-  uint blend_mode;   // 3=normal, 9=multiply, 19=luminance
-  float black;
-  float scale;       // exp2(ev)
-  float opacity;
-  float _pad;
-};
-
-struct ColorInUniforms {
-  uint width;
-  uint height;
-  uint has_tc;
-  uint _pad0;
-  float4 row0;
-  float4 row1;
-  float4 row2;
-  uint4 hsm_dims;
-  uint4 look_dims;
-  float flare_k;
-  float flare_s;
-  float flare_a;
-  float _pad2;
-};
-
-struct Mat3Uniforms {
-  uint width;
-  uint height;
-  uint has_mask;
-  uint clip_neg;
-  float4 row0;
-  float4 row1;
-  float4 row2;
-  float gamut;
-  float opacity;
-  float _pad0;
-  float _pad1;
-};
-
-struct ColorEqualUniforms {
-  uint width;
-  uint height;
-  uint has_mask;
-  float opacity;
-  float threshold;
-  float smoothing_hue;
-  float hue_shift_rad;
-  float _pad0;
-  float sat[8];
-  float hue[8];     // radians
-  float bright[8];
-};
-
-struct ColorBalanceRGBUniforms {
-  uint width;
-  uint height;
-  uint has_mask;
-  uint blend_mode;
-  float opacity;
-  float shadows_Y, shadows_C, shadows_H;
-  float midtones_Y, midtones_C, midtones_H;
-  float highlights_Y, highlights_C, highlights_H;
-  float global_Y, global_C, global_H;
-  float shadows_weight;
-  float white_fulcrum;
-  float highlights_weight;
-  float chroma_shadows, chroma_midtones, chroma_highlights, chroma_global;
-  float sat_shadows, sat_midtones, sat_highlights, sat_global;
-  float brill_shadows, brill_midtones, brill_highlights, brill_global;
-  float mask_grey_fulcrum;
-  float vibrance;
-  float grey_fulcrum;
-  float contrast;
-  float hue_angle_rad;
-  uint sat_formula;   // 0 = linear Rec2020, 1 = Oklab (default)
-};
-
-struct AgXUniforms {
-  uint width;
-  uint height;
-  float look_lift;
-  float look_slope;
-  float look_brightness;
-  float look_saturation;
-  float look_hue_mix;
-  float black_ev;
-  float white_ev;
-  float pivot_x;
-  float pivot_y;
-  float contrast;
-  float toe_power;
-  float shoulder_power;
-  float gamma;
-  float target_black;
-  float target_white;
-  float chroma_gain;
-  float _pad1;
-  float _pad2;
-  float4 inset_row0;
-  float4 inset_row1;
-  float4 inset_row2;
-  float4 outset_row0;
-  float4 outset_row1;
-  float4 outset_row2;
-};
-
-struct SigmoidUniforms {
-  uint width;
-  uint height;
-  uint color_processing;   // 0=per_channel, 1=rgb_ratio
-  float contrast;
-  float skew;
-  float white_target;      // linear (e.g. 1.0)
-  float black_target;      // linear (e.g. 0.000152)
-  float hue_preservation;  // 0..1
-  float4 inset_row0;
-  float4 inset_row1;
-  float4 inset_row2;
-  float4 outset_row0;
-  float4 outset_row1;
-  float4 outset_row2;
-};
-
-struct FilmicUniforms {
-  uint width;
-  uint height;
-  float grey_source;
-  float black_ev;
-  float white_ev;
-  float contrast;
-  float saturation;
-  float output_power;
-};
-
-struct ColorOutUniforms {
-  uint width;
-  uint height;
-  uint transfer_mode;  // 0=sRGB/P3, 1=AdobeRGB, 2=Rec2020, 3=linear, 4=EDR linear, 5=PQ ST2084
-  uint flags;          // bit0=clipping_zebras, bits8..15=edr_headroom_q4 (16=1.0x, 64=4.0x)
-  float4 row0;
-  float4 row1;
-  float4 row2;
-  // Output primaries <-> XYZ (D65), used by the constant-hue gamut roll-off.
-  float4 ox0;
-  float4 ox1;
-  float4 ox2;
-  float4 ix0;
-  float4 ix1;
-  float4 ix2;
-};
-
-struct SpatialF32Uniforms {
-  uint width;
-  uint height;
-  uint param0;
-  uint param1;
-  float f0;
-  float f1;
-  float f2;
-  float f3;
-};
-
-struct ToneEqApplyF32Uniforms {
-  uint width;
-  uint height;
-  float ev[9];
-  float exposure_boost;
-  uint has_mask;
-  float opacity;
-  float _pad0;
-  float _pad1;
-};
 
 static inline uint cfa_col(uint x, uint y, uint pat) {
   const uint idx = ((y & 1u) << 1) | (x & 1u);
@@ -713,12 +444,25 @@ kernel void mask_eval_f4(device const float4* img [[buffer(0)]],
         } else {
           val = 1.0f - smoothstep(0.0f, s.feather, md);
         }
-      } else if ((s.kind == 3u || s.kind == 4u) && s.pt_count >= 2u) {
-        // Open polyline stroke (Brush, or degenerate 2-vertex Path)
+      } else if (s.kind == 3u && s.pt_count >= 1u) {
+        // Aspect-correct brush stroke (1-point disc or open polyline capsule)
+        const float2 p_sc = float2(sen_uv.x * aspect, sen_uv.y);
         float md = 1e9f;
-        for (uint p = 0; p + 1u < s.pt_count; ++p) {
-          md = min(md, seg_dist_f32(sen_uv, vertices[s.pt_offset + p], vertices[s.pt_offset + p + 1u]));
+        if (s.pt_count == 1u) {
+          const float2 v0 = vertices[s.pt_offset];
+          md = length(p_sc - float2(v0.x * aspect, v0.y));
+        } else {
+          for (uint p = 0u; p + 1u < s.pt_count; ++p) {
+            const float2 va = vertices[s.pt_offset + p];
+            const float2 vb = vertices[s.pt_offset + p + 1u];
+            md = min(md, seg_dist_f32(p_sc, float2(va.x * aspect, va.y), float2(vb.x * aspect, vb.y)));
+          }
         }
+        const float half_w = max(s.rx, 0.002f);
+        val = 1.0f - smoothstep(max(half_w - feather, 0.0f), half_w + feather, md);
+      } else if (s.kind == 4u && s.pt_count == 2u) {
+        // Degenerate 2-vertex Path
+        const float md = seg_dist_f32(sen_uv, vertices[s.pt_offset], vertices[s.pt_offset + 1u]);
         val = 1.0f - smoothstep(0.0f, feather, md);
       }
       if (s.state & 4u) val = 1.0f - val;  // MASK_STATE_INVERSE
@@ -852,136 +596,8 @@ kernel void combine_ai_and_drawn_mask_f32(device const float* ai_mask [[buffer(0
 }
 
 // =============================================================================
-// 4. COLORIN (Camera -> Rec2020 FP32 + DNG 1.4 Profile Tables & Flare Toe!)
+// 4. STANDALONE PRECOMPILED POINTWISE KERNELS (Shared Math via pointwise_math.h)
 // =============================================================================
-constant float3 kR20ToPro0 = float3(0.8352061551f, 0.0487913259f, 0.1160025190f);
-constant float3 kR20ToPro1 = float3(0.0540191931f, 0.9289232394f, 0.0170575675f);
-constant float3 kR20ToPro2 = float3(-0.0023383386f, 0.0363207111f, 0.9660176275f);
-constant float3 kProToR200 = float3(1.2006250671f, -0.0574648202f, -0.1431602469f);
-constant float3 kProToR201 = float3(-0.0699209695f, 1.0806055504f, -0.0106845809f);
-constant float3 kProToR202 = float3(0.0055351446f, -0.0407681321f, 1.0352329875f);
-
-static inline float dng_srgb_oetf_1(float x) {
-  if (x <= 0.0f) return 0.0f;
-  if (x <= 0.0031308f) return 12.92f * x;
-  if (x <= 1.0f) return 1.055f * pow(x, 1.0f / 2.4f) - 0.055f;
-  return 1.0f + (1.055f / 2.4f) * (x - 1.0f);
-}
-
-static inline float dng_srgb_eotf_1(float e) {
-  if (e <= 0.0f) return 0.0f;
-  if (e <= 0.04045f) return e / 12.92f;
-  if (e <= 1.0f) return pow((e + 0.055f) / 1.055f, 2.4f);
-  return 1.0f + (2.4f / 1.055f) * (e - 1.0f);
-}
-
-static inline float3 dng_rgb_to_hsv(float3 rgb) {
-  float r = rgb.r, g = rgb.g, b = rgb.b;
-  float mx = max(r, max(g, b));
-  float mn = min(r, min(g, b));
-  float d = mx - mn;
-  float h = 0.0f;
-  if (d > 1e-7f) {
-    if (mx == r) h = (g - b) / d;
-    else if (mx == g) h = 2.0f + (b - r) / d;
-    else h = 4.0f + (r - g) / d;
-    if (h < 0.0f) h += 6.0f;
-  }
-  float s = (mx > 1e-7f) ? (d / mx) : 0.0f;
-  return float3(h, clamp(s, 0.0f, 1.0f), mx);
-}
-
-static inline float3 dng_hsv_to_rgb(float3 hsv) {
-  float h = hsv.x - 6.0f * floor(hsv.x / 6.0f);
-  float s = clamp(hsv.y, 0.0f, 1.0f);
-  float v = max(hsv.z, 0.0f);
-  int sector = int(floor(h));
-  float f = h - float(sector);
-  float p = v * (1.0f - s);
-  float q = v * (1.0f - s * f);
-  float t = v * (1.0f - s * (1.0f - f));
-  if (sector == 0) return float3(v, t, p);
-  if (sector == 1) return float3(q, v, p);
-  if (sector == 2) return float3(p, v, t);
-  if (sector == 3) return float3(p, q, v);
-  if (sector == 4) return float3(t, p, v);
-  return float3(v, p, q);
-}
-
-static inline float3 dng_apply_hsv_lut(device const float4* lut, uint4 dims, float3 rgb) {
-  if (dims.x == 0u || dims.y == 0u || dims.z == 0u) return rgb;
-  float3 c = max(rgb, 0.0f);
-  if (dims.w == 1u) c = float3(dng_srgb_oetf_1(c.r), dng_srgb_oetf_1(c.g), dng_srgb_oetf_1(c.b));
-  float3 hsv = dng_rgb_to_hsv(c);
-  float h_scaled = (hsv.x / 6.0f) * float(dims.x);
-  uint h0 = uint(floor(h_scaled)) % dims.x;
-  uint h1 = (h0 + 1u) % dims.x;
-  float hf = h_scaled - floor(h_scaled);
-  float s_scaled = clamp(hsv.y, 0.0f, 1.0f) * float(dims.y > 1u ? dims.y - 1u : 0u);
-  uint s0 = min(uint(floor(s_scaled)), dims.y > 1u ? dims.y - 1u : 0u);
-  uint s1 = min(s0 + 1u, dims.y > 1u ? dims.y - 1u : 0u);
-  float sf = s_scaled - float(s0);
-  float v_clamped = clamp(hsv.z, 0.0f, 1.0f);
-  float v_scaled = v_clamped * float(dims.z > 1u ? dims.z - 1u : 0u);
-  uint v0 = min(uint(floor(v_scaled)), dims.z > 1u ? dims.z - 1u : 0u);
-  uint v1 = min(v0 + 1u, dims.z > 1u ? dims.z - 1u : 0u);
-  float vf = v_scaled - float(v0);
-  auto fetch = [&](uint vv, uint hh, uint ss) -> float3 {
-    return lut[(vv * dims.x + hh) * dims.y + ss].xyz;
-  };
-  float3 c000 = fetch(v0, h0, s0), c001 = fetch(v0, h0, s1);
-  float3 c010 = fetch(v0, h1, s0), c011 = fetch(v0, h1, s1);
-  float3 c100 = fetch(v1, h0, s0), c101 = fetch(v1, h0, s1);
-  float3 c110 = fetch(v1, h1, s0), c111 = fetch(v1, h1, s1);
-  float3 c0 = mix(mix(c000, c001, sf), mix(c010, c011, sf), hf);
-  float3 c1 = mix(mix(c100, c101, sf), mix(c110, c111, sf), hf);
-  float3 delta = mix(c0, c1, vf);
-  hsv.x += delta.x / 60.0f;
-  hsv.y = clamp(hsv.y * delta.y, 0.0f, 1.0f);
-  hsv.z = max(hsv.z * delta.z, 0.0f);
-  float3 out = dng_hsv_to_rgb(hsv);
-  if (dims.w == 1u) out = float3(dng_srgb_eotf_1(out.r), dng_srgb_eotf_1(out.g), dng_srgb_eotf_1(out.b));
-  return out;
-}
-
-static inline float dng_eval_tc_1(device const float* tc, float lin) {
-  float e = dng_srgb_oetf_1(max(lin, 0.0f));
-  float y;
-  if (e <= 0.0f) {
-    y = tc[0];
-  } else if (e >= 1.0f) {
-    float slope = max(0.0f, 256.0f * (tc[256] - tc[255]));
-    y = tc[256] + slope * (e - 1.0f);
-  } else {
-    float f = e * 256.0f;
-    uint i0 = min(uint(floor(f)), 255u);
-    float t = f - float(i0);
-    y = mix(tc[i0], tc[i0 + 1u], t);
-  }
-  return dng_srgb_eotf_1(max(y, 0.0f));
-}
-
-static inline float3 dng_apply_profile_colorin(float3 rgb,
-                                               device const float4* hsm, uint4 hsm_dims,
-                                               device const float4* look, uint4 look_dims,
-                                               device const float* tc, uint has_tc,
-                                               float flare_k, float flare_s, float flare_a) {
-  if (hsm_dims.x > 0u || look_dims.x > 0u) {
-    float3 pro = float3(dot(kR20ToPro0, rgb), dot(kR20ToPro1, rgb), dot(kR20ToPro2, rgb));
-    if (hsm_dims.x > 0u) pro = dng_apply_hsv_lut(hsm, hsm_dims, pro);
-    if (look_dims.x > 0u) pro = dng_apply_hsv_lut(look, look_dims, pro);
-    rgb = float3(dot(kProToR200, pro), dot(kProToR201, pro), dot(kProToR202, pro));
-  }
-  if (has_tc != 0u) {
-    rgb = float3(dng_eval_tc_1(tc, rgb.r), dng_eval_tc_1(tc, rgb.g), dng_eval_tc_1(tc, rgb.b));
-  } else if (flare_k > 0.0f) {
-    float3 p = max(rgb, 0.0f);
-    float3 toe = flare_s * p * (p + float3(flare_a)) / (p + float3(flare_k));
-    rgb = mix(toe, p, smoothstep(0.18f, 0.55f, p));
-  }
-  return rgb;
-}
-
 kernel void colorin_f4(device const float4* src [[buffer(0)]],
                        device float4* dst [[buffer(1)]],
                        constant ColorInUniforms& u [[buffer(2)]],
@@ -997,9 +613,6 @@ kernel void colorin_f4(device const float4* src [[buffer(0)]],
   dst[idx] = float4(out, 1.0f);
 }
 
-// =============================================================================
-// 5. MULTI-INSTANCE MASKED EXPOSURE (FP32, ZERO [0,1] clamping!)
-// =============================================================================
 kernel void exposure_inst_f4(device const float4* src [[buffer(0)]],
                              device float4* dst [[buffer(1)]],
                              device const float* mask_buf [[buffer(2)]],
@@ -1007,25 +620,10 @@ kernel void exposure_inst_f4(device const float4* src [[buffer(0)]],
                              uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
-  float3 orig = src[idx].rgb;
-  float3 mod = (orig - float3(u.black)) * u.scale;
   float w = u.has_mask ? mask_buf[idx] : u.opacity;
-  float3 out;
-  if (u.blend_mode == 9u) {
-    out = mix(orig, orig * max(mod, 0.0f), w);
-  } else if (u.blend_mode == 19u) {
-    float yo = max(dot(orig, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
-    float ym = max(dot(mod, float3(0.2627f, 0.6780f, 0.0593f)), 0.0f);
-    out = mix(orig, orig * (ym / yo), w);
-  } else {
-    out = mix(orig, mod, w);
-  }
-  dst[idx] = float4(out, 1.0f);
+  dst[idx] = float4(pw_exposure(src[idx].rgb, u.black, u.scale, u.blend_mode, w), 1.0f);
 }
 
-// =============================================================================
-// 6. CHANNELMIXERRGB (CAT16 Chromatic Adaptation + 3x3 Mixer, FP32!)
-// =============================================================================
 kernel void channelmixerrgb_f4(device const float4* src [[buffer(0)]],
                                device float4* dst [[buffer(1)]],
                                device const float* mask_buf [[buffer(2)]],
@@ -1033,196 +631,10 @@ kernel void channelmixerrgb_f4(device const float4* src [[buffer(0)]],
                                uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
-  float3 orig = src[idx].rgb;
-  float3 mod = float3(dot(u.row0.xyz, orig), dot(u.row1.xyz, orig), dot(u.row2.xyz, orig));
-  if (u.clip_neg) mod = max(mod, 0.0f);
   float w = u.has_mask ? mask_buf[idx] : u.opacity;
-  dst[idx] = float4(mix(orig, mod, w), 1.0f);
+  dst[idx] = float4(pw_channelmixer(src[idx].rgb, u.row0.xyz, u.row1.xyz, u.row2.xyz, u.clip_neg != 0u, w), 1.0f);
 }
 
-// =============================================================================
-// 0. SHARED PERCEPTUAL COLOR SCIENCE
-// =============================================================================
-// Every helper in this block is emitted *verbatim* into the fused ShaderGraph
-// fuser (src/metal/shader_fuser.mm) as well, so the unfused `--no-fusion` walk
-// and the fused walk evaluate identical literals in an identical order. Any
-// edit here must be mirrored bit-for-bit in shader_fuser.mm or the fused/unfused
-// pixel diff stops being exactly 0 and `make test` fails.
-
-// --- Oklab on the Rec2020-linear working space -------------------------------
-// Oklab M1 (XYZ -> LMS) composed with Rec2020 -> XYZ, printed from one
-// double-precision fit; the two matrices are mutual inverses to <1.3e-10.
-constant float3 kOklabR2L0 = float3(0.6166884418f, 0.3601590705f, 0.0230432935f);
-constant float3 kOklabR2L1 = float3(0.2651401962f, 0.6358564847f, 0.0990302336f);
-constant float3 kOklabR2L2 = float3(0.1001506451f, 0.2040043234f, 0.6963246774f);
-constant float3 kOklabL2R0 = float3(2.1401404110f, -1.2463559505f, 0.1064317259f);
-constant float3 kOklabL2R1 = float3(-0.8848324528f, 2.1631727207f, -0.2783615921f);
-constant float3 kOklabL2R2 = float3(-0.0485790580f, -0.4544909080f, 1.5023562946f);
-
-static inline float3 oklab_from_linear(float3 c) {
-  float3 lms = float3(dot(kOklabR2L0, c), dot(kOklabR2L1, c), dot(kOklabR2L2, c));
-  float3 p = sign(lms) * pow(abs(lms), float3(1.0f / 3.0f));
-  return float3(0.2104542553f * p.x + 0.7936177850f * p.y - 0.0040720468f * p.z,
-                1.9779984951f * p.x - 2.4285922050f * p.y + 0.4505937099f * p.z,
-                0.0259040371f * p.x + 0.7827717662f * p.y - 0.8086757660f * p.z);
-}
-
-static inline float3 linear_from_oklab(float3 lab) {
-  float3 p = float3(0.9999999985f * lab.x + 0.3963377922f * lab.y + 0.2158037581f * lab.z,
-                    1.0000000089f * lab.x - 0.1055613423f * lab.y - 0.0638541748f * lab.z,
-                    1.0000000547f * lab.x - 0.0894841821f * lab.y - 1.2914855379f * lab.z);
-  float3 lms = p * p * p;
-  return float3(dot(kOklabL2R0, lms), dot(kOklabL2R1, lms), dot(kOklabL2R2, lms));
-}
-
-// Restores the *pre-inset* Oklab hue (`look_original_hue_mix_ratio`), ceilings
-// excess chroma gain above the pre-inset scene chroma via a smooth exponential
-// knee (`look_chroma_gain_limit`), and prevents shadow/midtone chroma collapse
-// below luminance-proportional input while fading smoothly to 0 in highlights
-// (L_oklab 0.68..0.86) so AgX highlight desaturation remains intact.
-static inline float3 restore_hue_chroma(float3 pre, float3 post, float hue_mix,
-                                        float gain_limit, float sat_floor) {
-  float3 lab_pre = oklab_from_linear(max(pre, 1e-9f));
-  float3 lab_post = oklab_from_linear(max(post, 1e-9f));
-  float c_pre = length(lab_pre.yz), c_post = length(lab_post.yz);
-  float gate = clamp(c_pre / 0.02f, 0.0f, 1.0f) * clamp(c_post / 0.02f, 0.0f, 1.0f);
-  float h_pre = atan2(lab_pre.z, lab_pre.y), h_post = atan2(lab_post.z, lab_post.y);
-  float dh = atan2(sin(h_pre - h_post), cos(h_pre - h_post));
-  float h_out = h_post + clamp(hue_mix, 0.0f, 1.0f) * gate * dh;
-  float c = c_post;
-  float base_c = max(c_pre, 1e-6f);
-  float head = base_c * max(gain_limit, 0.0f);
-  float over = c_post - base_c;
-  if (over > 0.0f) c = (head > 1e-9f) ? (base_c + head * (1.0f - exp(-over / head))) : base_c;
-  float w_mid = 1.0f - smoothstep(0.68f, 0.86f, lab_pre.x);
-  float target_c = c_pre * (lab_post.x / max(lab_pre.x, 1e-4f)) * clamp(sat_floor, 0.0f, 1.0f);
-  if (c < target_c) c = mix(c, target_c, w_mid * gate);
-  return max(linear_from_oklab(float3(lab_post.x, c * cos(h_out), c * sin(h_out))), 0.0f);
-}
-
-// --- Rec2020 luma-null plane -------------------------------------------------
-// Chroma/tint offsets must never change luminance. Both basis vectors below are
-// the achromatic opponent basis projected onto the plane orthogonal to the
-// Rec2020 luma vector, so dot(P, (0.2627, 0.6780, 0.0593)) is 0 up to the fp32
-// rounding of the literals (|.| < 3e-8, i.e. below one 16-bit code value).
-constant float3 kLumaPlaneP1 = float3(1.0522970f, -0.3650272f, -0.4881949f);
-constant float3 kLumaPlaneP2 = float3(-0.2644760f, 0.1834416f, -0.9257263f);
-// Orthonormal basis of that same plane (the legacy linear-chroma hue rotation
-// turns inside it, so a rotation can never leak into Y).
-constant float3 kLumaPlaneE1 = float3(0.8653021f, -0.3001613f, -0.4014419f);
-constant float3 kLumaPlaneE2 = float3(-0.3486883f, 0.2148938f, -0.9122703f);
-
-static inline float3 cb_tint_vec(float C, float H_deg) {
-  float h = H_deg * 0.0174532925f;
-  return C * (cos(h) * kLumaPlaneP1 + sin(h) * kLumaPlaneP2);
-}
-
-// --- colorbalancergb chroma engine (saturation_formula 0 / 1) ----------------
-// formula 1 (default): radical Oklab chroma scaling. The Oklab hue angle is
-// preserved *exactly*, so skin cannot slide toward yellow-green when saturation
-// is pushed; identity at gain == 1 && hue_rad == 0 is short-circuited.
-static inline float3 cb_chroma_oklab(float3 rgb, float gain, float hue_rad) {
-  float3 lab = oklab_from_linear(max(rgb, 1e-8f));
-  float C = length(lab.yz);
-  if (C < 1e-7f) return rgb;
-  float h = atan2(lab.z, lab.y) + hue_rad;
-  float g = max(gain, 0.0f), ch = cos(h), sh = sin(h);
-  float3 out = linear_from_oklab(float3(lab.x, C * g * ch, C * g * sh));
-  if (min(out.r, min(out.g, out.b)) >= 0.0f) return out;
-  // The push leaves the Rec2020 hull: roll the chroma *down* along the same hue
-  // instead of clipping a channel. A per-channel clamp is exactly what used to
-  // rotate saturated skin green under a hard saturation push.
-  float lo = 0.0f, hi = g;
-  for (int i = 0; i < 10; ++i) {
-    float mid = 0.5f * (lo + hi);
-    float3 t = linear_from_oklab(float3(lab.x, C * mid * ch, C * mid * sh));
-    bool inside = min(t.r, min(t.g, t.b)) >= 0.0f;
-    lo = inside ? mid : lo;
-    hi = inside ? hi : mid;
-  }
-  return max(linear_from_oklab(float3(lab.x, C * lo * ch, C * lo * sh)), 0.0f);
-}
-
-// formula 0: legacy radial chroma scaling in linear Rec2020. `diff = rgb - Y` is
-// orthogonal to the luma vector by construction, so the gain is luminance exact;
-// the optional hue rotation happens inside the luma-null plane for the same
-// reason.
-static inline float3 cb_chroma_linear(float3 rgb, float gain, float hue_rad) {
-  float Y = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
-  float3 diff = rgb - float3(Y);
-  if (hue_rad == 0.0f) return max(float3(Y) + diff * max(gain, 0.0f), 0.0f);
-  float a = dot(diff, kLumaPlaneE1), b = dot(diff, kLumaPlaneE2);
-  float ca = cos(hue_rad), sa = sin(hue_rad);
-  float3 rot = (a * ca - b * sa) * kLumaPlaneE1 + (a * sa + b * ca) * kLumaPlaneE2;
-  return max(float3(Y) + rot * max(gain, 0.0f), 0.0f);
-}
-
-// --- Output gamut roll-off ---------------------------------------------------
-// XYZ <-> Rec2020 (row major), the bridge used to enter Oklab from *any* output
-// primaries, and the Rec2020 luma row (identical to the Y row of Rec2020->XYZ).
-constant float3 kXyzToR2020A = float3(1.7166512f, -0.3556708f, -0.2533663f);
-constant float3 kXyzToR2020B = float3(-0.6666844f, 1.6164812f, 0.0157685f);
-constant float3 kXyzToR2020C = float3(0.0176399f, -0.0427706f, 0.9421031f);
-constant float3 kR2020ToXyzA = float3(0.6369580f, 0.1446169f, 0.1688810f);
-constant float3 kR2020ToXyzB = float3(0.2627002f, 0.6779981f, 0.0593017f);
-constant float3 kR2020ToXyzC = float3(0.0000000f, 0.0280727f, 1.0609851f);
-
-static inline bool in_unit_cube(float3 v) {
-  return all(v >= 0.0f) && all(v <= 1.0f);
-}
-
-// One roll-off candidate: Oklab chroma `Ck` at the pixel's own Oklab lightness
-// and hue, re-normalised so its luminance is exactly `Yl` again. The
-// re-normalisation is a uniform linear gain, which moves neither the Rec2020 hue
-// nor the Oklab hue angle, so both stay *exactly* where they were.
-static inline float3 out_rolloff_candidate(float L, float Ck, float ch, float sh, float Yl,
-                                           float3 ix0, float3 ix1, float3 ix2) {
-  float3 w = linear_from_oklab(float3(L, Ck * ch, Ck * sh));
-  float Y1 = dot(w, float3(0.2627f, 0.6780f, 0.0593f));
-  if (Y1 > 1e-12f) w *= Yl / Y1;
-  float3 xyz = float3(dot(kR2020ToXyzA, w), dot(kR2020ToXyzB, w), dot(kR2020ToXyzC, w));
-  return float3(dot(ix0, xyz), dot(ix1, xyz), dot(ix2, xyz));
-}
-
-// Smooth, luminance-preserving soft-knee gamut compression, run *before* the OETF.
-//   * in-gamut pixels are returned untouched, bit for bit - no knee, no epsilon,
-//     no matrix round trip;
-//   * out-of-gamut pixels are desaturated in Oklab: L and the hue angle are held
-//     fixed and the chroma is bisected down to the largest value whose
-//     output-space rendering still lands inside the [0,1] cube. That is the
-//     "roll along constant luminance toward (Y,Y,Y)" the brief asks for, and it
-//     cannot rotate a hue (dH = 0) nor move the luminance (dY = 0), unlike the
-//     per-channel clamp it replaces - which is what turned skin fluorescent when
-//     a warm highlight left the gamut. The value returned is the very candidate
-//     the last bisection step accepted, so no clamp or epsilon band-aid is needed;
-//   * Y <= 0 collapses to black, and because the bisection drives the chroma to 0
-//     as Y -> 1 the same code desaturates smoothly to white for Y >= 1. Every
-//     path is NaN/Inf free.
-static inline float3 gamut_compress_out(float3 c, float3 ox0, float3 ox1, float3 ox2,
-                                        float3 ix0, float3 ix1, float3 ix2) {
-  if (in_unit_cube(c)) return c;
-  float3 xyz = float3(dot(ox0, c), dot(ox1, c), dot(ox2, c));
-  float Y = xyz.y;
-  if (!(Y > 1e-6f)) return float3(0.0f);
-  if (Y >= 1.0f) return float3(1.0f);
-  float3 w = float3(dot(kXyzToR2020A, xyz), dot(kXyzToR2020B, xyz), dot(kXyzToR2020C, xyz));
-  float3 lab = oklab_from_linear(w);
-  float C = length(lab.yz);
-  if (C < 1e-7f) return clamp(c, 0.0f, 1.0f);
-  float ch = lab.y / C, sh = lab.z / C;
-  float lo = 0.0f, hi = 1.0f;
-  for (int i = 0; i < 12; ++i) {
-    float mid = 0.5f * (lo + hi);
-    bool inside = in_unit_cube(out_rolloff_candidate(lab.x, C * mid, ch, sh, Y, ix0, ix1, ix2));
-    lo = inside ? mid : lo;
-    hi = inside ? hi : mid;
-  }
-  return clamp(out_rolloff_candidate(lab.x, C * lo, ch, sh, Y, ix0, ix1, ix2), 0.0f, 1.0f);
-}
-
-// =============================================================================
-// 7. COLOREQUAL v5 (8-Node Periodic Smooth Hue/Sat/Brightness Equalizer, FP32!)
-// =============================================================================
 kernel void colorequal_f4(device const float4* src [[buffer(0)]],
                           device float4* dst [[buffer(1)]],
                           device const float* mask_buf [[buffer(2)]],
@@ -1230,63 +642,11 @@ kernel void colorequal_f4(device const float4* src [[buffer(0)]],
                           uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
-  float3 orig = src[idx].rgb;
-  float3 rgb = max(orig, 0.0f);
-
-  // Perceptual Oklab polar (L, C, h). The 8 equalizer nodes sit on the *Oklab*
-  // hue circle, where the skin band is wide and well separated from yellow, so
-  // a warm/floodlit face is equalised as orange instead of bleeding into red.
-  float3 lab = oklab_from_linear(max(rgb, 1e-8f));
-  float C = length(lab.yz);
-  float H = atan2(lab.z, lab.y);
-
-  // Canonical node hue centers (radians), measured in Oklab from the sRGB
-  // primaries/secondaries pushed through the Rec2020 working space:
-  // red 29.23, orange 52.77, yellow 109.79, green 142.51,
-  // cyan 194.81, blue 264.06, lavender 295.93, magenta 328.35 deg.
-  constexpr float kNodeH[8] = {
-      0.5101100f, 0.9210495f, 1.9161565f, 2.4872907f,
-      3.4001002f, 4.6086865f, 5.1650161f, 5.7307210f
-  };
-  // Periodic Gaussian weighting: 16 deg base width, scaled by smoothing_hue.
-  float sigma = max(0.2792527f * u.smoothing_hue, 0.0698132f);
-  float inv2s2 = 0.5f / (sigma * sigma);
-  float Hsel = H - u.hue_shift_rad;
-  Hsel -= 6.2831853f * floor(Hsel * 0.15915494f);
-  float wsum = 1e-6f;
-  float sat_m = 0.0f, hue_d = 0.0f, br_m = 0.0f;
-  for (int i = 0; i < 8; ++i) {
-    float dh = fabs(Hsel - kNodeH[i]);
-    dh = min(dh, 6.2831853f - dh);
-    float wi = exp(-dh * dh * inv2s2);
-    wsum += wi;
-    sat_m += wi * u.sat[i];
-    hue_d += wi * u.hue[i];
-    br_m += wi * u.bright[i];
-  }
-  sat_m /= wsum;
-  hue_d /= wsum;
-  br_m /= wsum;
-
-  // Neutral gate on Oklab chroma: a grey has no hue to equalise, so grey stays
-  // grey even when every node is pushed. Neutral parameters are an exact no-op.
-  if (fabs(sat_m - 1.0f) < 1e-6f && fabs(hue_d) < 1e-6f && fabs(br_m - 1.0f) < 1e-6f) {
-    float w0 = u.has_mask ? mask_buf[idx] : u.opacity;
-    dst[idx] = float4(mix(orig, orig, w0), 1.0f);
-    return;
-  }
-  float gate = smoothstep(0.0f, max(u.threshold * 0.25f, 1e-4f), C);
-  float nC = C * mix(1.0f, sat_m, gate);
-  float nH = H + hue_d * gate;
-  float nL = lab.x * mix(1.0f, br_m, gate);
-  float3 mod = max(linear_from_oklab(float3(nL, nC * cos(nH), nC * sin(nH))), 0.0f);
   float w = u.has_mask ? mask_buf[idx] : u.opacity;
-  dst[idx] = float4(mix(orig, mod, w), 1.0f);
+  dst[idx] = float4(pw_colorequal(src[idx].rgb, u.threshold, u.smoothing_hue, u.hue_shift_rad,
+                                  u.sat, u.hue, u.bright, w), 1.0f);
 }
 
-// =============================================================================
-// 8. MULTI-INSTANCE COLORBALANCERGB v5 (4-Ways Y/C/H + Chroma/Sat/Brill + Contrast, FP32!)
-// =============================================================================
 kernel void colorbalancergb_inst_f4(device const float4* src [[buffer(0)]],
                                     device float4* dst [[buffer(1)]],
                                     device const float* mask_buf [[buffer(2)]],
@@ -1294,73 +654,18 @@ kernel void colorbalancergb_inst_f4(device const float4* src [[buffer(0)]],
                                     uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
-  float3 orig = src[idx].rgb;
-  float3 rgb = max(orig, 0.0f);
-
-  float Y = max(dot(rgb, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
-  float fulcrum = max(u.mask_grey_fulcrum, 1e-3f);
-  float t = clamp(Y / (Y + fulcrum), 0.0f, 1.0f);
-  float w_sh = pow(1.0f - t, max(u.shadows_weight, 0.1f));
-  float w_hi = pow(t, max(u.highlights_weight, 0.1f));
-  float w_mi = max(0.0f, 1.0f - w_sh - w_hi);
-
-  // 4-ways luminance & chromatic offset/gain/power
-  float y_delta = u.global_Y + w_sh * u.shadows_Y + w_mi * u.midtones_Y + w_hi * u.highlights_Y;
-  float3 tint = cb_tint_vec(u.global_C, u.global_H)
-              + w_sh * cb_tint_vec(u.shadows_C, u.shadows_H)
-              + w_mi * cb_tint_vec(u.midtones_C, u.midtones_H)
-              + w_hi * cb_tint_vec(u.highlights_C, u.highlights_H);
-  rgb = max(rgb * (1.0f + y_delta) + tint * (0.25f * Y), 0.0f);
-
-  // Brilliance
-  float br = u.brill_global + w_sh * u.brill_shadows + w_mi * u.brill_midtones + w_hi * u.brill_highlights;
-  rgb *= max(0.1f, 1.0f + 0.5f * br);
-
-  // Contrast around grey_fulcrum
-  if (fabs(u.contrast) > 1e-5f) {
-    float g = max(u.grey_fulcrum, 1e-4f);
-    rgb = g * pow(max(rgb / g, 1e-6f), float3(1.0f + u.contrast));
-  }
-
-  // Perceptual chroma + saturation + vibrance
-  float Y2 = max(dot(rgb, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
-  float3 diff = rgb - float3(Y2);
-  float c_mag = length(diff) / (Y2 + 1e-4f);
-  float ch_gain = 1.0f + u.chroma_global + w_sh * u.chroma_shadows + w_mi * u.chroma_midtones + w_hi * u.chroma_highlights
-                + u.sat_global + w_sh * u.sat_shadows + w_mi * u.sat_midtones + w_hi * u.sat_highlights
-                + u.vibrance * (1.0f - clamp(c_mag, 0.0f, 1.0f));
-  // Perceptual chroma engine. 1 = Oklab (hue exact, so skin cannot slide toward
-  // yellow-green); 0 = legacy linear Rec2020 radial scaling. Neutral settings are
-  // a bit-exact no-op in both modes. `hue_angle` rotates the Oklab hue in mode 1
-  // and turns inside the Rec2020 luma-null plane in mode 0.
-  float3 mod = rgb;
-  if (!(ch_gain == 1.0f && u.hue_angle_rad == 0.0f)) {
-    mod = (u.sat_formula == 1u) ? cb_chroma_oklab(rgb, ch_gain, u.hue_angle_rad)
-                                : cb_chroma_linear(rgb, ch_gain, u.hue_angle_rad);
-  }
-
   float w = u.has_mask ? mask_buf[idx] : u.opacity;
-  dst[idx] = float4(mix(orig, mod, w), 1.0f);
-}
-
-// =============================================================================
-// 9. EXACT AgX v7/v8 (Log-map + Primaries Inset + Generalized Sigmoid + Outset + Look!)
-// =============================================================================
-static inline float agx_sigmoid(float x, float px, float py, float slope, float toe_p, float sh_p) {
-  x = clamp(x, 0.0f, 1.0f);
-  if (x <= px) {
-    float t = (px > 1e-5f) ? ((px - x) / px) : 0.0f;
-    float s = slope * px / max(py, 1e-5f);
-    float denom = pow(1.0f + pow(max(s * t, 0.0f), max(toe_p, 0.1f)), 1.0f / max(toe_p, 0.1f));
-    return py * (1.0f - (s * t) / max(denom, 1e-6f));
-  } else {
-    float span_x = max(1.0f - px, 1e-5f);
-    float span_y = max(1.0f - py, 1e-5f);
-    float t = (x - px) / span_x;
-    float s = slope * span_x / span_y;
-    float denom = pow(1.0f + pow(max(s * t, 0.0f), max(sh_p, 0.1f)), 1.0f / max(sh_p, 0.1f));
-    return py + span_y * ((s * t) / max(denom, 1e-6f));
-  }
+  dst[idx] = float4(pw_colorbalancergb(
+      src[idx].rgb,
+      u.shadows_Y, u.shadows_C, u.shadows_H, u.shadows_weight,
+      u.midtones_Y, u.midtones_C, u.midtones_H, u.mask_grey_fulcrum,
+      u.highlights_Y, u.highlights_C, u.highlights_H, u.highlights_weight,
+      u.global_Y, u.global_C, u.global_H,
+      u.chroma_shadows, u.chroma_midtones, u.chroma_highlights, u.chroma_global,
+      u.sat_shadows, u.sat_midtones, u.sat_highlights, u.sat_global,
+      u.brill_shadows, u.brill_midtones, u.brill_highlights, u.brill_global,
+      u.vibrance, u.grey_fulcrum, u.contrast, u.hue_angle_rad,
+      u.sat_formula, w), 1.0f);
 }
 
 kernel void agx_f4(device const float4* src [[buffer(0)]],
@@ -1369,50 +674,14 @@ kernel void agx_f4(device const float4* src [[buffer(0)]],
                    uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
-  float3 rgb = max(src[idx].rgb, 1e-7f);
-
-  // Inset primaries matrix
-  float3 ins = max(float3(dot(u.inset_row0.xyz, rgb),
-                          dot(u.inset_row1.xyz, rgb),
-                          dot(u.inset_row2.xyz, rgb)), 1e-7f);
-
-  // Scene-linear -> AgX log2 encoding relative to mid-gray 0.18
-  float ev_span = max(u.white_ev - u.black_ev, 0.5f);
-  float3 logv = clamp((log2(ins / 0.18f) - float3(u.black_ev)) / ev_span, 0.0f, 1.0f);
-
-  // Piecewise generalized sigmoid
-  float py_g = pow(clamp(u.pivot_y, 1e-4f, 0.999f), 1.0f / max(u.gamma, 0.1f));
-  float3 curved = float3(
-      agx_sigmoid(logv.r, u.pivot_x, py_g, u.contrast, u.toe_power, u.shoulder_power),
-      agx_sigmoid(logv.g, u.pivot_x, py_g, u.contrast, u.toe_power, u.shoulder_power),
-      agx_sigmoid(logv.b, u.pivot_x, py_g, u.contrast, u.toe_power, u.shoulder_power));
-
-  // ASC-CDL Look (slope / lift / power / saturation)
-  curved = max(curved * u.look_slope + float3(u.look_lift), 0.0f);
-  curved = pow(curved, float3(1.0f / max(u.look_brightness, 0.05f)));
-  float luma = dot(curved, float3(0.2627f, 0.6780f, 0.0593f));
-  curved = max(float3(luma) + (curved - float3(luma)) * u.look_saturation, 0.0f);
-
-  // Linearize display output with curve_gamma + target black/white range
-  float3 lin = pow(clamp(curved, 0.0f, 1.0f), float3(max(u.gamma, 0.1f)));
-  lin = mix(float3(u.target_black), float3(u.target_white), lin);
-
-  // Outset primaries matrix
-  float3 out = max(float3(dot(u.outset_row0.xyz, lin),
-                          dot(u.outset_row1.xyz, lin),
-                          dot(u.outset_row2.xyz, lin)), 0.0f);
-  // Perceptual hue restoration + chroma guard, referenced to the pre-inset scene RGB.
-  out = restore_hue_chroma(rgb, out, u.look_hue_mix, u.chroma_gain, u.look_saturation);
-  dst[idx] = float4(out, 1.0f);
-}
-
-// =============================================================================
-// 10. EXACT SIGMOID v3/v4 (Generalized Log-Logistic, FP32!)
-// =============================================================================
-static inline float dt_gen_loglogistic(float x, float mag, float power, float offset) {
-  float xp = pow(max(x, 0.0f), power);
-  float op = pow(max(offset, 1e-6f), power);
-  return mag * (xp / max(xp + op, 1e-7f));
+  dst[idx] = float4(pw_agx(src[idx].rgb,
+                           u.inset_row0.xyz, u.inset_row1.xyz, u.inset_row2.xyz,
+                           u.outset_row0.xyz, u.outset_row1.xyz, u.outset_row2.xyz,
+                           u.black_ev, u.white_ev, u.pivot_x, u.pivot_y,
+                           u.contrast, u.toe_power, u.shoulder_power,
+                           u.look_slope, u.look_lift, u.look_brightness, u.look_saturation,
+                           u.gamma, u.target_black, u.target_white,
+                           u.look_hue_mix, u.chroma_gain), 1.0f);
 }
 
 kernel void sigmoid_f4(device const float4* src [[buffer(0)]],
@@ -1421,62 +690,21 @@ kernel void sigmoid_f4(device const float4* src [[buffer(0)]],
                        uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
-  float3 rgb = max(src[idx].rgb, 0.0f);
-
-  float3 ins = max(float3(dot(u.inset_row0.xyz, rgb),
-                          dot(u.inset_row1.xyz, rgb),
-                          dot(u.inset_row2.xyz, rgb)), 0.0f);
-
-  // Generalized log-logistic parameters anchored at middle gray 0.1845 -> 0.1845
-  float p = max(u.contrast * 1.4f, 0.2f);
-  float skew_shift = exp2(-u.skew * 1.5f);
-  float mid = 0.1845f * skew_shift;
-  float mag = u.white_target;
-  float offset = mid * pow(max((mag - 0.1845f) / 0.1845f, 1e-3f), 1.0f / p);
-
-  float3 pc = float3(
-      dt_gen_loglogistic(ins.r, mag, p, offset),
-      dt_gen_loglogistic(ins.g, mag, p, offset),
-      dt_gen_loglogistic(ins.b, mag, p, offset));
-
-  // RGB-ratio hue-preserving estimate
-  float lum_in = max(dot(ins, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
-  float lum_out = dt_gen_loglogistic(lum_in, mag, p, offset);
-  float3 ratio = ins * (lum_out / lum_in);
-
-  float3 mapped = (u.color_processing == 1u)
-                      ? ratio
-                      : mix(pc, ratio, clamp(u.hue_preservation * 0.5f, 0.0f, 1.0f));
-  mapped = max(mapped + float3(u.black_target), 0.0f);
-
-  float3 out = max(float3(dot(u.outset_row0.xyz, mapped),
-                          dot(u.outset_row1.xyz, mapped),
-                          dot(u.outset_row2.xyz, mapped)), 0.0f);
-  dst[idx] = float4(out, 1.0f);
+  dst[idx] = float4(pw_sigmoid(src[idx].rgb,
+                               u.inset_row0.xyz, u.inset_row1.xyz, u.inset_row2.xyz,
+                               u.outset_row0.xyz, u.outset_row1.xyz, u.outset_row2.xyz,
+                               u.contrast, u.skew, u.white_target, u.black_target,
+                               u.hue_preservation, u.color_processing), 1.0f);
 }
 
-// =============================================================================
-// 11. FILMICRGB (FP32) + SPATIAL KERNELS UPGRADED TO PURE FP32 float4!
-// =============================================================================
 kernel void filmicrgb_f4(device const float4* src [[buffer(0)]],
                          device float4* dst [[buffer(1)]],
                          constant FilmicUniforms& u [[buffer(2)]],
                          uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.width || gid.y >= u.height) return;
   const uint idx = gid.y * u.width + gid.x;
-  float3 rgb = max(src[idx].rgb, 1e-6f);
-  float norm_max = max(max(rgb.r, rgb.g), max(rgb.b, 1e-6f));
-  float log_y = log2(norm_max / max(u.grey_source, 1e-4f));
-  float t = clamp((log_y - u.black_ev) / max(u.white_ev - u.black_ev, 0.5f), 0.0f, 1.0f);
-  float k = max(u.contrast * 2.2f, 0.5f);
-  float s = 1.0f / (1.0f + exp(-k * (t - 0.5f)));
-  float s0 = 1.0f / (1.0f + exp(0.5f * k));
-  float s1 = 1.0f / (1.0f + exp(-0.5f * k));
-  float mapped = pow(clamp((s - s0) / max(s1 - s0, 1e-5f), 0.0f, 1.0f), max(u.output_power * 0.55f, 1.0f));
-  float3 out = rgb * (mapped / norm_max);
-  float lum = dot(out, float3(0.2627f, 0.6780f, 0.0593f));
-  out = max(float3(lum) + (out - float3(lum)) * max(1.0f + u.saturation * 0.01f, 0.0f), 0.0f);
-  dst[idx] = float4(out, 1.0f);
+  dst[idx] = float4(pw_filmicrgb(src[idx].rgb, u.grey_source, u.black_ev, u.white_ev,
+                                 u.contrast, u.saturation, u.output_power), 1.0f);
 }
 
 kernel void toneequal_q4_extract_f4(device const float4* src [[buffer(0)]],
@@ -1491,6 +719,50 @@ kernel void toneequal_q4_extract_f4(device const float4* src [[buffer(0)]],
   map_out[gid.y * u.param0 + gid.x] = log2(max(lum, 1e-6f)) + u.f0;
 }
 
+kernel void toneequal_filter_q4_h(device const float* src [[buffer(0)]],
+                                  device float* dst [[buffer(1)]],
+                                  constant ToneEqUniforms& u [[buffer(2)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.map_w || gid.y >= u.map_h) return;
+  const int W = int(u.map_w), x = int(gid.x);
+  const uint row = gid.y * u.map_w;
+  const float center = src[row + gid.x];
+  const float inv_2sr2 = 1.0f / max(2.0f * u.sigma_range * u.sigma_range, 0.05f);
+  float sum = 0.0f, wsum = 0.0f;
+  constexpr int off[9] = {-8, -6, -4, -2, 0, 2, 4, 6, 8};
+  constexpr float sw[9] = {0.13f, 0.32f, 0.60f, 0.88f, 1.0f, 0.88f, 0.60f, 0.32f, 0.13f};
+  for (int i = 0; i < 9; ++i) {
+    float v = src[row + uint(clamp(x + off[i], 0, W - 1))];
+    float d = v - center;
+    float w = sw[i] * exp(-d * d * inv_2sr2);
+    sum += v * w;
+    wsum += w;
+  }
+  dst[row + gid.x] = sum / max(wsum, 1e-6f);
+}
+
+kernel void toneequal_filter_q4_v(device const float* src [[buffer(0)]],
+                                  texture2d<float, access::write> dst_tex [[texture(0)]],
+                                  constant ToneEqUniforms& u [[buffer(1)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.map_w || gid.y >= u.map_h) return;
+  const int H = int(u.map_h), y = int(gid.y);
+  const float center = src[gid.y * u.map_w + gid.x];
+  const float inv_2sr2 = 1.0f / max(2.0f * u.sigma_range * u.sigma_range, 0.05f);
+  float sum = 0.0f, wsum = 0.0f;
+  constexpr int off[9] = {-8, -6, -4, -2, 0, 2, 4, 6, 8};
+  constexpr float sw[9] = {0.13f, 0.32f, 0.60f, 0.88f, 1.0f, 0.88f, 0.60f, 0.32f, 0.13f};
+  for (int i = 0; i < 9; ++i) {
+    float v = src[uint(clamp(y + off[i], 0, H - 1)) * u.map_w + gid.x];
+    float d = v - center;
+    float w = sw[i] * exp(-d * d * inv_2sr2);
+    sum += v * w;
+    wsum += w;
+  }
+  float lum_ev = clamp(sum / max(wsum, 1e-6f), -8.0f, 0.0f);
+  dst_tex.write(float4(lum_ev, 0.0f, 0.0f, 1.0f), gid);
+}
+
 kernel void toneequal_apply_f4(device const float4* src [[buffer(0)]],
                                device float4* dst [[buffer(1)]],
                                texture2d<float, access::sample> te_map [[texture(0)]],
@@ -1501,19 +773,9 @@ kernel void toneequal_apply_f4(device const float4* src [[buffer(0)]],
   constexpr sampler s_lin(address::clamp_to_edge, filter::linear);
   float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
   float ev_lum = te_map.sample(s_lin, uv).r;
-  float corr = 0.0f, wsum = 1e-6f;
-  for (int i = 0; i < 9; ++i) {
-    float d = ev_lum - float(i - 8);
-    float w = exp(-0.5f * d * d / 1.0f);
-    corr += w * u.ev[i];
-    wsum += w;
-  }
   const uint idx = gid.y * u.width + gid.x;
-  const float3 orig = src[idx].rgb;
-  const float3 mod = orig * exp2(corr / wsum);
-  // mask_buf already folds in blend opacity (see mask_eval_f4) -> use verbatim.
   const float w = u.has_mask ? mask_buf[idx] : u.opacity;
-  dst[idx] = float4(mix(orig, mod, w), 1.0f);
+  dst[idx] = float4(pw_toneequal(src[idx].rgb, ev_lum, u.ev, w), 1.0f);
 }
 
 kernel void denoise_dual_sram_f4(device const float4* src [[buffer(0)]],
@@ -1614,32 +876,8 @@ kernel void diffuse_sram4_f4(device const float4* src [[buffer(0)]],
 }
 
 // =============================================================================
-// 12. COLOROUT + OETF + EXPLICIT GPU NaN/Inf AUDIT + ZERO-COPY 16-BIT/8-BIT PACK
+// 12. COLOROUT + OETF + EXPLICIT GPU NaN/Inf AUDIT + PRECOMPILED FUSED GRAPH
 // =============================================================================
-static inline float3 pq_st2084_oetf(float3 lin_10k) {
-  // ITU-R BT.2100 PQ (ST 2084): reference white 1.0 -> 203 nits (0.0203 of 10,000 nits)
-  float3 y = clamp(lin_10k * 0.0203f, 0.0f, 1.0f);
-  const float m1 = 0.1593017578125f;
-  const float m2 = 78.84375f;
-  const float c1 = 0.8359375f;
-  const float c2 = 18.8515625f;
-  const float c3 = 18.6875f;
-  float3 ym = pow(max(y, 1e-8f), float3(m1));
-  return pow(max((c1 + c2 * ym) / (1.0f + c3 * ym), 0.0f), float3(m2));
-}
-
-static inline float3 apply_oetf(float3 v, uint mode) {
-  if (mode == 4u) return max(v, 0.0f);  // True EDR Extended Linear (no [0..1] clamp!)
-  if (mode == 5u) return pq_st2084_oetf(max(v, 0.0f));
-  v = clamp(v, 0.0f, 1.0f);
-  if (mode == 3u) return v;
-  if (mode == 1u) return pow(v, float3(1.0f / 2.19921875f));
-  // Exact sRGB / Display P3 OETF
-  float3 lo = v * 12.92f;
-  float3 hi = 1.055f * pow(max(v, 1e-7f), float3(1.0f / 2.4f)) - 0.055f;
-  return select(hi, lo, v <= 0.0031308f);
-}
-
 kernel void colorout_pack16_f4(device const float4* src [[buffer(0)]],
                                device ushort4* dst [[buffer(1)]],
                                device atomic_uint* audit [[buffer(2)]],
@@ -1650,13 +888,10 @@ kernel void colorout_pack16_f4(device const float4* src [[buffer(0)]],
   float3 rgb = src[idx].rgb;
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
-  float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
-  if (u.transfer_mode < 4u) out = gamut_compress_out(out, u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
-                                                     u.ix0.xyz, u.ix1.xyz, u.ix2.xyz);
-  out = apply_oetf(out, u.transfer_mode);
-  // Fail-safe pack clamp: HDR/sharpen overshoot must never wrap modulo 65536
-  // (which would invert a clipped highlight into a dark, colour-fringed pixel).
-  out = clamp(out, 0.0f, 1.0f);
+  float3 out = clamp(pw_colorout_oetf(rgb, u.row0.xyz, u.row1.xyz, u.row2.xyz,
+                                      u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
+                                      u.ix0.xyz, u.ix1.xyz, u.ix2.xyz, u.transfer_mode),
+                     0.0f, 1.0f);
   dst[idx] = ushort4(ushort(out.r * 65535.0f + 0.5f),
                      ushort(out.g * 65535.0f + 0.5f),
                      ushort(out.b * 65535.0f + 0.5f),
@@ -1673,13 +908,10 @@ kernel void colorout_pack8_f4(device const float4* src [[buffer(0)]],
   float3 rgb = src[idx].rgb;
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
-  float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
-  if (u.transfer_mode < 4u) out = gamut_compress_out(out, u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
-                                                     u.ix0.xyz, u.ix1.xyz, u.ix2.xyz);
-  out = apply_oetf(out, u.transfer_mode);
-  // Fail-safe pack clamp: HDR/sharpen overshoot must never wrap modulo 256
-  // (which would invert a clipped highlight into a dark, colour-fringed pixel).
-  out = clamp(out, 0.0f, 1.0f);
+  float3 out = clamp(pw_colorout_oetf(rgb, u.row0.xyz, u.row1.xyz, u.row2.xyz,
+                                      u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
+                                      u.ix0.xyz, u.ix1.xyz, u.ix2.xyz, u.transfer_mode),
+                     0.0f, 1.0f);
   dst[idx] = uchar4(uchar(out.r * 255.0f + 0.5f),
                     uchar(out.g * 255.0f + 0.5f),
                     uchar(out.b * 255.0f + 0.5f),
@@ -1726,14 +958,13 @@ kernel void compute_scopes_f4(device const float4* src [[buffer(0)]],
                               device atomic_uint* hist4 [[buffer(1)]],
                               constant ColorOutUniforms& u [[buffer(2)]],
                               uint2 gid [[thread_position_in_grid]]) {
-  // Stride-2 subsampling for < 0.15 ms scope update at 4K
   const uint x = gid.x * 2u;
   const uint y = gid.y * 2u;
   if (x >= u.width || y >= u.height) return;
-  float3 rgb = src[y * u.width + x].rgb;
-  float3 out = float3(dot(u.row0.xyz, rgb), dot(u.row1.xyz, rgb), dot(u.row2.xyz, rgb));
-  out = gamut_compress_out(out, u.ox0.xyz, u.ox1.xyz, u.ox2.xyz, u.ix0.xyz, u.ix1.xyz, u.ix2.xyz);
-  float3 s = apply_oetf(out, 0u);
+  float3 s = pw_colorout_oetf(src[y * u.width + x].rgb,
+                              u.row0.xyz, u.row1.xyz, u.row2.xyz,
+                              u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
+                              u.ix0.xyz, u.ix1.xyz, u.ix2.xyz, 0u);
   float luma = 0.2126f * s.r + 0.7152f * s.g + 0.0722f * s.b;
   uint br = uint(clamp(s.r * 255.0f, 0.0f, 255.0f));
   uint bg = uint(clamp(s.g * 255.0f, 0.0f, 255.0f));
@@ -1745,32 +976,115 @@ kernel void compute_scopes_f4(device const float4* src [[buffer(0)]],
   atomic_fetch_add_explicit(&hist4[768u + bl], 1u, memory_order_relaxed);
 }
 
+// Precompiled Function-Constant Fused Pointwise Graph Entry Points (Zero MSL JIT!)
+kernel void fused_pointwise_f4(device const float4* src [[buffer(0)]],
+                               device float4* dst [[buffer(1)]],
+                               constant FusedPointwiseUniforms& u [[buffer(2)]],
+                               device const float* mask_exp [[buffer(3)]],
+                               device const float* mask_cb [[buffer(4)]],
+                               device atomic_uint* audit [[buffer(5)]],
+                               device const float4* dng_hsm [[buffer(6)]],
+                               device const float4* dng_look [[buffer(7)]],
+                               device const float* dng_tc [[buffer(8)]],
+                               texture2d<float, access::sample> te_map [[texture(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+  (void)audit;
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
+                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map);
+  dst[idx] = float4(rgb, 1.0f);
+}
+
+kernel void fused_pointwise_pack16(device const float4* src [[buffer(0)]],
+                                   device ushort4* dst [[buffer(1)]],
+                                   constant FusedPointwiseUniforms& u [[buffer(2)]],
+                                   device const float* mask_exp [[buffer(3)]],
+                                   device const float* mask_cb [[buffer(4)]],
+                                   device atomic_uint* audit [[buffer(5)]],
+                                   device const float4* dng_hsm [[buffer(6)]],
+                                   device const float4* dng_look [[buffer(7)]],
+                                   device const float* dng_tc [[buffer(8)]],
+                                   texture2d<float, access::sample> te_map [[texture(0)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
+                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map);
+  if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
+  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  float3 o = clamp(pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
+                                    u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
+                                    u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, u.transfer_mode),
+                   0.0f, 1.0f);
+  dst[idx] = ushort4(ushort(o.r * 65535.0f + 0.5f),
+                     ushort(o.g * 65535.0f + 0.5f),
+                     ushort(o.b * 65535.0f + 0.5f),
+                     65535);
+}
+
+kernel void fused_pointwise_pack8(device const float4* src [[buffer(0)]],
+                                  device uchar4* dst [[buffer(1)]],
+                                  constant FusedPointwiseUniforms& u [[buffer(2)]],
+                                  device const float* mask_exp [[buffer(3)]],
+                                  device const float* mask_cb [[buffer(4)]],
+                                  device atomic_uint* audit [[buffer(5)]],
+                                  device const float4* dng_hsm [[buffer(6)]],
+                                  device const float4* dng_look [[buffer(7)]],
+                                  device const float* dng_tc [[buffer(8)]],
+                                  texture2d<float, access::sample> te_map [[texture(0)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
+                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map);
+  if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
+  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  float3 o = clamp(pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
+                                    u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
+                                    u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, u.transfer_mode),
+                   0.0f, 1.0f);
+  dst[idx] = uchar4(uchar(o.r * 255.0f + 0.5f),
+                    uchar(o.g * 255.0f + 0.5f),
+                    uchar(o.b * 255.0f + 0.5f),
+                    255);
+}
+
+kernel void fused_pointwise_blit(device const float4* src [[buffer(0)]],
+                                 device float4* dst [[buffer(1)]],
+                                 constant FusedPointwiseUniforms& u [[buffer(2)]],
+                                 device const float* mask_exp [[buffer(3)]],
+                                 device const float* mask_cb [[buffer(4)]],
+                                 device atomic_uint* audit [[buffer(5)]],
+                                 device const float4* dng_hsm [[buffer(6)]],
+                                 device const float4* dng_look [[buffer(7)]],
+                                 device const float* dng_tc [[buffer(8)]],
+                                 texture2d<float, access::sample> te_map [[texture(0)]],
+                                 texture2d<float, access::write> out_tex [[texture(1)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+  (void)dst;
+  const uint dw = out_tex.get_width(), dh = out_tex.get_height();
+  if (gid.x >= dw || gid.y >= dh) return;
+  const uint sx = min(uint((float(gid.x) + 0.5f) * (float(u.width) / float(dw))), u.width - 1u);
+  const uint sy = min(uint((float(gid.y) + 0.5f) * (float(u.height) / float(dh))), u.height - 1u);
+  const uint idx = sy * u.width + sx;
+  const float2 uv = (float2(float(sx), float(sy)) + 0.5f) / float2(float(u.width), float(u.height));
+  float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, uint2(sx, sy), uv, u,
+                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map);
+  if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
+  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  float3 o = pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
+                              u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
+                              u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, u.transfer_mode);
+  out_tex.write(float4(o, 1.0f), gid);
+}
+
 // =============================================================================
 // 13. EXACT GPU ISO 21496-1 ADAPTIVE HDR GAIN MAP (Matched AgX Shoulder Curve!)
 // =============================================================================
-struct HdrGainMapUniforms {
-  uint out_w;
-  uint out_h;
-  uint hdr_w;
-  uint hdr_h;
-  uint transfer_mode;  // 0=sRGB/P3, 1=AdobeRGB, 3=Linear
-  float max_ev;        // [0.5 .. 4.0]
-  float offset_k;      // ISO 21496-1 offset (0.015625)
-  float knee;          // Matched SDR shoulder knee (0.85)
-  float4 row0;         // working Rec2020 -> output primaries
-  float4 row1;
-  float4 row2;
-  float4 lum_w;        // exact luminance weights in output primaries
-};
-
-static inline float3 apply_eotf_inv(float3 c, uint mode) {
-  c = clamp(c, 0.0f, 1.0f);
-  if (mode == 3u) return c;
-  if (mode == 1u) return pow(c, float3(2.19921875f));
-  float3 lo = c / 12.92f;
-  float3 hi = pow(max((c + 0.055f) / 1.055f, 0.0f), float3(2.4f));
-  return select(hi, lo, c <= 0.04045f);
-}
 
 kernel void hdr_gainmap_from_sdr_f4(device const uchar4* sdr_rgba8 [[buffer(0)]],
                                     device const float4* hdr_scene_f4 [[buffer(1)]],

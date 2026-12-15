@@ -44,8 +44,6 @@ static double now_ms() {
   return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
 
-static std::string typed_failure(const DecodeDiagnostic& d) { return d.message(); }
-
 static void mat3_mul(const float A[9], const float B[9], float C[9]) {
   for (int r = 0; r < 3; ++r) {
     for (int c = 0; c < 3; ++c) {
@@ -139,204 +137,18 @@ static std::string format_libraw_timestamp(time_t t) {
   return buf;
 }
 
-// Minimal TIFF/EXIF reader for tags LibRaw + ImageIO both miss on sparse mobile
-// DNGs (notably 0x8827 PhotographicSensitivity / ISOSpeedRatings).
-static bool file_read_at(FILE* fp, uint64_t off, void* dst, size_t n) {
-  return std::fseek(fp, long(off), SEEK_SET) == 0 && std::fread(dst, 1, n, fp) == n;
-}
-
-static bool tiff_rd16(FILE* fp, uint64_t off, bool le, uint16_t& v) {
-  uint8_t b[2];
-  if (!file_read_at(fp, off, b, 2)) return false;
-  v = le ? uint16_t(b[0] | (b[1] << 8)) : uint16_t((b[0] << 8) | b[1]);
-  return true;
-}
-
-static bool tiff_rd32(FILE* fp, uint64_t off, bool le, uint32_t& v) {
-  uint8_t b[4];
-  if (!file_read_at(fp, off, b, 4)) return false;
-  v = le ? (uint32_t(b[0]) | (uint32_t(b[1]) << 8) | (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24))
-        : (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | uint32_t(b[3]);
-  return true;
-}
-
-// Walks IFD0 and the Exif SubIFD looking for SHORT/LONG tag 0x8827.
-static float probe_tiff_exif_iso(const std::string& path) {
-  FILE* fp = std::fopen(path.c_str(), "rb");
-  if (!fp) return 0.0f;
-  uint8_t hdr[8];
-  float iso = 0.0f;
-  if (file_read_at(fp, 0, hdr, 8) && (hdr[0] == 'I' || hdr[0] == 'M')) {
-    const bool le = (hdr[0] == 'I');
-    uint32_t ifd0 = 0;
-    if (tiff_rd32(fp, 4, le, ifd0)) {
-      uint32_t exif_ifd = 0;
-      uint16_t n = 0;
-      if (ifd0 < (1u << 30) && tiff_rd16(fp, ifd0, le, n) && n < 4096) {
-        for (uint16_t i = 0; i < n && !iso; ++i) {
-          const uint64_t e = uint64_t(ifd0) + 2 + uint64_t(i) * 12;
-          uint16_t tag = 0, type = 0;
-          uint32_t count = 0;
-          if (!tiff_rd16(fp, e, le, tag) || !tiff_rd16(fp, e + 2, le, type) ||
-              !tiff_rd32(fp, e + 4, le, count)) continue;
-          if (tag == 0x8827 && count >= 1) {
-            if (type == 3) {
-              uint16_t v = 0;
-              if (tiff_rd16(fp, e + 8, le, v)) iso = float(v);
-            } else if (type == 4) {
-              uint32_t v = 0;
-              if (tiff_rd32(fp, e + 8, le, v)) iso = float(v);
-            }
-          } else if (tag == 0x8769 && type == 4) {
-            tiff_rd32(fp, e + 8, le, exif_ifd);
-          }
-        }
-      }
-      if (exif_ifd && !iso && exif_ifd < (1u << 30) && tiff_rd16(fp, exif_ifd, le, n) && n < 4096) {
-        for (uint16_t i = 0; i < n; ++i) {
-          const uint64_t e = uint64_t(exif_ifd) + 2 + uint64_t(i) * 12;
-          uint16_t tag = 0, type = 0;
-          uint32_t count = 0;
-          if (!tiff_rd16(fp, e, le, tag) || !tiff_rd16(fp, e + 2, le, type) ||
-              !tiff_rd32(fp, e + 4, le, count)) continue;
-          if (tag != 0x8827 || count < 1) continue;
-          if (type == 3) {
-            uint16_t v = 0;
-            if (tiff_rd16(fp, e + 8, le, v)) iso = float(v);
-          } else if (type == 4) {
-            uint32_t v = 0;
-            if (tiff_rd32(fp, e + 8, le, v)) iso = float(v);
-          }
-          if (iso > 0.0f) break;
-        }
-      }
-    }
-  }
-  std::fclose(fp);
-  return iso;
-}
-
-
-// TIFF/ARW IFD walk used only for *diagnostics*: when every decoder refuses a
-// file we still report the real camera Make/Model and the compression tag
-// instead of "unsupported file format".
-struct TiffTags {
-  std::string make;
-  std::string model;
-  int64_t compression = -1;
-  uint64_t compression_pixels = 0;  // pixel count of the IFD that owns `compression`
-  bool any = false;
-};
-
-static std::string tiff_read_ascii(FILE* fp, uint64_t off, uint32_t count) {
-  if (count == 0 || count > 512) return {};
-  std::string s(count, '\0');
-  if (!file_read_at(fp, off, s.data(), count)) return {};
-  while (!s.empty() && (s.back() == '\0' || s.back() == ' ' || s.back() == '\n')) s.pop_back();
-  return s;
-}
-
-static void tiff_scan_ifd(FILE* fp, uint64_t ifd, bool le, int depth, TiffTags& out) {
-  if (depth > 3 || ifd < 8 || ifd >= (1ull << 30)) return;
-  uint16_t n = 0;
-  if (!tiff_rd16(fp, ifd, le, n) || n == 0 || n > 4096) return;
-  std::vector<uint64_t> sub_ifds;
-  uint64_t exif_ifd = 0;
-  // Per-IFD aggregation: ImageWidth/ImageLength/Compression may appear in any
-  // order, so the IFD's own compression is only promoted once every entry has
-  // been read.
-  int64_t ifd_compression = -1;
-  uint64_t ifd_w = 0, ifd_h = 0;
-  for (uint16_t i = 0; i < n; ++i) {
-    const uint64_t e = ifd + 2 + uint64_t(i) * 12;
-    uint16_t tag = 0, type = 0;
-    uint32_t count = 0;
-    if (!tiff_rd16(fp, e, le, tag) || !tiff_rd16(fp, e + 2, le, type) ||
-        !tiff_rd32(fp, e + 4, le, count)) continue;
-    if (tag == 0x010F || tag == 0x0110) {
-      std::string v;
-      if (count > 4) {
-        uint32_t off = 0;
-        if (tiff_rd32(fp, e + 8, le, off)) v = tiff_read_ascii(fp, off, count);
-      } else if (count > 0) {
-        v = tiff_read_ascii(fp, e + 8, count);
-      }
-      if (tag == 0x010F && out.make.empty()) out.make = v;
-      if (tag == 0x0110 && out.model.empty()) out.model = v;
-      out.any = out.any || !v.empty();
-    } else if (tag == 0x0100 || tag == 0x0101) {
-      if (count < 1) continue;
-      uint64_t v = 0;
-      if (type == 3) { uint16_t x = 0; if (tiff_rd16(fp, e + 8, le, x)) v = x; }
-      else if (type == 4) { uint32_t x = 0; if (tiff_rd32(fp, e + 8, le, x)) v = x; }
-      if (tag == 0x0100) ifd_w = v;
-      else ifd_h = v;
-    } else if (tag == 0x0103 && count >= 1) {
-      int64_t v = -1;
-      if (type == 3) { uint16_t x = 0; if (tiff_rd16(fp, e + 8, le, x)) v = x; }
-      else if (type == 4) { uint32_t x = 0; if (tiff_rd32(fp, e + 8, le, x)) v = x; }
-      if (v > 0) ifd_compression = v;
-      out.any = out.any || v > 0;
-    } else if (tag == 0x8769 && type == 4) {
-      uint32_t v = 0;
-      if (tiff_rd32(fp, e + 8, le, v)) exif_ifd = v;
-    } else if (tag == 0x014A && (type == 3 || type == 4) && count >= 1) {
-      // SubIFDs: an array of IFD offsets. Up to 4 bytes fit inline in the entry
-      // (one LONG or two SHORTs); a longer array lives at the offset stored in
-      // the value field. Count == 1 means the value IS the SubIFD offset, not a
-      // pointer to a one-element array.
-      const uint32_t elem = (type == 4) ? 4u : 2u;
-      uint64_t base = e + 8;
-      if (uint64_t(count) * elem > 4u) {
-        uint32_t off = 0;
-        if (!tiff_rd32(fp, e + 8, le, off) || off == 0) continue;
-        base = off;
-      }
-      const uint32_t nsub = std::min<uint32_t>(count, 8);
-      for (uint32_t k = 0; k < nsub; ++k) {
-        uint32_t v = 0;
-        if (elem == 4) {
-          if (!tiff_rd32(fp, base + uint64_t(k) * 4, le, v)) continue;
-        } else {
-          uint16_t x = 0;
-          if (!tiff_rd16(fp, base + uint64_t(k) * 2, le, x)) continue;
-          v = x;
-        }
-        if (v >= 8) sub_ifds.push_back(v);
-      }
-    }
-  }
-  if (ifd_compression >= 1) {
-    // Sony ARW (and many DNGs) carry a JPEG thumbnail in IFD0/IFD1 and the real
-    // sensor data in a SubIFD. Reporting the thumbnail's compression (6) instead
-    // of the RAW SubIFD's (e.g. 32766 = ARW Compressed 2) is a lie, so the
-    // largest image in the file owns the diagnostic. Ties (both dimensions
-    // unknown) prefer a RAW compression over a plain thumbnail code.
-    const uint64_t pixels = (ifd_w > 0 && ifd_h > 0) ? ifd_w * ifd_h : 0;
-    const bool better = out.compression < 0 || pixels > out.compression_pixels ||
-                        (pixels == out.compression_pixels && ifd_compression > 1 &&
-                         out.compression <= 1);
-    if (better) {
-      out.compression = ifd_compression;
-      out.compression_pixels = pixels;
-    }
-  }
-  if (exif_ifd) tiff_scan_ifd(fp, exif_ifd, le, depth + 1, out);
-  for (uint64_t s : sub_ifds) tiff_scan_ifd(fp, s, le, depth + 1, out);
-}
-
-static TiffTags probe_tiff_tags(const std::string& path) {
-  TiffTags tags;
-  FILE* fp = std::fopen(path.c_str(), "rb");
-  if (!fp) return tags;
-  uint8_t hdr[8];
-  if (file_read_at(fp, 0, hdr, 8) && (hdr[0] == 'I' || hdr[0] == 'M')) {
-    const bool le = (hdr[0] == 'I');
-    uint32_t ifd0 = 0;
-    if (tiff_rd32(fp, 4, le, ifd0)) tiff_scan_ifd(fp, ifd0, le, 0, tags);
-  }
-  std::fclose(fp);
-  return tags;
+static void apply_scan_optics(const TiffHeaderScan& scan, RawImageInfo& info) {
+  const TiffOpticsData& opt = scan.optics;
+  if (!opt.has_dist && !opt.has_vig && !opt.has_tca) return;
+  info.auto_lens_k1 = opt.k1;
+  info.auto_lens_k2 = opt.k2;
+  info.auto_lens_tca_r = opt.tca_r;
+  info.auto_lens_tca_b = opt.tca_b;
+  info.auto_lens_vig = opt.vig;
+  info.has_verified_optical_profile = (opt.has_dist || opt.has_vig);
+  info.auto_lens_source = info.has_verified_optical_profile && !opt.source.empty()
+      ? opt.source
+      : "none_sharpness_only";
 }
 
 static int32_t exif_orient_to_libraw_flip(int32_t exif_o) {
@@ -530,517 +342,6 @@ static bool load_rgb_image_imageio(id<MTLDevice> device,
   }
 }
 
-// =============================================================================
-// Real Embedded RAW/DNG Optical Profile Parser (DNG OpcodeList3 + Sony MakerNote)
-// Zero hardcoded focal-length distortion guesses!
-// =============================================================================
-static uint16_t rd_u16(const uint8_t* p, bool le) {
-  return le ? uint16_t(p[0] | (uint16_t(p[1]) << 8)) : uint16_t((uint16_t(p[0]) << 8) | p[1]);
-}
-static uint32_t rd_u32(const uint8_t* p, bool le) {
-  return le ? (uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24))
-            : ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]));
-}
-static float rd_be_f32(const uint8_t* p) {
-  uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
-  float f = 0.0f;
-  std::memcpy(&f, &u, sizeof(f));
-  return f;
-}
-static double rd_be_f64(const uint8_t* p) {
-  uint64_t u = (uint64_t(p[0]) << 56) | (uint64_t(p[1]) << 48) | (uint64_t(p[2]) << 40) | (uint64_t(p[3]) << 32) |
-               (uint64_t(p[4]) << 24) | (uint64_t(p[5]) << 16) | (uint64_t(p[6]) << 8) | uint64_t(p[7]);
-  double d = 0.0;
-  std::memcpy(&d, &u, sizeof(d));
-  return d;
-}
-
-struct ParsedOptics {
-  bool has_dist = false;
-  bool has_vig = false;
-  bool has_tca = false;
-  float k1 = 0.0f;
-  float k2 = 0.0f;
-  float tca_r = 1.0f;
-  float tca_b = 1.0f;
-  float vig = 0.0f;
-};
-
-static bool parse_dng_opcode_list(const uint8_t* data, size_t len, ParsedOptics& out) {
-  if (len < 4) return false;
-  uint32_t count = rd_u32(data, false);
-  if (count == 0 || count > 64) return false;
-  size_t pos = 4;
-  bool found_any = false;
-
-  for (uint32_t i = 0; i < count && pos + 16 <= len; ++i) {
-    uint32_t opcode_id = rd_u32(data + pos, false);
-    // uint32_t dng_ver = rd_u32(data + pos + 4, false);
-    // uint32_t flags = rd_u32(data + pos + 8, false);
-    uint32_t param_bytes = rd_u32(data + pos + 12, false);
-    pos += 16;
-    if (param_bytes > len - pos) break;
-
-    if (opcode_id == 1u && param_bytes >= 4 + 48 + 16) {
-      // DNG WarpRectilinear: uint32 num_planes, [6 doubles per plane], double cx, double cy
-      uint32_t nplanes = rd_u32(data + pos, false);
-      if (nplanes >= 1 && nplanes <= 4 && size_t(4) + size_t(nplanes) * 48 + 16 <= param_bytes) {
-        double kr0[4] = {1, 1, 1, 1}, kr1[4] = {}, kr2[4] = {};
-        for (uint32_t pl = 0; pl < nplanes; ++pl) {
-          const uint8_t* pp = data + pos + 4 + pl * 48;
-          kr0[pl] = rd_be_f64(pp + 0);
-          kr1[pl] = rd_be_f64(pp + 8);
-          kr2[pl] = rd_be_f64(pp + 16);
-        }
-        uint32_t gpl = (nplanes >= 3) ? 1u : 0u;
-        if (std::isfinite(kr1[gpl]) && std::isfinite(kr2[gpl])) {
-          // Adobe DNG Converter emits CA-only WarpRectilinear with green kr1=kr2=0.
-          // Only mark geometric distortion present when the green (or mono) plane is non-zero.
-          if (!out.has_dist && (std::fabs(kr1[gpl]) > 1e-6 || std::fabs(kr2[gpl]) > 1e-6)) {
-            out.k1 = std::clamp(float(kr1[gpl]), -0.35f, 0.35f);
-            out.k2 = std::clamp(float(kr2[gpl]), -0.35f, 0.35f);
-            out.has_dist = true;
-            found_any = true;
-          }
-          if (!out.has_tca && nplanes >= 3 && std::fabs(kr0[1]) > 1e-4 &&
-              std::isfinite(kr0[0]) && std::isfinite(kr0[2])) {
-            out.tca_r = std::clamp(float(kr0[0] / kr0[1]), 0.985f, 1.015f);
-            out.tca_b = std::clamp(float(kr0[2] / kr0[1]), 0.985f, 1.015f);
-            if (std::fabs(out.tca_r - 1.0f) > 1e-6f || std::fabs(out.tca_b - 1.0f) > 1e-6f) {
-              out.has_tca = true;
-              found_any = true;
-            }
-          }
-        }
-      }
-    } else if (opcode_id == 3u && param_bytes >= 56) {
-      // DNG FixVignetteRadial: 5 doubles k0..k4 + double cx, cy
-      double k0 = rd_be_f64(data + pos + 0);
-      if (!out.has_vig && std::isfinite(k0) && std::fabs(k0) > 1e-6) {
-        out.vig = std::clamp(float(k0), -0.5f, 1.5f);
-        out.has_vig = true;
-        found_any = true;
-      }
-    } else if (opcode_id == 9u && param_bytes >= 76) {
-      // DNG GainMap: fit radial falloff if uniform vignette grid is present
-      uint32_t mv = rd_u32(data + pos + 32, false);
-      uint32_t mh = rd_u32(data + pos + 36, false);
-      uint32_t mp = rd_u32(data + pos + 72, false);
-      if (!out.has_vig && mv >= 3 && mh >= 3 && mv <= 256 && mh <= 256 && mp >= 1 && mp <= 4) {
-        const size_t nvals = size_t(mv) * size_t(mh) * size_t(mp);
-        if (76u + nvals * 4u <= param_bytes) {
-          const uint8_t* gp = data + pos + 76;
-          auto sample_avg = [&](uint32_t iy, uint32_t ix) -> double {
-            double s = 0.0;
-            size_t base = (size_t(iy) * mh + ix) * mp;
-            for (uint32_t p = 0; p < mp; ++p) s += double(rd_be_f32(gp + (base + p) * 4u));
-            return s / double(mp);
-          };
-          const double g_center = sample_avg(mv / 2u, mh / 2u);
-          if (std::isfinite(g_center) && g_center > 1e-4) {
-            double s4 = 0.0, sy2 = 0.0;
-            for (uint32_t iy = 0; iy < mv; ++iy) {
-              const double v = (2.0 * double(iy) / double(mv - 1u)) - 1.0;
-              for (uint32_t ix = 0; ix < mh; ++ix) {
-                const double u = (2.0 * double(ix) / double(mh - 1u)) - 1.0;
-                const double r2 = u * u + v * v;
-                if (r2 < 0.05) continue;
-                const double g = sample_avg(iy, ix);
-                if (!std::isfinite(g)) continue;
-                const double y = g / g_center - 1.0;
-                s4 += r2 * r2;
-                sy2 += y * r2;
-              }
-            }
-            if (s4 > 1e-6) {
-              const double vig_fit = sy2 / s4;
-              if (std::isfinite(vig_fit) && vig_fit > 0.01 && vig_fit < 1.5) {
-                out.vig = std::clamp(float(vig_fit), -0.5f, 1.5f);
-                out.has_vig = true;
-                found_any = true;
-              }
-            }
-          }
-        }
-      }
-    }
-    pos += param_bytes;
-  }
-  return found_any;
-}
-
-static bool parse_sony_optics_tag(uint16_t tag, uint16_t type, uint32_t cnt, uint32_t val_off,
-                                  int64_t off_bias, const uint8_t* buf, size_t fsize, bool le,
-                                  ParsedOptics& out) {
-  if ((type != 3 && type != 8) || cnt < 17 || cnt > 64) return false;
-  const int64_t rel_off = int64_t(val_off) - off_bias;
-  if (rel_off < 0 || uint64_t(rel_off) + uint64_t(cnt) * 2ULL > uint64_t(fsize)) return false;
-  const size_t base_off = size_t(rel_off);
-  auto rd_s16 = [&](uint32_t idx) -> int16_t {
-    return int16_t(rd_u16(buf + base_off + idx * 2, le));
-  };
-
-  if ((tag == 0x7037u || tag == 0x7982u) && rd_s16(0) == 16 && cnt >= 17) {
-    // Sony DistortionCorrParams (0x7037 / SR2SubIFD 0x7982): 16 radial knots r = (k+1)/16,
-    // scale = 1 + v/32768. ashift_lens_warp_f4 evaluates (1 + k1*r2 + k2*r2^2) where
-    // corner r2 = 2.0, so fit y = k1 * (2*r^2) for exact corner-matched radial scaling.
-    double s4 = 0.0, sy2 = 0.0;
-    for (int k = 0; k < 16; ++k) {
-      const double r = double(k + 1) / 16.0;
-      const double r2 = 2.0 * r * r;
-      const double y = double(rd_s16(uint32_t(k + 1))) / 32768.0;
-      s4 += r2 * r2;
-      sy2 += y * r2;
-    }
-    if (s4 > 1e-6) {
-      out.k1 = std::clamp(float(sy2 / s4), -0.35f, 0.35f);
-      out.k2 = 0.0f;
-      out.has_dist = true;
-      return true;
-    }
-  } else if ((tag == 0x7032u || tag == 0x797du) && rd_s16(0) == 16 && cnt >= 17) {
-    // Sony VignettingCorrParams (0x7032 / SR2SubIFD 0x797d): 16 radial knots, EV falloff
-    // encoded in 1/16384 stops (gain(r) = 2^(v/16384)); fit (gain - 1) = vig_corr * (2*r^2).
-    double s4 = 0.0, sy2 = 0.0;
-    for (int k = 0; k < 16; ++k) {
-      const double r = double(k + 1) / 16.0;
-      const double r2 = 2.0 * r * r;
-      const double g = std::exp2(double(rd_s16(uint32_t(k + 1))) / 16384.0) - 1.0;
-      s4 += r2 * r2;
-      sy2 += g * r2;
-    }
-    if (s4 > 1e-6) {
-      out.vig = std::clamp(float(sy2 / s4), -0.5f, 1.5f);
-      out.has_vig = true;
-      return true;
-    }
-  } else if ((tag == 0x7035u || tag == 0x7980u) && rd_s16(0) == 32 && cnt >= 33) {
-    // Sony ChromaticAberrationCorrParams (0x7035 / SR2SubIFD 0x7980): 16 R knots (1..16)
-    // + 16 B knots (17..32), scaled by 2^21 (2097152.0).
-    double sum_r = 0.0, sum_b = 0.0;
-    for (int k = 0; k < 16; ++k) {
-      sum_r += double(rd_s16(uint32_t(1 + k)));
-      sum_b += double(rd_s16(uint32_t(17 + k)));
-    }
-    const double dr = (sum_r / 16.0) / 2097152.0;
-    const double db = (sum_b / 16.0) / 2097152.0;
-    out.tca_r = std::clamp(float(1.0 + dr), 0.985f, 1.015f);
-    out.tca_b = std::clamp(float(1.0 + db), 0.985f, 1.015f);
-    out.has_tca = true;
-    return true;
-  }
-  return false;
-}
-
-static bool parse_sony_makernote_optics(const uint8_t* buf, size_t buf_len, size_t mn_off, size_t mn_len,
-                                        int64_t off_bias, bool le, ParsedOptics& out) {
-  if (mn_off + 12 > buf_len || mn_len < 12) return false;
-  // Sony MakerNote starts either immediately with IFD count or after "SONY DSC \0\0\0" (12 bytes)
-  size_t ifd_off = mn_off;
-  if (mn_len >= 14 && std::memcmp(buf + mn_off, "SONY DSC", 8) == 0) ifd_off = mn_off + 12;
-  if (ifd_off + 2 > buf_len) return false;
-  uint16_t nent = rd_u16(buf + ifd_off, le);
-  if (nent == 0 || nent > 512) return false;
-  bool found = false;
-
-  for (uint16_t i = 0; i < nent; ++i) {
-    size_t eoff = ifd_off + 2 + size_t(i) * 12;
-    if (eoff + 12 > buf_len) break;
-    uint16_t tag = rd_u16(buf + eoff, le);
-    uint16_t type = rd_u16(buf + eoff + 2, le);
-    uint32_t cnt = rd_u32(buf + eoff + 4, le);
-    uint32_t val_off = rd_u32(buf + eoff + 8, le);
-    if (parse_sony_optics_tag(tag, type, cnt, val_off, off_bias, buf, buf_len, le, out)) {
-      found = true;
-    }
-  }
-  return found;
-}
-
-static void sony_decrypt_bytes(uint8_t* data, size_t byte_len, uint32_t key) {
-  uint32_t pad[128] = {};
-  uint64_t k = key;
-  for (int p = 0; p < 4; ++p) {
-    k = k * 48828125ULL + 1ULL;
-    pad[p] = uint32_t(k);
-  }
-  pad[3] = (pad[3] << 1) | ((pad[0] ^ pad[2]) >> 31);
-  for (int p = 4; p < 127; ++p) {
-    pad[p] = ((pad[p - 4] ^ pad[p - 2]) << 1) | ((pad[p - 3] ^ pad[p - 1]) >> 31);
-  }
-  uint8_t pad_be[128][4] = {};
-  for (int p = 0; p < 127; ++p) {
-    const uint32_t v = pad[p];
-    pad_be[p][0] = uint8_t((v >> 24) & 0xFFu);
-    pad_be[p][1] = uint8_t((v >> 16) & 0xFFu);
-    pad_be[p][2] = uint8_t((v >> 8) & 0xFFu);
-    pad_be[p][3] = uint8_t(v & 0xFFu);
-  }
-  const size_t nwords = byte_len / 4u;
-  int p = 127;
-  for (size_t i = 0; i < nwords; ++i) {
-    const int d = p & 127;
-    const int a = (p + 1) & 127;
-    const int b = (p + 65) & 127;
-    for (int kbyte = 0; kbyte < 4; ++kbyte) {
-      pad_be[d][kbyte] = pad_be[a][kbyte] ^ pad_be[b][kbyte];
-      data[i * 4u + kbyte] ^= pad_be[d][kbyte];
-    }
-    ++p;
-  }
-}
-
-static bool parse_dng_private_sony_optics(const uint8_t* blob, size_t len, ParsedOptics& out) {
-  // Adobe DNGPrivateData (tag 50740) wraps original MakerNote ("MakN") and Sony SR2 ("SR2 ")
-  // sub-blocks when converting Sony .ARW to .dng.
-  if (len < 16 || std::memcmp(blob, "Adobe\0", 6) != 0) return false;
-  size_t pos = 6;
-  bool found = false;
-
-  while (pos + 8 <= len) {
-    const uint8_t* sig = blob + pos;
-    uint32_t block_len = rd_u32(blob + pos + 4, false);
-    pos += 8;
-    if (block_len > len - pos) break;
-    const uint8_t* blk = blob + pos;
-
-    if (std::memcmp(sig, "SR2 ", 4) == 0 && block_len >= 12) {
-      const bool le = (blk[0] == 'I' && blk[1] == 'I');
-      const bool mm = (blk[0] == 'M' && blk[1] == 'M');
-      if (le || mm) {
-        const uint32_t orig_off = rd_u32(blk + 2, false);  // Always big-endian in Adobe header
-        const uint16_t nent = rd_u16(blk + 6, le);
-        if (nent > 0 && nent <= 512 && size_t(8) + size_t(nent) * 12 <= block_len) {
-          uint32_t sub_off = 0, sub_len = 0, sub_key = 0;
-          bool have_off = false, have_len = false, have_key = false;
-          for (uint16_t i = 0; i < nent; ++i) {
-            const size_t eo = 8u + size_t(i) * 12u;
-            const uint16_t tag = rd_u16(blk + eo, le);
-            const uint16_t type = rd_u16(blk + eo + 2, le);
-            const uint32_t cnt = rd_u32(blk + eo + 4, le);
-            const uint32_t val = rd_u32(blk + eo + 8, le);
-            if (tag == 0x7200u) { sub_off = val; have_off = true; }
-            else if (tag == 0x7201u) { sub_len = val; have_len = true; }
-            else if (tag == 0x7221u) { sub_key = val; have_key = true; }
-            else if ((tag == 0x7037u || tag == 0x7032u || tag == 0x7035u)) {
-              const int64_t bias = int64_t(orig_off) - 6;
-              if (parse_sony_optics_tag(tag, type, cnt, val, bias, blk, block_len, le, out)) {
-                found = true;
-              }
-            }
-          }
-          if (have_off && have_len && sub_len >= 14u && sub_len <= 10u * 1024u * 1024u) {
-            const int64_t rel = int64_t(sub_off) - int64_t(orig_off) + 6;
-            const size_t avail = (rel >= 6 && uint64_t(rel) < uint64_t(block_len)) ? (size_t(block_len) - size_t(rel)) : 0u;
-            const size_t dec_len = std::min<size_t>(size_t(sub_len), avail);
-            if (dec_len >= 14u) {
-              std::vector<uint8_t> dec(blk + rel, blk + rel + dec_len);
-              if (have_key) {
-                sony_decrypt_bytes(dec.data(), dec.size(), sub_key);
-              }
-              const uint16_t sn = rd_u16(dec.data(), le);
-              if (sn > 0 && sn <= 512 && size_t(2) + size_t(sn) * 12 <= dec.size()) {
-                for (uint16_t j = 0; j < sn; ++j) {
-                  const size_t eo = 2u + size_t(j) * 12u;
-                  const uint16_t tag = rd_u16(dec.data() + eo, le);
-                  const uint16_t type = rd_u16(dec.data() + eo + 2, le);
-                  const uint32_t cnt = rd_u32(dec.data() + eo + 4, le);
-                  const uint32_t val = rd_u32(dec.data() + eo + 8, le);
-                  if (tag == 0x797du || tag == 0x7980u || tag == 0x7982u ||
-                      tag == 0x7032u || tag == 0x7035u || tag == 0x7037u) {
-                    if (parse_sony_optics_tag(tag, type, cnt, val, int64_t(sub_off),
-                                              dec.data(), dec.size(), le, out)) {
-                      found = true;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    } else if (std::memcmp(sig, "MakN", 4) == 0 && block_len >= 18) {
-      const bool le = (blk[0] == 'I' && blk[1] == 'I');
-      const bool mm = (blk[0] == 'M' && blk[1] == 'M');
-      if (le || mm) {
-        const uint32_t orig_off = rd_u32(blk + 2, false);
-        if (parse_sony_makernote_optics(blk + 6, block_len - 6, 0, block_len - 6,
-                                        int64_t(orig_off), le, out)) {
-          found = true;
-        }
-      }
-    }
-
-    pos += block_len;
-    if ((pos & 1u) && pos < len) ++pos;
-  }
-  return found;
-}
-
-static bool extract_embedded_raw_optical_profile(const std::string& path, RawImageInfo& info) {
-  FILE* fp = std::fopen(path.c_str(), "rb");
-  if (!fp) return false;
-  std::fseek(fp, 0, SEEK_END);
-  long fsz = std::ftell(fp);
-  if (fsz < 16) { std::fclose(fp); return false; }
-  // Read up to 4 MB header/metadata window (TIFF IFDs, OpcodeLists, DNGPrivateData, and MakerNotes sit in metadata header;
-  // for small/medium DNGs read the full file so trailing IFDs are also covered).
-  const size_t read_len = (fsz <= 16 * 1024 * 1024) ? size_t(fsz) : size_t(4 * 1024 * 1024);
-  std::vector<uint8_t> buf(read_len);
-  std::fseek(fp, 0, SEEK_SET);
-  size_t got = std::fread(buf.data(), 1, read_len, fp);
-  std::fclose(fp);
-  if (got < 16) return false;
-
-  bool le = false;
-  if (buf[0] == 'I' && buf[1] == 'I') le = true;
-  else if (buf[0] == 'M' && buf[1] == 'M') le = false;
-  else return false;
-  uint16_t magic = rd_u16(buf.data() + 2, le);
-  if (magic != 42 && magic != 0x4F52 && magic != 0x55) return false;  // Standard TIFF/DNG/ARW/ORF/RW2
-
-  std::vector<uint32_t> ifd_queue;
-  uint32_t ifd0 = rd_u32(buf.data() + 4, le);
-  if (ifd0 >= 8 && ifd0 < got) ifd_queue.push_back(ifd0);
-
-  uint32_t exif_ifd = 0;
-  uint32_t dng_priv_off = 0, dng_priv_len = 0;
-  struct BlobSpan { uint32_t off = 0, len = 0; };
-  BlobSpan op_list1, op_list2, op_list3;
-
-  ParsedOptics sony_subifd;
-  bool found_sony_subifd = false;
-  size_t visited = 0;
-  while (visited < ifd_queue.size() && visited < 16) {
-    uint32_t off = ifd_queue[visited++];
-    if (size_t(off) + 2 > got) continue;
-    uint16_t nent = rd_u16(buf.data() + off, le);
-    if (nent == 0 || nent > 512) continue;
-    for (uint16_t i = 0; i < nent; ++i) {
-      size_t eoff = size_t(off) + 2 + size_t(i) * 12;
-      if (eoff + 12 > got) break;
-      uint16_t tag = rd_u16(buf.data() + eoff, le);
-      uint16_t type = rd_u16(buf.data() + eoff + 2, le);
-      uint32_t cnt = rd_u32(buf.data() + eoff + 4, le);
-      uint32_t val = rd_u32(buf.data() + eoff + 8, le);
-      if (tag == 51022u && cnt >= 4 && cnt <= got && size_t(val) <= got - cnt) {
-        op_list3 = {val, cnt};
-      } else if (tag == 51009u && cnt >= 4 && cnt <= got && size_t(val) <= got - cnt) {
-        op_list2 = {val, cnt};
-      } else if (tag == 51008u && cnt >= 4 && cnt <= got && size_t(val) <= got - cnt) {
-        op_list1 = {val, cnt};
-      } else if (tag == 50740u && cnt >= 16 && cnt <= got && size_t(val) <= got - cnt) {
-        dng_priv_off = val;
-        dng_priv_len = cnt;
-      } else if (tag == 0x7037u || tag == 0x7032u || tag == 0x7035u) {
-        // Native Sony ARW SubIFD embedded optical correction tables (unencrypted
-        // DistortionCorrParams 0x7037, VignettingCorrParams 0x7032, CA 0x7035).
-        if (parse_sony_optics_tag(tag, type, cnt, val, 0, buf.data(), got, le, sony_subifd)) {
-          found_sony_subifd = true;
-        }
-      } else if (tag == 330u) {
-        // SubIFDs
-        if (cnt == 1 && val >= 8 && val < got) {
-          ifd_queue.push_back(val);
-        } else if (cnt > 1 && cnt <= 8 && size_t(cnt) * 4 <= got && size_t(val) <= got - size_t(cnt) * 4) {
-          for (uint32_t s = 0; s < cnt; ++s) {
-            uint32_t sub = rd_u32(buf.data() + val + s * 4, le);
-            if (sub >= 8 && sub < got) ifd_queue.push_back(sub);
-          }
-        }
-      } else if (tag == 0x8769u && val >= 8 && val < got) {
-        exif_ifd = val;
-      }
-    }
-  }
-
-  auto commit_optics = [&](const ParsedOptics& opt, const char* src) {
-    info.auto_lens_k1 = opt.k1;
-    info.auto_lens_k2 = opt.k2;
-    info.auto_lens_tca_r = opt.tca_r;
-    info.auto_lens_tca_b = opt.tca_b;
-    info.auto_lens_vig = opt.vig;
-    info.has_verified_optical_profile = (opt.has_dist || opt.has_vig);
-    info.auto_lens_source = info.has_verified_optical_profile ? src : "none_sharpness_only";
-  };
-
-  if (found_sony_subifd && (sony_subifd.has_dist || sony_subifd.has_vig)) {
-    commit_optics(sony_subifd, "sony_arw_subifd");
-    return true;
-  }
-
-  ParsedOptics dng_opt;
-  const char* op_src = nullptr;
-  if (op_list3.len && parse_dng_opcode_list(buf.data() + op_list3.off, op_list3.len, dng_opt)) {
-    if (dng_opt.has_dist || dng_opt.has_vig) op_src = "dng_opcode_list3";
-  }
-  if (op_list2.len && (!dng_opt.has_dist || !dng_opt.has_vig)) {
-    const bool had_dv = (dng_opt.has_dist || dng_opt.has_vig);
-    if (parse_dng_opcode_list(buf.data() + op_list2.off, op_list2.len, dng_opt) && !had_dv &&
-        (dng_opt.has_dist || dng_opt.has_vig)) {
-      op_src = "dng_opcode_list2";
-    }
-  }
-  if (op_list1.len && (!dng_opt.has_dist || !dng_opt.has_vig)) {
-    const bool had_dv = (dng_opt.has_dist || dng_opt.has_vig);
-    if (parse_dng_opcode_list(buf.data() + op_list1.off, op_list1.len, dng_opt) && !had_dv &&
-        (dng_opt.has_dist || dng_opt.has_vig)) {
-      op_src = "dng_opcode_list1";
-    }
-  }
-
-  if (dng_priv_len > 0 && (!dng_opt.has_dist || !dng_opt.has_vig)) {
-    ParsedOptics sr2_opt;
-    if (parse_dng_private_sony_optics(buf.data() + dng_priv_off, dng_priv_len, sr2_opt)) {
-      if (!dng_opt.has_dist && sr2_opt.has_dist) {
-        dng_opt.k1 = sr2_opt.k1;
-        dng_opt.k2 = sr2_opt.k2;
-        dng_opt.has_dist = true;
-      }
-      if (!dng_opt.has_vig && sr2_opt.has_vig) {
-        dng_opt.vig = sr2_opt.vig;
-        dng_opt.has_vig = true;
-      }
-      if (sr2_opt.has_tca && (sr2_opt.has_dist || sr2_opt.has_vig)) {
-        dng_opt.tca_r = sr2_opt.tca_r;
-        dng_opt.tca_b = sr2_opt.tca_b;
-        dng_opt.has_tca = true;
-      }
-      if (!op_src && (dng_opt.has_dist || dng_opt.has_vig)) {
-        op_src = "dng_private_sr2";
-      }
-    }
-  }
-
-  if (dng_opt.has_dist || dng_opt.has_vig || dng_opt.has_tca) {
-    commit_optics(dng_opt, op_src ? op_src : "none_sharpness_only");
-    if (info.has_verified_optical_profile) return true;
-  }
-
-  // Fallback: inspect EXIF MakerNote for Sony ARW optical correction tables (0x7032/0x7035/0x7037)
-  if (exif_ifd >= 8 && size_t(exif_ifd) + 2 <= got) {
-    uint16_t nent = rd_u16(buf.data() + exif_ifd, le);
-    if (nent > 0 && nent <= 512) {
-      ParsedOptics mn_opt;
-      for (uint16_t i = 0; i < nent; ++i) {
-        size_t eoff = size_t(exif_ifd) + 2 + size_t(i) * 12;
-        if (eoff + 12 > got) break;
-        uint16_t tag = rd_u16(buf.data() + eoff, le);
-        uint32_t cnt = rd_u32(buf.data() + eoff + 4, le);
-        uint32_t val = rd_u32(buf.data() + eoff + 8, le);
-        if (tag == 0x927Cu && cnt >= 12 && cnt <= got && size_t(val) <= got - cnt) {
-          if (parse_sony_makernote_optics(buf.data(), got, val, cnt, 0, le, mn_opt) &&
-              (mn_opt.has_dist || mn_opt.has_vig)) {
-            commit_optics(mn_opt, "makernote_sony");
-            return true;
-          }
-        }
-      }
-    }
-  }
-  return false;
-}
-
 static bool parse_pfm_header(FILE* fp, uint32_t& w, uint32_t& h, bool& is_rgb, float& scale) {
   char magic[8] = {};
   if (std::fscanf(fp, "%7s", magic) != 1) return false;
@@ -1062,10 +363,11 @@ static bool parse_pfm_header(FILE* fp, uint32_t& w, uint32_t& h, bool& is_rgb, f
 // ZERO-COPY: the FP32 image is rendered straight into an MTLBuffer-backed
 // RGBA32Float texture in extended linear Rec.2020, never through a CPU loop.
 // =============================================================================
-static bool fill_dng_color_profile(const std::string& path, const libraw_dng_color_t* lr_color,
+static bool fill_dng_color_profile(const TiffHeaderScan& scan, const libraw_dng_color_t* lr_color,
                                    const libraw_dng_levels_t* lr_levels, DngColorProfile& out);
 
-static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path, LoadedRaw& out,
+static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path,
+                                const TiffHeaderScan& scan, LoadedRaw& out,
                                 double t0, std::string& err) {
   if (@available(macOS 12.0, *)) {
     @autoreleasepool {
@@ -1133,7 +435,20 @@ static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path, L
           colorSpace:linear2020];
       CGColorSpaceRelease(linear2020);
 
-      const ImageIoMeta meta = probe_imageio_metadata(path);
+      std::string make = scan.make;
+      std::string model = scan.model;
+      if (model_is_weak(model) && !scan.unique_model.empty() && !model_is_weak(scan.unique_model)) {
+        model = scan.unique_model;
+      }
+      std::string dt = scan.datetime;
+      float iso = scan.iso;
+      if (!scan.is_tiff || make.empty() || model_is_weak(model) || dt.empty() || iso <= 0.0f) {
+        const ImageIoMeta meta = probe_imageio_metadata(path);
+        if (make.empty()) make = meta.make;
+        if (model_is_weak(model) && !meta.model.empty()) model = meta.model;
+        if (dt.empty()) dt = meta.datetime;
+        if (iso <= 0.0f && meta.iso > 0.0f) iso = meta.iso;
+      }
       out.raw_buffer = buf;
       out.info.is_rgb_input = true;
       out.info.decoder_backend = "ciraw";
@@ -1147,17 +462,17 @@ static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path, L
       out.info.exif_height = h;
       out.info.flip = 0;
       out.info.exif_orientation = 1;
-      out.info.make = meta.make;
-      out.info.model = meta.model;
-      out.info.capture_datetime = meta.datetime;
-      if (meta.iso > 0.0f) out.info.iso = meta.iso;
+      out.info.make = make;
+      out.info.model = model;
+      out.info.capture_datetime = dt;
+      if (iso > 0.0f) out.info.iso = iso;
       out.info.has_auto_lens = true;
       out.info.auto_lens_source = "ciraw_native";
       out.info.auto_lens_sharpness = 0.45f;
       // Record the DNG calibration for provenance/tests, but do NOT rebuild the
       // matrix here: CIRAWFilter already applies its own DNG colour pipeline
       // (including BaselineExposure), so overriding either would double-count.
-      fill_dng_color_profile(path, nullptr, nullptr, out.info.dng);
+      fill_dng_color_profile(scan, nullptr, nullptr, out.info.dng);
       const float eye[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
       std::memcpy(out.info.cam_to_rec2020, eye, sizeof(eye));
       std::memcpy(out.info.cam_to_srgb, eye, sizeof(eye));
@@ -1169,17 +484,17 @@ static bool load_raw_with_ciraw(id<MTLDevice> device, const std::string& path, L
   return false;
 }
 
-// DNG 1.4 colour calibration. The direct, bounds-checked TIFF IFD0 read is
+// DNG 1.4 colour calibration. The single-pass TIFF IFD0 scan is
 // authoritative (LibRaw does not always surface profile 2's forward matrix or
 // the analog balance); LibRaw's already-parsed copy is the fallback for files
-// whose IFD0 the walker cannot reach. `colour_authoritative` reports which
-// source won so a diagnostic can say whether the frame matrix came from the
-// file tags or from the decoder.
-static bool fill_dng_color_profile(const std::string& path, const libraw_dng_color_t* lr_color,
+// whose IFD0 the walker cannot reach.
+static bool fill_dng_color_profile(const TiffHeaderScan& scan, const libraw_dng_color_t* lr_color,
                                    const libraw_dng_levels_t* lr_levels, DngColorProfile& out) {
   out = DngColorProfile{};
-  if (dng_read_tiff_color(path, out)) return true;
-  out = DngColorProfile{};
+  if (scan.dng_color.valid) {
+    out = scan.dng_color;
+    return true;
+  }
   if (!lr_color) return false;
   const bool has1 = std::fabs(lr_color[0].colormatrix[0][0]) + std::fabs(lr_color[0].colormatrix[0][1]) +
                         std::fabs(lr_color[0].colormatrix[0][2]) + std::fabs(lr_color[0].colormatrix[1][1]) > 1e-4f;
@@ -1251,7 +566,8 @@ static bool fill_dng_color_profile(const std::string& path, const libraw_dng_col
   return true;
 }
 
-static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path, LoadedRaw& out,
+static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path,
+                                  const TiffHeaderScan& scan, LoadedRaw& out,
                                   double t0, std::string& err) {
   out = LoadedRaw{};
   // Heap-allocate LibRaw: sizeof(LibRaw) > 512 KB exceeds macOS GCD worker thread stack!
@@ -1332,30 +648,58 @@ static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path, 
   out.info.shutter = oth.shutter;
   out.info.aperture = oth.aperture;
 
-  // B10: sparse mobile DNGs leave ISO/Model/DateTime empty in LibRaw's view.
-  // ImageIO reads the real TIFF/EXIF tags, so use it as a fail-loud fallback
-  // instead of exporting model "12" with ISO 0 and no DateTimeOriginal.
+  // Populate missing EXIF/identity fields from our single-pass TIFF scan first;
+  // invoke macOS ImageIO ONLY as a last-resort fallback when essential fields are
+  // still missing or weak (avoiding ~300 ms RawCamera.bundle startup on normal RAWs).
   {
-    const ImageIoMeta meta = probe_imageio_metadata(path);
-    out.info.capture_datetime = meta.datetime.empty()
-        ? format_libraw_timestamp(oth.timestamp)
-        : meta.datetime;
-    if (out.info.iso <= 0.0f) out.info.iso = probe_tiff_exif_iso(path);
-    if (out.info.iso <= 0.0f && meta.iso > 0.0f) out.info.iso = meta.iso;
-    if (out.info.make.empty() && !meta.make.empty()) out.info.make = meta.make;
+    out.info.capture_datetime = !scan.datetime.empty()
+        ? scan.datetime
+        : format_libraw_timestamp(oth.timestamp);
+    if (out.info.iso <= 0.0f && scan.iso > 0.0f) out.info.iso = scan.iso;
+    if (out.info.make.empty() && !scan.make.empty()) out.info.make = scan.make;
+    if (out.info.lens_name.empty() && !scan.lens_model.empty()) out.info.lens_name = scan.lens_model;
+    if (out.info.focal_mm <= 0.0f && scan.focal_length > 0.0f) out.info.focal_mm = scan.focal_length;
+    if (out.info.shutter <= 0.0f && scan.exposure_time > 0.0f) out.info.shutter = scan.exposure_time;
+    if (out.info.aperture <= 0.0f && scan.f_number > 0.0f) out.info.aperture = scan.f_number;
+
+    auto merge_model = [&](const std::string& cand_make, const std::string& cand_model) {
+      if (!cand_model.empty() && !model_is_weak(cand_model)) {
+        out.info.model = cand_model;
+      } else if (!cand_model.empty() || !cand_make.empty()) {
+        const std::string mk = cand_make.empty() ? out.info.make : cand_make;
+        const std::string md = cand_model.empty() ? out.info.model : cand_model;
+        out.info.model = mk.empty() ? md : (md.empty() ? mk : mk + " " + md);
+      }
+    };
+
     if (model_is_weak(out.info.model)) {
-      if (!meta.model.empty() && !model_is_weak(meta.model)) {
-        out.info.model = meta.model;
-      } else if (!meta.model.empty() || !meta.make.empty()) {
-        const std::string make = meta.make.empty() ? out.info.make : meta.make;
-        const std::string model = meta.model.empty() ? out.info.model : meta.model;
-        out.info.model = make.empty() ? model : (model.empty() ? make : make + " " + model);
+      if (!scan.unique_model.empty() && !model_is_weak(scan.unique_model)) {
+        out.info.model = scan.unique_model;
+      } else {
+        merge_model(scan.make, scan.model);
+      }
+    }
+
+    const bool need_imageio =
+        out.info.make.empty() ||
+        model_is_weak(out.info.model) ||
+        out.info.iso <= 0.0f ||
+        (!scan.is_tiff && out.info.capture_datetime.empty());
+    if (need_imageio) {
+      const ImageIoMeta meta = probe_imageio_metadata(path);
+      if (out.info.capture_datetime.empty() && !meta.datetime.empty()) {
+        out.info.capture_datetime = meta.datetime;
+      }
+      if (out.info.iso <= 0.0f && meta.iso > 0.0f) out.info.iso = meta.iso;
+      if (out.info.make.empty() && !meta.make.empty()) out.info.make = meta.make;
+      if (model_is_weak(out.info.model)) {
+        merge_model(meta.make, meta.model);
       }
     }
   }
 
   // v0.7.1 Real Embedded RAW/DNG Optical Profile Extraction (zero guessing, zero lensfun!)
-  // Parses real DNG OpcodeList3 (WarpRectilinear / FixVignetteRadial) and Sony MakerNote optical tables.
+  // Uses single-pass scan results (DNG OpcodeLists / Adobe SR2 / Sony SubIFD / MakerNote).
   // When no verified embedded optical polynomial exists, k1=k2=vig=0 (NEVER invent distortion from focal length!).
   {
     out.info.has_auto_lens = true;
@@ -1367,9 +711,8 @@ static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path, 
     out.info.auto_lens_tca_b = 1.0f;
     out.info.auto_lens_vig = 0.0f;
     out.info.auto_lens_sharpness = 0.45f;
-    extract_embedded_raw_optical_profile(path, out.info);
+    apply_scan_optics(scan, out.info);
   }
-  out.info.aperture = oth.aperture;
 
   // Black & white levels
   for (int i = 0; i < 4; ++i) {
@@ -1422,7 +765,7 @@ static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path, 
   // the DNG reference exposure is honoured in scene-linear FP32 (it applies
   // whether or not an `exposure` op exists, and identically with/without
   // fusion because it is baked into the ColorIn stage matrix).
-  if (fill_dng_color_profile(path, &col.dng_color[0], &col.dng_levels, out.info.dng) &&
+  if (fill_dng_color_profile(scan, &col.dng_color[0], &col.dng_levels, out.info.dng) &&
       out.info.dng.valid) {
     DngColorProfile& prof = out.info.dng;
     float neutral[3];
@@ -1504,37 +847,40 @@ bool load_raw_zero_copy(id<MTLDevice> device,
     return false;
   }
 
+  // Single-pass TIFF header scan ONCE up front (extracts EXIF, optics,
+  // DNG 1.4 color tags, and diagnostic compression without redundant opens).
+  TiffHeaderScan scan;
+  tiff_scan_header(path, scan, /*want_dng_color=*/true, /*want_optics=*/true);
+
   // Backend 1: LibRaw (zero-copy uint16 CFA, X-Trans aware).
   std::string libraw_err;
-  if (load_raw_with_libraw(device, path, out, t0, libraw_err)) {
+  if (load_raw_with_libraw(device, path, scan, out, t0, libraw_err)) {
     out.diag.status = RawDecodeStatus::Ok;
     out.diag.backend = RawBackend::LibRaw;
     out.diag.code = raw_decode_status_name(out.diag.status);
     out.diag.make = out.info.make;
     out.diag.model = out.info.model;
-    // The RAW image's real compression code (Sony 32766 = ARW Compressed 2,
-    // DNG 7 = lossless JPEG, ...), taken from the IFD that owns the sensor data
-    // — never the JPEG thumbnail's code. Keeps `render --log-json` honest about
-    // which container variant the decoder accepted.
-    out.diag.compression = probe_tiff_tags(path).compression;
+    out.diag.compression = scan.compression;
     out.diag.backend_attempts.push_back("libraw: ok");
     return true;
   }
   std::vector<std::string> attempts;
   attempts.push_back(std::string("libraw: ") + libraw_err);
 
-  // Metadata-aware diagnosis: the real camera identity + compression tag even
-  // when every decoder refuses the file.
-  const TiffTags tags = probe_tiff_tags(path);
-  const ImageIoMeta meta = probe_imageio_metadata(path);
-  std::string make = !tags.make.empty() ? tags.make : meta.make;
-  std::string model = !tags.model.empty() ? tags.model : meta.model;
-  const int64_t compression = tags.compression;
+  // Metadata-aware diagnosis: reuse single-pass TIFF scan; wake ImageIO only if missing.
+  std::string make = scan.make;
+  std::string model = scan.model;
+  if (make.empty() || model.empty()) {
+    const ImageIoMeta meta = probe_imageio_metadata(path);
+    if (make.empty()) make = meta.make;
+    if (model.empty()) model = meta.model;
+  }
+  const int64_t compression = scan.compression;
   out = LoadedRaw{};
 
   // Backend 2: Apple CoreImage CIRAWFilter.
   std::string ciraw_err;
-  if (load_raw_with_ciraw(device, path, out, t0, ciraw_err)) {
+  if (load_raw_with_ciraw(device, path, scan, out, t0, ciraw_err)) {
     out.diag.status = RawDecodeStatus::Ok;
     out.diag.backend = RawBackend::CoreImageRaw;
     out.diag.code = raw_decode_status_name(out.diag.status);
@@ -1765,11 +1111,16 @@ const char* raw_decode_status_name(RawDecodeStatus s) {
 }
 
 std::string diagnose_raw_file(const std::string& path) {
-  const TiffTags tags = probe_tiff_tags(path);
-  const ImageIoMeta meta = probe_imageio_metadata(path);
-  const std::string make = !tags.make.empty() ? tags.make : meta.make;
-  const std::string model = !tags.model.empty() ? tags.model : meta.model;
-  if (!tags.any && make.empty() && model.empty()) return {};
+  TiffHeaderScan scan;
+  tiff_scan_header(path, scan, /*want_dng_color=*/false, /*want_optics=*/false);
+  std::string make = scan.make;
+  std::string model = scan.model;
+  if (make.empty() || model.empty()) {
+    const ImageIoMeta meta = probe_imageio_metadata(path);
+    if (make.empty()) make = meta.make;
+    if (model.empty()) model = meta.model;
+  }
+  if (!scan.any_diag && make.empty() && model.empty()) return {};
 
   std::string ident = make;
   if (!model.empty()) ident += ident.empty() ? model : (" " + model);
@@ -1777,10 +1128,10 @@ std::string diagnose_raw_file(const std::string& path) {
 
   // A RAW compression tag (>1) means the container is real but no decoder we
   // ship understands it. Anything else is a plain decode failure.
-  std::string out = (tags.compression > 1) ? "UNSUPPORTED_RAW_COMPRESSION" : "DECODE_FAILED";
+  std::string out = (scan.compression > 1) ? "UNSUPPORTED_RAW_COMPRESSION" : "DECODE_FAILED";
   out += ": ";
   out += ident;
-  if (tags.compression > 0) out += " (compression " + std::to_string(tags.compression) + ")";
+  if (scan.compression > 0) out += " (compression " + std::to_string(scan.compression) + ")";
   return out;
 }
 

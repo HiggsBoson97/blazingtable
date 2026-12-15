@@ -4,7 +4,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
   kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
   agent-driven editing sessions, and cull ranking.
-version: 0.9.3
+version: 0.9.4
 ---
 
 # blazingtable
@@ -84,10 +84,17 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   native `SubIFD` optical correction tables (`optics.source = "sony_arw_subifd"` on `.ARW`, matched seamlessly across DNG `OpcodeList1/2/3`, `GainMap`, and embedded `DNGPrivateData` Sony SR2 tables when `--auto-lens` is enabled; `opcodes_available` JSON
   telemetry, `[OPTICS_PROFILE_UNAVAILABLE]` warning when `--auto-lens` runs without embedded opcodes).
 - Masks: `mask.space` (`"upright"` default | `"sensor"`) honored across EXIF 1/3/6/8 (incl. closed
-  `path` polygon fill and `--dump-grade-json`), `parametric.hz` strictly `[0.0, 1.0]` (`deg/360`,
-  else `INVALID_PARAMETRIC_HZ_RANGE`), `rasterfile` accepts full file `path` + `space: "sensor"|"upright"`,
-  `mask.raster` accepts only `{source, instance, id, invert}` and must reference an enabled `op: "rasterfile"`
-  producer (else exit `3` `[INVALID_RASTER_MASK_REF]` in both CLI and `agent` RPC with zero output file),
+  `path` polygon fill and `--dump-grade-json`), strict fail-loud validation before coercion in both
+  CLI (`--validate`, `render`, `batch`, exit `3` + 0 outputs) and `agent` RPC (`grade.apply`/`patch`/`validate`
+  typed RPC error + hints): `shapes[].type` (`ellipse|circle|gradient|brush|path`, rejects `"box"`/`"rect"`
+  with `INVALID_MASK_SHAPE_TYPE` + 4-point `path` hint), `shapes[].op` (`union|intersect|intersection|diff|difference`,
+  else `INVALID_MASK_SHAPE_OP`), `mask.combine` (`exclusive|inclusive`, else `INVALID_MASK_COMBINE` + hint),
+  `mask.blend_mode` (`normal|multiply|luminance|lightness|chroma`, else `INVALID_MASK_BLEND_MODE`), finite
+  float32 numerics (`INVALID_MASK_NUMERIC`), and `brush` width (`width` = full width, `rx`/`radius` = half-width,
+  default half-width `0.01`; 3-tuple `[x,y,r]` brush points rejected with `INVALID_MASK_BRUSH_POINT`).
+  `parametric.hz` strictly `[0.0, 1.0]` (`deg/360`, else `INVALID_PARAMETRIC_HZ_RANGE`), `rasterfile` accepts
+  full file `path` + `space: "sensor"|"upright"`, `mask.raster` accepts only `{source, instance, id, invert}`
+  and must reference an enabled `op: "rasterfile"` producer (else exit `3` `[INVALID_RASTER_MASK_REF]`),
   and `ai` + drawn/parametric/raster masks compose on the same op.
 - Optics/look: `--auto-lens` (needs EXIF), `--auto-grade`, `--match-look <ref...>`,
   `--match-groups`, `--impact`, `--force-match`.

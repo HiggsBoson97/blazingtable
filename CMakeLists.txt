@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.9.3 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.9.4 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,58 +56,53 @@ include_directories(
 )
 link_directories(${HOMEBREW_PREFIX}/lib)
 
-# Compile ALL Metal 4 compute kernels (spatial + P0 FP32 + AI FP32 + modern IOPs FP32) into spatial_kernels.metallib
-set(METAL_SPATIAL_SRC ${CMAKE_SOURCE_DIR}/src/metal/spatial_kernels.metal)
-set(METAL_P0_SRC      ${CMAKE_SOURCE_DIR}/src/metal/p0_fp32_kernels.metal)
-set(METAL_AI_SRC      ${CMAKE_SOURCE_DIR}/src/metal/ai_fp32_kernels.metal)
-set(METAL_MOD_SRC     ${CMAKE_SOURCE_DIR}/src/metal/modern_iops_fp32.metal)
-set(METAL_XTRANS_SRC  ${CMAKE_SOURCE_DIR}/src/metal/xtrans_demosaic.metal)
-set(METAL_SPATIAL_AIR ${CMAKE_BINARY_DIR}/spatial_kernels.air)
-set(METAL_P0_AIR      ${CMAKE_BINARY_DIR}/p0_fp32_kernels.air)
-set(METAL_AI_AIR      ${CMAKE_BINARY_DIR}/ai_fp32_kernels.air)
-set(METAL_MOD_AIR     ${CMAKE_BINARY_DIR}/modern_iops_fp32.air)
-set(METAL_XTRANS_AIR  ${CMAKE_BINARY_DIR}/xtrans_demosaic.air)
-set(METAL_LIB         ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
+# Compile ALL Metal 4 compute kernels (P0 FP32 + AI FP32 + modern IOPs FP32 + X-Trans) into spatial_kernels.metallib
+set(METAL_GPU_UNIFORMS_HDR ${CMAKE_SOURCE_DIR}/src/metal/gpu_uniforms.h)
+set(METAL_POINTWISE_HDR    ${CMAKE_SOURCE_DIR}/src/metal/pointwise_math.h)
+set(METAL_P0_SRC           ${CMAKE_SOURCE_DIR}/src/metal/p0_fp32_kernels.metal)
+set(METAL_AI_SRC           ${CMAKE_SOURCE_DIR}/src/metal/ai_fp32_kernels.metal)
+set(METAL_MOD_SRC          ${CMAKE_SOURCE_DIR}/src/metal/modern_iops_fp32.metal)
+set(METAL_XTRANS_SRC       ${CMAKE_SOURCE_DIR}/src/metal/xtrans_demosaic.metal)
+set(METAL_P0_AIR           ${CMAKE_BINARY_DIR}/p0_fp32_kernels.air)
+set(METAL_AI_AIR           ${CMAKE_BINARY_DIR}/ai_fp32_kernels.air)
+set(METAL_MOD_AIR          ${CMAKE_BINARY_DIR}/modern_iops_fp32.air)
+set(METAL_XTRANS_AIR       ${CMAKE_BINARY_DIR}/xtrans_demosaic.air)
+set(METAL_LIB              ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
 
-add_custom_command(
-  OUTPUT ${METAL_SPATIAL_AIR}
-  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_SPATIAL_SRC} -o ${METAL_SPATIAL_AIR}
-  DEPENDS ${METAL_SPATIAL_SRC}
-  COMMENT "Compiling Metal compute kernels (spatial_kernels.metal)"
-)
+set(METAL_INC_FLAGS -I ${CMAKE_SOURCE_DIR}/src -I ${CMAKE_SOURCE_DIR}/src/metal)
 
 add_custom_command(
   OUTPUT ${METAL_P0_AIR}
-  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_P0_SRC} -o ${METAL_P0_AIR}
-  DEPENDS ${METAL_P0_SRC}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_P0_SRC} -o ${METAL_P0_AIR}
+  DEPENDS ${METAL_P0_SRC} ${METAL_GPU_UNIFORMS_HDR} ${METAL_POINTWISE_HDR}
   COMMENT "Compiling Metal FP32 P0 kernels (p0_fp32_kernels.metal)"
 )
 
 add_custom_command(
   OUTPUT ${METAL_AI_AIR}
-  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_AI_SRC} -o ${METAL_AI_AIR}
-  DEPENDS ${METAL_AI_SRC}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_AI_SRC} -o ${METAL_AI_AIR}
+  DEPENDS ${METAL_AI_SRC} ${METAL_GPU_UNIFORMS_HDR}
   COMMENT "Compiling Metal FP32 AI kernels (ai_fp32_kernels.metal)"
 )
 
 add_custom_command(
   OUTPUT ${METAL_MOD_AIR}
-  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_MOD_SRC} -o ${METAL_MOD_AIR}
-  DEPENDS ${METAL_MOD_SRC}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_MOD_SRC} -o ${METAL_MOD_AIR}
+  DEPENDS ${METAL_MOD_SRC} ${METAL_GPU_UNIFORMS_HDR} ${METAL_POINTWISE_HDR}
   COMMENT "Compiling Metal FP32 Modern IOP kernels (modern_iops_fp32.metal)"
 )
 
 add_custom_command(
   OUTPUT ${METAL_XTRANS_AIR}
-  COMMAND xcrun metal -O3 -std=metal3.2 -c ${METAL_XTRANS_SRC} -o ${METAL_XTRANS_AIR}
-  DEPENDS ${METAL_XTRANS_SRC}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_XTRANS_SRC} -o ${METAL_XTRANS_AIR}
+  DEPENDS ${METAL_XTRANS_SRC} ${METAL_GPU_UNIFORMS_HDR}
   COMMENT "Compiling Metal FP32 X-Trans demosaic kernel (xtrans_demosaic.metal)"
 )
 
 add_custom_command(
   OUTPUT ${METAL_LIB}
-  COMMAND xcrun metallib ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} -o ${METAL_LIB}
-  DEPENDS ${METAL_SPATIAL_AIR} ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR}
+  COMMAND xcrun metallib ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} -o ${METAL_LIB}
+  DEPENDS ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR}
   COMMENT "Linking spatial_kernels.metallib"
 )
 
@@ -161,7 +156,7 @@ set(APPLE_FRAMEWORKS
   "-framework CoreImage"
   "-framework CoreVideo"
   "-framework CoreML"
-  "-framework Vision"
+  "-framework Vision" # scene_intel.mm offline cull face/eye detection only; never AI masking
   "-framework Accelerate"
   "-framework UniformTypeIdentifiers"
   "-framework QuartzCore"
@@ -226,9 +221,30 @@ file(GLOB_RECURSE APP_SWIFT_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/ap
 list(SORT APP_SWIFT_SOURCES)
 set(APP_BRIDGING_HEADER ${CMAKE_SOURCE_DIR}/src/bridge/bt_desktop_bridging.h)
 
+include(ProcessorCount)
+ProcessorCount(BT_CPU_COUNT)
+if(NOT BT_CPU_COUNT OR BT_CPU_COUNT LESS 2)
+  set(BT_SWIFT_THREADS 1)
+else()
+  math(EXPR BT_SWIFT_THREADS "${BT_CPU_COUNT} - 1")
+endif()
+
+set(SWIFT_OBJ_DIR "${CMAKE_BINARY_DIR}/swift_objs")
+set(SWIFT_OUTPUT_MAP "${CMAKE_BINARY_DIR}/swift_output_file_map.json")
+set(SWIFT_MAP_ENTRIES "")
+foreach(_sw_src IN LISTS APP_SWIFT_SOURCES)
+  file(RELATIVE_PATH _sw_rel "${CMAKE_SOURCE_DIR}/src/app" "${_sw_src}")
+  string(REPLACE "/" "_" _sw_flat "${_sw_rel}")
+  string(REGEX REPLACE "\\.swift$" ".o" _sw_obj "${_sw_flat}")
+  string(REGEX REPLACE "\\.swift$" ".swiftdeps" _sw_deps "${_sw_flat}")
+  string(APPEND SWIFT_MAP_ENTRIES "  \"${_sw_src}\": {\"object\": \"${SWIFT_OBJ_DIR}/${_sw_obj}\", \"swift-dependencies\": \"${SWIFT_OBJ_DIR}/${_sw_deps}\"},\n")
+endforeach()
+file(WRITE "${SWIFT_OUTPUT_MAP}" "{\n${SWIFT_MAP_ENTRIES}  \"\": {\"swift-dependencies\": \"${SWIFT_OBJ_DIR}/master.swiftdeps\"}\n}\n")
+
 add_custom_command(
   OUTPUT ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable
-  COMMAND swiftc -O -swift-version 6
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${SWIFT_OBJ_DIR}
+  COMMAND swiftc -O -swift-version 6 -j ${BT_SWIFT_THREADS} -incremental -output-file-map ${SWIFT_OUTPUT_MAP}
     -I ${CMAKE_SOURCE_DIR}/src
     -import-objc-header ${APP_BRIDGING_HEADER}
     ${APP_SWIFT_SOURCES}
@@ -238,14 +254,15 @@ add_custom_command(
     -framework Foundation -framework Metal -framework MetalPerformanceShaders
     -framework MetalKit -framework CoreGraphics -framework ImageIO
     -framework CoreImage -framework CoreVideo -framework CoreML
-    -framework Vision -framework Accelerate -framework UniformTypeIdentifiers
+    -framework Vision # scene_intel.mm offline cull face/eye detection only; never AI masking
+    -framework Accelerate -framework UniformTypeIdentifiers
     -framework QuartzCore -framework AppKit -framework SwiftUI
     -o ${APP_BIN}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${APP_BUNDLE}/Contents/MacOS ${APP_BUNDLE}/Contents/Resources
   COMMAND ${CMAKE_COMMAND} -E copy ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable
   COMMAND ${CMAKE_COMMAND} -E copy ${INFO_PLIST} ${APP_BUNDLE}/Contents/Info.plist
   COMMAND ${CMAKE_COMMAND} -E copy ${METAL_LIB} ${APP_BUNDLE}/Contents/Resources/spatial_kernels.metallib
-  DEPENDS blazingtable_core blazingtable_libraw metal_shaders ${APP_SWIFT_SOURCES} ${APP_BRIDGING_HEADER} ${CMAKE_SOURCE_DIR}/src/bridge/bt_capi.h ${CMAKE_SOURCE_DIR}/src/studio/studio_capi.h ${INFO_PLIST}
+  DEPENDS blazingtable_core blazingtable_libraw metal_shaders ${APP_SWIFT_SOURCES} ${APP_BRIDGING_HEADER} ${CMAKE_SOURCE_DIR}/src/bridge/bt_capi.h ${CMAKE_SOURCE_DIR}/src/studio/studio_capi.h ${INFO_PLIST} ${SWIFT_OUTPUT_MAP}
   COMMENT "Building native Swift + MetalKit Blazingtable.app bundle"
 )
 add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable)

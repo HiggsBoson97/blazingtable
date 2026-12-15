@@ -6,6 +6,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 
 #include "core/raster_mask_loader.h"
 #include "silicon/clip_bpe_tokenizer.h"
@@ -68,6 +69,40 @@ inline float fast_sigmoid(float x) {
   return 1.0f / (1.0f + std::exp(-c));
 }
 
+// Vectorized Accelerate fast_sigmoid: out[i] = 1 / (1 + exp(neg_clamped[i])) for i in [0, n).
+void vectorized_fast_sigmoid_from_neg(const float* neg_clamped,
+                                      float* out,
+                                      size_t n,
+                                      std::vector<float>& scratch_exp) {
+  if (n == 0) return;
+  scratch_exp.resize(n);
+  const int n_int = int(n);
+  vvexpf(scratch_exp.data(), neg_clamped, &n_int);
+  const float one = 1.0f;
+  vDSP_vsadd(scratch_exp.data(), 1, &one, scratch_exp.data(), 1, n);
+  vDSP_svdiv(&one, scratch_exp.data(), 1, out, 1, n);
+}
+
+void vectorized_fast_sigmoid_inplace(float* data,
+                                     size_t n,
+                                     std::vector<float>& scratch_neg,
+                                     std::vector<float>& scratch_exp) {
+  if (n == 0) return;
+  scratch_neg.resize(n);
+  for (size_t i = 0; i < n; ++i) {
+    scratch_neg[i] = std::clamp(-data[i], -20.0f, 20.0f);
+  }
+  vectorized_fast_sigmoid_from_neg(scratch_neg.data(), data, n, scratch_exp);
+}
+
+bool mode_needs_birefnet(const std::string& mode) {
+  return mode == "subject" || mode == "background" || mode == "hair" || mode == "clothes";
+}
+
+bool mode_needs_text_detector(const std::string& mode) {
+  return mode != "exemplar" && mode != "box" && mode != "point";
+}
+
 // Fast FNV-1a 64-bit content hash over strided samples + dimensions for frame cache keying.
 uint64_t hash_frame_u8(const uint8_t* px, uint32_t w, uint32_t h, uint32_t channels, bool is_bgra) {
   uint64_t hval = 14695981039346656037ull;
@@ -89,50 +124,111 @@ uint64_t hash_frame_u8(const uint8_t* px, uint32_t w, uint32_t h, uint32_t chann
   return hval;
 }
 
-// Fast separable box blur on a single-channel float array (used by guided filter & feather).
+struct PostProcScratch {
+  std::vector<float> tmp;
+  std::vector<float> mr, mg, mb, mp;
+  std::vector<float> prod;
+  std::vector<float> crr, crg, crb, cgg, cgb, cbb, crp, cgp, cbp;
+  std::vector<float> ar, ag, ab, bval;
+  std::vector<float> gr, gg, gb;
+  std::vector<float> gf_out;
+  std::vector<float> coarse_support;
+  std::vector<uint8_t> active;
+  std::vector<float> jbf_out;
+  std::vector<float> jbf_cw;
+  std::vector<float> sig_neg;
+  std::vector<float> sig_exp;
+  std::vector<float> edge_row_min;
+  std::vector<float> edge_row_max;
+};
+
+// Fast separable box blur on a single-channel float array (GCD row/column striped).
 void box_blur_f32(const float* src, float* dst, uint32_t w, uint32_t h, int radius, std::vector<float>& tmp) {
   if (radius <= 0) {
     if (dst != src) std::memcpy(dst, src, size_t(w) * h * sizeof(float));
     return;
   }
-  tmp.resize(size_t(w) * h);
+  const size_t n = size_t(w) * h;
+  tmp.resize(n);
+  float* tmp_ptr = tmp.data();
   const int r = std::min<int>(radius, int(std::max(w, h)));
+  const int iw = int(w);
+  const int ih = int(h);
+  const bool parallel = (n >= 65536u);
+  dispatch_queue_t q = parallel ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) : nullptr;
 
   // Horizontal pass
-  for (uint32_t y = 0; y < h; ++y) {
-    const float* row = src + size_t(y) * w;
-    float* out = tmp.data() + size_t(y) * w;
-    double sum = 0.0;
-    int cnt = 0;
-    const int x_end = std::min<int>(int(w) - 1, r);
-    for (int x = 0; x <= x_end; ++x) { sum += row[x]; ++cnt; }
-    for (int x = 0; x < int(w); ++x) {
-      out[x] = float(sum / double(std::max(cnt, 1)));
-      const int add_x = x + r + 1;
-      const int rem_x = x - r;
-      if (add_x < int(w)) { sum += row[add_x]; ++cnt; }
-      if (rem_x >= 0) { sum -= row[rem_x]; --cnt; }
+  auto horiz_rows = [&](uint32_t y0, uint32_t y1) {
+    const int x_end = std::min<int>(iw - 1, r);
+    for (uint32_t y = y0; y < y1; ++y) {
+      const float* row = src + size_t(y) * w;
+      float* out = tmp_ptr + size_t(y) * w;
+      double sum = 0.0;
+      int cnt = 0;
+      for (int x = 0; x <= x_end; ++x) { sum += row[x]; ++cnt; }
+      for (int x = 0; x < iw; ++x) {
+        out[x] = float(sum / double(std::max(cnt, 1)));
+        const int add_x = x + r + 1;
+        const int rem_x = x - r;
+        if (add_x < iw) { sum += row[add_x]; ++cnt; }
+        if (rem_x >= 0) { sum -= row[rem_x]; --cnt; }
+      }
     }
+  };
+  if (parallel && h >= 16u) {
+    const uint32_t chunks = std::min<uint32_t>(8u, h);
+    const uint32_t rows_per = (h + chunks - 1u) / chunks;
+    dispatch_apply(chunks, q, ^(size_t c) {
+      const uint32_t y0 = uint32_t(c) * rows_per;
+      const uint32_t y1 = std::min(h, y0 + rows_per);
+      if (y0 < y1) horiz_rows(y0, y1);
+    });
+  } else {
+    horiz_rows(0u, h);
   }
 
-  // Vertical pass
-  for (uint32_t x = 0; x < w; ++x) {
-    double sum = 0.0;
+  // Vertical pass: sequential row-major sweeps over 64-column L1 strips
+  constexpr uint32_t kStripW = 64u;
+  const uint32_t n_strips = (w + kStripW - 1u) / kStripW;
+  auto vert_strip = [&](uint32_t s_idx) {
+    const uint32_t x0 = s_idx * kStripW;
+    const uint32_t cw = std::min(kStripW, w - x0);
+    double col_sum[kStripW] = {};
     int cnt = 0;
-    const int y_end = std::min<int>(int(h) - 1, r);
-    for (int y = 0; y <= y_end; ++y) { sum += tmp[size_t(y) * w + x]; ++cnt; }
-    for (int y = 0; y < int(h); ++y) {
-      dst[size_t(y) * w + x] = float(sum / double(std::max(cnt, 1)));
+    const int y_end = std::min<int>(ih - 1, r);
+    for (int y = 0; y <= y_end; ++y) {
+      const float* trow = tmp_ptr + size_t(y) * w + x0;
+      for (uint32_t k = 0; k < cw; ++k) col_sum[k] += double(trow[k]);
+      ++cnt;
+    }
+    for (int y = 0; y < ih; ++y) {
+      const double inv_cnt = 1.0 / double(std::max(cnt, 1));
+      float* drow = dst + size_t(y) * w + x0;
+      for (uint32_t k = 0; k < cw; ++k) drow[k] = float(col_sum[k] * inv_cnt);
       const int add_y = y + r + 1;
       const int rem_y = y - r;
-      if (add_y < int(h)) { sum += tmp[size_t(add_y) * w + x]; ++cnt; }
-      if (rem_y >= 0) { sum -= tmp[size_t(rem_y) * w + x]; --cnt; }
+      if (add_y < ih) {
+        const float* arow = tmp_ptr + size_t(add_y) * w + x0;
+        for (uint32_t k = 0; k < cw; ++k) col_sum[k] += double(arow[k]);
+        ++cnt;
+      }
+      if (rem_y >= 0) {
+        const float* rrow = tmp_ptr + size_t(rem_y) * w + x0;
+        for (uint32_t k = 0; k < cw; ++k) col_sum[k] -= double(rrow[k]);
+        --cnt;
+      }
     }
+  };
+  if (parallel && n_strips > 1u) {
+    dispatch_apply(n_strips, q, ^(size_t s_idx) {
+      vert_strip(uint32_t(s_idx));
+    });
+  } else {
+    for (uint32_t s = 0; s < n_strips; ++s) vert_strip(s);
   }
 }
 
-// O(N) He-Sun-Tang 3-channel RGB Color Guided Filter for razor-sharp edge &
-// inter-finger matte snapping (snaps across both luma and chroma transitions).
+// O(N) He-Sun-Tang 3-channel RGB Color Guided Filter with reusable scratch buffers & GCD striping.
 void guided_filter_rgb_f32(const float* guide_r,
                            const float* guide_g,
                            const float* guide_b,
@@ -141,75 +237,114 @@ void guided_filter_rgb_f32(const float* guide_r,
                            uint32_t w,
                            uint32_t h,
                            int radius,
-                           float eps) {
+                           float eps,
+                           PostProcScratch& sc) {
   const size_t n = size_t(w) * h;
-  std::vector<float> tmp(n);
-  std::vector<float> mr(n), mg(n), mb(n), mp(n);
-  box_blur_f32(guide_r, mr.data(), w, h, radius, tmp);
-  box_blur_f32(guide_g, mg.data(), w, h, radius, tmp);
-  box_blur_f32(guide_b, mb.data(), w, h, radius, tmp);
-  box_blur_f32(p, mp.data(), w, h, radius, tmp);
+  sc.mr.resize(n); sc.mg.resize(n); sc.mb.resize(n); sc.mp.resize(n);
+  sc.prod.resize(n);
+  sc.crr.resize(n); sc.crg.resize(n); sc.crb.resize(n);
+  sc.cgg.resize(n); sc.cgb.resize(n); sc.cbb.resize(n);
+  sc.crp.resize(n); sc.cgp.resize(n); sc.cbp.resize(n);
+  sc.ar.resize(n); sc.ag.resize(n); sc.ab.resize(n); sc.bval.resize(n);
 
-  std::vector<float> prod(n);
+  box_blur_f32(guide_r, sc.mr.data(), w, h, radius, sc.tmp);
+  box_blur_f32(guide_g, sc.mg.data(), w, h, radius, sc.tmp);
+  box_blur_f32(guide_b, sc.mb.data(), w, h, radius, sc.tmp);
+  box_blur_f32(p, sc.mp.data(), w, h, radius, sc.tmp);
+
   auto blur_prod = [&](const float* a, const float* b, std::vector<float>& dst) {
-    dst.resize(n);
-    for (size_t i = 0; i < n; ++i) prod[i] = a[i] * b[i];
-    box_blur_f32(prod.data(), dst.data(), w, h, radius, tmp);
+    vDSP_vmul(a, 1, b, 1, sc.prod.data(), 1, n);
+    box_blur_f32(sc.prod.data(), dst.data(), w, h, radius, sc.tmp);
   };
+  blur_prod(guide_r, guide_r, sc.crr);
+  blur_prod(guide_r, guide_g, sc.crg);
+  blur_prod(guide_r, guide_b, sc.crb);
+  blur_prod(guide_g, guide_g, sc.cgg);
+  blur_prod(guide_g, guide_b, sc.cgb);
+  blur_prod(guide_b, guide_b, sc.cbb);
+  blur_prod(guide_r, p, sc.crp);
+  blur_prod(guide_g, p, sc.cgp);
+  blur_prod(guide_b, p, sc.cbp);
 
-  std::vector<float> crr, crg, crb, cgg, cgb, cbb, crp, cgp, cbp;
-  blur_prod(guide_r, guide_r, crr);
-  blur_prod(guide_r, guide_g, crg);
-  blur_prod(guide_r, guide_b, crb);
-  blur_prod(guide_g, guide_g, cgg);
-  blur_prod(guide_g, guide_b, cgb);
-  blur_prod(guide_b, guide_b, cbb);
-  blur_prod(guide_r, p, crp);
-  blur_prod(guide_g, p, cgp);
-  blur_prod(guide_b, p, cbp);
+  const float *mr = sc.mr.data(), *mg = sc.mg.data(), *mb = sc.mb.data(), *mp = sc.mp.data();
+  const float *crr = sc.crr.data(), *crg = sc.crg.data(), *crb = sc.crb.data();
+  const float *cgg = sc.cgg.data(), *cgb = sc.cgb.data(), *cbb = sc.cbb.data();
+  const float *crp = sc.crp.data(), *cgp = sc.cgp.data(), *cbp = sc.cbp.data();
+  float *ar = sc.ar.data(), *ag = sc.ag.data(), *ab = sc.ab.data(), *bval = sc.bval.data();
 
-  std::vector<float> ar(n), ag(n), ab(n), bval(n);
-  for (size_t i = 0; i < n; ++i) {
-    const float vrr = crr[i] - mr[i] * mr[i] + eps;
-    const float vrg = crg[i] - mr[i] * mg[i];
-    const float vrb = crb[i] - mr[i] * mb[i];
-    const float vgg = cgg[i] - mg[i] * mg[i] + eps;
-    const float vgb = cgb[i] - mg[i] * mb[i];
-    const float vbb = cbb[i] - mb[i] * mb[i] + eps;
+  auto solve_range = [&](size_t i0, size_t i1) {
+    for (size_t i = i0; i < i1; ++i) {
+      const float vrr = crr[i] - mr[i] * mr[i] + eps;
+      const float vrg = crg[i] - mr[i] * mg[i];
+      const float vrb = crb[i] - mr[i] * mb[i];
+      const float vgg = cgg[i] - mg[i] * mg[i] + eps;
+      const float vgb = cgb[i] - mg[i] * mb[i];
+      const float vbb = cbb[i] - mb[i] * mb[i] + eps;
 
-    const float vrp = crp[i] - mr[i] * mp[i];
-    const float vgp = cgp[i] - mg[i] * mp[i];
-    const float vbp = cbp[i] - mb[i] * mp[i];
+      const float vrp = crp[i] - mr[i] * mp[i];
+      const float vgp = cgp[i] - mg[i] * mp[i];
+      const float vbp = cbp[i] - mb[i] * mp[i];
 
-    // Closed-form symmetric 3x3 inverse of (Sigma + eps * I)
-    const float i00 = vgg * vbb - vgb * vgb;
-    const float i01 = vrb * vgb - vrg * vbb;
-    const float i02 = vrg * vgb - vrb * vgg;
-    const float i11 = vrr * vbb - vrb * vrb;
-    const float i12 = vrb * vrg - vrr * vgb;
-    const float i22 = vrr * vgg - vrg * vrg;
-    const float det = vrr * i00 + vrg * i01 + vrb * i02;
-    const float inv_det = (std::fabs(det) > 1e-12f) ? (1.0f / det) : 0.0f;
+      const float i00 = vgg * vbb - vgb * vgb;
+      const float i01 = vrb * vgb - vrg * vbb;
+      const float i02 = vrg * vgb - vrb * vgg;
+      const float i11 = vrr * vbb - vrb * vrb;
+      const float i12 = vrb * vrg - vrr * vgb;
+      const float i22 = vrr * vgg - vrg * vrg;
+      const float det = vrr * i00 + vrg * i01 + vrb * i02;
+      const float inv_det = (std::fabs(det) > 1e-12f) ? (1.0f / det) : 0.0f;
 
-    ar[i] = (i00 * vrp + i01 * vgp + i02 * vbp) * inv_det;
-    ag[i] = (i01 * vrp + i11 * vgp + i12 * vbp) * inv_det;
-    ab[i] = (i02 * vrp + i12 * vgp + i22 * vbp) * inv_det;
-    bval[i] = mp[i] - ar[i] * mr[i] - ag[i] * mg[i] - ab[i] * mb[i];
+      const float a_r = (i00 * vrp + i01 * vgp + i02 * vbp) * inv_det;
+      const float a_g = (i01 * vrp + i11 * vgp + i12 * vbp) * inv_det;
+      const float a_b = (i02 * vrp + i12 * vgp + i22 * vbp) * inv_det;
+      ar[i] = a_r;
+      ag[i] = a_g;
+      ab[i] = a_b;
+      bval[i] = mp[i] - a_r * mr[i] - a_g * mg[i] - a_b * mb[i];
+    }
+  };
+  const bool parallel = (n >= 65536u);
+  dispatch_queue_t q = parallel ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) : nullptr;
+  if (parallel) {
+    const size_t chunks = 8u;
+    const size_t per = (n + chunks - 1u) / chunks;
+    dispatch_apply(chunks, q, ^(size_t c) {
+      const size_t i0 = c * per;
+      const size_t i1 = std::min(n, i0 + per);
+      if (i0 < i1) solve_range(i0, i1);
+    });
+  } else {
+    solve_range(0u, n);
   }
 
-  std::vector<float> mar(n), mag(n), mab(n), mbval(n);
-  box_blur_f32(ar.data(), mar.data(), w, h, radius, tmp);
-  box_blur_f32(ag.data(), mag.data(), w, h, radius, tmp);
-  box_blur_f32(ab.data(), mab.data(), w, h, radius, tmp);
-  box_blur_f32(bval.data(), mbval.data(), w, h, radius, tmp);
-  for (size_t i = 0; i < n; ++i) {
-    out[i] = clamp01(mar[i] * guide_r[i] + mag[i] * guide_g[i] + mab[i] * guide_b[i] + mbval[i]);
+  // mr/mg/mb/mp are dead after solve_range -> reuse as mar/mag/mab/mbval!
+  box_blur_f32(ar, sc.mr.data(), w, h, radius, sc.tmp);
+  box_blur_f32(ag, sc.mg.data(), w, h, radius, sc.tmp);
+  box_blur_f32(ab, sc.mb.data(), w, h, radius, sc.tmp);
+  box_blur_f32(bval, sc.mp.data(), w, h, radius, sc.tmp);
+
+  const float *mar = sc.mr.data(), *mag = sc.mg.data(), *mab = sc.mb.data(), *mbval = sc.mp.data();
+  auto apply_range = [&](size_t i0, size_t i1) {
+    for (size_t i = i0; i < i1; ++i) {
+      out[i] = clamp01(mar[i] * guide_r[i] + mag[i] * guide_g[i] + mab[i] * guide_b[i] + mbval[i]);
+    }
+  };
+  if (parallel) {
+    const size_t chunks = 8u;
+    const size_t per = (n + chunks - 1u) / chunks;
+    dispatch_apply(chunks, q, ^(size_t c) {
+      const size_t i0 = c * per;
+      const size_t i1 = std::min(n, i0 + per);
+      if (i0 < i1) apply_range(i0, i1);
+    });
+  } else {
+    apply_range(0u, n);
   }
 }
 
 // Fast confidence-weighted Joint Bilateral filter on 288->1024 boundary bands.
-// Weights confident interior/exterior pixels higher than ambiguous transition halos
-// so low-res spillover onto contrasting backgrounds (e.g. dark beanies/bricks) collapses.
+// Precomputes spatial Gaussian LUT, confidence-weight LUT, and color-Gaussian LUT
+// (zero per-tap std::pow / std::exp) and parallelizes rows via GCD dispatch_apply.
 void joint_bilateral_conf_band_f32(const std::vector<float>& gr,
                                    const std::vector<float>& gg,
                                    const std::vector<float>& gb,
@@ -221,41 +356,135 @@ void joint_bilateral_conf_band_f32(const std::vector<float>& gr,
                                    int step,
                                    float sig_c,
                                    float sig_s,
-                                   float conf_gamma) {
-  std::vector<float> out = mask;
+                                   float conf_gamma,
+                                   PostProcScratch& sc) {
+  const size_t n = size_t(w) * h;
+  sc.jbf_out.resize(n);
+  std::memcpy(sc.jbf_out.data(), mask.data(), n * sizeof(float));
+  sc.jbf_cw.resize(n);
+
+  constexpr int kCwBins = 4096;
+  std::array<float, kCwBins + 1> cw_lut;
+  for (int k = 0; k <= kCwBins; ++k) {
+    const float m = float(k) / float(kCwBins);
+    cw_lut[k] = 0.08f + 0.92f * std::pow(std::fabs(2.0f * m - 1.0f), conf_gamma);
+  }
+  const float* mask_ptr = mask.data();
+  float* cw_ptr = sc.jbf_cw.data();
+  const float* cw_lut_ptr = cw_lut.data();
+
+  const bool parallel = (n >= 65536u);
+  dispatch_queue_t q = parallel ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) : nullptr;
+  auto fill_cw = [&](size_t i0, size_t i1) {
+    for (size_t i = i0; i < i1; ++i) {
+      const float m = clamp01(mask_ptr[i]);
+      const float f = m * float(kCwBins);
+      const int idx = std::min(kCwBins - 1, int(f));
+      const float frac = f - float(idx);
+      cw_ptr[i] = cw_lut_ptr[idx] + frac * (cw_lut_ptr[idx + 1] - cw_lut_ptr[idx]);
+    }
+  };
+  if (parallel) {
+    const size_t chunks = 8u;
+    const size_t per = (n + chunks - 1u) / chunks;
+    dispatch_apply(chunks, q, ^(size_t c) {
+      const size_t i0 = c * per;
+      const size_t i1 = std::min(n, i0 + per);
+      if (i0 < i1) fill_cw(i0, i1);
+    });
+  } else {
+    fill_cw(0u, n);
+  }
+
   const float ic2 = -0.5f / std::max(sig_c * sig_c, 1e-6f);
   const float is2 = -0.5f / std::max(sig_s * sig_s, 1e-6f);
-  const int iw = int(w);
-  const int ih = int(h);
-  for (int y = 0; y < ih; ++y) {
-    for (int x = 0; x < iw; ++x) {
-      const size_t i = size_t(y) * w + size_t(x);
-      if (!active[i]) continue;
-      const float r0 = gr[i], g0 = gg[i], b0 = gb[i];
-      float num = 0.0f;
-      float den = 0.0f;
-      for (int dy = -rad; dy <= rad; dy += step) {
-        const int yy = std::clamp(y + dy, 0, ih - 1);
-        const size_t rrow = size_t(yy) * w;
-        const float dy2 = float(dy * dy);
-        for (int dx = -rad; dx <= rad; dx += step) {
-          const int xx = std::clamp(x + dx, 0, iw - 1);
-          const size_t j = rrow + size_t(xx);
-          const float mj = mask[j];
-          const float cw = 0.08f + 0.92f * std::pow(std::fabs(2.0f * mj - 1.0f), conf_gamma);
-          const float dr = gr[j] - r0;
-          const float dg = gg[j] - g0;
-          const float db = gb[j] - b0;
-          const float wt = cw * std::exp((dr * dr + dg * dg + db * db) * ic2 +
-                                         (float(dx * dx) + dy2) * is2);
-          num += wt * mj;
-          den += wt;
-        }
-      }
-      out[i] = num / std::max(den, 1e-8f);
+  const float d2_max = std::min(3.0f, 20.0f / std::max(-ic2, 1e-6f));
+  constexpr int kColBins = 4096;
+  const float d2_step = d2_max / float(kColBins);
+  const float inv_d2_step = float(kColBins) / d2_max;
+  std::array<float, kColBins + 1> color_lut;
+  for (int k = 0; k < kColBins; ++k) {
+    color_lut[k] = std::exp((float(k) * d2_step) * ic2);
+  }
+  color_lut[kColBins] = 0.0f;
+
+  struct JbfTap {
+    int dx;
+    int dy;
+    ptrdiff_t offset;
+    float sw;
+  };
+  std::vector<JbfTap> taps;
+  const int span = (2 * rad) / std::max(step, 1) + 1;
+  taps.reserve(size_t(span) * span);
+  for (int dy = -rad; dy <= rad; dy += step) {
+    const float dy2 = float(dy * dy);
+    for (int dx = -rad; dx <= rad; dx += step) {
+      taps.push_back({dx, dy, ptrdiff_t(dy) * ptrdiff_t(w) + ptrdiff_t(dx),
+                      std::exp((float(dx * dx) + dy2) * is2)});
     }
   }
-  mask.swap(out);
+
+  const int iw = int(w);
+  const int ih = int(h);
+  const float *gr_ptr = gr.data(), *gg_ptr = gg.data(), *gb_ptr = gb.data();
+  const uint8_t* act_ptr = active.data();
+  float* out_ptr = sc.jbf_out.data();
+  const JbfTap* tap_ptr = taps.data();
+  const size_t n_taps = taps.size();
+  const float* col_lut_ptr = color_lut.data();
+
+  auto process_rows = [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y) {
+      const bool y_interior = (y >= rad && y < ih - rad);
+      const size_t row_base = size_t(y) * w;
+      for (int x = 0; x < iw; ++x) {
+        const size_t i = row_base + size_t(x);
+        if (!act_ptr[i]) continue;
+        const float r0 = gr_ptr[i], g0 = gg_ptr[i], b0 = gb_ptr[i];
+        float num = 0.0f;
+        float den = 0.0f;
+        auto accum_tap = [&](size_t j, float sw) {
+          const float dr = gr_ptr[j] - r0;
+          const float dg = gg_ptr[j] - g0;
+          const float db = gb_ptr[j] - b0;
+          const float d2 = dr * dr + dg * dg + db * db;
+          if (d2 >= d2_max) return;
+          const float fidx = d2 * inv_d2_step;
+          const int idx = std::min(kColBins - 1, int(fidx));
+          const float frac = fidx - float(idx);
+          const float cw_exp = col_lut_ptr[idx] + frac * (col_lut_ptr[idx + 1] - col_lut_ptr[idx]);
+          const float wt = cw_ptr[j] * sw * cw_exp;
+          num += wt * mask_ptr[j];
+          den += wt;
+        };
+        if (y_interior && x >= rad && x < iw - rad) {
+          for (size_t t = 0; t < n_taps; ++t) {
+            accum_tap(size_t(ptrdiff_t(i) + tap_ptr[t].offset), tap_ptr[t].sw);
+          }
+        } else {
+          for (size_t t = 0; t < n_taps; ++t) {
+            const int yy = std::clamp(y + tap_ptr[t].dy, 0, ih - 1);
+            const int xx = std::clamp(x + tap_ptr[t].dx, 0, iw - 1);
+            accum_tap(size_t(yy) * w + size_t(xx), tap_ptr[t].sw);
+          }
+        }
+        out_ptr[i] = num / std::max(den, 1e-8f);
+      }
+    }
+  };
+  if (parallel && ih >= 16) {
+    const int chunks = std::min(8, ih);
+    const int rows_per = (ih + chunks - 1) / chunks;
+    dispatch_apply(size_t(chunks), q, ^(size_t c) {
+      const int y0 = int(c) * rows_per;
+      const int y1 = std::min(ih, y0 + rows_per);
+      if (y0 < y1) process_rows(y0, y1);
+    });
+  } else {
+    process_rows(0, ih);
+  }
+  mask.swap(sc.jbf_out);
 }
 
 void build_rgb_guide_f32(const uint8_t* px,
@@ -279,41 +508,52 @@ void build_rgb_guide_f32(const uint8_t* px,
   const int b_off = is_bgra ? 0 : 2;
   constexpr float inv255 = 1.0f / 255.0f;
 
-  for (uint32_t dy = 0; dy < dst_h; ++dy) {
-    const uint32_t sy = std::min<uint32_t>(src_h - 1u, uint32_t((float(dy) + 0.5f) * sy_scale));
-    const uint8_t* srow = px + size_t(sy) * src_w * channels;
-    const size_t row_off = size_t(dy) * dst_w;
-    for (uint32_t dx = 0; dx < dst_w; ++dx) {
-      const uint32_t sx = std::min<uint32_t>(src_w - 1u, uint32_t((float(dx) + 0.5f) * sx_scale));
-      const uint8_t* p = srow + size_t(sx) * channels;
-      out_r[row_off + dx] = float(p[r_off]) * inv255;
-      out_g[row_off + dx] = float(p[g_off]) * inv255;
-      out_b[row_off + dx] = float(p[b_off]) * inv255;
+  float *r_ptr = out_r.data(), *g_ptr = out_g.data(), *b_ptr = out_b.data();
+  auto run_rows = [&](uint32_t dy0, uint32_t dy1) {
+    for (uint32_t dy = dy0; dy < dy1; ++dy) {
+      const uint32_t sy = std::min<uint32_t>(src_h - 1u, uint32_t((float(dy) + 0.5f) * sy_scale));
+      const uint8_t* srow = px + size_t(sy) * src_w * channels;
+      const size_t row_off = size_t(dy) * dst_w;
+      for (uint32_t dx = 0; dx < dst_w; ++dx) {
+        const uint32_t sx = std::min<uint32_t>(src_w - 1u, uint32_t((float(dx) + 0.5f) * sx_scale));
+        const uint8_t* p = srow + size_t(sx) * channels;
+        r_ptr[row_off + dx] = float(p[r_off]) * inv255;
+        g_ptr[row_off + dx] = float(p[g_off]) * inv255;
+        b_ptr[row_off + dx] = float(p[b_off]) * inv255;
+      }
     }
+  };
+  if (n >= 65536u && dst_h >= 16u) {
+    const uint32_t chunks = std::min<uint32_t>(8u, dst_h);
+    const uint32_t per = (dst_h + chunks - 1u) / chunks;
+    dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+      const uint32_t dy0 = uint32_t(c) * per;
+      const uint32_t dy1 = std::min(dst_h, dy0 + per);
+      if (dy0 < dy1) run_rows(dy0, dy1);
+    });
+  } else {
+    run_rows(0u, dst_h);
   }
 }
 
 // Suppresses giant out-of-focus foreground silhouette domes in ai.hair that have
 // near-zero BiRefNet response and low local RGB gradient texture (unlike sharp crowd hair).
-void suppress_oof_non_biref_hair_silhouettes(const uint8_t* px,
-                                            uint32_t uw,
-                                            uint32_t uh,
-                                            uint32_t ch,
-                                            bool is_bgra,
+void suppress_oof_non_biref_hair_silhouettes(const std::vector<float>& gr,
+                                            const std::vector<float>& gg,
+                                            const std::vector<float>& gb,
                                             const std::vector<float>& biref_1024,
-                                            std::vector<float>& mask_1024) {
-  std::vector<float> gr, gg, gb;
-  build_rgb_guide_f32(px, uw, uh, ch, is_bgra, kBiRefSize, kBiRefSize, gr, gg, gb);
+                                            std::vector<float>& mask_1024,
+                                            PostProcScratch& sc) {
   const size_t N = size_t(kBiRefSize) * kBiRefSize;
   // 3x3 smoothed luma cancels high-ISO preview shot noise before measuring focus sharpness.
-  std::vector<float> luma(N), lsmooth(N);
+  sc.ar.resize(N);
+  sc.ag.resize(N);
+  float* luma = sc.ar.data();
+  float* lsmooth = sc.ag.data();
   for (size_t i = 0; i < N; ++i) {
     luma[i] = 0.299f * gr[i] + 0.587f * gg[i] + 0.114f * gb[i];
   }
-  {
-    std::vector<float> tmp;
-    box_blur_f32(luma.data(), lsmooth.data(), kBiRefSize, kBiRefSize, 2, tmp);
-  }
+  box_blur_f32(luma, lsmooth, kBiRefSize, kBiRefSize, 2, sc.tmp);
   std::vector<uint8_t> vis(N, 0);
   std::vector<size_t> comp;
   std::vector<float> grads;
@@ -412,34 +652,43 @@ MLMultiArray* make_sam31_image_array(const uint8_t* px,
     fx_lut[dx] = sx - float(x0);
   }
 
-  for (uint32_t dy = 0; dy < kSamImgSize; ++dy) {
-    const float sy = std::clamp((float(dy) + 0.5f) * scale_y - 0.5f, 0.0f, float(src_h - 1u));
-    const uint32_t y0 = uint32_t(std::floor(sy));
-    const uint32_t y1 = std::min(y0 + 1u, src_h - 1u);
-    const float fy = sy - float(y0);
-    const float wy0 = 1.0f - fy;
-    const uint8_t* row0 = px + size_t(y0) * src_w * channels;
-    const uint8_t* row1 = px + size_t(y1) * src_w * channels;
-    const NSInteger row_off = NSInteger(dy) * sy_stride;
-    for (uint32_t dx = 0; dx < kSamImgSize; ++dx) {
-      const uint32_t x0 = x0_lut[dx];
-      const uint32_t x1 = x1_lut[dx];
-      const float fx = fx_lut[dx];
-      const float wx0 = 1.0f - fx;
-      const float w00 = wx0 * wy0, w10 = fx * wy0, w01 = wx0 * fy, w11 = fx * fy;
-      const uint8_t* p00 = row0 + size_t(x0) * channels;
-      const uint8_t* p10 = row0 + size_t(x1) * channels;
-      const uint8_t* p01 = row1 + size_t(x0) * channels;
-      const uint8_t* p11 = row1 + size_t(x1) * channels;
-      const float r = (w00 * p00[r_off] + w10 * p10[r_off] + w01 * p01[r_off] + w11 * p11[r_off]) * kNorm - 1.0f;
-      const float g = (w00 * p00[g_off] + w10 * p10[g_off] + w01 * p01[g_off] + w11 * p11[g_off]) * kNorm - 1.0f;
-      const float b = (w00 * p00[b_off] + w10 * p10[b_off] + w01 * p01[b_off] + w11 * p11[b_off]) * kNorm - 1.0f;
-      const NSInteger off = row_off + NSInteger(dx) * sx_stride;
-      ch0[off] = static_cast<__fp16>(r);
-      ch1[off] = static_cast<__fp16>(g);
-      ch2[off] = static_cast<__fp16>(b);
+  const uint32_t* x0_ptr = x0_lut.data();
+  const uint32_t* x1_ptr = x1_lut.data();
+  const float* fx_ptr = fx_lut.data();
+  const uint32_t chunks = 8u;
+  const uint32_t rows_per = (kSamImgSize + chunks - 1u) / chunks;
+  dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+    const uint32_t dy0 = uint32_t(c) * rows_per;
+    const uint32_t dy1 = std::min(kSamImgSize, dy0 + rows_per);
+    for (uint32_t dy = dy0; dy < dy1; ++dy) {
+      const float sy = std::clamp((float(dy) + 0.5f) * scale_y - 0.5f, 0.0f, float(src_h - 1u));
+      const uint32_t y0 = uint32_t(std::floor(sy));
+      const uint32_t y1 = std::min(y0 + 1u, src_h - 1u);
+      const float fy = sy - float(y0);
+      const float wy0 = 1.0f - fy;
+      const uint8_t* row0 = px + size_t(y0) * src_w * channels;
+      const uint8_t* row1 = px + size_t(y1) * src_w * channels;
+      const NSInteger row_off = NSInteger(dy) * sy_stride;
+      for (uint32_t dx = 0; dx < kSamImgSize; ++dx) {
+        const uint32_t x0 = x0_ptr[dx];
+        const uint32_t x1 = x1_ptr[dx];
+        const float fx = fx_ptr[dx];
+        const float wx0 = 1.0f - fx;
+        const float w00 = wx0 * wy0, w10 = fx * wy0, w01 = wx0 * fy, w11 = fx * fy;
+        const uint8_t* p00 = row0 + size_t(x0) * channels;
+        const uint8_t* p10 = row0 + size_t(x1) * channels;
+        const uint8_t* p01 = row1 + size_t(x0) * channels;
+        const uint8_t* p11 = row1 + size_t(x1) * channels;
+        const float r = (w00 * p00[r_off] + w10 * p10[r_off] + w01 * p01[r_off] + w11 * p11[r_off]) * kNorm - 1.0f;
+        const float g = (w00 * p00[g_off] + w10 * p10[g_off] + w01 * p01[g_off] + w11 * p11[g_off]) * kNorm - 1.0f;
+        const float b = (w00 * p00[b_off] + w10 * p10[b_off] + w01 * p01[b_off] + w11 * p11[b_off]) * kNorm - 1.0f;
+        const NSInteger off = row_off + NSInteger(dx) * sx_stride;
+        ch0[off] = static_cast<__fp16>(r);
+        ch1[off] = static_cast<__fp16>(g);
+        ch2[off] = static_cast<__fp16>(b);
+      }
     }
-  }
+  });
   return arr;
 }
 
@@ -691,6 +940,20 @@ struct CachedText {
   MLMultiArray* mask = nil;      // [1, 32] fp16
 };
 
+struct CachedPromptQuery {
+  uint32_t q = 0;
+  float score = 0.0f;
+  std::vector<float> prob_288;
+  std::vector<__fp16> raw_f16;
+  std::vector<float> raw_f32;
+};
+
+struct CachedPromptResult {
+  float min_cached_thresh = 0.20f;
+  float max_score = 0.0f;
+  std::vector<CachedPromptQuery> queries;
+};
+
 struct CachedFrame {
   bool valid = false;
   uint64_t frame_key = 0;
@@ -708,6 +971,8 @@ struct CachedFrame {
   std::vector<float> fpn0_norm_hwc;  // [288*288, 256]
   std::vector<float> fpn1_norm_hwc;  // [144*144, 256]
   std::vector<float> fpn2_norm_hwc;  // [72*72, 256] semantic level
+
+  std::unordered_map<std::string, CachedPromptResult> prompt_cache;
 };
 
 }  // namespace
@@ -730,7 +995,6 @@ Sam31ModelPaths Sam31ModelPaths::from_models_root(const std::string& models_root
 struct Sam31MaskEngine::Impl {
   Sam31ModelPaths paths;
   std::mutex mu;
-  bool loaded = false;
 
   ClipBpeTokenizer tokenizer;
   MLModel* image_encoder = nil;
@@ -740,8 +1004,9 @@ struct Sam31MaskEngine::Impl {
 
   std::unordered_map<std::string, CachedText> text_cache;
   CachedFrame frame_cache;
+  PostProcScratch scratch;
 
-  bool validate_installed(std::string& err) const {
+  bool validate_sam31_installed(std::string& err) const {
     namespace fs = std::filesystem;
     std::error_code ec;
     const bool sam_ok =
@@ -753,6 +1018,12 @@ struct Sam31MaskEngine::Impl {
       err = model_not_installed_error("sam31", "ai_mask", paths.models_root);
       return false;
     }
+    return true;
+  }
+
+  bool validate_birefnet_installed(std::string& err) const {
+    namespace fs = std::filesystem;
+    std::error_code ec;
     const bool biref_ok =
         !paths.birefnet_v2_mlmodelc.empty() && fs::exists(paths.birefnet_v2_mlmodelc, ec);
     if (!biref_ok) {
@@ -760,6 +1031,10 @@ struct Sam31MaskEngine::Impl {
       return false;
     }
     return true;
+  }
+
+  bool validate_installed(std::string& err) const {
+    return validate_sam31_installed(err) && validate_birefnet_installed(err);
   }
 
   MLModel* load_mlmodelc(const std::string& path, const char* label, std::string& err) {
@@ -778,26 +1053,61 @@ struct Sam31MaskEngine::Impl {
     return model;
   }
 
-  bool ensure_loaded_locked(std::string& err) {
-    if (loaded) return true;
-    if (!validate_installed(err)) return false;
-
-    if (!tokenizer.load_vocab_gz(paths.bpe_vocab_gz, err)) {
+  bool ensure_image_encoder_locked(std::string& err) {
+    if (image_encoder != nil) return true;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (paths.image_encoder_mlmodelc.empty() || !fs::exists(paths.image_encoder_mlmodelc, ec)) {
+      err = model_not_installed_error("sam31", "ai_mask", paths.models_root);
       return false;
     }
-
     @autoreleasepool {
       image_encoder = load_mlmodelc(paths.image_encoder_mlmodelc, "SAM3.1_ImageEncoder_FP16", err);
-      if (!image_encoder) return false;
-      text_encoder = load_mlmodelc(paths.text_encoder_mlmodelc, "SAM3.1_TextEncoder_FP16", err);
-      if (!text_encoder) return false;
-      detector = load_mlmodelc(paths.detector_mlmodelc, "SAM3.1_Detector_FP16", err);
-      if (!detector) return false;
-      birefnet_v2 = load_mlmodelc(paths.birefnet_v2_mlmodelc, "birefnet_v2_lite_1024_fp16", err);
-      if (!birefnet_v2) return false;
     }
-    loaded = true;
+    return image_encoder != nil;
+  }
+
+  bool ensure_text_detector_locked(std::string& err) {
+    if (tokenizer.is_loaded() && text_encoder != nil && detector != nil) return true;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const bool td_ok =
+        !paths.text_encoder_mlmodelc.empty() && fs::exists(paths.text_encoder_mlmodelc, ec) &&
+        !paths.detector_mlmodelc.empty() && fs::exists(paths.detector_mlmodelc, ec) &&
+        !paths.bpe_vocab_gz.empty() && fs::exists(paths.bpe_vocab_gz, ec);
+    if (!td_ok) {
+      err = model_not_installed_error("sam31", "ai_mask", paths.models_root);
+      return false;
+    }
+    if (!tokenizer.is_loaded() && !tokenizer.load_vocab_gz(paths.bpe_vocab_gz, err)) {
+      return false;
+    }
+    @autoreleasepool {
+      if (!text_encoder) {
+        text_encoder = load_mlmodelc(paths.text_encoder_mlmodelc, "SAM3.1_TextEncoder_FP16", err);
+        if (!text_encoder) return false;
+      }
+      if (!detector) {
+        detector = load_mlmodelc(paths.detector_mlmodelc, "SAM3.1_Detector_FP16", err);
+        if (!detector) return false;
+      }
+    }
     return true;
+  }
+
+  bool ensure_birefnet_model_locked(std::string& err) {
+    if (birefnet_v2 != nil) return true;
+    if (!validate_birefnet_installed(err)) return false;
+    @autoreleasepool {
+      birefnet_v2 = load_mlmodelc(paths.birefnet_v2_mlmodelc, "birefnet_v2_lite_1024_fp16", err);
+    }
+    return birefnet_v2 != nil;
+  }
+
+  bool ensure_loaded_locked(std::string& err) {
+    return ensure_image_encoder_locked(err) &&
+           ensure_text_detector_locked(err) &&
+           ensure_birefnet_model_locked(err);
   }
 
   bool ensure_frame_encoded_locked(const uint8_t* upright_px,
@@ -929,8 +1239,12 @@ struct Sam31MaskEngine::Impl {
         }
       }
       const bool needs_sigmoid = (min_v < -0.01f || max_v > 1.01f);
-      for (float& v : frame_cache.birefnet_1024) {
-        v = needs_sigmoid ? fast_sigmoid(v) : clamp01(v);
+      if (needs_sigmoid) {
+        vectorized_fast_sigmoid_inplace(frame_cache.birefnet_1024.data(),
+                                        frame_cache.birefnet_1024.size(),
+                                        scratch.sig_neg, scratch.sig_exp);
+      } else {
+        for (float& v : frame_cache.birefnet_1024) v = clamp01(v);
       }
       frame_cache.has_birefnet = true;
     }
@@ -1001,15 +1315,77 @@ struct Sam31MaskEngine::Impl {
   }
 
   // Runs SAM3.1_Detector for a text prompt and unions detections above `score_thresh` into mask_288.
+  // Caches per-(frame_key, prompt) detections inside `frame_cache.prompt_cache` so repeated
+  // prompts across multi-mask renders (e.g. skin + hair + clothes) skip CoreML Detector runs.
   bool run_sam_text_prompt_locked(const std::string& prompt,
                                   float score_thresh,
                                   std::vector<float>& out_mask_288,
                                   int32_t& out_hits,
                                   float& out_max_score,
                                   std::string& err) {
-    out_mask_288.assign(size_t(kSamMaskSize) * kSamMaskSize, 0.0f);
+    constexpr size_t N = size_t(kSamMaskSize) * kSamMaskSize;
+    out_mask_288.assign(N, 0.0f);
     out_hits = 0;
     out_max_score = 0.0f;
+
+    auto decode_f16_to_prob = [&](const __fp16* qptr, NSInteger my, NSInteger mx, std::vector<float>& out_prob) {
+      out_prob.resize(N);
+      scratch.sig_neg.resize(N);
+      float* neg = scratch.sig_neg.data();
+      if (mx == 1 && my == NSInteger(kSamMaskSize)) {
+        for (size_t i = 0; i < N; ++i) neg[i] = std::clamp(-float(qptr[i]), -20.0f, 20.0f);
+      } else {
+        for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+          const __fp16* yptr = qptr + NSInteger(y) * my;
+          float* drow = neg + size_t(y) * kSamMaskSize;
+          for (uint32_t x = 0; x < kSamMaskSize; ++x) {
+            drow[x] = std::clamp(-float(yptr[NSInteger(x) * mx]), -20.0f, 20.0f);
+          }
+        }
+      }
+      vectorized_fast_sigmoid_from_neg(neg, out_prob.data(), N, scratch.sig_exp);
+    };
+
+    auto decode_f32_to_prob = [&](const float* qptr, NSInteger my, NSInteger mx, std::vector<float>& out_prob) {
+      out_prob.resize(N);
+      scratch.sig_neg.resize(N);
+      float* neg = scratch.sig_neg.data();
+      if (mx == 1 && my == NSInteger(kSamMaskSize)) {
+        for (size_t i = 0; i < N; ++i) neg[i] = std::clamp(-qptr[i], -20.0f, 20.0f);
+      } else {
+        for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+          const float* yptr = qptr + NSInteger(y) * my;
+          float* drow = neg + size_t(y) * kSamMaskSize;
+          for (uint32_t x = 0; x < kSamMaskSize; ++x) {
+            drow[x] = std::clamp(-yptr[NSInteger(x) * mx], -20.0f, 20.0f);
+          }
+        }
+      }
+      vectorized_fast_sigmoid_from_neg(neg, out_prob.data(), N, scratch.sig_exp);
+    };
+
+    if (auto it = frame_cache.prompt_cache.find(prompt);
+        it != frame_cache.prompt_cache.end() && it->second.min_cached_thresh <= score_thresh) {
+      CachedPromptResult& cached = it->second;
+      out_max_score = cached.max_score;
+      for (auto& cq : cached.queries) {
+        if (cq.score < score_thresh) continue;
+        ++out_hits;
+        if (cq.prob_288.empty()) {
+          if (!cq.raw_f16.empty()) {
+            decode_f16_to_prob(cq.raw_f16.data(), NSInteger(kSamMaskSize), 1, cq.prob_288);
+            std::vector<__fp16>().swap(cq.raw_f16);
+          } else if (!cq.raw_f32.empty()) {
+            decode_f32_to_prob(cq.raw_f32.data(), NSInteger(kSamMaskSize), 1, cq.prob_288);
+            std::vector<float>().swap(cq.raw_f32);
+          }
+        }
+        if (cq.prob_288.size() == N) {
+          vDSP_vmax(out_mask_288.data(), 1, cq.prob_288.data(), 1, out_mask_288.data(), 1, N);
+        }
+      }
+      return true;
+    }
 
     CachedText txt;
     if (!encode_text_locked(prompt, txt, err)) return false;
@@ -1049,7 +1425,7 @@ struct Sam31MaskEngine::Impl {
         return false;
       }
 
-      // Read scores [200]
+      // Read scores [200] and filter kept queries BEFORE evaluating sigmoid/exp on [288, 288]
       std::array<float, kSamNumQueries> scores{};
       const NSInteger ls = logits_arr.strides[1].integerValue;
       float min_l = 1e9f, max_l = -1e9f;
@@ -1076,45 +1452,66 @@ struct Sam31MaskEngine::Impl {
         if (scores[q] > out_max_score) out_max_score = scores[q];
       }
 
-      // Collect kept queries
-      std::vector<uint32_t> keep;
-      for (uint32_t q = 0; q < kSamNumQueries; ++q) {
-        if (scores[q] >= score_thresh) keep.push_back(q);
-      }
-      out_hits = int32_t(keep.size());
-      if (keep.empty()) return true;
+      const float cache_thresh = std::min(0.20f, score_thresh);
+      CachedPromptResult cached;
+      cached.min_cached_thresh = cache_thresh;
+      cached.max_score = out_max_score;
 
-      // Union sigmoid(mask_logits) across kept queries
+      std::vector<uint32_t> keep_cache;
+      for (uint32_t q = 0; q < kSamNumQueries; ++q) {
+        if (scores[q] >= cache_thresh) keep_cache.push_back(q);
+      }
+
       const NSInteger mq = masks_arr.strides[1].integerValue;
       const NSInteger my = masks_arr.strides[2].integerValue;
       const NSInteger mx = masks_arr.strides[3].integerValue;
-      if (masks_arr.dataType == MLMultiArrayDataTypeFloat16) {
-        const __fp16* base = static_cast<const __fp16*>(masks_arr.dataPointer);
-        for (uint32_t q : keep) {
-          const __fp16* qptr = base + NSInteger(q) * mq;
-          for (uint32_t y = 0; y < kSamMaskSize; ++y) {
-            const __fp16* yptr = qptr + NSInteger(y) * my;
-            float* dst = out_mask_288.data() + size_t(y) * kSamMaskSize;
-            for (uint32_t x = 0; x < kSamMaskSize; ++x) {
-              const float prob = fast_sigmoid(float(yptr[NSInteger(x) * mx]));
-              if (prob > dst[x]) dst[x] = prob;
+      const bool is_f16 = (masks_arr.dataType == MLMultiArrayDataTypeFloat16);
+
+      for (uint32_t q : keep_cache) {
+        CachedPromptQuery cq;
+        cq.q = q;
+        cq.score = scores[q];
+        if (scores[q] >= score_thresh) {
+          ++out_hits;
+          if (is_f16) {
+            const __fp16* qptr = static_cast<const __fp16*>(masks_arr.dataPointer) + NSInteger(q) * mq;
+            decode_f16_to_prob(qptr, my, mx, cq.prob_288);
+          } else {
+            const float* qptr = static_cast<const float*>(masks_arr.dataPointer) + NSInteger(q) * mq;
+            decode_f32_to_prob(qptr, my, mx, cq.prob_288);
+          }
+          vDSP_vmax(out_mask_288.data(), 1, cq.prob_288.data(), 1, out_mask_288.data(), 1, N);
+        } else {
+          // Stash un-decoded raw logits for potential lower-threshold cache hits without wasting exp/sigmoid now
+          if (is_f16) {
+            const __fp16* qptr = static_cast<const __fp16*>(masks_arr.dataPointer) + NSInteger(q) * mq;
+            cq.raw_f16.resize(N);
+            if (mx == 1 && my == NSInteger(kSamMaskSize)) {
+              std::memcpy(cq.raw_f16.data(), qptr, N * sizeof(__fp16));
+            } else {
+              for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+                const __fp16* yptr = qptr + NSInteger(y) * my;
+                __fp16* dst = cq.raw_f16.data() + size_t(y) * kSamMaskSize;
+                for (uint32_t x = 0; x < kSamMaskSize; ++x) dst[x] = yptr[NSInteger(x) * mx];
+              }
+            }
+          } else {
+            const float* qptr = static_cast<const float*>(masks_arr.dataPointer) + NSInteger(q) * mq;
+            cq.raw_f32.resize(N);
+            if (mx == 1 && my == NSInteger(kSamMaskSize)) {
+              std::memcpy(cq.raw_f32.data(), qptr, N * sizeof(float));
+            } else {
+              for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+                const float* yptr = qptr + NSInteger(y) * my;
+                float* dst = cq.raw_f32.data() + size_t(y) * kSamMaskSize;
+                for (uint32_t x = 0; x < kSamMaskSize; ++x) dst[x] = yptr[NSInteger(x) * mx];
+              }
             }
           }
         }
-      } else {
-        const float* base = static_cast<const float*>(masks_arr.dataPointer);
-        for (uint32_t q : keep) {
-          const float* qptr = base + NSInteger(q) * mq;
-          for (uint32_t y = 0; y < kSamMaskSize; ++y) {
-            const float* yptr = qptr + NSInteger(y) * my;
-            float* dst = out_mask_288.data() + size_t(y) * kSamMaskSize;
-            for (uint32_t x = 0; x < kSamMaskSize; ++x) {
-              const float prob = fast_sigmoid(yptr[NSInteger(x) * mx]);
-              if (prob > dst[x]) dst[x] = prob;
-            }
-          }
-        }
+        cached.queries.push_back(std::move(cq));
       }
+      frame_cache.prompt_cache[prompt] = std::move(cached);
     }
     return true;
   }
@@ -1529,7 +1926,9 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
 
   CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (!impl_->ensure_loaded_locked(err)) return false;
+  if (!impl_->ensure_image_encoder_locked(err)) return false;
+  if (mode_needs_text_detector(spec.mode) && !impl_->ensure_text_detector_locked(err)) return false;
+  if (mode_needs_birefnet(spec.mode) && !impl_->ensure_birefnet_model_locked(err)) return false;
 
   const uint64_t fkey = (frame_key != 0) ? frame_key
                                          : hash_frame_u8(upright_pixels, upright_w, upright_h, channels, is_bgra);
@@ -1554,9 +1953,7 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
       if (!impl_->run_sam_text_prompt_locked(p, thr, m, hits, msc, err)) return false;
       out.detection_count += hits;
       if (msc > out.max_score) out.max_score = msc;
-      for (size_t i = 0; i < dst_288.size(); ++i) {
-        if (m[i] > dst_288[i]) dst_288[i] = m[i];
-      }
+      vDSP_vmax(dst_288.data(), 1, m.data(), 1, dst_288.data(), 1, dst_288.size());
     }
     return true;
   };
@@ -1598,6 +1995,19 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   } else if (spec.mode == "sky") {
     if (!impl_->run_sam_text_prompt_locked("sky", 0.35f, work_mask, out.detection_count, out.max_score, err)) {
       return false;
+    }
+    if (out.detection_count == 0) {
+      int32_t fb_hits = 0;
+      float fb_score = 0.0f;
+      std::vector<float> fb_mask;
+      if (!impl_->run_sam_text_prompt_locked("clear sky", 0.26f, fb_mask, fb_hits, fb_score, err)) {
+        return false;
+      }
+      if (fb_score > out.max_score) out.max_score = fb_score;
+      if (fb_hits > 0) {
+        work_mask = std::move(fb_mask);
+        out.detection_count = fb_hits;
+      }
     }
   } else if (spec.mode == "skin") {
     // Multi-prompt union catches faces, hands, and raised fingertips while avoiding
@@ -1646,9 +2056,12 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
       const float sil_gate = std::max(clamp01(br * 1.15f), smoothstep_f(0.65f, 0.90f, sh));
       work_mask[i] = sh * sil_gate;
     }
+    build_rgb_guide_f32(upright_pixels, upright_w, upright_h, channels, is_bgra,
+                        kBiRefSize, kBiRefSize,
+                        impl_->scratch.gr, impl_->scratch.gg, impl_->scratch.gb);
     suppress_oof_non_biref_hair_silhouettes(
-        upright_pixels, upright_w, upright_h, channels, is_bgra,
-        impl_->frame_cache.birefnet_1024, work_mask);
+        impl_->scratch.gr, impl_->scratch.gg, impl_->scratch.gb,
+        impl_->frame_cache.birefnet_1024, work_mask, impl_->scratch);
   } else if (spec.mode == "eyes") {
     if (!union_prompts({{"eye", 0.28f}}, work_mask)) return false;
   } else if (spec.mode == "teeth") {
@@ -1707,23 +2120,49 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
 
   std::vector<uint8_t> edge_288;
   if (spec.refine_radius >= 1.0f && work_w == kSamMaskSize) {
-    edge_288.assign(size_t(kSamMaskSize) * kSamMaskSize, 0);
+    constexpr size_t N288 = size_t(kSamMaskSize) * kSamMaskSize;
+    edge_288.assign(N288, 0);
+    impl_->scratch.edge_row_min.resize(N288);
+    impl_->scratch.edge_row_max.resize(N288);
+    float* rmin = impl_->scratch.edge_row_min.data();
+    float* rmax = impl_->scratch.edge_row_max.data();
+
+    // Separable 1D horizontal min/max (13 ops) followed by 1D vertical min/max (13 ops)
     for (uint32_t y = 0; y < kSamMaskSize; ++y) {
-      const uint32_t y0 = (y > 5u) ? (y - 6u) : 0u;
-      const uint32_t y1 = std::min(kSamMaskSize - 1u, y + 6u);
+      const float* row = work_mask.data() + size_t(y) * kSamMaskSize;
+      float* dmin = rmin + size_t(y) * kSamMaskSize;
+      float* dmax = rmax + size_t(y) * kSamMaskSize;
       for (uint32_t x = 0; x < kSamMaskSize; ++x) {
         const uint32_t x0 = (x > 5u) ? (x - 6u) : 0u;
         const uint32_t x1 = std::min(kSamMaskSize - 1u, x + 6u);
         float mn = 1.0f, mx = 0.0f;
-        for (uint32_t yy = y0; yy <= y1; ++yy) {
-          const size_t r = size_t(yy) * kSamMaskSize;
-          for (uint32_t xx = x0; xx <= x1; ++xx) {
-            const float v = work_mask[r + xx];
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
-          }
+        for (uint32_t xx = x0; xx <= x1; ++xx) {
+          const float v = row[xx];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
         }
-        edge_288[size_t(y) * kSamMaskSize + x] = (mx - mn > 0.02f) ? 1u : 0u;
+        dmin[x] = mn;
+        dmax[x] = mx;
+      }
+    }
+    for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+      const uint32_t y0 = (y > 5u) ? (y - 6u) : 0u;
+      const uint32_t y1 = std::min(kSamMaskSize - 1u, y + 6u);
+      float mn_row[kSamMaskSize];
+      float mx_row[kSamMaskSize];
+      std::memcpy(mn_row, rmin + size_t(y0) * kSamMaskSize, sizeof(mn_row));
+      std::memcpy(mx_row, rmax + size_t(y0) * kSamMaskSize, sizeof(mx_row));
+      for (uint32_t yy = y0 + 1u; yy <= y1; ++yy) {
+        const float* smin = rmin + size_t(yy) * kSamMaskSize;
+        const float* smax = rmax + size_t(yy) * kSamMaskSize;
+        for (uint32_t x = 0; x < kSamMaskSize; ++x) {
+          if (smin[x] < mn_row[x]) mn_row[x] = smin[x];
+          if (smax[x] > mx_row[x]) mx_row[x] = smax[x];
+        }
+      }
+      uint8_t* erow = edge_288.data() + size_t(y) * kSamMaskSize;
+      for (uint32_t x = 0; x < kSamMaskSize; ++x) {
+        erow[x] = (mx_row[x] - mn_row[x] > 0.02f) ? 1u : 0u;
       }
     }
   }
@@ -1744,29 +2183,35 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   }
 
   if (spec.refine_radius >= 1.0f) {
-    std::vector<float> gr, gg, gb;
-    build_rgb_guide_f32(upright_pixels, upright_w, upright_h, channels, is_bgra, refine_w, refine_h, gr, gg, gb);
-    std::vector<float> gf_out(size_t(refine_w) * refine_h);
+    if (spec.mode != "hair" || refine_w != kBiRefSize || refine_h != kBiRefSize) {
+      build_rgb_guide_f32(upright_pixels, upright_w, upright_h, channels, is_bgra, refine_w, refine_h,
+                          impl_->scratch.gr, impl_->scratch.gg, impl_->scratch.gb);
+    }
+    const size_t ref_n = size_t(refine_w) * refine_h;
     if (work_w == kSamMaskSize) {
-      std::vector<float> coarse_support(refined.size());
-      {
-        std::vector<float> tmp_sup;
-        box_blur_f32(refined.data(), coarse_support.data(), refine_w, refine_h, 2, tmp_sup);
-      }
+      impl_->scratch.coarse_support.resize(refined.size());
+      box_blur_f32(refined.data(), impl_->scratch.coarse_support.data(), refine_w, refine_h, 2, impl_->scratch.tmp);
       // Restrict Joint Bilateral passes to the 5-cell transition band from edge_288
       // so deep solid interiors never suffer pinholes while halos collapse tightly on boundaries.
-      std::vector<uint8_t> active(size_t(refine_w) * refine_h, 0);
+      impl_->scratch.active.assign(ref_n, 0);
       for (uint32_t y = 0; y < refine_h; ++y) {
         const uint32_t sy = std::min(kSamMaskSize - 1u, uint32_t((float(y) + 0.5f) * float(kSamMaskSize) / float(refine_h)));
+        const uint8_t* erow = edge_288.data() + size_t(sy) * kSamMaskSize;
+        uint8_t* arow = impl_->scratch.active.data() + size_t(y) * refine_w;
         for (uint32_t x = 0; x < refine_w; ++x) {
           const uint32_t sx = std::min(kSamMaskSize - 1u, uint32_t((float(x) + 0.5f) * float(kSamMaskSize) / float(refine_w)));
-          active[size_t(y) * refine_w + x] = edge_288[size_t(sy) * kSamMaskSize + sx];
+          arow[x] = erow[sx];
         }
       }
-      joint_bilateral_conf_band_f32(gr, gg, gb, active, refined, refine_w, refine_h, 18, 3, 0.036f, 12.0f, 2.5f);
-      joint_bilateral_conf_band_f32(gr, gg, gb, active, refined, refine_w, refine_h, 5,  1, 0.036f, 3.5f,  2.0f);
+      joint_bilateral_conf_band_f32(impl_->scratch.gr, impl_->scratch.gg, impl_->scratch.gb,
+                                    impl_->scratch.active, refined, refine_w, refine_h, 18, 3, 0.036f, 12.0f, 2.5f,
+                                    impl_->scratch);
+      joint_bilateral_conf_band_f32(impl_->scratch.gr, impl_->scratch.gg, impl_->scratch.gb,
+                                    impl_->scratch.active, refined, refine_w, refine_h, 5,  1, 0.036f, 3.5f,  2.0f,
+                                    impl_->scratch);
+      const float* sup = impl_->scratch.coarse_support.data();
       for (size_t i = 0; i < refined.size(); ++i) {
-        const float sup_gate = smoothstep_f(0.12f, 0.34f, coarse_support[i]);
+        const float sup_gate = smoothstep_f(0.12f, 0.34f, sup[i]);
         const float v = refined[i] * sup_gate;
         refined[i] = clamp01((v - 0.15f) / 0.65f);
       }
@@ -1775,8 +2220,10 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
           ? 3
           : std::clamp(int(std::lround(spec.refine_radius * 0.75f)), 2, 10);
       const float eps = (spec.mode == "hair") ? 1.5e-4f : 2.0e-4f;
-      guided_filter_rgb_f32(gr.data(), gg.data(), gb.data(), refined.data(), gf_out.data(), refine_w, refine_h, rad, eps);
-      refined = std::move(gf_out);
+      impl_->scratch.gf_out.resize(ref_n);
+      guided_filter_rgb_f32(impl_->scratch.gr.data(), impl_->scratch.gg.data(), impl_->scratch.gb.data(),
+                            refined.data(), impl_->scratch.gf_out.data(), refine_w, refine_h, rad, eps, impl_->scratch);
+      refined.swap(impl_->scratch.gf_out);
       if (spec.mode == "hair") {
         for (float& v : refined) v = clamp01((v - 0.12f) / 0.85f);
       }
@@ -1787,9 +2234,9 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   // anti-aliased edges from bilinear + guided refinement without eroding small masks)
   if (spec.feather > 0.025f) {
     const int f_rad = std::clamp(int(std::lround((spec.feather - 0.02f) * 0.18f * float(std::min(refine_w, refine_h)))), 1, 24);
-    std::vector<float> tmp, blurred(refined.size());
-    box_blur_f32(refined.data(), blurred.data(), refine_w, refine_h, f_rad, tmp);
-    refined = std::move(blurred);
+    impl_->scratch.gf_out.resize(refined.size());
+    box_blur_f32(refined.data(), impl_->scratch.gf_out.data(), refine_w, refine_h, f_rad, impl_->scratch.tmp);
+    refined.swap(impl_->scratch.gf_out);
   }
 
   // Optional invert + strict [0, 1] clamp & NaN scrub

@@ -60,12 +60,9 @@ class AneEngine {
                            uint64_t frame_key = 0);
 
   void clear_mask_cache();
-  id<MTLTexture> dummy_mask_texture() const { return dummy_tex_; }
 
  private:
   id<MTLDevice> device_;
-  id<MTLTexture> dummy_tex_ = nil;
-  id<MTLBuffer> cached_ai_mask_buf_ = nil;
   std::unique_ptr<Sam31MaskEngine> sam31_;
   std::string sam31_models_root_;
 };

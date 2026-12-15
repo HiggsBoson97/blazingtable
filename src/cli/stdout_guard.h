@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
 #include <iostream>
 #include <string>
 #include <unistd.h>
@@ -23,7 +24,7 @@ class StdoutJsonGuard {
     if (!active_) return;
     std::fflush(stdout);
     std::cout.flush();
-    saved_fd_ = ::dup(STDOUT_FILENO);
+    saved_fd_ = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
     if (saved_fd_ >= 0) {
       ::dup2(STDERR_FILENO, STDOUT_FILENO);
     }

@@ -3,6 +3,7 @@
 
 #include "studio/grade_graph.h"
 
+#include "core/module_catalog.h"
 #include "core/types.h"  // mask-state bit flags (MASK_STATE_*)
 
 #include <CommonCrypto/CommonDigest.h>
@@ -685,11 +686,22 @@ bool is_blank_str(const std::string& s) {
 
 bool check_mask(const GradeMask& m, const std::string& where, std::string& err) {
   auto bad = [&](const char* field) {
-    err = "non-finite float32 in " + where + ".mask." + field;
+    err = "[INVALID_MASK_NUMERIC] non-finite float32 in " + where + ".mask." + field;
     return false;
   };
-  if (!m.space.empty() && m.space != "upright" && m.space != "sensor") {
-    err = "invalid mask.space '" + m.space + "' in " + where + ".mask.space (expected 'upright' or 'sensor')";
+  if (!m.space.empty() && !is_supported_mask_space(m.space)) {
+    err = "[INVALID_MASK_SPACE] invalid mask.space '" + m.space + "' in " + where +
+          ".mask.space (expected 'upright' or 'sensor')";
+    return false;
+  }
+  if (!m.combine.empty() && !is_supported_mask_combine(m.combine)) {
+    err = "[INVALID_MASK_COMBINE] invalid mask.combine '" + m.combine + "' in " + where +
+          ".mask.combine (valid: 'exclusive', 'inclusive'; hint: per-shape boolean operations like 'intersect'/'diff'/'union' go on shapes[].op, not mask.combine)";
+    return false;
+  }
+  if (!m.blend_mode.empty() && !is_supported_mask_blend_mode(m.blend_mode)) {
+    err = "[INVALID_MASK_BLEND_MODE] invalid mask.blend_mode '" + m.blend_mode + "' in " + where +
+          ".mask.blend_mode (valid: 'normal', 'multiply', 'luminance', 'lightness', 'chroma')";
     return false;
   }
   if (!bits_finite(f32_bits(m.opacity))) return bad("opacity");

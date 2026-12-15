@@ -26,7 +26,6 @@
 #include <mach/mach.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -35,11 +34,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-
-static double now_ms() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
 
 static double peak_rss_mb() {
   mach_task_basic_info info;
@@ -194,10 +188,6 @@ void batch_usage(FILE* out) {
       BLAZINGTABLE_VERSION);
 }
 
-bool ends_with(const std::string& s, const std::string& tail) {
-  return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
-}
-
 }  // namespace
 
 int run_batch(int argc, char** argv) {
@@ -252,10 +242,6 @@ int run_batch(int argc, char** argv) {
       std::fprintf(stderr, "blazingtable batch: output must be a directory: %s\n", out_dir.c_str());
       return kExitUsage;
     }
-    {
-      std::error_code ec;
-      std::filesystem::create_directories(out_dir, ec);
-    }
     if (!out_dir.empty() && out_dir.back() != '/') out_dir.push_back('/');
 
     // Expand directories exactly like `render` does.
@@ -306,6 +292,11 @@ int run_batch(int argc, char** argv) {
         parsed_states[i].ane.enabled = true;
         parsed_states[i].ane.ai_subject_mask = true;
       }
+    }
+
+    {
+      std::error_code ec;
+      std::filesystem::create_directories(out_dir, ec);
     }
 
     std::vector<JobMetric> metrics(jobs.size());

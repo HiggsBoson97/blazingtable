@@ -76,7 +76,7 @@ catalogs, config, or code.
 ## 5. Build, verify, ship
 
 ```bash
-make build          # CMake + Ninja: core lib, blazingtable, Blazingtable.app
+make build          # CMake (parallel JOBS = ncpu - 1): core lib, blazingtable, Blazingtable.app
 make audit          # forbidden-libs (otool -L) + privacy (tracked-file path scan)
 make test           # audit + C++ kernels + every Python suite + bench-smoke
 make install        # one binary + metallib into ~/.local (PREFIX=... to override)
