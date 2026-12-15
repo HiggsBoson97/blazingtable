@@ -147,26 +147,10 @@ bool export_mask_overlay_image(const std::string& out_path,
   }
 }
 
-AneEngine::AneEngine(id<MTLDevice> device) : device_(device) {
-  MTLTextureDescriptor* td =
-      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
-                                                         width:1
-                                                        height:1
-                                                     mipmapped:NO];
-  td.storageMode = MTLStorageModeShared;
-  td.usage = MTLTextureUsageShaderRead;
-  dummy_tex_ = [device_ newTextureWithDescriptor:td];
-  float zero = 0.0f;
-  [dummy_tex_ replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
-                mipmapLevel:0
-                  withBytes:&zero
-                bytesPerRow:sizeof(float)];
-}
+AneEngine::AneEngine(id<MTLDevice> device) : device_(device) {}
 
 AneEngine::~AneEngine() {
   sam31_.reset();
-  cached_ai_mask_buf_ = nil;
-  dummy_tex_ = nil;
 }
 
 void AneEngine::clear_mask_cache() {
@@ -209,7 +193,6 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
   out_h = meta.sensor_h;
   out_backend = meta.backend;
   out_ms = meta.total_ms;
-  cached_ai_mask_buf_ = out_mask_buf;
   return out_mask_buf != nil;
 }
 

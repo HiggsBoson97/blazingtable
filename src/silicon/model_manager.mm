@@ -408,11 +408,60 @@ static bool parse_manifest_json(const fs::path& manifest_path, JsonVal& root_out
   return true;
 }
 
+struct ManifestContext {
+  fs::path root;
+  bool present = false;
+  bool valid = false;
+  JsonVal root_json;
+  const JsonVal* models_obj = nullptr;
+};
+
+static ManifestContext load_manifest_context(const fs::path& root) {
+  ManifestContext ctx;
+  ctx.root = root;
+  std::error_code ec;
+  const fs::path manifest_path = root / "manifest.json";
+  ctx.present = fs::exists(manifest_path, ec);
+  std::string merr;
+  ctx.valid = ctx.present ? parse_manifest_json(manifest_path, ctx.root_json, merr) : false;
+  ctx.models_obj = ctx.valid ? ctx.root_json.get("models") : nullptr;
+  return ctx;
+}
+
+static bool verify_file_sha256(const fs::path& file,
+                               const std::string& expected_hex,
+                               const std::string& label,
+                               std::string& actual_hex,
+                               std::string& err) {
+  if (!ModelManager::sha256_file(file.string(), actual_hex, err)) return false;
+  if (actual_hex != lowercase_str(expected_hex)) {
+    err = "SHA256 mismatch on " + label + ": expected " + expected_hex + ", got " + actual_hex;
+    return false;
+  }
+  return true;
+}
+
+static bool compile_mlpackage_coreml(const fs::path& mlpkg_path,
+                                     const fs::path& out_dir,
+                                     const std::string& label,
+                                     std::string& err) {
+  std::string cc_out;
+  int cc_rc = -1;
+  if (!run_subprocess("/usr/bin/xcrun",
+                      {"coremlcompiler", "compile", mlpkg_path.string(), out_dir.string()},
+                      cc_out, cc_rc, err)) {
+    return false;
+  }
+  if (cc_rc != 0) {
+    err = "xcrun coremlcompiler failed for '" + label + "' (exit " +
+          std::to_string(cc_rc) + "): " + cc_out;
+    return false;
+  }
+  return true;
+}
+
 static void inspect_model_status(const CanonicalModelSpec& spec,
-                                 const fs::path& root,
-                                 const JsonVal* manifest_models_obj,
-                                 bool manifest_present,
-                                 bool manifest_valid,
+                                 const ManifestContext& ctx,
                                  ModelStatusEntry& out) {
   out = ModelStatusEntry{};
   out.id = spec.id;
@@ -421,7 +470,7 @@ static void inspect_model_status(const CanonicalModelSpec& spec,
   out.compute_units = spec.compute_units;
   out.license = spec.license;
   out.backend = spec.backend;
-  const fs::path bundle = root / spec.subdir;
+  const fs::path bundle = ctx.root / spec.subdir;
   out.bundle_dir = bundle.string();
   out.primary_path = (bundle / spec.primary_artifact).string();
 
@@ -457,8 +506,8 @@ static void inspect_model_status(const CanonicalModelSpec& spec,
     const fs::path vocab = bundle / "bpe_simple_vocab_16e6.txt.gz";
     if (fs::is_regular_file(vocab, ec)) {
       std::string hex, herr;
-      if (!ModelManager::sha256_file(vocab.string(), hex, herr) ||
-          hex != "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a") {
+      if (!verify_file_sha256(vocab, "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a",
+                              "bpe_simple_vocab_16e6.txt.gz", hex, herr)) {
         all_valid = false;
         out.issues.push_back("SHA256 mismatch on bpe_simple_vocab_16e6.txt.gz");
       }
@@ -473,7 +522,7 @@ static void inspect_model_status(const CanonicalModelSpec& spec,
         if (blob.rel_path == "Data/com.apple.CoreML/weights/weight.bin" &&
             !blob.expected_sha256.empty() && fs::is_regular_file(wbin, ec)) {
           std::string hex, herr;
-          if (!ModelManager::sha256_file(wbin.string(), hex, herr) || hex != blob.expected_sha256) {
+          if (!verify_file_sha256(wbin, blob.expected_sha256, pkg.compiled_name + "/weights/weight.bin", hex, herr)) {
             all_valid = false;
             out.issues.push_back("SHA256 mismatch on " + pkg.compiled_name + "/weights/weight.bin");
           }
@@ -482,12 +531,12 @@ static void inspect_model_status(const CanonicalModelSpec& spec,
     }
   }
 
-  if (manifest_present) {
-    if (!manifest_valid) {
+  if (ctx.present) {
+    if (!ctx.valid) {
       all_valid = false;
       out.issues.push_back("manifest.json is corrupted");
-    } else if (manifest_models_obj) {
-      const JsonVal* entry = manifest_models_obj->get(spec.id);
+    } else if (ctx.models_obj) {
+      const JsonVal* entry = ctx.models_obj->get(spec.id);
       if (entry && entry->is_obj()) {
         const JsonVal* artifacts = entry->get("artifacts");
         if (artifacts && artifacts->is_obj()) {
@@ -499,8 +548,7 @@ static void inspect_model_status(const CanonicalModelSpec& spec,
               out.issues.push_back("manifest artifact missing: " + kv.first);
             } else {
               std::string hex, herr;
-              if (!ModelManager::sha256_file(ap.string(), hex, herr) ||
-                  hex != lowercase_str(kv.second.str)) {
+              if (!verify_file_sha256(ap, kv.second.str, kv.first, hex, herr)) {
                 all_valid = false;
                 out.issues.push_back("manifest SHA256 mismatch: " + kv.first);
               }
@@ -512,8 +560,8 @@ static void inspect_model_status(const CanonicalModelSpec& spec,
   }
 
   out.installed = all_present && all_valid;
-  out.verified = all_present && all_valid && manifest_present && manifest_valid &&
-                 manifest_models_obj && manifest_models_obj->get(spec.id) != nullptr;
+  out.verified = all_present && all_valid && ctx.present && ctx.valid &&
+                 ctx.models_obj && ctx.models_obj->get(spec.id) != nullptr;
 }
 
 static bool curl_download(const std::string& url, const fs::path& dst, std::string& err) {
@@ -794,15 +842,9 @@ bool ModelManager::resolve_model_bundle(const std::string& model_id,
   }
 
   std::error_code ec;
-  const fs::path manifest_path = fs::path(root) / "manifest.json";
-  const bool manifest_present = fs::exists(manifest_path, ec);
-  JsonVal manifest_root;
-  std::string merr;
-  const bool manifest_valid = manifest_present ? parse_manifest_json(manifest_path, manifest_root, merr) : false;
-  const JsonVal* models_obj = manifest_valid ? manifest_root.get("models") : nullptr;
-
+  const ManifestContext ctx = load_manifest_context(fs::path(root));
   ModelStatusEntry status;
-  inspect_model_status(*spec, fs::path(root), models_obj, manifest_present, manifest_valid, status);
+  inspect_model_status(*spec, ctx, status);
   if (!status.installed) {
     err = format_model_not_installed_error(model_id, task.empty() ? spec->task : task, root);
     if (!status.issues.empty()) {
@@ -857,18 +899,10 @@ ModelListReport ModelManager::list_models(const std::string& dir_override) {
   ModelListReport report;
   report.models_dir = dir_override.empty() ? default_models_dir() : dir_override;
 
-  std::error_code ec;
-  const fs::path root(report.models_dir);
-  const fs::path manifest_path = root / "manifest.json";
-  const bool manifest_present = fs::exists(manifest_path, ec);
-  JsonVal manifest_root;
-  std::string merr;
-  const bool manifest_valid = manifest_present ? parse_manifest_json(manifest_path, manifest_root, merr) : false;
-  const JsonVal* models_obj = manifest_valid ? manifest_root.get("models") : nullptr;
-
+  const ManifestContext ctx = load_manifest_context(fs::path(report.models_dir));
   for (const auto& spec : canonical_models()) {
     ModelStatusEntry entry;
-    inspect_model_status(spec, root, models_obj, manifest_present, manifest_valid, entry);
+    inspect_model_status(spec, ctx, entry);
     report.models.push_back(std::move(entry));
   }
   return report;
@@ -886,19 +920,11 @@ ModelVerifyReport ModelManager::verify_models(const std::string& model_filter,
     return report;
   }
 
-  std::error_code ec;
-  const fs::path root(report.models_dir);
-  const fs::path manifest_path = root / "manifest.json";
-  const bool manifest_present = fs::exists(manifest_path, ec);
-  JsonVal manifest_root;
-  std::string merr;
-  const bool manifest_valid = manifest_present ? parse_manifest_json(manifest_path, manifest_root, merr) : false;
-  const JsonVal* models_obj = manifest_valid ? manifest_root.get("models") : nullptr;
-
+  const ManifestContext ctx = load_manifest_context(fs::path(report.models_dir));
   for (const auto& spec : canonical_models()) {
     if (!all && spec.id != model_filter) continue;
     ModelStatusEntry entry;
-    inspect_model_status(spec, root, models_obj, manifest_present, manifest_valid, entry);
+    inspect_model_status(spec, ctx, entry);
     if (!entry.installed || !entry.verified) {
       report.ok = false;
       if (report.error.empty()) {
@@ -945,14 +971,9 @@ bool ModelManager::install_models(const std::string& model_filter,
   // Load any existing manifest so single-model installs preserve sibling entries.
   std::map<std::string, JsonVal> manifest_models;
   const fs::path manifest_path = root / "manifest.json";
-  if (fs::exists(manifest_path, ec)) {
-    JsonVal existing;
-    std::string perr;
-    if (parse_manifest_json(manifest_path, existing, perr)) {
-      if (const auto* m = existing.get("models"); m && m->is_obj()) {
-        manifest_models = m->obj;
-      }
-    }
+  if (const ManifestContext existing = load_manifest_context(root);
+      existing.models_obj && existing.models_obj->is_obj()) {
+    manifest_models = existing.models_obj->obj;
   }
 
   std::string python_bin = converter_python;
@@ -1013,14 +1034,9 @@ bool ModelManager::install_models(const std::string& model_filter,
       }
 
       std::string actual_sha;
-      if (!sha256_file(staged_weight.string(), actual_sha, err)) {
+      if (!verify_file_sha256(staged_weight, recipe->raw_weight_sha256,
+                              recipe->raw_weight_filename, actual_sha, err)) {
         cleanup_staging();
-        return false;
-      }
-      if (actual_sha != lowercase_str(recipe->raw_weight_sha256)) {
-        cleanup_staging();
-        err = "SHA256 verification failed for " + recipe->raw_weight_filename +
-              ": expected " + recipe->raw_weight_sha256 + ", got " + actual_sha;
         return false;
       }
       source_sha256 = actual_sha;
@@ -1046,17 +1062,8 @@ bool ModelManager::install_models(const std::string& model_filter,
       }
       log << "[" << spec->id << "] Converted -> " << recipe->converted_package_name << "\n";
 
-      std::string cc_out;
-      int cc_rc = -1;
-      if (!run_subprocess("/usr/bin/xcrun",
-                          {"coremlcompiler", "compile", mlpkg_path.string(), stage_out.string()},
-                          cc_out, cc_rc, err)) {
+      if (!compile_mlpackage_coreml(mlpkg_path, stage_out, spec->id, err)) {
         cleanup_staging();
-        return false;
-      }
-      if (cc_rc != 0) {
-        cleanup_staging();
-        err = "xcrun coremlcompiler failed for '" + spec->id + "' (exit " + std::to_string(cc_rc) + "): " + cc_out;
         return false;
       }
       log << "[" << spec->id << "] Compiled -> " << recipe->compiled_name << "\n";
@@ -1089,32 +1096,17 @@ bool ModelManager::install_models(const std::string& model_filter,
           }
           if (!blob.expected_sha256.empty()) {
             std::string actual_sha;
-            if (!sha256_file(bf.string(), actual_sha, err)) {
+            if (!verify_file_sha256(bf, blob.expected_sha256,
+                                    pkg.package_name + "/" + blob.rel_path, actual_sha, err)) {
               cleanup_staging();
-              return false;
-            }
-            if (actual_sha != lowercase_str(blob.expected_sha256)) {
-              cleanup_staging();
-              err = "SHA256 mismatch on " + pkg.package_name + "/" + blob.rel_path +
-                    ": expected " + blob.expected_sha256 + ", got " + actual_sha;
               return false;
             }
             log << "[" << spec->id << "] Verified " << pkg.package_name << " SHA256: " << actual_sha << "\n";
           }
         }
 
-        std::string cc_out;
-        int cc_rc = -1;
-        if (!run_subprocess("/usr/bin/xcrun",
-                            {"coremlcompiler", "compile", staged_pkg.string(), stage_out.string()},
-                            cc_out, cc_rc, err)) {
+        if (!compile_mlpackage_coreml(staged_pkg, stage_out, pkg.package_name, err)) {
           cleanup_staging();
-          return false;
-        }
-        if (cc_rc != 0) {
-          cleanup_staging();
-          err = "xcrun coremlcompiler failed for '" + pkg.package_name + "' (exit " +
-                std::to_string(cc_rc) + "): " + cc_out;
           return false;
         }
         log << "[" << spec->id << "] Compiled -> " << pkg.compiled_name << "\n";
@@ -1151,14 +1143,8 @@ bool ModelManager::install_models(const std::string& model_filter,
       }
       if (!aux.expected_sha256.empty()) {
         std::string actual_sha;
-        if (!sha256_file(dst_aux.string(), actual_sha, err)) {
+        if (!verify_file_sha256(dst_aux, aux.expected_sha256, aux.rel_path, actual_sha, err)) {
           cleanup_staging();
-          return false;
-        }
-        if (actual_sha != lowercase_str(aux.expected_sha256)) {
-          cleanup_staging();
-          err = "SHA256 mismatch on " + aux.rel_path + ": expected " + aux.expected_sha256 +
-                ", got " + actual_sha;
           return false;
         }
       }
