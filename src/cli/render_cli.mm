@@ -23,8 +23,10 @@
 #include "silicon/ane_engine.h"
 #include "silicon/media_export.h"
 #include "silicon/model_manager.h"
+#include "silicon/neural_denoise_sr.h"
 #include "studio/grade_graph.h"
 #import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -50,6 +52,53 @@ static int32_t parse_icc_intent(const std::string& s) {
   if (u == "ABSOLUTE_COLORIMETRIC" || u == "ABSOLUTE") return 3;
   return 0;  // PERCEPTUAL
 }
+
+static void append_state_ai_mask_specs(const bt::PipeState& st, std::vector<bt::AiMaskSpec>& out) {
+  auto push_if = [&](const bt::AiMaskSpec& m) {
+    if (m.enabled) out.push_back(m);
+  };
+  if (st.ane.mask.enabled) {
+    out.push_back(st.ane.mask);
+  } else if (st.ane.enabled && st.ane.ai_subject_mask) {
+    bt::AiMaskSpec sub;
+    sub.enabled = true;
+    sub.mode = "subject";
+    out.push_back(std::move(sub));
+  }
+  if (st.exposure_instances.empty()) {
+    push_if(st.exposure.mask.ai);
+  } else {
+    for (const auto& ep : st.exposure_instances) push_if(ep.mask.ai);
+  }
+  if (st.colorbalancergb_instances.empty()) {
+    push_if(st.colorbalancergb.mask.ai);
+  } else {
+    for (const auto& cb : st.colorbalancergb_instances) push_if(cb.mask.ai);
+  }
+  if (st.toneequal_instances.empty()) {
+    push_if(st.toneequal.mask.ai);
+  } else {
+    for (const auto& te : st.toneequal_instances) push_if(te.mask.ai);
+  }
+  push_if(st.diffuse.mask.ai);
+  push_if(st.channelmixerrgb.mask.ai);
+  push_if(st.colorequal.mask.ai);
+  push_if(st.lut3d.mask.ai);
+}
+
+struct PrewarmGuard {
+  dispatch_group_t grp = nil;
+  bool active = false;
+
+  void wait() {
+    if (active && grp) {
+      dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+      active = false;
+    }
+  }
+
+  ~PrewarmGuard() { wait(); }
+};
 
 }  // namespace
 
@@ -463,21 +512,24 @@ int run_render(int argc, char** argv) {
       else std::fprintf(stderr, "Grade validation error (%s): %s\n", src_path.c_str(), perr.c_str());
       return kExitGradeRejected;
     };
+    bt::PipeState prewarm_seed_state;
+    bool has_prewarm_seed = false;
     if (!explicit_grade.empty() && edit_json_path.empty()) {
-      bt::PipeState check_st;
       bt::BtGradeMeta check_meta;
       std::string perr;
-      if (!bt::load_btgrade_file(explicit_grade, nullptr, check_st, check_meta, perr)) {
-        return emit_grade_rejection(explicit_grade, check_st, perr);
+      if (!bt::load_btgrade_file(explicit_grade, nullptr, prewarm_seed_state, check_meta, perr)) {
+        return emit_grade_rejection(explicit_grade, prewarm_seed_state, perr);
       }
+      has_prewarm_seed = true;
     }
     if (!edit_json_path.empty()) {
-      bt::PipeState check_st;
+      prewarm_seed_state = bt::PipeState{};
       std::string jtxt, jerr;
       if (!read_file_all(edit_json_path, jtxt, jerr)) return fail_fast(kExitUsage, "READ_FAILED", jerr);
-      if (!bt::lower_edit_spec(jtxt, nullptr, check_st, jerr)) {
-        return emit_grade_rejection(edit_json_path, check_st, jerr);
+      if (!bt::lower_edit_spec(jtxt, nullptr, prewarm_seed_state, jerr)) {
+        return emit_grade_rejection(edit_json_path, prewarm_seed_state, jerr);
       }
+      has_prewarm_seed = true;
     }
 
     const bool dest_is_dir = fs::is_directory(output_dest) || inputs.size() > 1 ||
@@ -563,6 +615,65 @@ int run_render(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", resp.c_str());
       }
       return (resp.find("\"ok\":true") != std::string::npos) ? kExitOk : kExitGradeRejected;
+    }
+
+    // Overlap CoreML model loading/compilation with Metal init and CPU RAW decode
+    // whenever an active AI op is present in CLI flags or pre-inspected grade.
+    PrewarmGuard prewarm_guard;
+    if (!inputs.empty() && fs::exists(inputs[0])) {
+      bt::PipeState seed = prewarm_seed_state;
+      if (!has_prewarm_seed && !no_grade_autoload) {
+        const std::string cand = inputs[0] + bt::kBtGradeExtension;
+        if (fs::exists(cand)) {
+          bt::BtGradeMeta ignored_meta;
+          std::string ignored_err;
+          (void)bt::load_btgrade_file(cand, nullptr, seed, ignored_meta, ignored_err);
+        }
+      }
+      const bool prewarm_ansel =
+          cli_ai_raw_denoise ||
+          (seed.ane.raw_denoise.enabled && seed.ane.raw_denoise.strength > 1e-6f &&
+           seed.ane.raw_denoise.blend > 1e-6f);
+      const bool prewarm_scunet = cli_ai_rgb_denoise || seed.ane.rgb_denoise.enabled;
+      const uint32_t prewarm_sr =
+          (cli_ai_upscale == 2u || cli_ai_upscale == 4u)
+              ? cli_ai_upscale
+              : (seed.ane.upscale.enabled ? seed.ane.upscale.scale : 0u);
+      std::vector<bt::AiMaskSpec> prewarm_masks;
+      append_state_ai_mask_specs(seed, prewarm_masks);
+      if (cli_ai_mask_set) {
+        prewarm_masks.push_back(cli_ai_mask_spec);
+      } else if (use_ane || !cli_ai_mask_out.empty() || !cli_ai_mask_overlay.empty()) {
+        bt::AiMaskSpec sub;
+        sub.enabled = true;
+        sub.mode = "subject";
+        prewarm_masks.push_back(std::move(sub));
+      }
+
+      if (prewarm_ansel || prewarm_scunet || prewarm_sr == 2u || prewarm_sr == 4u ||
+          !prewarm_masks.empty()) {
+        prewarm_guard.grp = dispatch_group_create();
+        prewarm_guard.active = true;
+        dispatch_queue_t pq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_group_async(prewarm_guard.grp, pq, ^{
+          @autoreleasepool {
+            if (prewarm_ansel) {
+              bt::NeuralDenoiseSrEngine::prewarm_model("ansel_raw_denoise", "ai_raw_denoise");
+            }
+            if (prewarm_scunet) {
+              bt::NeuralDenoiseSrEngine::prewarm_model("scunet_rgb_denoise", "ai_denoise");
+            }
+            if (prewarm_sr == 2u) {
+              bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_2x", "ai_upscale");
+            } else if (prewarm_sr == 4u) {
+              bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_4x", "ai_upscale");
+            }
+            if (!prewarm_masks.empty()) {
+              bt::AneEngine::prewarm_for_specs(prewarm_masks);
+            }
+          }
+        });
+      }
     }
 
     // Initialize Metal 4 FP32 Engine ONCE across the entire batch!
@@ -731,6 +842,7 @@ int run_render(int argc, char** argv) {
       const bt::ExportFormat fmt = bt::detect_export_format(output_path, bpp_hint);
       const bool pack16 = state.colorout.hdr_pq || (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
 
+      prewarm_guard.wait();
       bt::PipeStats stats{};
       if (!engine.process(state, vp_w, vp_h, pack16, stats, err)) {
         if (err.find("[MODEL_NOT_INSTALLED]") != std::string::npos) {

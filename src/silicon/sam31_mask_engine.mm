@@ -13,18 +13,23 @@
 #include "silicon/coreml_guard.h"
 #include "silicon/sam31_mask_engine.h"
 
+#include <arm_neon.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <numeric>
 #include <queue>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <zlib.h>
 
 namespace bt {
 
@@ -89,10 +94,19 @@ void vectorized_fast_sigmoid_inplace(float* data,
                                      std::vector<float>& scratch_exp) {
   if (n == 0) return;
   scratch_neg.resize(n);
-  for (size_t i = 0; i < n; ++i) {
-    scratch_neg[i] = std::clamp(-data[i], -20.0f, 20.0f);
+  float* neg = scratch_neg.data();
+  const float32x4_t vmin = vdupq_n_f32(-20.0f);
+  const float32x4_t vmax = vdupq_n_f32(20.0f);
+  size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t v = vnegq_f32(vld1q_f32(data + i));
+    v = vmaxq_f32(vmin, vminq_f32(vmax, v));
+    vst1q_f32(neg + i, v);
   }
-  vectorized_fast_sigmoid_from_neg(scratch_neg.data(), data, n, scratch_exp);
+  for (; i < n; ++i) {
+    neg[i] = std::clamp(-data[i], -20.0f, 20.0f);
+  }
+  vectorized_fast_sigmoid_from_neg(neg, data, n, scratch_exp);
 }
 
 bool mode_needs_birefnet(const std::string& mode) {
@@ -732,34 +746,43 @@ CVPixelBufferRef make_birefnet_pixelbuffer(const uint8_t* px,
     fx_lut[dx] = sx - float(x0);
   }
 
-  for (uint32_t dy = 0; dy < kBiRefSize; ++dy) {
-    const float sy = std::clamp((float(dy) + 0.5f) * scale_y - 0.5f, 0.0f, float(src_h - 1u));
-    const uint32_t y0 = uint32_t(std::floor(sy));
-    const uint32_t y1 = std::min(y0 + 1u, src_h - 1u);
-    const float fy = sy - float(y0);
-    const float wy0 = 1.0f - fy;
-    const uint8_t* row0 = px + size_t(y0) * src_w * channels;
-    const uint8_t* row1 = px + size_t(y1) * src_w * channels;
-    uint8_t* drow = dst_base + size_t(dy) * dst_bpr;
-    for (uint32_t dx = 0; dx < kBiRefSize; ++dx) {
-      const uint32_t x0 = x0_lut[dx];
-      const uint32_t x1 = x1_lut[dx];
-      const float fx = fx_lut[dx];
-      const float wx0 = 1.0f - fx;
-      const float w00 = wx0 * wy0, w10 = fx * wy0, w01 = wx0 * fy, w11 = fx * fy;
-      const uint8_t* p00 = row0 + size_t(x0) * channels;
-      const uint8_t* p10 = row0 + size_t(x1) * channels;
-      const uint8_t* p01 = row1 + size_t(x0) * channels;
-      const uint8_t* p11 = row1 + size_t(x1) * channels;
-      const float r = w00 * p00[r_off] + w10 * p10[r_off] + w01 * p01[r_off] + w11 * p11[r_off];
-      const float g = w00 * p00[g_off] + w10 * p10[g_off] + w01 * p01[g_off] + w11 * p11[g_off];
-      const float b = w00 * p00[b_off] + w10 * p10[b_off] + w01 * p01[b_off] + w11 * p11[b_off];
-      drow[dx * 4 + 0] = uint8_t(std::clamp(int(std::lround(b)), 0, 255));
-      drow[dx * 4 + 1] = uint8_t(std::clamp(int(std::lround(g)), 0, 255));
-      drow[dx * 4 + 2] = uint8_t(std::clamp(int(std::lround(r)), 0, 255));
-      drow[dx * 4 + 3] = 255;
+  const uint32_t* x0_ptr = x0_lut.data();
+  const uint32_t* x1_ptr = x1_lut.data();
+  const float* fx_ptr = fx_lut.data();
+  const uint32_t chunks = 8u;
+  const uint32_t rows_per = (kBiRefSize + chunks - 1u) / chunks;
+  dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+    const uint32_t dy0 = uint32_t(c) * rows_per;
+    const uint32_t dy1 = std::min(kBiRefSize, dy0 + rows_per);
+    for (uint32_t dy = dy0; dy < dy1; ++dy) {
+      const float sy = std::clamp((float(dy) + 0.5f) * scale_y - 0.5f, 0.0f, float(src_h - 1u));
+      const uint32_t y0 = uint32_t(std::floor(sy));
+      const uint32_t y1 = std::min(y0 + 1u, src_h - 1u);
+      const float fy = sy - float(y0);
+      const float wy0 = 1.0f - fy;
+      const uint8_t* row0 = px + size_t(y0) * src_w * channels;
+      const uint8_t* row1 = px + size_t(y1) * src_w * channels;
+      uint8_t* drow = dst_base + size_t(dy) * dst_bpr;
+      for (uint32_t dx = 0; dx < kBiRefSize; ++dx) {
+        const uint32_t x0 = x0_ptr[dx];
+        const uint32_t x1 = x1_ptr[dx];
+        const float fx = fx_ptr[dx];
+        const float wx0 = 1.0f - fx;
+        const float w00 = wx0 * wy0, w10 = fx * wy0, w01 = wx0 * fy, w11 = fx * fy;
+        const uint8_t* p00 = row0 + size_t(x0) * channels;
+        const uint8_t* p10 = row0 + size_t(x1) * channels;
+        const uint8_t* p01 = row1 + size_t(x0) * channels;
+        const uint8_t* p11 = row1 + size_t(x1) * channels;
+        const float r = w00 * p00[r_off] + w10 * p10[r_off] + w01 * p01[r_off] + w11 * p11[r_off];
+        const float g = w00 * p00[g_off] + w10 * p10[g_off] + w01 * p01[g_off] + w11 * p11[g_off];
+        const float b = w00 * p00[b_off] + w10 * p10[b_off] + w01 * p01[b_off] + w11 * p11[b_off];
+        drow[dx * 4 + 0] = uint8_t(std::clamp(int(std::lround(b)), 0, 255));
+        drow[dx * 4 + 1] = uint8_t(std::clamp(int(std::lround(g)), 0, 255));
+        drow[dx * 4 + 2] = uint8_t(std::clamp(int(std::lround(r)), 0, 255));
+        drow[dx * 4 + 3] = 255;
+      }
     }
-  }
+  });
 
   CVPixelBufferUnlockBaseAddress(pb, 0);
   return pb;
@@ -975,6 +998,400 @@ struct CachedFrame {
   std::unordered_map<std::string, CachedPromptResult> prompt_cache;
 };
 
+// Process-wide cache of compiled/loaded CoreML models (strictly MLComputeUnitsCPUAndGPU)
+// so prewarmed models and multiple Sam31MaskEngine instances share loaded networks cleanly.
+struct SharedSam31ModelCache {
+  std::mutex mu;
+  std::unordered_map<std::string, MLModel*> models;
+};
+
+SharedSam31ModelCache& shared_sam31_model_cache() {
+  static SharedSam31ModelCache* cache = new SharedSam31ModelCache();
+  return *cache;
+}
+
+MLModel* load_shared_mlmodelc_locked_or_load(const std::string& path,
+                                             const char* label,
+                                             std::string& err) {
+  const std::string key = "CPU_GPU|" + path;
+  {
+    auto& sc = shared_sam31_model_cache();
+    std::lock_guard<std::mutex> lk(sc.mu);
+    auto it = sc.models.find(key);
+    if (it != sc.models.end() && it->second != nil) {
+      return it->second;
+    }
+  }
+
+  NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+  MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+  // Strictly CPU_AND_GPU (Metal 4 GPU + AMX) per Phase 1 M4 finding:
+  // NEVER MLComputeUnitsAll (macOS 26.5 E5RT ANE compiler stalls >90s on ViT/BiRefNet).
+  cfg.computeUnits = MLComputeUnitsCPUAndGPU;
+  NSError* nserr = nil;
+  MLModel* model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&nserr];
+  if (!model || nserr) {
+    err = std::string("Failed to load CoreML model '") + label + "' from '" + path + "': " +
+          (nserr ? nserr.localizedDescription.UTF8String : "unknown error");
+    return nil;
+  }
+
+  auto& sc = shared_sam31_model_cache();
+  std::lock_guard<std::mutex> lk(sc.mu);
+  auto [it, inserted] = sc.models.emplace(key, model);
+  if (!inserted && it->second != nil) return it->second;
+  return model;
+}
+
+struct Digest128 {
+  uint64_t hi = 14695981039346656037ull;
+  uint64_t lo = 0x9e3779b97f4a7c15ull;
+
+  void mix_bytes(const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+      hi ^= uint64_t(p[i]);
+      hi *= 1099511628211ull;
+      lo ^= uint64_t(p[i]) + 0x517cc1b727220a95ull;
+      lo *= 0xbf58476d1ce4e5b9ull;
+    }
+  }
+
+  void mix_u64(uint64_t v) { mix_bytes(&v, sizeof(v)); }
+
+  void mix_str(const std::string& s) {
+    mix_u64(uint64_t(s.size()));
+    mix_bytes(s.data(), s.size());
+  }
+};
+
+std::filesystem::path resolve_sam31_text_cache_dir() {
+  namespace fs = std::filesystem;
+  const char* home = std::getenv("HOME");
+  if (home && home[0] != '\0') {
+    return fs::path(home) / ".local" / "share" / "blazingtable" / "cache" / "sam31_text_v1";
+  }
+  const char* tmpdir = std::getenv("TMPDIR");
+  if (tmpdir && tmpdir[0] != '\0') {
+    return fs::path(tmpdir) / "blazingtable_sam31_text_v1";
+  }
+  return fs::temp_directory_path() / "blazingtable_sam31_text_v1";
+}
+
+void mix_file_meta(Digest128& d, const std::filesystem::path& p) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  d.mix_str(p.filename().string());
+  if (!fs::exists(p, ec)) {
+    d.mix_u64(0);
+    return;
+  }
+  d.mix_u64(1);
+  if (fs::is_regular_file(p, ec)) {
+    const auto sz = fs::file_size(p, ec);
+    d.mix_u64(ec ? 0ull : uint64_t(sz));
+  }
+  const auto mt = fs::last_write_time(p, ec);
+  d.mix_u64(ec ? 0ull : uint64_t(mt.time_since_epoch().count()));
+}
+
+void compute_text_encoder_sig(const Sam31ModelPaths& paths, uint64_t& out_hi, uint64_t& out_lo) {
+  namespace fs = std::filesystem;
+  Digest128 d;
+  d.mix_str("sam31_text_v1");
+  d.mix_str(paths.text_encoder_mlmodelc);
+  d.mix_str(paths.bpe_vocab_gz);
+  const fs::path te(paths.text_encoder_mlmodelc);
+  mix_file_meta(d, te / "coremldata.bin");
+  mix_file_meta(d, te / "model.espresso.net");
+  mix_file_meta(d, te / "weights" / "weight.bin");
+  mix_file_meta(d, te / "Data" / "com.apple.CoreML" / "weights" / "weight.bin");
+  mix_file_meta(d, fs::path(paths.bpe_vocab_gz));
+  out_hi = d.hi;
+  out_lo = d.lo;
+}
+
+std::filesystem::path text_cache_file_path(uint64_t w_hi, uint64_t w_lo, const std::string& prompt) {
+  Digest128 d;
+  d.mix_u64(w_hi);
+  d.mix_u64(w_lo);
+  d.mix_str(prompt);
+  char buf[48];
+  std::snprintf(buf, sizeof(buf), "%016llx_%016llx.bttxt",
+                static_cast<unsigned long long>(d.hi),
+                static_cast<unsigned long long>(d.lo));
+  return resolve_sam31_text_cache_dir() / buf;
+}
+
+size_t ml_dtype_elem_size(MLMultiArrayDataType dt) {
+  switch (dt) {
+    case MLMultiArrayDataTypeFloat16: return 2;
+    case MLMultiArrayDataTypeFloat32: return 4;
+    case MLMultiArrayDataTypeInt32: return 4;
+    default: return 0;
+  }
+}
+
+bool pack_multiarray_contiguous(MLMultiArray* arr,
+                                std::vector<uint8_t>& out_bytes,
+                                uint32_t& out_rank,
+                                uint32_t out_dims[8],
+                                int32_t& out_dtype) {
+  if (!arr || arr.shape.count == 0 || arr.shape.count > 8 || arr.strides.count != arr.shape.count) {
+    return false;
+  }
+  const size_t elem_sz = ml_dtype_elem_size(arr.dataType);
+  if (elem_sz == 0) return false;
+
+  out_rank = uint32_t(arr.shape.count);
+  out_dtype = int32_t(arr.dataType);
+  std::fill(out_dims, out_dims + 8, 0u);
+  size_t total_elems = 1;
+  bool row_major_contig = true;
+  NSInteger expected_stride = 1;
+  for (int d = int(out_rank) - 1; d >= 0; --d) {
+    const NSInteger dim = arr.shape[d].integerValue;
+    const NSInteger st = arr.strides[d].integerValue;
+    if (dim <= 0) return false;
+    out_dims[d] = uint32_t(dim);
+    total_elems *= size_t(dim);
+    if (st != expected_stride) row_major_contig = false;
+    expected_stride *= dim;
+  }
+
+  out_bytes.resize(total_elems * elem_sz);
+  const uint8_t* src = static_cast<const uint8_t*>(arr.dataPointer);
+  if (row_major_contig) {
+    std::memcpy(out_bytes.data(), src, out_bytes.size());
+    return true;
+  }
+
+  std::array<NSInteger, 8> idx{};
+  for (size_t e = 0; e < total_elems; ++e) {
+    NSInteger off = 0;
+    for (uint32_t d = 0; d < out_rank; ++d) {
+      off += idx[d] * arr.strides[d].integerValue;
+    }
+    std::memcpy(out_bytes.data() + e * elem_sz, src + off * NSInteger(elem_sz), elem_sz);
+    for (int d = int(out_rank) - 1; d >= 0; --d) {
+      if (++idx[d] < NSInteger(out_dims[d])) break;
+      idx[d] = 0;
+    }
+  }
+  return true;
+}
+
+MLMultiArray* unpack_multiarray_from_bytes(uint32_t rank,
+                                           const uint32_t dims[8],
+                                           int32_t dtype_i,
+                                           const uint8_t* bytes,
+                                           size_t byte_len) {
+  if (rank == 0 || rank > 8) return nil;
+  const auto dt = static_cast<MLMultiArrayDataType>(dtype_i);
+  const size_t elem_sz = ml_dtype_elem_size(dt);
+  if (elem_sz == 0) return nil;
+
+  NSMutableArray<NSNumber*>* shape = [NSMutableArray arrayWithCapacity:rank];
+  size_t total_elems = 1;
+  for (uint32_t d = 0; d < rank; ++d) {
+    if (dims[d] == 0) return nil;
+    total_elems *= size_t(dims[d]);
+    [shape addObject:@(dims[d])];
+  }
+  if (total_elems * elem_sz != byte_len) return nil;
+
+  NSError* nserr = nil;
+  MLMultiArray* arr = [[MLMultiArray alloc] initWithShape:shape dataType:dt error:&nserr];
+  if (!arr || nserr || arr.strides.count != rank) return nil;
+
+  bool row_major_contig = true;
+  NSInteger expected_stride = 1;
+  for (int d = int(rank) - 1; d >= 0; --d) {
+    if (arr.strides[d].integerValue != expected_stride) {
+      row_major_contig = false;
+      break;
+    }
+    expected_stride *= NSInteger(dims[d]);
+  }
+
+  uint8_t* dst = static_cast<uint8_t*>(arr.dataPointer);
+  if (row_major_contig) {
+    std::memcpy(dst, bytes, byte_len);
+    return arr;
+  }
+
+  std::array<NSInteger, 8> idx{};
+  for (size_t e = 0; e < total_elems; ++e) {
+    NSInteger off = 0;
+    for (uint32_t d = 0; d < rank; ++d) {
+      off += idx[d] * arr.strides[d].integerValue;
+    }
+    std::memcpy(dst + off * NSInteger(elem_sz), bytes + e * elem_sz, elem_sz);
+    for (int d = int(rank) - 1; d >= 0; --d) {
+      if (++idx[d] < NSInteger(dims[d])) break;
+      idx[d] = 0;
+    }
+  }
+  return arr;
+}
+
+#pragma pack(push, 1)
+struct Sam31TextCacheHeader {
+  char magic[8];
+  uint32_t version;
+  uint32_t prompt_len;
+  uint64_t weights_hi;
+  uint64_t weights_lo;
+  uint32_t tf_rank;
+  uint32_t tf_dims[8];
+  int32_t tf_dtype;
+  uint32_t tf_bytes;
+  uint32_t tm_rank;
+  uint32_t tm_dims[8];
+  int32_t tm_dtype;
+  uint32_t tm_bytes;
+};
+#pragma pack(pop)
+
+bool try_load_cached_text_from_disk(const Sam31ModelPaths& paths,
+                                    const std::string& prompt,
+                                    CachedText& out_ct) {
+  namespace fs = std::filesystem;
+  uint64_t w_hi = 0, w_lo = 0;
+  compute_text_encoder_sig(paths, w_hi, w_lo);
+  const fs::path fpath = text_cache_file_path(w_hi, w_lo, prompt);
+  std::error_code ec;
+  if (!fs::is_regular_file(fpath, ec)) return false;
+
+  std::ifstream ifs(fpath, std::ios::binary);
+  if (!ifs.is_open()) return false;
+  Sam31TextCacheHeader hdr{};
+  ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+  if (!ifs.good()) return false;
+  if (std::memcmp(hdr.magic, "BTTXTE01", 8) != 0 || hdr.version != 1u ||
+      hdr.weights_hi != w_hi || hdr.weights_lo != w_lo ||
+      hdr.prompt_len != prompt.size() ||
+      hdr.tf_bytes == 0 || hdr.tf_bytes > 16u * 1024u * 1024u ||
+      hdr.tm_bytes == 0 || hdr.tm_bytes > 1024u * 1024u) {
+    return false;
+  }
+
+  std::string fprompt(hdr.prompt_len, '\0');
+  std::vector<uint8_t> tf_bytes(hdr.tf_bytes);
+  std::vector<uint8_t> tm_bytes(hdr.tm_bytes);
+  uint32_t stored_crc = 0;
+  if (!fprompt.empty()) ifs.read(fprompt.data(), std::streamsize(fprompt.size()));
+  ifs.read(reinterpret_cast<char*>(tf_bytes.data()), std::streamsize(tf_bytes.size()));
+  ifs.read(reinterpret_cast<char*>(tm_bytes.data()), std::streamsize(tm_bytes.size()));
+  ifs.read(reinterpret_cast<char*>(&stored_crc), sizeof(stored_crc));
+  if (!ifs.good() || fprompt != prompt) return false;
+
+  uLong crc = crc32(0L, Z_NULL, 0);
+  crc = crc32(crc, reinterpret_cast<const Bytef*>(&hdr), uInt(sizeof(hdr)));
+  if (!fprompt.empty()) {
+    crc = crc32(crc, reinterpret_cast<const Bytef*>(fprompt.data()), uInt(fprompt.size()));
+  }
+  crc = crc32(crc, reinterpret_cast<const Bytef*>(tf_bytes.data()), uInt(tf_bytes.size()));
+  crc = crc32(crc, reinterpret_cast<const Bytef*>(tm_bytes.data()), uInt(tm_bytes.size()));
+  if (uint32_t(crc) != stored_crc) return false;
+
+  MLMultiArray* tf = unpack_multiarray_from_bytes(hdr.tf_rank, hdr.tf_dims, hdr.tf_dtype,
+                                                  tf_bytes.data(), tf_bytes.size());
+  MLMultiArray* tm = unpack_multiarray_from_bytes(hdr.tm_rank, hdr.tm_dims, hdr.tm_dtype,
+                                                  tm_bytes.data(), tm_bytes.size());
+  if (!tf || !tm) return false;
+  out_ct.features = tf;
+  out_ct.mask = tm;
+  return true;
+}
+
+void save_cached_text_to_disk(const Sam31ModelPaths& paths,
+                              const std::string& prompt,
+                              MLMultiArray* tf,
+                              MLMultiArray* tm_fp16) {
+  namespace fs = std::filesystem;
+  Sam31TextCacheHeader hdr{};
+  std::memcpy(hdr.magic, "BTTXTE01", 8);
+  hdr.version = 1u;
+  hdr.prompt_len = uint32_t(prompt.size());
+  compute_text_encoder_sig(paths, hdr.weights_hi, hdr.weights_lo);
+
+  std::vector<uint8_t> tf_bytes, tm_bytes;
+  if (!pack_multiarray_contiguous(tf, tf_bytes, hdr.tf_rank, hdr.tf_dims, hdr.tf_dtype)) return;
+  if (!pack_multiarray_contiguous(tm_fp16, tm_bytes, hdr.tm_rank, hdr.tm_dims, hdr.tm_dtype)) return;
+  hdr.tf_bytes = uint32_t(tf_bytes.size());
+  hdr.tm_bytes = uint32_t(tm_bytes.size());
+
+  uLong crc = crc32(0L, Z_NULL, 0);
+  crc = crc32(crc, reinterpret_cast<const Bytef*>(&hdr), uInt(sizeof(hdr)));
+  if (!prompt.empty()) {
+    crc = crc32(crc, reinterpret_cast<const Bytef*>(prompt.data()), uInt(prompt.size()));
+  }
+  crc = crc32(crc, reinterpret_cast<const Bytef*>(tf_bytes.data()), uInt(tf_bytes.size()));
+  crc = crc32(crc, reinterpret_cast<const Bytef*>(tm_bytes.data()), uInt(tm_bytes.size()));
+  const uint32_t final_crc = uint32_t(crc);
+
+  const fs::path dst = text_cache_file_path(hdr.weights_hi, hdr.weights_lo, prompt);
+  std::error_code ec;
+  fs::create_directories(dst.parent_path(), ec);
+  if (ec) return;
+
+  const fs::path tmp = dst.string() + ".tmp." + std::to_string(long(::getpid()));
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return;
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    if (!prompt.empty()) ofs.write(prompt.data(), std::streamsize(prompt.size()));
+    ofs.write(reinterpret_cast<const char*>(tf_bytes.data()), std::streamsize(tf_bytes.size()));
+    ofs.write(reinterpret_cast<const char*>(tm_bytes.data()), std::streamsize(tm_bytes.size()));
+    ofs.write(reinterpret_cast<const char*>(&final_crc), sizeof(final_crc));
+    ofs.flush();
+    if (!ofs.good()) {
+      fs::remove(tmp, ec);
+      return;
+    }
+  }
+  fs::rename(tmp, dst, ec);
+  if (ec) fs::remove(tmp, ec);
+}
+
+std::vector<std::pair<std::string, float>> fixed_prompts_for_mode(const std::string& mode) {
+  if (mode == "subject" || mode == "background") {
+    return {{"person", 0.35f}};
+  }
+  if (mode == "sky") {
+    return {{"sky", 0.35f}};
+  }
+  if (mode == "skin") {
+    return {
+      {"face", 0.35f}, {"hand", 0.30f}, {"fingers", 0.32f}, {"skin", 0.42f},
+      {"coat", 0.42f}, {"jacket", 0.42f}, {"collar", 0.40f}, {"glove", 0.30f},
+    };
+  }
+  if (mode == "hair") {
+    return {
+      {"hair", 0.34f},
+      {"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.32f}, {"cap", 0.36f}, {"hood", 0.32f},
+      {"face", 0.35f}, {"neck", 0.35f}, {"collar", 0.35f}, {"scarf", 0.35f}, {"coat", 0.35f}, {"jacket", 0.35f},
+    };
+  }
+  if (mode == "eyes") {
+    return {{"eye", 0.28f}};
+  }
+  if (mode == "teeth") {
+    return {{"teeth", 0.28f}};
+  }
+  if (mode == "clothes") {
+    return {
+      {"jacket", 0.35f}, {"coat", 0.35f}, {"shirt", 0.35f}, {"sweater", 0.35f},
+      {"dress", 0.35f}, {"pants", 0.35f}, {"scarf", 0.35f},
+      {"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.38f}, {"cap", 0.38f},
+      {"person", 0.32f},
+    };
+  }
+  return {};
+}
+
 }  // namespace
 
 Sam31ModelPaths Sam31ModelPaths::from_models_root(const std::string& models_root) {
@@ -1038,19 +1455,7 @@ struct Sam31MaskEngine::Impl {
   }
 
   MLModel* load_mlmodelc(const std::string& path, const char* label, std::string& err) {
-    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-    MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
-    // Strictly CPU_AND_GPU (Metal 4 GPU + AMX) per Phase 1 M4 finding:
-    // NEVER MLComputeUnitsAll (macOS 26.5 E5RT ANE compiler stalls >90s on ViT/BiRefNet).
-    cfg.computeUnits = MLComputeUnitsCPUAndGPU;
-    NSError* nserr = nil;
-    MLModel* model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&nserr];
-    if (!model || nserr) {
-      err = std::string("Failed to load CoreML model '") + label + "' from '" + path + "': " +
-            (nserr ? nserr.localizedDescription.UTF8String : "unknown error");
-      return nil;
-    }
-    return model;
+    return load_shared_mlmodelc_locked_or_load(path, label, err);
   }
 
   bool ensure_image_encoder_locked(std::string& err) {
@@ -1067,8 +1472,7 @@ struct Sam31MaskEngine::Impl {
     return image_encoder != nil;
   }
 
-  bool ensure_text_detector_locked(std::string& err) {
-    if (tokenizer.is_loaded() && text_encoder != nil && detector != nil) return true;
+  bool validate_text_detector_paths_locked(std::string& err) const {
     namespace fs = std::filesystem;
     std::error_code ec;
     const bool td_ok =
@@ -1079,6 +1483,20 @@ struct Sam31MaskEngine::Impl {
       err = model_not_installed_error("sam31", "ai_mask", paths.models_root);
       return false;
     }
+    return true;
+  }
+
+  bool ensure_detector_locked(std::string& err) {
+    if (!validate_text_detector_paths_locked(err)) return false;
+    if (detector != nil) return true;
+    @autoreleasepool {
+      detector = load_mlmodelc(paths.detector_mlmodelc, "SAM3.1_Detector_FP16", err);
+    }
+    return detector != nil;
+  }
+
+  bool ensure_text_encoder_locked(std::string& err) {
+    if (!validate_text_detector_paths_locked(err)) return false;
     if (!tokenizer.is_loaded() && !tokenizer.load_vocab_gz(paths.bpe_vocab_gz, err)) {
       return false;
     }
@@ -1087,12 +1505,12 @@ struct Sam31MaskEngine::Impl {
         text_encoder = load_mlmodelc(paths.text_encoder_mlmodelc, "SAM3.1_TextEncoder_FP16", err);
         if (!text_encoder) return false;
       }
-      if (!detector) {
-        detector = load_mlmodelc(paths.detector_mlmodelc, "SAM3.1_Detector_FP16", err);
-        if (!detector) return false;
-      }
     }
     return true;
+  }
+
+  bool ensure_text_detector_locked(std::string& err) {
+    return ensure_detector_locked(err) && ensure_text_encoder_locked(err);
   }
 
   bool ensure_birefnet_model_locked(std::string& err) {
@@ -1268,7 +1686,18 @@ struct Sam31MaskEngine::Impl {
       return true;
     }
 
+    if (!validate_text_detector_paths_locked(err)) return false;
+
     @autoreleasepool {
+      CachedText disk_ct;
+      if (try_load_cached_text_from_disk(paths, prompt, disk_ct)) {
+        text_cache[prompt] = disk_ct;
+        out_txt = disk_ct;
+        return true;
+      }
+
+      if (!ensure_text_encoder_locked(err)) return false;
+
       const auto ids = tokenizer.encode_32(prompt);
       NSError* nserr = nil;
       MLMultiArray* tok_arr = [[MLMultiArray alloc] initWithShape:@[@1, @32]
@@ -1305,11 +1734,311 @@ struct Sam31MaskEngine::Impl {
       MLMultiArray* tm_fp16 = cast_text_mask_to_fp16(tm_raw, err);
       if (!tm_fp16) return false;
 
+      save_cached_text_to_disk(paths, prompt, tf, tm_fp16);
+
       CachedText ct;
       ct.features = tf;
       ct.mask = tm_fp16;
       text_cache[prompt] = ct;
       out_txt = ct;
+    }
+    return true;
+  }
+
+  void decode_f16_to_prob_locked(const __fp16* qptr,
+                                 NSInteger my,
+                                 NSInteger mx,
+                                 std::vector<float>& out_prob) {
+    constexpr size_t N = size_t(kSamMaskSize) * kSamMaskSize;
+    out_prob.resize(N);
+    scratch.sig_neg.resize(N);
+    float* neg = scratch.sig_neg.data();
+    if (mx == 1 && my == NSInteger(kSamMaskSize)) {
+      const float32x4_t vmin = vdupq_n_f32(-20.0f);
+      const float32x4_t vmax = vdupq_n_f32(20.0f);
+      const uint16_t* qp16 = reinterpret_cast<const uint16_t*>(qptr);
+      size_t i = 0;
+      for (; i + 8 <= N; i += 8) {
+        uint16x8_t h8 = vld1q_u16(qp16 + i);
+        float32x4_t f0 = vnegq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h8))));
+        float32x4_t f1 = vnegq_f32(vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h8))));
+        f0 = vmaxq_f32(vmin, vminq_f32(vmax, f0));
+        f1 = vmaxq_f32(vmin, vminq_f32(vmax, f1));
+        vst1q_f32(neg + i, f0);
+        vst1q_f32(neg + i + 4, f1);
+      }
+      for (; i < N; ++i) neg[i] = std::clamp(-float(qptr[i]), -20.0f, 20.0f);
+    } else {
+      for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+        const __fp16* yptr = qptr + NSInteger(y) * my;
+        float* drow = neg + size_t(y) * kSamMaskSize;
+        for (uint32_t x = 0; x < kSamMaskSize; ++x) {
+          drow[x] = std::clamp(-float(yptr[NSInteger(x) * mx]), -20.0f, 20.0f);
+        }
+      }
+    }
+    vectorized_fast_sigmoid_from_neg(neg, out_prob.data(), N, scratch.sig_exp);
+  }
+
+  void decode_f32_to_prob_locked(const float* qptr,
+                                 NSInteger my,
+                                 NSInteger mx,
+                                 std::vector<float>& out_prob) {
+    constexpr size_t N = size_t(kSamMaskSize) * kSamMaskSize;
+    out_prob.resize(N);
+    scratch.sig_neg.resize(N);
+    float* neg = scratch.sig_neg.data();
+    if (mx == 1 && my == NSInteger(kSamMaskSize)) {
+      const float32x4_t vmin = vdupq_n_f32(-20.0f);
+      const float32x4_t vmax = vdupq_n_f32(20.0f);
+      size_t i = 0;
+      for (; i + 4 <= N; i += 4) {
+        float32x4_t f = vnegq_f32(vld1q_f32(qptr + i));
+        f = vmaxq_f32(vmin, vminq_f32(vmax, f));
+        vst1q_f32(neg + i, f);
+      }
+      for (; i < N; ++i) neg[i] = std::clamp(-qptr[i], -20.0f, 20.0f);
+    } else {
+      for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+        const float* yptr = qptr + NSInteger(y) * my;
+        float* drow = neg + size_t(y) * kSamMaskSize;
+        for (uint32_t x = 0; x < kSamMaskSize; ++x) {
+          drow[x] = std::clamp(-yptr[NSInteger(x) * mx], -20.0f, 20.0f);
+        }
+      }
+    }
+    vectorized_fast_sigmoid_from_neg(neg, out_prob.data(), N, scratch.sig_exp);
+  }
+
+  bool decode_and_cache_detector_output_locked(const std::string& prompt,
+                                               float score_thresh,
+                                               id<MLFeatureProvider> out,
+                                               std::vector<float>* opt_out_mask_288,
+                                               int32_t* opt_hits,
+                                               float* opt_max_score,
+                                               std::string& err) {
+    constexpr size_t N = size_t(kSamMaskSize) * kSamMaskSize;
+    MLMultiArray* logits_arr = [out featureValueForName:@"var_4806"].multiArrayValue;  // [1, 200]
+    MLMultiArray* masks_arr = [out featureValueForName:@"var_5020"].multiArrayValue;   // [1, 200, 288, 288]
+    if (!logits_arr || !masks_arr ||
+        logits_arr.shape.count < 2 || logits_arr.strides.count < 2 ||
+        logits_arr.shape[1].integerValue < NSInteger(kSamNumQueries) ||
+        masks_arr.shape.count < 4 || masks_arr.strides.count < 4 ||
+        masks_arr.shape[1].integerValue < NSInteger(kSamNumQueries) ||
+        masks_arr.shape[2].integerValue < NSInteger(kSamMaskSize) ||
+        masks_arr.shape[3].integerValue < NSInteger(kSamMaskSize)) {
+      err = "SAM3.1 Detector returned missing or malformed score/mask tensors";
+      return false;
+    }
+
+    // Read scores [200] and filter kept queries BEFORE evaluating sigmoid/exp on [288, 288]
+    std::array<float, kSamNumQueries> scores{};
+    const NSInteger ls = logits_arr.strides[1].integerValue;
+    float min_l = 1e9f, max_l = -1e9f;
+    if (logits_arr.dataType == MLMultiArrayDataTypeFloat16) {
+      const __fp16* lp = static_cast<const __fp16*>(logits_arr.dataPointer);
+      for (uint32_t q = 0; q < kSamNumQueries; ++q) {
+        const float v = float(lp[NSInteger(q) * ls]);
+        scores[q] = v;
+        if (v < min_l) min_l = v;
+        if (v > max_l) max_l = v;
+      }
+    } else {
+      const float* lp = static_cast<const float*>(logits_arr.dataPointer);
+      for (uint32_t q = 0; q < kSamNumQueries; ++q) {
+        const float v = lp[NSInteger(q) * ls];
+        scores[q] = v;
+        if (v < min_l) min_l = v;
+        if (v > max_l) max_l = v;
+      }
+    }
+    const bool scores_are_logits = (min_l < -0.01f || max_l > 1.01f);
+    float prompt_max_score = 0.0f;
+    for (uint32_t q = 0; q < kSamNumQueries; ++q) {
+      scores[q] = scores_are_logits ? fast_sigmoid(scores[q]) : clamp01(scores[q]);
+      if (scores[q] > prompt_max_score) prompt_max_score = scores[q];
+    }
+    if (opt_max_score) *opt_max_score = prompt_max_score;
+
+    const float cache_thresh = std::min(0.20f, score_thresh);
+    CachedPromptResult cached;
+    cached.min_cached_thresh = cache_thresh;
+    cached.max_score = prompt_max_score;
+
+    std::vector<uint32_t> keep_cache;
+    for (uint32_t q = 0; q < kSamNumQueries; ++q) {
+      if (scores[q] >= cache_thresh) keep_cache.push_back(q);
+    }
+
+    const NSInteger mq = masks_arr.strides[1].integerValue;
+    const NSInteger my = masks_arr.strides[2].integerValue;
+    const NSInteger mx = masks_arr.strides[3].integerValue;
+    const bool is_f16 = (masks_arr.dataType == MLMultiArrayDataTypeFloat16);
+
+    for (uint32_t q : keep_cache) {
+      CachedPromptQuery cq;
+      cq.q = q;
+      cq.score = scores[q];
+      if (scores[q] >= score_thresh) {
+        if (opt_hits) ++(*opt_hits);
+        if (is_f16) {
+          const __fp16* qptr = static_cast<const __fp16*>(masks_arr.dataPointer) + NSInteger(q) * mq;
+          decode_f16_to_prob_locked(qptr, my, mx, cq.prob_288);
+        } else {
+          const float* qptr = static_cast<const float*>(masks_arr.dataPointer) + NSInteger(q) * mq;
+          decode_f32_to_prob_locked(qptr, my, mx, cq.prob_288);
+        }
+        if (opt_out_mask_288) {
+          vDSP_vmax(opt_out_mask_288->data(), 1, cq.prob_288.data(), 1, opt_out_mask_288->data(), 1, N);
+        }
+      } else {
+        // Stash un-decoded raw logits for potential lower-threshold cache hits without wasting exp/sigmoid now
+        if (is_f16) {
+          const __fp16* qptr = static_cast<const __fp16*>(masks_arr.dataPointer) + NSInteger(q) * mq;
+          cq.raw_f16.resize(N);
+          if (mx == 1 && my == NSInteger(kSamMaskSize)) {
+            std::memcpy(cq.raw_f16.data(), qptr, N * sizeof(__fp16));
+          } else {
+            for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+              const __fp16* yptr = qptr + NSInteger(y) * my;
+              __fp16* dst = cq.raw_f16.data() + size_t(y) * kSamMaskSize;
+              for (uint32_t x = 0; x < kSamMaskSize; ++x) dst[x] = yptr[NSInteger(x) * mx];
+            }
+          }
+        } else {
+          const float* qptr = static_cast<const float*>(masks_arr.dataPointer) + NSInteger(q) * mq;
+          cq.raw_f32.resize(N);
+          if (mx == 1 && my == NSInteger(kSamMaskSize)) {
+            std::memcpy(cq.raw_f32.data(), qptr, N * sizeof(float));
+          } else {
+            for (uint32_t y = 0; y < kSamMaskSize; ++y) {
+              const float* yptr = qptr + NSInteger(y) * my;
+              float* dst = cq.raw_f32.data() + size_t(y) * kSamMaskSize;
+              for (uint32_t x = 0; x < kSamMaskSize; ++x) dst[x] = yptr[NSInteger(x) * mx];
+            }
+          }
+        }
+      }
+      cached.queries.push_back(std::move(cq));
+    }
+    frame_cache.prompt_cache[prompt] = std::move(cached);
+    return true;
+  }
+
+  // Pipelined multi-prompt Detector execution (max 2 in-flight CoreML async calls)
+  // overlapping CoreML GPU execution of prompt k+1 with CPU NEON/vDSP decoding of prompt k.
+  bool prefetch_sam_text_prompts_locked(const std::vector<std::pair<std::string, float>>& prompts,
+                                        std::string& err) {
+    std::vector<std::pair<std::string, float>> pending;
+    std::unordered_map<std::string, size_t> seen;
+    for (const auto& [p, thr] : prompts) {
+      if (auto it_p = frame_cache.prompt_cache.find(p);
+          it_p != frame_cache.prompt_cache.end() && it_p->second.min_cached_thresh <= thr) {
+        continue;
+      }
+      auto it_s = seen.find(p);
+      if (it_s != seen.end()) {
+        pending[it_s->second].second = std::min(pending[it_s->second].second, thr);
+      } else {
+        seen[p] = pending.size();
+        pending.emplace_back(p, thr);
+      }
+    }
+    if (pending.size() <= 1) return true;
+
+    struct AsyncPromptSlot {
+      std::string prompt;
+      float thresh = 0.35f;
+      CachedText txt;
+      dispatch_semaphore_t done = nil;
+      id<MLFeatureProvider> out = nil;
+      NSError* err = nil;
+    };
+
+    const size_t m = pending.size();
+    std::vector<AsyncPromptSlot> slots(m);
+    for (size_t i = 0; i < m; ++i) {
+      slots[i].prompt = pending[i].first;
+      slots[i].thresh = pending[i].second;
+      if (!encode_text_locked(slots[i].prompt, slots[i].txt, err)) return false;
+      slots[i].done = dispatch_semaphore_create(0);
+    }
+
+    @autoreleasepool {
+      dispatch_semaphore_t inflight = dispatch_semaphore_create(2);
+      dispatch_group_t grp = dispatch_group_create();
+      dispatch_queue_t submit_q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+      __block bool submit_ok = true;
+      __block std::string submit_err;
+
+      AsyncPromptSlot* slots_ptr = slots.data();
+      MLModel* det = detector;
+      MLMultiArray* f0 = frame_cache.fpn0;
+      MLMultiArray* f1 = frame_cache.fpn1;
+      MLMultiArray* f2 = frame_cache.fpn2;
+      MLMultiArray* vp = frame_cache.vis_pos;
+
+      dispatch_group_async(grp, submit_q, ^{
+        @autoreleasepool {
+          for (size_t i = 0; i < m; ++i) {
+            dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
+            AsyncPromptSlot* s = &slots_ptr[i];
+            NSError* nserr = nil;
+            NSDictionary* dict = @{
+              @"fpn_feat0" : [MLFeatureValue featureValueWithMultiArray:f0],
+              @"fpn_feat1" : [MLFeatureValue featureValueWithMultiArray:f1],
+              @"fpn_feat2" : [MLFeatureValue featureValueWithMultiArray:f2],
+              @"vis_pos" : [MLFeatureValue featureValueWithMultiArray:vp],
+              @"text_features" : [MLFeatureValue featureValueWithMultiArray:s->txt.features],
+              @"text_mask" : [MLFeatureValue featureValueWithMultiArray:s->txt.mask],
+            };
+            MLDictionaryFeatureProvider* inp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:dict error:&nserr];
+            if (!inp || nserr) {
+              if (submit_ok) {
+                submit_ok = false;
+                submit_err = "Failed to build SAM3.1 Detector input provider";
+              }
+              dispatch_semaphore_signal(s->done);
+              dispatch_semaphore_signal(inflight);
+              continue;
+            }
+            dispatch_group_enter(grp);
+            [det predictionFromFeatures:inp completionHandler:^(id<MLFeatureProvider> out_res, NSError* out_err) {
+              s->out = out_res;
+              s->err = out_err;
+              dispatch_semaphore_signal(s->done);
+              dispatch_semaphore_signal(inflight);
+              dispatch_group_leave(grp);
+            }];
+          }
+        }
+      });
+
+      bool decode_ok = true;
+      for (size_t i = 0; i < m; ++i) {
+        dispatch_semaphore_wait(slots[i].done, DISPATCH_TIME_FOREVER);
+        if (!decode_ok) continue;
+        if (!slots[i].out || slots[i].err) {
+          decode_ok = false;
+          if (err.empty()) {
+            err = "SAM3.1 Detector inference failed for prompt '" + slots[i].prompt + "': " +
+                  std::string(slots[i].err ? slots[i].err.localizedDescription.UTF8String : "unknown");
+          }
+          continue;
+        }
+        if (!decode_and_cache_detector_output_locked(slots[i].prompt, slots[i].thresh, slots[i].out,
+                                                   nullptr, nullptr, nullptr, err)) {
+          decode_ok = false;
+        }
+        slots[i].out = nil;
+      }
+
+      dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+      if (!submit_ok) {
+        if (err.empty()) err = submit_err;
+        return false;
+      }
+      if (!decode_ok) return false;
     }
     return true;
   }
@@ -1328,42 +2057,6 @@ struct Sam31MaskEngine::Impl {
     out_hits = 0;
     out_max_score = 0.0f;
 
-    auto decode_f16_to_prob = [&](const __fp16* qptr, NSInteger my, NSInteger mx, std::vector<float>& out_prob) {
-      out_prob.resize(N);
-      scratch.sig_neg.resize(N);
-      float* neg = scratch.sig_neg.data();
-      if (mx == 1 && my == NSInteger(kSamMaskSize)) {
-        for (size_t i = 0; i < N; ++i) neg[i] = std::clamp(-float(qptr[i]), -20.0f, 20.0f);
-      } else {
-        for (uint32_t y = 0; y < kSamMaskSize; ++y) {
-          const __fp16* yptr = qptr + NSInteger(y) * my;
-          float* drow = neg + size_t(y) * kSamMaskSize;
-          for (uint32_t x = 0; x < kSamMaskSize; ++x) {
-            drow[x] = std::clamp(-float(yptr[NSInteger(x) * mx]), -20.0f, 20.0f);
-          }
-        }
-      }
-      vectorized_fast_sigmoid_from_neg(neg, out_prob.data(), N, scratch.sig_exp);
-    };
-
-    auto decode_f32_to_prob = [&](const float* qptr, NSInteger my, NSInteger mx, std::vector<float>& out_prob) {
-      out_prob.resize(N);
-      scratch.sig_neg.resize(N);
-      float* neg = scratch.sig_neg.data();
-      if (mx == 1 && my == NSInteger(kSamMaskSize)) {
-        for (size_t i = 0; i < N; ++i) neg[i] = std::clamp(-qptr[i], -20.0f, 20.0f);
-      } else {
-        for (uint32_t y = 0; y < kSamMaskSize; ++y) {
-          const float* yptr = qptr + NSInteger(y) * my;
-          float* drow = neg + size_t(y) * kSamMaskSize;
-          for (uint32_t x = 0; x < kSamMaskSize; ++x) {
-            drow[x] = std::clamp(-yptr[NSInteger(x) * mx], -20.0f, 20.0f);
-          }
-        }
-      }
-      vectorized_fast_sigmoid_from_neg(neg, out_prob.data(), N, scratch.sig_exp);
-    };
-
     if (auto it = frame_cache.prompt_cache.find(prompt);
         it != frame_cache.prompt_cache.end() && it->second.min_cached_thresh <= score_thresh) {
       CachedPromptResult& cached = it->second;
@@ -1373,10 +2066,10 @@ struct Sam31MaskEngine::Impl {
         ++out_hits;
         if (cq.prob_288.empty()) {
           if (!cq.raw_f16.empty()) {
-            decode_f16_to_prob(cq.raw_f16.data(), NSInteger(kSamMaskSize), 1, cq.prob_288);
+            decode_f16_to_prob_locked(cq.raw_f16.data(), NSInteger(kSamMaskSize), 1, cq.prob_288);
             std::vector<__fp16>().swap(cq.raw_f16);
           } else if (!cq.raw_f32.empty()) {
-            decode_f32_to_prob(cq.raw_f32.data(), NSInteger(kSamMaskSize), 1, cq.prob_288);
+            decode_f32_to_prob_locked(cq.raw_f32.data(), NSInteger(kSamMaskSize), 1, cq.prob_288);
             std::vector<float>().swap(cq.raw_f32);
           }
         }
@@ -1411,109 +2104,9 @@ struct Sam31MaskEngine::Impl {
               std::string(nserr ? nserr.localizedDescription.UTF8String : "unknown");
         return false;
       }
-
-      MLMultiArray* logits_arr = [out featureValueForName:@"var_4806"].multiArrayValue;  // [1, 200]
-      MLMultiArray* masks_arr = [out featureValueForName:@"var_5020"].multiArrayValue;   // [1, 200, 288, 288]
-      if (!logits_arr || !masks_arr ||
-          logits_arr.shape.count < 2 || logits_arr.strides.count < 2 ||
-          logits_arr.shape[1].integerValue < NSInteger(kSamNumQueries) ||
-          masks_arr.shape.count < 4 || masks_arr.strides.count < 4 ||
-          masks_arr.shape[1].integerValue < NSInteger(kSamNumQueries) ||
-          masks_arr.shape[2].integerValue < NSInteger(kSamMaskSize) ||
-          masks_arr.shape[3].integerValue < NSInteger(kSamMaskSize)) {
-        err = "SAM3.1 Detector returned missing or malformed score/mask tensors";
-        return false;
-      }
-
-      // Read scores [200] and filter kept queries BEFORE evaluating sigmoid/exp on [288, 288]
-      std::array<float, kSamNumQueries> scores{};
-      const NSInteger ls = logits_arr.strides[1].integerValue;
-      float min_l = 1e9f, max_l = -1e9f;
-      if (logits_arr.dataType == MLMultiArrayDataTypeFloat16) {
-        const __fp16* lp = static_cast<const __fp16*>(logits_arr.dataPointer);
-        for (uint32_t q = 0; q < kSamNumQueries; ++q) {
-          const float v = float(lp[NSInteger(q) * ls]);
-          scores[q] = v;
-          if (v < min_l) min_l = v;
-          if (v > max_l) max_l = v;
-        }
-      } else {
-        const float* lp = static_cast<const float*>(logits_arr.dataPointer);
-        for (uint32_t q = 0; q < kSamNumQueries; ++q) {
-          const float v = lp[NSInteger(q) * ls];
-          scores[q] = v;
-          if (v < min_l) min_l = v;
-          if (v > max_l) max_l = v;
-        }
-      }
-      const bool scores_are_logits = (min_l < -0.01f || max_l > 1.01f);
-      for (uint32_t q = 0; q < kSamNumQueries; ++q) {
-        scores[q] = scores_are_logits ? fast_sigmoid(scores[q]) : clamp01(scores[q]);
-        if (scores[q] > out_max_score) out_max_score = scores[q];
-      }
-
-      const float cache_thresh = std::min(0.20f, score_thresh);
-      CachedPromptResult cached;
-      cached.min_cached_thresh = cache_thresh;
-      cached.max_score = out_max_score;
-
-      std::vector<uint32_t> keep_cache;
-      for (uint32_t q = 0; q < kSamNumQueries; ++q) {
-        if (scores[q] >= cache_thresh) keep_cache.push_back(q);
-      }
-
-      const NSInteger mq = masks_arr.strides[1].integerValue;
-      const NSInteger my = masks_arr.strides[2].integerValue;
-      const NSInteger mx = masks_arr.strides[3].integerValue;
-      const bool is_f16 = (masks_arr.dataType == MLMultiArrayDataTypeFloat16);
-
-      for (uint32_t q : keep_cache) {
-        CachedPromptQuery cq;
-        cq.q = q;
-        cq.score = scores[q];
-        if (scores[q] >= score_thresh) {
-          ++out_hits;
-          if (is_f16) {
-            const __fp16* qptr = static_cast<const __fp16*>(masks_arr.dataPointer) + NSInteger(q) * mq;
-            decode_f16_to_prob(qptr, my, mx, cq.prob_288);
-          } else {
-            const float* qptr = static_cast<const float*>(masks_arr.dataPointer) + NSInteger(q) * mq;
-            decode_f32_to_prob(qptr, my, mx, cq.prob_288);
-          }
-          vDSP_vmax(out_mask_288.data(), 1, cq.prob_288.data(), 1, out_mask_288.data(), 1, N);
-        } else {
-          // Stash un-decoded raw logits for potential lower-threshold cache hits without wasting exp/sigmoid now
-          if (is_f16) {
-            const __fp16* qptr = static_cast<const __fp16*>(masks_arr.dataPointer) + NSInteger(q) * mq;
-            cq.raw_f16.resize(N);
-            if (mx == 1 && my == NSInteger(kSamMaskSize)) {
-              std::memcpy(cq.raw_f16.data(), qptr, N * sizeof(__fp16));
-            } else {
-              for (uint32_t y = 0; y < kSamMaskSize; ++y) {
-                const __fp16* yptr = qptr + NSInteger(y) * my;
-                __fp16* dst = cq.raw_f16.data() + size_t(y) * kSamMaskSize;
-                for (uint32_t x = 0; x < kSamMaskSize; ++x) dst[x] = yptr[NSInteger(x) * mx];
-              }
-            }
-          } else {
-            const float* qptr = static_cast<const float*>(masks_arr.dataPointer) + NSInteger(q) * mq;
-            cq.raw_f32.resize(N);
-            if (mx == 1 && my == NSInteger(kSamMaskSize)) {
-              std::memcpy(cq.raw_f32.data(), qptr, N * sizeof(float));
-            } else {
-              for (uint32_t y = 0; y < kSamMaskSize; ++y) {
-                const float* yptr = qptr + NSInteger(y) * my;
-                float* dst = cq.raw_f32.data() + size_t(y) * kSamMaskSize;
-                for (uint32_t x = 0; x < kSamMaskSize; ++x) dst[x] = yptr[NSInteger(x) * mx];
-              }
-            }
-          }
-        }
-        cached.queries.push_back(std::move(cq));
-      }
-      frame_cache.prompt_cache[prompt] = std::move(cached);
+      return decode_and_cache_detector_output_locked(prompt, score_thresh, out,
+                                                     &out_mask_288, &out_hits, &out_max_score, err);
     }
-    return true;
   }
 
   // Multi-scale mean-centered discriminative FPN visual exemplar matcher.
@@ -1877,6 +2470,70 @@ void Sam31MaskEngine::clear_frame_cache() {
   impl_->frame_cache = CachedFrame{};
 }
 
+void Sam31MaskEngine::prewarm_for_specs(const Sam31ModelPaths& paths, const std::vector<AiMaskSpec>& specs) {
+  if (specs.empty()) return;
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (paths.image_encoder_mlmodelc.empty() || !fs::exists(paths.image_encoder_mlmodelc, ec)) {
+    return;
+  }
+
+  bool need_det = false;
+  bool need_biref = false;
+  bool need_text_enc = false;
+  CachedText dummy_ct;
+
+  for (const auto& s : specs) {
+    if (!is_supported_ai_mode(s.mode)) continue;
+    if (mode_needs_birefnet(s.mode)) need_biref = true;
+    if (mode_needs_text_detector(s.mode)) {
+      need_det = true;
+      if (s.mode == "text") {
+        bool blank = true;
+        for (unsigned char c : s.prompt) {
+          if (!std::isspace(c)) { blank = false; break; }
+        }
+        if (!blank && !try_load_cached_text_from_disk(paths, s.prompt, dummy_ct)) {
+          need_text_enc = true;
+        }
+      } else {
+        for (const auto& p : fixed_prompts_for_mode(s.mode)) {
+          if (!try_load_cached_text_from_disk(paths, p.first, dummy_ct)) {
+            need_text_enc = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  CoreMlProcessLock coreml_lock;
+  @autoreleasepool {
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    auto spawn_load = [&](const std::string& p, const char* lbl) {
+      std::string p_copy = p;
+      dispatch_group_async(grp, q, ^{
+        @autoreleasepool {
+          std::string ignored_err;
+          (void)load_shared_mlmodelc_locked_or_load(p_copy, lbl, ignored_err);
+        }
+      });
+    };
+    spawn_load(paths.image_encoder_mlmodelc, "SAM3.1_ImageEncoder_FP16");
+    if (need_det && !paths.detector_mlmodelc.empty() && fs::exists(paths.detector_mlmodelc, ec)) {
+      spawn_load(paths.detector_mlmodelc, "SAM3.1_Detector_FP16");
+    }
+    if (need_biref && !paths.birefnet_v2_mlmodelc.empty() && fs::exists(paths.birefnet_v2_mlmodelc, ec)) {
+      spawn_load(paths.birefnet_v2_mlmodelc, "birefnet_v2_lite_1024_fp16");
+    }
+    if (need_text_enc && !paths.text_encoder_mlmodelc.empty() && fs::exists(paths.text_encoder_mlmodelc, ec)) {
+      spawn_load(paths.text_encoder_mlmodelc, "SAM3.1_TextEncoder_FP16");
+    }
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+  }
+}
+
 bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
                                               uint32_t upright_w,
                                               uint32_t upright_h,
@@ -1890,6 +2547,26 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
                                               std::string& err,
                                               uint64_t frame_key,
                                               bool keep_upright_mask) {
+  return compute_mask_internal(nil, upright_pixels, upright_w, upright_h, channels, is_bgra,
+                               exif_orientation, out_sensor_w, out_sensor_h, spec,
+                               nullptr, out, err, frame_key, keep_upright_mask);
+}
+
+bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
+                                            const uint8_t* upright_pixels,
+                                            uint32_t upright_w,
+                                            uint32_t upright_h,
+                                            uint32_t channels,
+                                            bool is_bgra,
+                                            uint32_t exif_orientation,
+                                            uint32_t out_sensor_w,
+                                            uint32_t out_sensor_h,
+                                            const AiMaskSpec& spec,
+                                            id<MTLBuffer> __strong* out_mask_buf,
+                                            Sam31MaskResult& out,
+                                            std::string& err,
+                                            uint64_t frame_key,
+                                            bool keep_upright_mask) {
   out = Sam31MaskResult{};
   err.clear();
   const double t_total0 = now_ms();
@@ -1927,7 +2604,7 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
   if (!impl_->ensure_image_encoder_locked(err)) return false;
-  if (mode_needs_text_detector(spec.mode) && !impl_->ensure_text_detector_locked(err)) return false;
+  if (mode_needs_text_detector(spec.mode) && !impl_->ensure_detector_locked(err)) return false;
   if (mode_needs_birefnet(spec.mode) && !impl_->ensure_birefnet_model_locked(err)) return false;
 
   const uint64_t fkey = (frame_key != 0) ? frame_key
@@ -2010,6 +2687,9 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
       }
     }
   } else if (spec.mode == "skin") {
+    if (!impl_->prefetch_sam_text_prompts_locked(fixed_prompts_for_mode("skin"), err)) {
+      return false;
+    }
     // Multi-prompt union catches faces, hands, and raised fingertips while avoiding
     // dark garment collars ("neck" previously bled onto jacket collars behind beards)
     // and winter gloves (which SAM detects under "hand" unless explicitly subtracted).
@@ -2033,6 +2713,9 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   } else if (spec.mode == "hair") {
     if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
                                        out.birefnet_ms, err)) {
+      return false;
+    }
+    if (!impl_->prefetch_sam_text_prompts_locked(fixed_prompts_for_mode("hair"), err)) {
       return false;
     }
     std::vector<float> sam_hair, sam_headwear, sam_fg_excl;
@@ -2069,6 +2752,9 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   } else if (spec.mode == "clothes") {
     if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
                                        out.birefnet_ms, err)) {
+      return false;
+    }
+    if (!impl_->prefetch_sam_text_prompts_locked(fixed_prompts_for_mode("clothes"), err)) {
       return false;
     }
     std::vector<float> sam_clothes, sam_headwear, sam_person;
@@ -2273,9 +2959,21 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   out.sensor_h = sh;
   out.upright_w = target_uw;
   out.upright_h = target_uh;
-  out.sensor_mask.resize(size_t(sw) * sh);
+  float* sensor_dst = nullptr;
+  if (out_mask_buf != nullptr && mtl_device != nil) {
+    const size_t bytes = size_t(sw) * sh * sizeof(float);
+    *out_mask_buf = [mtl_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!(*out_mask_buf)) {
+      err = "Failed to allocate Metal shared buffer for Sam31MaskEngine output";
+      return false;
+    }
+    sensor_dst = static_cast<float*>((*out_mask_buf).contents);
+  } else {
+    out.sensor_mask.resize(size_t(sw) * sh);
+    sensor_dst = out.sensor_mask.data();
+  }
   if (!rotate_upright_mask_to_sensor_f32(upright_ptr, target_uw, target_uh, exif_orientation,
-                                         out.sensor_mask.data(), sw, sh, err)) {
+                                         sensor_dst, sw, sh, err)) {
     return false;
   }
   if (keep_upright_mask) {
@@ -2302,19 +3000,9 @@ bool Sam31MaskEngine::compute_mask_metal_zero_copy(id<MTLDevice> device,
                                                    std::string& err,
                                                    uint64_t frame_key) {
   out_mask_buf = nil;
-  if (!compute_mask_upright_u8(upright_pixels, upright_w, upright_h, channels, is_bgra,
+  return compute_mask_internal(device, upright_pixels, upright_w, upright_h, channels, is_bgra,
                                exif_orientation, out_sensor_w, out_sensor_h, spec,
-                               out_meta, err, frame_key, false)) {
-    return false;
-  }
-  const size_t bytes = out_meta.sensor_mask.size() * sizeof(float);
-  out_mask_buf = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-  if (!out_mask_buf) {
-    err = "Failed to allocate Metal shared buffer for Sam31MaskEngine output";
-    return false;
-  }
-  std::memcpy(out_mask_buf.contents, out_meta.sensor_mask.data(), bytes);
-  return true;
+                               &out_mask_buf, out_meta, err, frame_key, false);
 }
 
 }  // namespace bt
