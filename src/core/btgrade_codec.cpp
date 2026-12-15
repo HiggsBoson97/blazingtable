@@ -18,18 +18,52 @@ namespace bt {
 namespace {
 
 std::string grade_error(const char* code, const std::string& detail) {
-  return std::string(code) + ": " + detail;
+  return format_grade_error(code, detail);
 }
 
-bool read_file_all(const std::string& path, std::string& out, std::string& err) {
+}  // namespace
+
+std::string format_grade_error(const char* code, const std::string& detail) {
+  return std::string(code ? code : "GRADE_ERROR") + ": " + detail;
+}
+
+std::string extract_grade_error_code(const std::string& err, const char* fallback_code) {
+  const auto looks_like_code = [](const std::string& s) {
+    if (s.empty() || s.size() >= 48) return false;
+    for (unsigned char c : s) {
+      if (!(std::isupper(c) || std::isdigit(c) || c == '_')) return false;
+    }
+    return true;
+  };
+  // Prefer inner bracketed mask/param code like "[INVALID_MASK_SHAPE_TYPE] ..." even when
+  // wrapped by "GRADE_VALIDATION_FAILED: [INVALID_MASK_SHAPE_TYPE] ...".
+  const size_t lb = err.find('[');
+  const size_t rb = (lb != std::string::npos) ? err.find(']', lb + 1) : std::string::npos;
+  if (lb != std::string::npos && rb != std::string::npos && rb > lb + 1) {
+    const std::string inner = err.substr(lb + 1, rb - lb - 1);
+    if (looks_like_code(inner)) return inner;
+  }
+  const size_t colon = err.find(':');
+  if (colon != std::string::npos && colon > 0 && colon < 48) {
+    const std::string head = err.substr(0, colon);
+    if (looks_like_code(head)) return head;
+  }
+  return fallback_code ? std::string(fallback_code) : std::string("GRADE_VALIDATION_FAILED");
+}
+
+bool read_text_file(const std::string& path,
+                    std::string& out,
+                    std::string& err,
+                    const char* missing_code,
+                    const char* io_code) {
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) {
-    err = grade_error("GRADE_NOT_FOUND", "no such file: " + path);
+    err = format_grade_error(missing_code, "no such file: " + path);
     return false;
   }
   std::ifstream in(path, std::ios::binary);
   if (!in) {
-    err = grade_error("GRADE_IO_ERROR", "cannot open: " + path);
+    err = format_grade_error(io_code, "cannot open: " + path);
     return false;
   }
   std::ostringstream ss;
@@ -38,36 +72,9 @@ bool read_file_all(const std::string& path, std::string& out, std::string& err) 
   return true;
 }
 
-}  // namespace
-
-bool parse_btgrade_json(const std::string& json_text,
-                        const RawImageInfo* raw_info_opt,
-                        PipeState& out_state,
-                        BtGradeMeta& out_meta,
-                        std::string& err) {
-  err.clear();
-  JsonVal root;
-  JsonParser parser(json_text);
-  std::string perr;
-  if (!parser.parse(root, perr) || !root.is_obj()) {
-    err = grade_error("GRADE_PARSE_FAILED", perr.empty() ? "document root must be an object" : perr);
-    return false;
-  }
-  const std::string format = root.get_s("format", "");
-  if (format != kBtGradeFormat) {
-    err = grade_error("GRADE_FORMAT",
-                      "expected format '" + std::string(kBtGradeFormat) + "', got '" + format + "'");
-    return false;
-  }
-  const int32_t version = root.get_i("version", 0);
-  if (version != kBtGradeVersion) {
-    err = grade_error("GRADE_VERSION", "unsupported .btgrade version " + std::to_string(version) +
-                                           " (this build reads version " + std::to_string(kBtGradeVersion) + ")");
-    return false;
-  }
-
+BtGradeMeta parse_btgrade_meta(const JsonVal& root, int32_t default_version) {
   BtGradeMeta meta;
-  meta.version = version;
+  meta.version = root.get_i("version", default_version);
   if (const JsonVal* src = root.get("source"); src && src->is_obj()) {
     meta.source_kind = src->get_s("kind", meta.source_kind);
     meta.source_sha256 = src->get_s("sha256", "");
@@ -107,6 +114,36 @@ bool parse_btgrade_json(const std::string& json_text,
     meta.metadata_iptc = md->get_b("iptc", true);
     meta.metadata_icc = md->get_b("icc", true);
   }
+  return meta;
+}
+
+bool parse_btgrade_json(const std::string& json_text,
+                        const RawImageInfo* raw_info_opt,
+                        PipeState& out_state,
+                        BtGradeMeta& out_meta,
+                        std::string& err) {
+  err.clear();
+  JsonVal root;
+  JsonParser parser(json_text);
+  std::string perr;
+  if (!parser.parse(root, perr) || !root.is_obj()) {
+    err = grade_error("GRADE_PARSE_FAILED", perr.empty() ? "document root must be an object" : perr);
+    return false;
+  }
+  const std::string format = root.get_s("format", "");
+  if (format != kBtGradeFormat) {
+    err = grade_error("GRADE_FORMAT",
+                      "expected format '" + std::string(kBtGradeFormat) + "', got '" + format + "'");
+    return false;
+  }
+  const int32_t version = root.get_i("version", 0);
+  if (version != kBtGradeVersion) {
+    err = grade_error("GRADE_VERSION", "unsupported .btgrade version " + std::to_string(version) +
+                                           " (this build reads version " + std::to_string(kBtGradeVersion) + ")");
+    return false;
+  }
+
+  BtGradeMeta meta = parse_btgrade_meta(root, version);
 
   const JsonVal* ops = root.get("ops");
   if (ops == nullptr) {
@@ -143,7 +180,7 @@ bool load_btgrade_file(const std::string& path,
                        BtGradeMeta& out_meta,
                        std::string& err) {
   std::string text;
-  if (!read_file_all(path, text, err)) return false;
+  if (!read_text_file(path, text, err)) return false;
   return parse_btgrade_json(text, raw_info_opt, out_state, out_meta, err);
 }
 
@@ -200,7 +237,7 @@ std::string emit_btgrade_source_json(const BtGradeMeta& meta) {
   return os.str();
 }
 
-std::string emit_btgrade_document(const PipeState& state, const BtGradeMeta& meta) {
+std::string emit_btgrade_from_ops_json(const std::string& ops_inner_json, const BtGradeMeta& meta) {
   std::ostringstream os;
   os << "{\n";
   os << "  \"format\": \"" << kBtGradeFormat << "\",\n";
@@ -210,20 +247,7 @@ std::string emit_btgrade_document(const PipeState& state, const BtGradeMeta& met
   os << "  \"parent\": \"" << json_escape(meta.parent) << "\",\n";
   os << "  \"ledger_head\": \"" << json_escape(meta.ledger_head) << "\",\n";
   os << "  \"exif_orientation\": " << meta.exif_orientation << ",\n";
-
-  // Reuse the catalog serializer and re-indent its op array into this document.
-  const std::string body = serialize_pipestate_to_json(state, true);
-  const size_t ops_begin = body.find('[');
-  const size_t ops_end = body.rfind(']');
-  if (ops_begin == std::string::npos || ops_end == std::string::npos || ops_end < ops_begin) {
-    os << "  \"ops\": []\n";
-  } else {
-    std::string ops = body.substr(ops_begin + 1, ops_end - ops_begin - 1);
-    // Strip the trailing newline/indent artifacts of the inner document.
-    while (!ops.empty() && (ops.back() == '\n' || ops.back() == ' ')) ops.pop_back();
-    os << "  \"ops\": [" << ops << "],\n";
-  }
-
+  os << "  \"ops\": [" << ops_inner_json << "],\n";
   os << "  \"output\": {\"width\": " << meta.out_width << ", \"height\": " << meta.out_height
      << ", \"format\": \"" << json_escape(meta.out_format) << "\", \"icc\": \"" << json_escape(meta.out_icc)
      << "\", \"quality\": " << meta.out_quality << ", \"bit_depth\": " << meta.out_bit_depth << "},\n";
@@ -234,6 +258,19 @@ std::string emit_btgrade_document(const PipeState& state, const BtGradeMeta& met
      << "}\n";
   os << "}\n";
   return os.str();
+}
+
+std::string emit_btgrade_document(const PipeState& state, const BtGradeMeta& meta) {
+  // Reuse the catalog serializer and re-indent its op array into this document.
+  const std::string body = serialize_pipestate_to_json(state, true);
+  const size_t ops_begin = body.find('[');
+  const size_t ops_end = body.rfind(']');
+  std::string ops_inner;
+  if (ops_begin != std::string::npos && ops_end != std::string::npos && ops_end >= ops_begin) {
+    ops_inner = body.substr(ops_begin + 1, ops_end - ops_begin - 1);
+    while (!ops_inner.empty() && (ops_inner.back() == '\n' || ops_inner.back() == ' ')) ops_inner.pop_back();
+  }
+  return emit_btgrade_from_ops_json(ops_inner, meta);
 }
 
 bool write_btgrade_file(const std::string& path,

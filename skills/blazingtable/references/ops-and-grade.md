@@ -160,8 +160,7 @@ can be fed straight back to `render --edit-json`, `render --validate`,
 `schema masks` publishes the mask contract:
 - `space`: `"upright"` (default, authored in upright viewer coordinates, preserved in `--dump-grade-json`,
   rotated internally to sensor coordinates across EXIF 1/3/6/8) or `"sensor"`.
-- `shapes[]`: `ellipse`, `circle`, `gradient`, `brush` (open polyline), `path` (closed filled polygon
-  with smooth edge feathering), combinators `union|intersect|diff|exclusion`.
+- `shapes[]`: `ellipse`, `circle`, `gradient`, `brush` (open polyline; `width` sets full stroke width with `rx = width / 2`, or set half-width `rx`/`radius`, default half-width `0.01`; 3-tuple `[x,y,r]` points are rejected with `INVALID_MASK_BRUSH_POINT`), `path` (closed filled polygon with smooth edge feathering). Invalid shape types such as `"box"`/`"rect"` fail with `INVALID_MASK_SHAPE_TYPE` (use a 4-point `path`: `[[x0,y0],[x1,y0],[x1,y1],[x0,y1]]`). Allowed `shapes[].op`: `union|intersect|intersection|diff|difference` (else `INVALID_MASK_SHAPE_OP`).
 - `parametric`: `Jz`/`Cz`/`hz`/`gray`/`red`/`green`/`blue`. **`hz` bounds (`min`/`low`/`high`/`max`)
   MUST be normalized in `[0.0, 1.0]` (`degrees / 360.0`)**; degree values fail validation with
   `INVALID_PARAMETRIC_HZ_RANGE`.
@@ -175,11 +174,11 @@ can be fed straight back to `render --edit-json`, `render --validate`,
   `subject|background|sky|skin|hair|eyes|teeth|clothes|point|box|text|exemplar`. `mode: "text"` requires
   non-empty `prompt` (else `MISSING_AI_PROMPT`); `mode: "exemplar"` requires normalized `box: [x0,y0,x1,y1]`
   (else `MISSING_EXEMPLAR_BOX`). When `ai` and `shapes`/`parametric`/`raster` are both present on an op,
-  they compose cleanly via `combine` (`exclusive`=intersection, `inclusive`=union, or shape `diff`/`exclusion`).
+  they compose cleanly via `combine` (`exclusive`=intersection, `inclusive`=union; invalid values fail with `INVALID_MASK_COMBINE`).
   Mixed-light architectural surfaces: prefer an open-vocabulary `text:` mask over whole-scene
   `ai.background` (e.g. `text:floodlit brick wall` isolates the floodlit wall with zero door/step bleed,
   while `ai.background` also grabs the dark wooden door and blue-lit stone steps beside it).
-- `blend_mode`: `normal|multiply|luminance|chroma`.
+- `blend_mode`: `normal|multiply|luminance|lightness|chroma` (else `INVALID_MASK_BLEND_MODE`). All mask numerics must be finite float32 values (else `INVALID_MASK_NUMERIC`).
 
 ### Boundary & runtime error codes
 
@@ -189,6 +188,12 @@ can be fed straight back to `render --edit-json`, `render --validate`,
 | `GRADE_DROPPED` | an unknown op was dropped (lossy import) |
 | `GRADE_UNSUPPORTED_OP` | a known op with no engine pipe equivalent |
 | `GRADE_UNSUPPORTED_CONSTRUCT` | graph has constructs `.btgrade` cannot express (strict export refuses; `allow_lossy` drops) |
+| `INVALID_MASK_SHAPE_TYPE` | unsupported `mask.shapes[].type` (e.g. `"box"`/`"rect"`) — suggests 4-point `path` (exit `3`) |
+| `INVALID_MASK_SHAPE_OP` | unsupported `mask.shapes[].op` (allowed: `union`, `intersect`, `intersection`, `diff`, `difference`) (exit `3`) |
+| `INVALID_MASK_COMBINE` | unsupported `mask.combine` (allowed: `exclusive`, `inclusive`) (exit `3`) |
+| `INVALID_MASK_BLEND_MODE` | unsupported `mask.blend_mode` (allowed: `normal`, `multiply`, `luminance`, `lightness`, `chroma`) (exit `3`) |
+| `INVALID_MASK_NUMERIC` | non-finite (`NaN`/`Inf`), out-of-float32-range, or non-numeric mask coordinate/radius/width/feather/opacity (exit `3`) |
+| `INVALID_MASK_BRUSH_POINT` | 3-tuple `[x,y,r]` point on `brush` shape — set `width`/`rx`/`radius` at shape level instead (exit `3`) |
 | `INVALID_PARAMETRIC_HZ_RANGE` | `parametric.hz` bound outside `[0.0, 1.0]` (`deg/360`) |
 | `MISSING_AI_PROMPT` | `ai.mode == "text"` (or CLI `--ai-mask text:`) missing non-empty `prompt` |
 | `MISSING_EXEMPLAR_BOX` | `ai.mode == "exemplar"` missing normalized `box` `[x0,y0,x1,y1]` |

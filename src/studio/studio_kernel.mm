@@ -53,73 +53,55 @@ namespace studio {
 // ---------------------------------------------------------------------------
 // Error tables
 // ---------------------------------------------------------------------------
-const char* rpc_error_name(RpcError e) {
-  switch (e) {
-    case RpcError::Ok: return "OK";
-    case RpcError::UnknownMethod: return "UNKNOWN_METHOD";
-    case RpcError::UnknownField: return "UNKNOWN_FIELD";
-    case RpcError::InvalidParam: return "INVALID_PARAM";
-    case RpcError::RevisionConflict: return "REVISION_CONFLICT";
-    case RpcError::DocNotFound: return "DOC_NOT_FOUND";
-    case RpcError::BranchNotFound: return "BRANCH_NOT_FOUND";
-    case RpcError::CommitNotFound: return "COMMIT_NOT_FOUND";
-    case RpcError::GradeUnsupportedConstruct: return "GRADE_UNSUPPORTED_CONSTRUCT";
-    case RpcError::DecodeFailed: return "DECODE_FAILED";
-    case RpcError::ExportFailed: return "EXPORT_FAILED";
-    case RpcError::RenderFailed: return "RENDER_FAILED";
-    case RpcError::ModelNotInstalled: return "MODEL_NOT_INSTALLED";
-    case RpcError::StoreFailure: return "STORE_FAILURE";
-    case RpcError::Internal: return "INTERNAL";
+struct RpcErrorInfo {
+  RpcError err;
+  const char* name;
+  int json_code;
+  const char* hint;
+};
+
+constexpr RpcErrorInfo kRpcErrors[] = {
+    {RpcError::Ok, "OK", 0, ""},
+    {RpcError::UnknownMethod, "UNKNOWN_METHOD", -32601,
+     "call agent.describe to list every supported method"},
+    {RpcError::UnknownField, "UNKNOWN_FIELD", -32602,
+     "remove the field, or call agent.describe for the accepted fields"},
+    {RpcError::InvalidParam, "INVALID_PARAM", -32602,
+     "check the argument type/range declared by studio.describe"},
+    {RpcError::RevisionConflict, "REVISION_CONFLICT", 40900,
+     "re-read the head with doc.get, then retry grade.apply"},
+    {RpcError::DocNotFound, "DOC_NOT_FOUND", 40401,
+     "call doc.open with doc and path first"},
+    {RpcError::BranchNotFound, "BRANCH_NOT_FOUND", 40402,
+     "call branch.list to see the available branches"},
+    {RpcError::CommitNotFound, "COMMIT_NOT_FOUND", 40403,
+     "land the first commit with grade.apply (expect_head \"*\") if the branch is unborn, else call doc.log for the commits reachable from the head"},
+    {RpcError::GradeUnsupportedConstruct, "GRADE_UNSUPPORTED_CONSTRUCT", 42201,
+     "export with allow_lossy:true, or drop the studio-only constructs"},
+    {RpcError::DecodeFailed, "DECODE_FAILED", 42202,
+     "verify the file exists and is a supported RAW/RGB image"},
+    {RpcError::ExportFailed, "EXPORT_FAILED", 42203,
+     "check the output path is writable and the extension supported"},
+    {RpcError::RenderFailed, "RENDER_FAILED", 42204,
+     "call grade.validate on the branch head to inspect the graph"},
+    {RpcError::ModelNotInstalled, "MODEL_NOT_INSTALLED", 42205,
+     "install missing CoreML weights with: blazingtable models install"},
+    {RpcError::StoreFailure, "STORE_FAILURE", 50001,
+     "check the store directory is writable"},
+    {RpcError::Internal, "INTERNAL", -32603,
+     "re-run the request; file a bug with the exact request json"},
+};
+
+const RpcErrorInfo& lookup_rpc_error(RpcError e) {
+  for (const auto& info : kRpcErrors) {
+    if (info.err == e) return info;
   }
-  return "INTERNAL";
+  return kRpcErrors[sizeof(kRpcErrors) / sizeof(kRpcErrors[0]) - 1];
 }
 
-int rpc_error_json_code(RpcError e) {
-  switch (e) {
-    case RpcError::Ok: return 0;
-    case RpcError::UnknownMethod: return -32601;
-    case RpcError::UnknownField: return -32602;
-    case RpcError::InvalidParam: return -32602;
-    case RpcError::RevisionConflict: return 40900;
-    case RpcError::DocNotFound: return 40401;
-    case RpcError::BranchNotFound: return 40402;
-    case RpcError::CommitNotFound: return 40403;
-    case RpcError::GradeUnsupportedConstruct: return 42201;
-    case RpcError::DecodeFailed: return 42202;
-    case RpcError::ExportFailed: return 42203;
-    case RpcError::RenderFailed: return 42204;
-    case RpcError::ModelNotInstalled: return 42205;
-    case RpcError::StoreFailure: return 50001;
-    case RpcError::Internal: return -32603;
-  }
-  return -32603;
-}
-
-const char* rpc_error_hint(RpcError e) {
-  switch (e) {
-    case RpcError::Ok: return "";
-    case RpcError::UnknownMethod: return "call agent.describe to list every supported method";
-    case RpcError::UnknownField: return "remove the field, or call agent.describe for the accepted fields";
-    case RpcError::InvalidParam: return "check the argument type/range declared by studio.describe";
-    case RpcError::RevisionConflict: return "re-read the head with doc.get, then retry grade.apply";
-    case RpcError::DocNotFound: return "call doc.open with doc and path first";
-    case RpcError::BranchNotFound: return "call branch.list to see the available branches";
-    case RpcError::CommitNotFound:
-      // The common cause is an unborn branch: nothing to render yet, and the fix is
-      // `grade.apply` with expect_head "*" (not a doc.log spelunk).
-      return "land the first commit with grade.apply (expect_head \"*\") if the branch "
-             "is unborn, else call doc.log for the commits reachable from the head";
-    case RpcError::GradeUnsupportedConstruct:
-      return "export with allow_lossy:true, or drop the studio-only constructs";
-    case RpcError::DecodeFailed: return "verify the file exists and is a supported RAW/RGB image";
-    case RpcError::ExportFailed: return "check the output path is writable and the extension supported";
-    case RpcError::RenderFailed: return "call grade.validate on the branch head to inspect the graph";
-    case RpcError::ModelNotInstalled: return "install missing CoreML weights with: blazingtable models install";
-    case RpcError::StoreFailure: return "check the store directory is writable";
-    case RpcError::Internal: return "re-run the request; file a bug with the exact request json";
-  }
-  return "";
-}
+const char* rpc_error_name(RpcError e) { return lookup_rpc_error(e).name; }
+int rpc_error_json_code(RpcError e) { return lookup_rpc_error(e).json_code; }
+const char* rpc_error_hint(RpcError e) { return lookup_rpc_error(e).hint; }
 
 namespace {
 
@@ -266,17 +248,6 @@ std::string hex_ptr(const void* p) {
   std::snprintf(buf, sizeof(buf), "0x%llx",
                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p)));
   return std::string(buf);
-}
-
-const char* format_name(OutputFormat f) {
-  switch (f) {
-    case OutputFormat::Png: return "png";
-    case OutputFormat::Tiff: return "tiff";
-    case OutputFormat::Jpeg: return "jpeg";
-    case OutputFormat::Heic: return "heic";
-    case OutputFormat::None: return "none";
-  }
-  return "png";
 }
 
 bool parse_format(const std::string& s, OutputFormat& out) {
@@ -514,18 +485,6 @@ bool path_within(const fs::path& child, const fs::path& parent) {
     if (ci == c.end() || *ci != *pi) return false;
   }
   return true;
-}
-
-// Temporary `.btgrade` path used by import/export round-trips that must go
-// through the filesystem (the boundary reads real files).
-std::string temp_grade_path() {
-  std::error_code ec;
-  fs::path dir = fs::temp_directory_path(ec);
-  if (ec) dir = fs::path("/tmp");
-  static uint64_t counter = 0;
-  std::ostringstream os;
-  os << "bt-grade-" << ::getpid() << "-" << ++counter << ".btgrade";
-  return (dir / os.str()).string();
 }
 
 }  // namespace
@@ -951,12 +910,125 @@ std::string catalog_op_list() {
 // True when the parameter can be addressed by `key` without an array-slot alias
 // ("sat_red" style). Slot aliases are rejected because the graph stores the
 // canonical fixed-size array, so an agent must send the array form instead.
+bool has_nonfinite_nsnumber(id obj) {
+  if (obj == nil || obj == [NSNull null]) return false;
+  if ([obj isKindOfClass:[NSNumber class]]) {
+    const double d = [(NSNumber*)obj doubleValue];
+    const float max_f = std::numeric_limits<float>::max();
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof(bits));
+    if (((bits >> 52) & 0x7FFull) == 0x7FFull) return true;
+    return d < -double(max_f) || d > double(max_f);
+  }
+  if ([obj isKindOfClass:[NSArray class]]) {
+    for (id el in (NSArray*)obj) {
+      if (has_nonfinite_nsnumber(el)) return true;
+    }
+  } else if ([obj isKindOfClass:[NSDictionary class]]) {
+    for (id key in (NSDictionary*)obj) {
+      if (has_nonfinite_nsnumber([(NSDictionary*)obj objectForKey:key])) return true;
+    }
+  }
+  return false;
+}
+
 std::string json_text_of(id obj) {
   if (obj == nil) return std::string();
-  NSError* jerr = nil;
-  NSData* data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&jerr];
-  if (data == nil) return std::string();
-  return std::string(static_cast<const char*>(data.bytes), data.length);
+  @try {
+    if (![NSJSONSerialization isValidJSONObject:obj]) return std::string();
+    NSError* jerr = nil;
+    NSData* data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&jerr];
+    if (data == nil) return std::string();
+    return std::string(static_cast<const char*>(data.bytes), data.length);
+  } @catch (...) {
+    return std::string();
+  }
+}
+
+RpcError rpc_error_from_prefix(const std::string& err) {
+  if (err.rfind("UNKNOWN_METHOD", 0) == 0) return RpcError::UnknownMethod;
+  if (err.rfind("UNKNOWN_FIELD", 0) == 0) return RpcError::UnknownField;
+  return RpcError::InvalidParam;
+}
+
+bool parse_actor_info(NSDictionary* p, const ActorInfo& defaults, ActorInfo& out, std::string& err) {
+  out = defaults;
+  id raw_actor = jv(p, "actor");
+  if (!raw_actor) return true;
+  if (![raw_actor isKindOfClass:[NSDictionary class]]) {
+    err = "INVALID_PARAM: actor must be an object {kind,id,model}";
+    return false;
+  }
+  NSDictionary* aj = (NSDictionary*)raw_actor;
+  std::string s;
+  if (jv_str(aj, "kind", s)) out.kind = s;
+  if (jv_str(aj, "id", s)) out.id = s;
+  if (jv_str(aj, "model", s)) out.model = s;
+  if (out.kind != "human" && out.kind != "agent" && out.kind != "system") {
+    err = "INVALID_PARAM: actor.kind must be human|agent|system";
+    return false;
+  }
+  if (out.kind == "agent" && out.model.empty()) {
+    err = "INVALID_PARAM: actor.model is required when actor.kind is 'agent'";
+    return false;
+  }
+  return true;
+}
+
+std::vector<std::string> collect_target_images(const std::string& path) {
+  std::vector<std::string> targets;
+  std::error_code dir_ec;
+  if (fs::is_directory(path, dir_ec)) {
+    for (const auto& entry : fs::directory_iterator(path, dir_ec)) {
+      if (entry.is_regular_file(dir_ec) && supported_image_ext(entry.path())) {
+        targets.push_back(entry.path().string());
+      }
+    }
+    std::sort(targets.begin(), targets.end());
+  } else if (supported_image_ext(fs::path(path))) {
+    targets.push_back(path);
+  }
+  return targets;
+}
+
+std::string warnings_json(const std::vector<BoundaryWarning>& warnings) {
+  std::ostringstream os;
+  os << "[";
+  for (size_t i = 0; i < warnings.size(); ++i) {
+    if (i) os << ",";
+    os << "{\"code\":" << q(warnings[i].code) << ",\"operation\":" << q(warnings[i].operation)
+       << ",\"message\":" << q(warnings[i].message) << "}";
+  }
+  os << "]";
+  return os.str();
+}
+
+void apply_view_options(const ViewOptions& view, bt::PipeState& state) {
+  state.enable_fusion = true;
+  state.colorout.edr_linear = view.edr;
+  state.colorout.clipping_zebras = view.zebras;
+  if (view.soft_proof) {
+    OutputColorSpace cs = OutputColorSpace::SRGB;
+    bool p3 = false;
+    if (!view.soft_proof_profile.empty()) parse_color_space(view.soft_proof_profile, cs, p3);
+    state.colorout.color_space = cs;
+    state.colorout.display_p3 = p3;
+  }
+}
+
+void append_extracted_hints(const std::string& msg, std::vector<std::string>& out) {
+  for (const char* marker : {"Hint:", "hint:"}) {
+    const size_t pos = msg.find(marker);
+    if (pos == std::string::npos) continue;
+    size_t start = pos + 5;
+    while (start < msg.size() && msg[start] == ' ') ++start;
+    if (start < msg.size()) {
+      std::string extracted = msg.substr(start);
+      if (extracted.back() == ')' && msg.rfind('(', pos) != std::string::npos) extracted.pop_back();
+      out.push_back(std::move(extracted));
+      break;
+    }
+  }
 }
 
 }  // namespace
@@ -1126,13 +1198,18 @@ int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, int32_t 
   // Mask contract (drawn shapes / parametric / raster / AI), parsed by the same
   // codec routine the CLI uses, so mask semantics cannot drift.
   id mask_obj = jv(spec, "mask");
-  if (mask_obj != nil) {
+  if (mask_obj != nil && mask_obj != [NSNull null]) {
     if (![mask_obj isKindOfClass:[NSDictionary class]]) {
       err = "INVALID_PARAM: " + op + ".mask must be an object";
       return static_cast<int>(RpcError::InvalidParam);
     }
     if (!meta->mask) {
       err = "INVALID_PARAM: operation '" + op + "' does not accept a mask";
+      return static_cast<int>(RpcError::InvalidParam);
+    }
+    if (has_nonfinite_nsnumber(mask_obj)) {
+      err = "INVALID_PARAM: " + op +
+            ".mask: INVALID_GRAPH: [INVALID_MASK_NUMERIC] mask numeric parameter must be a finite float32 number (Hint: replace NaN/Infinity or out-of-range values)";
       return static_cast<int>(RpcError::InvalidParam);
     }
     const std::string mask_json = json_text_of(mask_obj);
@@ -1229,26 +1306,9 @@ bool StudioKernel::Impl::commit_graph(DocState& d, const std::string& branch,
     return false;
   }
 
-  ActorInfo actor = default_actor;
-  NSDictionary* aj = jv_dict(p, "actor");
-  if (aj) {
-    std::string s;
-    if (jv_str(aj, "kind", s)) actor.kind = s;
-    if (jv_str(aj, "id", s)) actor.id = s;
-    if (jv_str(aj, "model", s)) actor.model = s;
-  } else if (jv(p, "actor")) {
+  ActorInfo actor;
+  if (!parse_actor_info(p, default_actor, actor, err)) {
     code = RpcError::InvalidParam;
-    err = "INVALID_PARAM: actor must be an object {kind,id,model}";
-    return false;
-  }
-  if (actor.kind != "human" && actor.kind != "agent" && actor.kind != "system") {
-    code = RpcError::InvalidParam;
-    err = "INVALID_PARAM: actor.kind must be human|agent|system";
-    return false;
-  }
-  if (actor.kind == "agent" && actor.model.empty()) {
-    code = RpcError::InvalidParam;
-    err = "INVALID_PARAM: actor.model is required when actor.kind is 'agent'";
     return false;
   }
 
@@ -1408,10 +1468,7 @@ int StudioKernel::Impl::apply_patches(NSArray* patches, GradeGraph& graph, std::
       if (ops) {
         GradeGraph replaced;
         if (!graph_from_ops(ops, graph, replaced, err)) {
-          return static_cast<int>(err.rfind("UNKNOWN_FIELD", 0) == 0 ? RpcError::UnknownField
-                                                                    : (err.rfind("UNKNOWN_METHOD", 0) == 0
-                                                                           ? RpcError::UnknownMethod
-                                                                           : RpcError::InvalidParam));
+          return static_cast<int>(rpc_error_from_prefix(err));
         }
         graph = std::move(replaced);
         ++out_applied;
@@ -1859,15 +1916,19 @@ std::string StudioKernel::Impl::doc_json(DocState& d) {
 std::string StudioKernel::Impl::error_json(RpcError code, const std::string& message,
                                            const std::string& id_json,
                                            const std::vector<std::string>& hints) {
+  std::vector<std::string> effective = hints;
+  if (effective.empty()) {
+    append_extracted_hints(message, effective);
+    effective.push_back(rpc_error_hint(code));
+  }
   std::ostringstream os;
   os << "{\"jsonrpc\":\"2.0\",\"id\":" << (id_json.empty() ? "null" : id_json)
      << ",\"error\":{\"code\":" << rpc_error_json_code(code) << ",\"message\":" << q(message)
      << ",\"data\":{\"type\":" << q(rpc_error_name(code)) << ",\"hints\":[";
-  for (size_t i = 0; i < hints.size(); ++i) {
+  for (size_t i = 0; i < effective.size(); ++i) {
     if (i) os << ",";
-    os << q(hints[i]);
+    os << q(effective[i]);
   }
-  if (hints.empty()) os << q(rpc_error_hint(code));
   os << "]}}}";
   return os.str();
 }
@@ -2405,11 +2466,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       const int rc = apply_patches(patches, next, err, applied);
       if (rc != 0) return fail(static_cast<RpcError>(rc), err);
     } else if (!graph_from_ops(ops, base, next, err)) {
-      const bool unknown_method = err.rfind("UNKNOWN_METHOD", 0) == 0;
-      const bool unknown_field = err.rfind("UNKNOWN_FIELD", 0) == 0;
-      RpcError c = unknown_method ? RpcError::UnknownMethod
-                                  : (unknown_field ? RpcError::UnknownField : RpcError::InvalidParam);
-      return fail(c, err);
+      return fail(rpc_error_from_prefix(err), err);
     }
 
     ActorInfo default_actor;
@@ -2565,20 +2622,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     double limit = 0;
     jv_num(p, "limit", limit);
     const size_t cap = size_t(std::max(0.0, limit));
-    std::vector<std::string> targets;
-    std::error_code dir_ec;
-    if (fs::is_directory(path, dir_ec)) {
-      std::vector<std::string> listing;
-      for (const auto& entry : fs::directory_iterator(path, dir_ec)) {
-        if (entry.is_regular_file(dir_ec) && supported_image_ext(entry.path())) {
-          listing.push_back(entry.path().string());
-        }
-      }
-      std::sort(listing.begin(), listing.end());
-      targets = std::move(listing);
-    } else if (supported_image_ext(fs::path(path))) {
-      targets.push_back(path);
-    }
+    std::vector<std::string> targets = collect_target_images(path);
     if (targets.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: no supported images under " + path,
                   {"shoot.cull accepts .dng/.arw/.cr2/.cr3/.nef/.raf/.orf/.rw2 and RGB files"});
@@ -2623,19 +2667,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (!fs::exists(path, ec)) {
         return fail(RpcError::InvalidParam, "INVALID_PARAM: no such path: " + path);
       }
-      std::error_code dir_ec;
-      if (fs::is_directory(path, dir_ec)) {
-        std::vector<std::string> listing;
-        for (const auto& entry : fs::directory_iterator(path, dir_ec)) {
-          if (entry.is_regular_file(dir_ec) && supported_image_ext(entry.path())) {
-            listing.push_back(entry.path().string());
-          }
-        }
-        std::sort(listing.begin(), listing.end());
-        targets = std::move(listing);
-      } else {
-        targets.push_back(path);
-      }
+      targets = collect_target_images(path);
     }
     if (targets.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: batch.apply found no supported images");
@@ -2647,27 +2679,20 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     {
       std::string gerr;
       if (!graph_from_ops(ops, GradeGraph(), styled, gerr)) {
-        return fail(RpcError::InvalidParam, "INVALID_PARAM: " + gerr);
+        return fail(rpc_error_from_prefix(gerr), gerr);
       }
     }
     std::vector<BoundaryWarning> warnings;
 
+    ActorInfo actor_defaults;
+    actor_defaults.kind = "system";
+    actor_defaults.id = "batch.apply";
     ActorInfo merged_actor;
-    merged_actor.kind = "system";
-    merged_actor.id = "batch.apply";
-    NSDictionary* aj = jv_dict(p, "actor");
-    if (aj) {
-      std::string s;
-      if (jv_str(aj, "kind", s)) merged_actor.kind = s;
-      if (jv_str(aj, "id", s)) merged_actor.id = s;
-      if (jv_str(aj, "model", s)) merged_actor.model = s;
-    }
-    if (merged_actor.kind != "human" && merged_actor.kind != "agent" && merged_actor.kind != "system") {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: actor.kind must be human|agent|system");
-    }
-    if (merged_actor.kind == "agent" && merged_actor.model.empty()) {
-      return fail(RpcError::InvalidParam,
-                  "INVALID_PARAM: actor.model is required when actor.kind is 'agent'");
+    {
+      std::string aerr;
+      if (!parse_actor_info(p, actor_defaults, merged_actor, aerr)) {
+        return fail(RpcError::InvalidParam, aerr);
+      }
     }
 
     OutputSpec spec;
@@ -2774,13 +2799,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (i) os << ",";
       os << items[i];
     }
-    os << "],\"warnings\":[";
-    for (size_t i = 0; i < warnings.size(); ++i) {
-      if (i) os << ",";
-      os << "{\"code\":" << q(warnings[i].code) << ",\"operation\":" << q(warnings[i].operation)
-         << ",\"message\":" << q(warnings[i].message) << "}";
-    }
-    os << "]}";
+    os << "],\"warnings\":" << warnings_json(warnings) << "}";
     return ok_json(os.str());
   }
 
@@ -2800,9 +2819,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
       GradeGraph next;
       if (!graph_from_ops(ops, g, next, err)) {
-        const bool um = err.rfind("UNKNOWN_METHOD", 0) == 0;
-        const bool uf = err.rfind("UNKNOWN_FIELD", 0) == 0;
-        return fail(um ? RpcError::UnknownMethod : (uf ? RpcError::UnknownField : RpcError::InvalidParam), err);
+        return fail(rpc_error_from_prefix(err), err);
       }
       g = next;
     } else {
@@ -3141,15 +3158,15 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
         return fail(RpcError::StoreFailure, herr0);
       }
     }
+    ActorInfo actor_defaults;
+    actor_defaults.kind = "system";
+    actor_defaults.id = "grade.import";
     ActorInfo actor;
-    actor.kind = "system";
-    actor.id = "grade.import";
-    NSDictionary* aj = jv_dict(p, "actor");
-    if (aj) {
-      std::string s;
-      if (jv_str(aj, "kind", s)) actor.kind = s;
-      if (jv_str(aj, "id", s)) actor.id = s;
-      if (jv_str(aj, "model", s)) actor.model = s;
+    {
+      std::string aerr;
+      if (!parse_actor_info(p, actor_defaults, actor, aerr)) {
+        return fail(RpcError::InvalidParam, aerr);
+      }
     }
     GradeCommit commit;
     commit.graph_hash = ghash;
@@ -3193,13 +3210,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     std::ostringstream os;
     os << "{\"doc\":" << q(d->doc_id) << ",\"branch\":" << q(branch)
        << ",\"commit\":" << q(new_commit) << ",\"graph_hash\":" << q(ghash)
-       << ",\"op_count\":" << imported.nodes.size() << ",\"warnings\":[";
-    for (size_t i = 0; i < warnings.size(); ++i) {
-      if (i) os << ",";
-      os << "{\"code\":" << q(warnings[i].code) << ",\"operation\":" << q(warnings[i].operation)
-         << ",\"message\":" << q(warnings[i].message) << "}";
-    }
-    os << "]}";
+       << ",\"op_count\":" << imported.nodes.size() << ",\"warnings\":" << warnings_json(warnings) << "}";
     return ok_json(os.str());
   }
 
@@ -3259,13 +3270,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"grade_sha256\":" << q(sha256_hex(doc_text))
        << ",\"lossless\":" << (warnings.empty() ? "true" : "false")
        << ",\"document\":" << q(doc_text)
-       << ",\"warnings\":[";
-    for (size_t i = 0; i < warnings.size(); ++i) {
-      if (i) os << ",";
-      os << "{\"code\":" << q(warnings[i].code) << ",\"operation\":" << q(warnings[i].operation)
-         << ",\"message\":" << q(warnings[i].message) << "}";
-    }
-    os << "]}";
+       << ",\"warnings\":" << warnings_json(warnings) << "}";
     return ok_json(os.str());
   }
 
@@ -3405,17 +3410,7 @@ bool StudioKernel::render_to_texture(const std::string& doc_id, const std::strin
     err = lerr;
     return false;
   }
-  state.enable_fusion = true;
-  // Display-only options: applied to this drawable render ONLY.
-  state.colorout.edr_linear = view.edr;
-  state.colorout.clipping_zebras = view.zebras;
-  if (view.soft_proof) {
-    OutputColorSpace cs = OutputColorSpace::SRGB;
-    bool p3 = false;
-    if (!view.soft_proof_profile.empty()) parse_color_space(view.soft_proof_profile, cs, p3);
-    state.colorout.color_space = cs;
-    state.colorout.display_p3 = p3;
-  }
+  apply_view_options(view, state);
   id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
   impl_->last_rendered_doc = d->doc_id;
   return d->engine->render_to_drawable(state, tex, out_stats, err);
@@ -3453,17 +3448,7 @@ bool StudioKernel::render_original_to_texture(const std::string& doc_id, void* m
     err = lerr;
     return false;
   }
-  state.enable_fusion = true;
-  // Display-only options: identical treatment to the graded drawable render.
-  state.colorout.edr_linear = view.edr;
-  state.colorout.clipping_zebras = view.zebras;
-  if (view.soft_proof) {
-    OutputColorSpace cs = OutputColorSpace::SRGB;
-    bool p3 = false;
-    if (!view.soft_proof_profile.empty()) parse_color_space(view.soft_proof_profile, cs, p3);
-    state.colorout.color_space = cs;
-    state.colorout.display_p3 = p3;
-  }
+  apply_view_options(view, state);
   id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
   impl_->last_rendered_doc = d->doc_id;
   return d->engine->render_to_drawable(state, tex, out_stats, err);

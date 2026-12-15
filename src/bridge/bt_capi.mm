@@ -71,6 +71,33 @@ static void fill_stats(bt_stats_c* out_stats, const bt::PipeStats& stats) {
   out_stats->peak_rss_mb = stats.peak_rss_mb;
 }
 
+static void init_default_state(bt::PipeState& state) {
+  state = bt::PipeState{};
+  state.colorout.display_p3 = true;
+  state.colorout.color_space = bt::OutputColorSpace::DisplayP3;
+  state.agx.enabled = true;
+  state.exposure.enabled = true;
+  state.colorbalancergb.enabled = true;
+}
+
+static void commit_state(bt_engine_t* eng, bt::PipeState&& next) {
+  next.colorout.display_p3 = true;
+  next.colorout.color_space = bt::OutputColorSpace::DisplayP3;
+  eng->state = std::move(next);
+}
+
+static bool render_state_to_texture(bt_engine_t* eng,
+                                    const bt::PipeState& state,
+                                    void* mtl_texture,
+                                    bt_stats_c* out_stats) {
+  id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
+  bt::PipeStats stats;
+  std::string err;
+  if (!eng->engine.render_to_drawable(state, tex, stats, err)) return false;
+  fill_stats(out_stats, stats);
+  return true;
+}
+
 extern "C" {
 
 bt_engine_t* bt_create(const char* metallib_path) {
@@ -82,11 +109,7 @@ bt_engine_t* bt_create(const char* metallib_path) {
     delete e;
     return nullptr;
   }
-  e->state.colorout.display_p3 = true;
-  e->state.colorout.color_space = bt::OutputColorSpace::DisplayP3;
-  e->state.agx.enabled = true;
-  e->state.exposure.enabled = true;
-  e->state.colorbalancergb.enabled = true;
+  init_default_state(e->state);
   return e;
 }
 
@@ -140,9 +163,7 @@ bool bt_load_btgrade(bt_engine_t* eng, const char* grade_path, char* err_buf, in
     set_err(err_buf, err_len, err);
     return false;
   }
-  next.colorout.display_p3 = true;
-  next.colorout.color_space = bt::OutputColorSpace::DisplayP3;
-  eng->state = std::move(next);
+  commit_state(eng, std::move(next));
   return true;
 }
 
@@ -160,21 +181,14 @@ bool bt_apply_json(bt_engine_t* eng,
     set_err(err_buf, err_len, err);
     return false;
   }
-  next.colorout.display_p3 = true;
-  next.colorout.color_space = bt::OutputColorSpace::DisplayP3;
-  eng->state = std::move(next);
+  commit_state(eng, std::move(next));
   return true;
 }
 
 void bt_reset_state(bt_engine_t* eng) {
   if (!eng) return;
   std::lock_guard<std::mutex> lk(eng->mu);
-  eng->state = bt::PipeState{};
-  eng->state.colorout.display_p3 = true;
-  eng->state.colorout.color_space = bt::OutputColorSpace::DisplayP3;
-  eng->state.agx.enabled = true;
-  eng->state.exposure.enabled = true;
-  eng->state.colorbalancergb.enabled = true;
+  init_default_state(eng->state);
 }
 
 char* bt_get_state_json(bt_engine_t* eng) {
@@ -213,12 +227,7 @@ bool bt_render_to_texture(bt_engine_t* eng,
   if (!eng || !mtl_texture) return false;
   std::lock_guard<std::mutex> lk(eng->mu);
   if (!eng->engine.has_raw()) return false;
-  id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
-  bt::PipeStats stats;
-  std::string err;
-  if (!eng->engine.render_to_drawable(eng->state, tex, stats, err)) return false;
-  fill_stats(out_stats, stats);
-  return true;
+  return render_state_to_texture(eng, eng->state, mtl_texture, out_stats);
 }
 
 bool bt_render_original_to_texture(bt_engine_t* eng,
@@ -239,12 +248,7 @@ bool bt_render_original_to_texture(bt_engine_t* eng,
   orig.colorout.color_space = bt::OutputColorSpace::DisplayP3;
   orig.colorout.display_p3 = true;
   preserve_display_options(eng->state, orig, true);
-  id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
-  bt::PipeStats stats;
-  std::string err;
-  if (!eng->engine.render_to_drawable(orig, tex, stats, err)) return false;
-  fill_stats(out_stats, stats);
-  return true;
+  return render_state_to_texture(eng, orig, mtl_texture, out_stats);
 }
 
 bool bt_export_full(bt_engine_t* eng,
@@ -354,9 +358,7 @@ bool bt_match_look(bt_engine_t* eng,
     set_err(err_buf, err_len, rep.error);
     return false;
   }
-  next.colorout.display_p3 = true;
-  next.colorout.color_space = bt::OutputColorSpace::DisplayP3;
-  eng->state = std::move(next);
+  commit_state(eng, std::move(next));
   if (out_pre_de) *out_pre_de = rep.pre_de2000;
   if (out_post_de) *out_post_de = rep.post_de2000;
   return true;
@@ -374,9 +376,7 @@ bool bt_auto_grade(bt_engine_t* eng,
     set_err(err_buf, err_len, rep.error);
     return false;
   }
-  next.colorout.display_p3 = true;
-  next.colorout.color_space = bt::OutputColorSpace::DisplayP3;
-  eng->state = std::move(next);
+  commit_state(eng, std::move(next));
   return true;
 }
 

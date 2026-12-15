@@ -296,6 +296,8 @@ public final class PipeDocument {
     public var isSoloCanvas: Bool = false
     /// `"light"` | `"color"` | `"masks"` | `"all"`
     public var activeDevelopTab: String = "light"
+    public var requestedExpandedOp: String? = nil
+    public var autoGradeImpact: Double = 1.0
 
     // Capture One-style Speed Edit HUD (hold key + drag / scroll)
     public var speedEditKey: String? = nil
@@ -1695,14 +1697,133 @@ public final class PipeDocument {
     }
 
     public func matchLookDialog() {
+        presentMatchLookPanel()
+    }
+
+    public func presentMatchLookPanel(impact: Float? = nil) {
         let panel = NSOpenPanel()
         panel.title = "Choose Reference Image for Editable Match Look"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
+        panel.prompt = "Match"
         if panel.runModal() == .OK, let ref = panel.url {
-            runMatchLook(refURL: ref)
+            runMatchLook(refURL: ref, impact: impact ?? Float(autoGradeImpact))
         }
+    }
+
+    public func doubleBinding(op: String, instance: Int = 0, key: String, fallback: Double) -> Binding<Double> {
+        Binding(
+            get: { self.paramDouble(op: op, instance: instance, key: key, fallback: fallback) },
+            set: { self.setParam(op: op, instance: instance, key: key, value: .double($0)) }
+        )
+    }
+
+    public var coalesceHandler: (Bool) -> Void {
+        { [weak self] editing in
+            guard let self else { return }
+            if editing { self.beginCoalescedEdit() } else { self.endCoalescedEdit() }
+        }
+    }
+
+    public func toneEqBinding(lowBands: Bool) -> Binding<Double> {
+        Binding(
+            get: {
+                let bands = self.paramArray(op: "toneequal", key: "ev", count: 9, fallback: 0.0)
+                return lowBands
+                    ? (bands[0] + bands[1] + bands[2]) / 3.0
+                    : (bands[6] + bands[7] + bands[8]) / 3.0
+            },
+            set: { newValue in
+                var bands = self.paramArray(op: "toneequal", key: "ev", count: 9, fallback: 0.0)
+                let targets = lowBands ? [0, 1, 2] : [6, 7, 8]
+                for index in targets where bands.indices.contains(index) {
+                    bands[index] = min(2.0, max(-2.0, newValue))
+                }
+                self.setParam(op: "toneequal", key: "ev", value: .array(bands.map { JSONVal.double($0) }))
+            }
+        )
+    }
+
+    public func displayName(for op: String) -> String {
+        ModuleCatalog.spec(for: op)?.displayName ?? op
+    }
+
+    public func applyCropAspect(_ ratio: Double?) {
+        beginCoalescedEdit()
+        defer { endCoalescedEdit() }
+        guard let ratio else {
+            setParam(op: "crop", key: "cx", value: .double(0.0))
+            setParam(op: "crop", key: "cy", value: .double(0.0))
+            setParam(op: "crop", key: "cw", value: .double(1.0))
+            setParam(op: "crop", key: "ch", value: .double(1.0))
+            return
+        }
+        let imageAspect = displayAspectRatio
+        var cw = 1.0
+        var ch = 1.0
+        if imageAspect > ratio {
+            cw = min(1.0, ratio / max(0.0001, imageAspect))
+        } else {
+            ch = min(1.0, imageAspect / max(0.0001, ratio))
+        }
+        setParam(op: "crop", key: "cw", value: .double(cw))
+        setParam(op: "crop", key: "ch", value: .double(ch))
+        setParam(op: "crop", key: "cx", value: .double((1.0 - cw) * 0.5))
+        setParam(op: "crop", key: "cy", value: .double((1.0 - ch) * 0.5))
+    }
+
+    public func maskFeatherBinding(instance: Int) -> Binding<Double> {
+        Binding(
+            get: {
+                self.ops.first { $0.op == "exposure" && $0.instance == instance }?
+                    .mask?["ai"]?.objectValue?["feather"]?.doubleValue ?? 0.02
+            },
+            set: { newValue in
+                guard let idx = self.ops.firstIndex(where: { $0.op == "exposure" && $0.instance == instance }) else { return }
+                var mask = self.ops[idx].mask ?? [:]
+                var ai = mask["ai"]?.objectValue ?? [:]
+                ai["feather"] = .double(newValue)
+                mask["ai"] = .object(ai)
+                self.ops[idx].mask = mask
+                self.pushToEngine()
+            }
+        )
+    }
+
+    public func maskOpacityBinding(instance: Int) -> Binding<Double> {
+        Binding(
+            get: {
+                self.ops.first { $0.op == "exposure" && $0.instance == instance }?
+                    .mask?["opacity"]?.doubleValue ?? 100.0
+            },
+            set: { newValue in
+                guard let idx = self.ops.firstIndex(where: { $0.op == "exposure" && $0.instance == instance }) else { return }
+                var mask = self.ops[idx].mask ?? [:]
+                mask["opacity"] = .double(newValue)
+                self.ops[idx].mask = mask
+                self.pushToEngine()
+            }
+        )
+    }
+
+    public func isMaskInverted(instance: Int) -> Bool {
+        ops.first { $0.op == "exposure" && $0.instance == instance }?
+            .mask?["ai"]?.objectValue?["invert"]?.boolValue ?? false
+    }
+
+    public func toggleMaskInvert(instance: Int) {
+        guard let idx = ops.firstIndex(where: { $0.op == "exposure" && $0.instance == instance }) else { return }
+        let next = !isMaskInverted(instance: instance)
+        var mask = ops[idx].mask ?? [:]
+        var ai = mask["ai"]?.objectValue ?? [:]
+        ai["invert"] = .bool(next)
+        mask["ai"] = .object(ai)
+        mask["invert"] = .bool(next)
+        beginCoalescedEdit()
+        ops[idx].mask = mask
+        endCoalescedEdit()
+        pushToEngine()
     }
 
     public func resetZoom() {

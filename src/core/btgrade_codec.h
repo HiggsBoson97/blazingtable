@@ -86,6 +86,27 @@ bool load_btgrade_file(const std::string& path,
                        BtGradeMeta& out_meta,
                        std::string& err);
 
+// Shared GRADE_* boundary formatting & file reading helpers used across
+// btgrade_codec, btgrade_boundary, and CLI adapters.
+std::string format_grade_error(const char* code, const std::string& detail);
+std::string extract_grade_error_code(const std::string& err,
+                                     const char* fallback_code = "GRADE_VALIDATION_FAILED");
+bool read_text_file(const std::string& path,
+                    std::string& out,
+                    std::string& err,
+                    const char* missing_code = "GRADE_NOT_FOUND",
+                    const char* io_code = "GRADE_IO_ERROR");
+
+// Parses top-level `.btgrade` metadata fields (`source`, `graph_hash`, `parent`,
+// `ledger_head`, `exif_orientation`, `output`, `view`, `metadata`) from an
+// already-parsed JSON root object.
+struct JsonVal;
+BtGradeMeta parse_btgrade_meta(const JsonVal& root, int32_t default_version = kBtGradeVersion);
+
+// Emits a complete `.btgrade` envelope given the already-serialized inner op
+// list (text inside `[...]`) and metadata.
+std::string emit_btgrade_from_ops_json(const std::string& ops_inner_json, const BtGradeMeta& meta);
+
 // Convenience metadata builder for a freshly computed grade being written back
 // to disk (CLI / studio kernel / daemon). Fills source identity from the loaded
 // RAW info and the render hints from the requested output.

@@ -66,52 +66,24 @@ fileprivate enum FocusStackOrder: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - Command Palette Item
-
-fileprivate struct FocusPaletteItem: Identifiable {
-    let id: String
-    let title: String
-    let subtitle: String
-    let symbol: String
-    let badge: String?
-    let run: () -> Void
-}
-
 // MARK: - Focus (Progressive-Disclosure Intent & ⌘K Command Studio)
 
 public struct FocusIntentPrototype: View {
     @Bindable var doc: PipeDocument
-    @Binding var showCommandPalette: Bool
 
     @State private var studioPanel = 0
     @State private var stackOrder: FocusStackOrder = .workflow
     @State private var expandedOp: String?
     @State private var catalogQuery: String = ""
-    @State private var autoImpact: Double = 1.0
     @State private var selectedMaskInstance: Int?
-    @State private var paletteQuery: String = ""
-    @State private var paletteSelection: Int = 0
     @State private var scopeExpanded: Bool = true
     @State private var scopeMode: ScopeMode = .histogram
     @State private var showOpticsCard: Bool = false
     @State private var showLookCard: Bool = false
     @State private var categoryFilter: IntentCategory?
 
-    /// Command palette list metrics — row height + spacing are whole numbers so the list frame is
-    /// an exact multiple of a row, which keeps the last visible row flush instead of half-clipped
-    /// against the footer hairline.
-    private static let paletteRowHeight: CGFloat = 38
-    private static let paletteRowSpacing: CGFloat = 1
-    private static let paletteVisibleRows: CGFloat = 8
-    private static let paletteListHeight: CGFloat =
-        paletteVisibleRows * paletteRowHeight
-        + (paletteVisibleRows - 1) * paletteRowSpacing
-        + 2 * BTSpace.xs
-    @FocusState private var paletteFocused: Bool
-
-    public init(doc: PipeDocument, showCommandPalette: Binding<Bool>) {
+    public init(doc: PipeDocument) {
         self._doc = Bindable(doc)
-        self._showCommandPalette = showCommandPalette
     }
 
     private let inspectorWidth: CGFloat = 348
@@ -138,7 +110,7 @@ public struct FocusIntentPrototype: View {
 
                     if doc.showFilmstrip {
                         Rectangle().fill(BTTheme.hairline).frame(height: 1)
-                        filmstrip
+                        DarkroomFilmstrip(doc: doc)
                             .frame(height: filmstripHeight)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -153,17 +125,17 @@ public struct FocusIntentPrototype: View {
             }
             .animation(.easeOut(duration: 0.18), value: doc.isSoloCanvas)
             .animation(.easeOut(duration: 0.18), value: doc.showFilmstrip)
-
-            if showCommandPalette {
-                commandPaletteOverlay
-                    .transition(.opacity)
-                    .zIndex(10)
-            }
         }
-        .animation(.easeOut(duration: 0.12), value: showCommandPalette)
         .onChange(of: doc.currentPhotoURL) { _, _ in
             selectedMaskInstance = nil
             expandedOp = nil
+        }
+        .onChange(of: doc.requestedExpandedOp) { _, nextOp in
+            guard let nextOp else { return }
+            catalogQuery = ""
+            categoryFilter = nil
+            expandedOp = nextOp
+            doc.requestedExpandedOp = nil
         }
     }
 
@@ -370,83 +342,6 @@ public struct FocusIntentPrototype: View {
         .help("Filmstrip (F)")
     }
 
-    // MARK: Filmstrip
-
-    private var filmstrip: some View {
-        ZStack {
-            BTTheme.chromeBase
-            let items = doc.filteredPhotos
-            if items.isEmpty {
-                HStack(spacing: BTSpace.sm) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 12))
-                        .foregroundStyle(BTTheme.textMuted)
-                    Text("No photos in folder")
-                        .font(BTTheme.fontCaption)
-                        .foregroundStyle(BTTheme.textMuted)
-                }
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: BTSpace.xs) {
-                        ForEach(items) { photo in
-                            filmstripCell(photo)
-                        }
-                    }
-                    .padding(.horizontal, BTSpace.md)
-                    .padding(.vertical, BTSpace.xs)
-                }
-            }
-        }
-    }
-
-    private func filmstripCell(_ photo: CullPhotoItem) -> some View {
-        let selected = photo.url == doc.currentPhotoURL
-        return Button {
-            doc.loadPhoto(photo.url)
-        } label: {
-            ZStack(alignment: .topTrailing) {
-                Group {
-                    if let thumb = photo.thumbnail {
-                        Image(nsImage: thumb)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    } else {
-                        RoundedRectangle(cornerRadius: BTRadius.sm)
-                            .fill(BTTheme.panelSurface)
-                            .overlay(
-                                Image(systemName: "photo")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(BTTheme.textMuted)
-                            )
-                    }
-                }
-                .frame(width: 68, height: 52)
-                .clipShape(RoundedRectangle(cornerRadius: BTRadius.sm))
-
-                Circle()
-                    .fill(pickColor(photo.pickFlag))
-                    .frame(width: 6, height: 6)
-                    .padding(4)
-            }
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.sm)
-                    .strokeBorder(selected ? BTTheme.accentAmber : BTTheme.hairline, lineWidth: selected ? 1.5 : 0.75)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(photo.filename)
-    }
-
-    private func pickColor(_ flag: String) -> Color {
-        switch flag {
-        case "pick":   return BTTheme.pickGreen
-        case "review": return BTTheme.accentAmber
-        case "reject": return BTTheme.rejectRed
-        default:       return BTTheme.textMuted.opacity(0.6)
-        }
-    }
-
     // MARK: Right Inspector Shell
 
     private var activeTab: FocusTab {
@@ -621,7 +516,7 @@ public struct FocusIntentPrototype: View {
             InteractiveToneCurveView(doc: doc)
 
             sectionLabel("Film Tone Mapper")
-            toneMapperSegmented
+            ToneMapperSegmentedBar(doc: doc)
 
             sectionLabel("Presence & Clarity")
             presenceControls
@@ -637,7 +532,7 @@ public struct FocusIntentPrototype: View {
         VStack(spacing: BTSpace.sm) {
             HStack(spacing: BTSpace.xs) {
                 Button {
-                    doc.runAutoGrade(impact: Float(autoImpact))
+                    doc.runAutoGrade(impact: Float(doc.autoGradeImpact))
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "wand.and.stars")
@@ -661,7 +556,7 @@ public struct FocusIntentPrototype: View {
                 .help("Solve exposure, tone and color into editable modules")
 
                 Button {
-                    presentMatchLook()
+                    doc.presentMatchLookPanel()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "square.on.square.dashed")
@@ -721,73 +616,27 @@ public struct FocusIntentPrototype: View {
 
     @ViewBuilder
     private var toneControls: some View {
-        OpticalSlider(
-            label: "Exposure",
-            value: binding(op: "exposure", key: "exposure", fallback: 0.0),
-            range: -5.0...5.0,
-            defaultValue: 0.0,
-            unit: " EV",
-            precision: 2,
-            onEditingChanged: coalesceHandler
-        )
-
-        OpticalSlider(
-            label: "Contrast",
-            value: binding(op: "colorbalancergb", key: "contrast", fallback: 0.0),
-            range: -0.5...0.6,
-            defaultValue: 0.0,
-            precision: 2,
-            onEditingChanged: coalesceHandler
-        )
-
-        OpticalSlider(
-            label: "Highlights",
-            value: toneEqBinding(lowBands: false),
-            range: -2.0...2.0,
-            defaultValue: 0.0,
-            unit: " EV",
-            precision: 2,
-            onEditingChanged: coalesceHandler
-        )
-
-        OpticalSlider(
-            label: "Shadows",
-            value: toneEqBinding(lowBands: true),
-            range: -2.0...2.0,
-            defaultValue: 0.0,
-            unit: " EV",
-            precision: 2,
-            onEditingChanged: coalesceHandler
-        )
-
-        OpticalSlider(
-            label: "Black Point",
-            value: binding(op: "exposure", key: "black", fallback: 0.0),
-            range: -0.1...0.1,
-            defaultValue: 0.0,
-            precision: 4,
-            onEditingChanged: coalesceHandler
-        )
+        DarkroomToneSliders(doc: doc, contrastFallback: 0.0)
     }
 
     @ViewBuilder
     private var presenceControls: some View {
         OpticalSlider(
             label: "Dehaze",
-            value: binding(op: "hazeremoval", key: "strength", fallback: 0.0),
+            value: doc.doubleBinding(op: "hazeremoval", key: "strength", fallback: 0.0),
             range: -0.5...1.0,
             defaultValue: 0.0,
             precision: 2,
-            onEditingChanged: coalesceHandler
+            onEditingChanged: doc.coalesceHandler
         )
 
         OpticalSlider(
             label: "Clarity",
-            value: binding(op: "contrastntexture", key: "gain_coarse", fallback: 1.0),
+            value: doc.doubleBinding(op: "contrastntexture", key: "gain_coarse", fallback: 1.0),
             range: 0.4...1.8,
             defaultValue: 1.0,
             precision: 2,
-            onEditingChanged: coalesceHandler
+            onEditingChanged: doc.coalesceHandler
         )
 
         Text("CAPTURE SHARPEN")
@@ -840,20 +689,20 @@ public struct FocusIntentPrototype: View {
     private var noiseControls: some View {
         OpticalSlider(
             label: "AI RAW Denoise",
-            value: binding(op: "ai_raw_denoise", key: "strength", fallback: 0.0),
+            value: doc.doubleBinding(op: "ai_raw_denoise", key: "strength", fallback: 0.0),
             range: 0.0...1.0,
             defaultValue: 0.0,
             precision: 2,
-            onEditingChanged: coalesceHandler
+            onEditingChanged: doc.coalesceHandler
         )
 
         OpticalSlider(
             label: "AI Detail Denoise",
-            value: binding(op: "ai_denoise", key: "strength", fallback: 0.0),
+            value: doc.doubleBinding(op: "ai_denoise", key: "strength", fallback: 0.0),
             range: 0.0...1.0,
             defaultValue: 0.0,
             precision: 2,
-            onEditingChanged: coalesceHandler
+            onEditingChanged: doc.coalesceHandler
         )
     }
 
@@ -893,21 +742,21 @@ public struct FocusIntentPrototype: View {
 
                 OpticalSlider(
                     label: "Straighten",
-                    value: binding(op: "ashift", key: "rotation", fallback: 0.0),
+                    value: doc.doubleBinding(op: "ashift", key: "rotation", fallback: 0.0),
                     range: -45.0...45.0,
                     defaultValue: 0.0,
                     unit: "°",
                     precision: 2,
-                    onEditingChanged: coalesceHandler
+                    onEditingChanged: doc.coalesceHandler
                 )
 
                 OpticalSlider(
                     label: "Lens Distortion",
-                    value: binding(op: "lens", key: "k1", fallback: 0.0),
+                    value: doc.doubleBinding(op: "lens", key: "k1", fallback: 0.0),
                     range: -0.4...0.4,
                     defaultValue: 0.0,
                     precision: 3,
-                    onEditingChanged: coalesceHandler
+                    onEditingChanged: doc.coalesceHandler
                 )
             }
         }
@@ -918,46 +767,7 @@ public struct FocusIntentPrototype: View {
     private var colorTab: some View {
         VStack(alignment: .leading, spacing: BTSpace.md) {
             sectionLabel("White Balance & Presence")
-
-            OpticalSlider(
-                label: "Temperature",
-                value: binding(op: "channelmixerrgb", key: "temperature", fallback: 5003.0),
-                range: 2000.0...12000.0,
-                defaultValue: 5003.0,
-                unit: " K",
-                precision: 0,
-                gradient: SliderGradient.temp.colors,
-                onEditingChanged: coalesceHandler
-            )
-
-            OpticalSlider(
-                label: "Tint",
-                value: binding(op: "channelmixerrgb", key: "y", fallback: 0.3290),
-                range: 0.15...0.65,
-                defaultValue: 0.3290,
-                precision: 4,
-                gradient: SliderGradient.tint.colors,
-                onEditingChanged: coalesceHandler
-            )
-
-            OpticalSlider(
-                label: "Vibrance",
-                value: binding(op: "colorbalancergb", key: "vibrance", fallback: 0.0),
-                range: -0.5...0.8,
-                defaultValue: 0.0,
-                precision: 2,
-                onEditingChanged: coalesceHandler
-            )
-
-            OpticalSlider(
-                label: "Saturation",
-                value: binding(op: "colorbalancergb", key: "saturation_global", fallback: 0.0),
-                range: -1.0...1.0,
-                defaultValue: 0.0,
-                precision: 2,
-                gradient: SliderGradient.saturation.colors,
-                onEditingChanged: coalesceHandler
-            )
+            DarkroomWhiteBalanceSliders(doc: doc)
 
             sectionLabel("Color Grading Wheels")
             FourWayColorWheelsView(doc: doc)
@@ -980,21 +790,21 @@ public struct FocusIntentPrototype: View {
             if showLookCard {
                 OpticalSlider(
                     label: "Film Grain",
-                    value: binding(op: "grain", key: "strength", fallback: 0.0),
+                    value: doc.doubleBinding(op: "grain", key: "strength", fallback: 0.0),
                     range: 0.0...100.0,
                     defaultValue: 0.0,
                     unit: "%",
                     precision: 0,
-                    onEditingChanged: coalesceHandler
+                    onEditingChanged: doc.coalesceHandler
                 )
 
                 OpticalSlider(
                     label: "Vignette",
-                    value: binding(op: "vignette", key: "brightness", fallback: 0.0),
+                    value: doc.doubleBinding(op: "vignette", key: "brightness", fallback: 0.0),
                     range: -1.5...1.0,
                     defaultValue: 0.0,
                     precision: 2,
-                    onEditingChanged: coalesceHandler
+                    onEditingChanged: doc.coalesceHandler
                 )
 
                 creativeToggle(
@@ -1037,143 +847,7 @@ public struct FocusIntentPrototype: View {
 
     private var masksTab: some View {
         VStack(alignment: .leading, spacing: BTSpace.md) {
-            sectionLabel("Add a Mask")
-
-            SchemaFlowRow(spacing: BTSpace.xs) {
-                maskAddButton("Subject", symbol: "person.fill", mode: "subject")
-                maskAddButton("Sky", symbol: "cloud.sun.fill", mode: "sky")
-                maskAddButton("Skin", symbol: "face.smiling", mode: "skin")
-                maskAddButton("Background", symbol: "mountain.2.fill", mode: "background")
-                maskAddButton("Click Pin", symbol: "hand.point.up.left", mode: "point")
-            }
-
-            Button {
-                doc.aiMaskPickMode = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "scope")
-                        .font(.system(size: 11, weight: .medium))
-                    Text(doc.aiMaskPickMode ? "Click on Photo… (active)" : "Place Pins on Photo")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .foregroundStyle(doc.aiMaskPickMode ? BTTheme.canvasWell : BTTheme.textPrimary)
-                .padding(.horizontal, BTSpace.sm)
-                .frame(height: 30)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.md)
-                        .fill(doc.aiMaskPickMode ? BTTheme.accentCyan : BTTheme.controlSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: BTRadius.md)
-                        .strokeBorder(doc.aiMaskPickMode ? Color.clear : BTTheme.hairline, lineWidth: 0.75)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Place AI mask pins directly on the photo")
-
-            if doc.aiMaskPickMode {
-                Text("Click anywhere on the photo to place pins. Option-click adds an exclude pin.")
-                    .font(BTTheme.fontCaption)
-                    .foregroundStyle(BTTheme.accentCyan)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider().overlay(BTTheme.hairline)
-
-            HStack(spacing: BTSpace.xs) {
-                Text("MASK LAYERS")
-                    .font(BTTheme.fontSection)
-                    .tracking(0.8)
-                    .foregroundStyle(BTTheme.textSecondary)
-                DarkroomBadge("\(maskedLayers.count)", tint: BTTheme.accentCyan)
-                Spacer(minLength: 0)
-            }
-
-            if maskedLayers.isEmpty {
-                Text("No local adjustments yet. Pick a subject above — every mask is a real, removable layer.")
-                    .font(BTTheme.fontCaption)
-                    .foregroundStyle(BTTheme.textMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                VStack(spacing: BTSpace.xs) {
-                    ForEach(maskedLayers) { layer in
-                        maskLayerRow(layer)
-                    }
-                }
-            }
-
-            if let inst = activeMaskInstance {
-                Divider().overlay(BTTheme.hairline)
-                sectionLabel("Selected Mask")
-
-                OpticalSlider(
-                    label: "Exposure",
-                    value: maskParamBinding(instance: inst, key: "exposure", fallback: 0.0),
-                    range: -4.0...4.0,
-                    defaultValue: 0.0,
-                    unit: " EV",
-                    precision: 2,
-                    onEditingChanged: coalesceHandler
-                )
-
-                OpticalSlider(
-                    label: "Feather / Edge Diffusion",
-                    value: maskFeatherBinding(instance: inst),
-                    range: 0.002...0.5,
-                    defaultValue: 0.02,
-                    precision: 3,
-                    onEditingChanged: coalesceHandler
-                )
-
-                OpticalSlider(
-                    label: "Opacity",
-                    value: maskOpacityBinding(instance: inst),
-                    range: 0.0...100.0,
-                    defaultValue: 100.0,
-                    unit: "%",
-                    precision: 0,
-                    onEditingChanged: coalesceHandler
-                )
-
-                HStack(spacing: BTSpace.xs) {
-                    Button {
-                        toggleMaskInvert(instance: inst)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "circle.lefthalf.filled")
-                                .font(.system(size: 10.5))
-                            Text(maskIsInverted(instance: inst) ? "Invert: On" : "Invert: Off")
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        .foregroundStyle(maskIsInverted(instance: inst) ? BTTheme.accentCyan : BTTheme.textSecondary)
-                        .padding(.horizontal, 9)
-                        .frame(height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: BTRadius.md)
-                                .fill(maskIsInverted(instance: inst) ? BTTheme.accentCyan.opacity(0.16) : BTTheme.controlSurface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: BTRadius.md)
-                                .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 0)
-
-                    let mode = maskedLayers.first(where: { $0.instance == inst })?.mask?["ai"]?.objectValue?["mode"]?.stringValue ?? "subject"
-                    Text(mode.uppercased())
-                        .font(BTTheme.fontBadge)
-                        .foregroundStyle(BTTheme.textMuted)
-                        .lineLimit(1)
-                }
-            }
+            DarkroomAiMaskPanel(doc: doc, selectedMaskInstance: $selectedMaskInstance, includeClickPinButton: true)
         }
     }
 
@@ -1270,43 +944,6 @@ public struct FocusIntentPrototype: View {
         .help("\(title) modules")
     }
 
-    private var toneMapperSegmented: some View {
-        HStack(spacing: 2) {
-            toneMapperChip("AgX", op: "agx")
-            toneMapperChip("Sigmoid", op: "sigmoid")
-            toneMapperChip("Filmic", op: "filmicrgb")
-        }
-        .padding(2)
-        .background(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .fill(BTTheme.chromeBase)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-        )
-    }
-
-    private func toneMapperChip(_ title: String, op: String) -> some View {
-        let active = doc.activeToneMapper == op
-        return Button {
-            doc.setToneMapper(op)
-        } label: {
-            Text(title)
-                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? BTTheme.canvasWell : BTTheme.textSecondary)
-                .frame(maxWidth: .infinity)
-                .frame(height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.sm)
-                        .fill(active ? BTTheme.accentAmber : Color.clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("\(title) tone mapping")
-    }
-
     // MARK: Active Stack Pill Strip (workflow vs pixelpipe)
 
     private var activeStackStrip: some View {
@@ -1389,7 +1026,7 @@ public struct FocusIntentPrototype: View {
     }
 
     private func stackChip(_ item: PipeOpInstance, position: Int) -> some View {
-        let name = displayName(for: item.op)
+        let name = doc.displayName(for: item.op)
         let isExpanded = expandedOp == item.op && item.instance == 0
         return HStack(spacing: BTSpace.xs) {
             Text(String(format: "%02d", position + 1))
@@ -1535,184 +1172,6 @@ public struct FocusIntentPrototype: View {
         doc.pushToEngine()
     }
 
-    // MARK: Tab 2 — Masking (Layer-Style Local Adjustments)
-
-    private var maskedLayers: [PipeOpInstance] {
-        doc.maskedExposureInstances().filter { $0.mask != nil }
-    }
-
-    private var activeMaskInstance: Int? {
-        if let selected = selectedMaskInstance, maskedLayers.contains(where: { $0.instance == selected }) {
-            return selected
-        }
-        return maskedLayers.first?.instance
-    }
-
-    private func maskAddButton(_ title: String, symbol: String, mode: String) -> some View {
-        Button {
-            addMaskLayer(mode: mode)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.system(size: 10.5, weight: .medium))
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(BTTheme.textPrimary)
-            .padding(.horizontal, BTSpace.sm)
-            .frame(height: 28)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .fill(BTTheme.controlSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Add a \(title) mask layer")
-    }
-
-    private func maskLayerRow(_ layer: PipeOpInstance) -> some View {
-        let isSelected = activeMaskInstance == layer.instance
-        let mode = layer.mask?["ai"]?.objectValue?["mode"]?.stringValue ?? "subject"
-        let inverted = layer.mask?["ai"]?.objectValue?["invert"]?.boolValue ?? false
-        return HStack(spacing: BTSpace.xs) {
-            Button {
-                doc.setOpEnabled("exposure", instance: layer.instance, !layer.enabled)
-            } label: {
-                Image(systemName: layer.enabled ? "eye" : "eye.slash")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(layer.enabled ? BTTheme.accentCyan : BTTheme.textMuted)
-                    .frame(width: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(layer.enabled ? "Disable mask layer" : "Enable mask layer")
-
-            Button {
-                selectedMaskInstance = layer.instance
-            } label: {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(layer.multiName.isEmpty ? mode.capitalized : layer.multiName)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(isSelected ? BTTheme.textPrimary : BTTheme.textSecondary)
-                    HStack(spacing: 3) {
-                        Text(mode.uppercased())
-                            .font(BTTheme.fontBadge)
-                            .foregroundStyle(BTTheme.textMuted)
-                        if inverted {
-                            Text("INVERTED")
-                                .font(BTTheme.fontBadge)
-                                .foregroundStyle(BTTheme.accentCyan)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                doc.removeOpInstance("exposure", instance: layer.instance)
-                if selectedMaskInstance == layer.instance {
-                    selectedMaskInstance = nil
-                }
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 10))
-                    .foregroundStyle(BTTheme.textMuted)
-                    .frame(width: 18)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Delete mask layer")
-        }
-        .padding(.horizontal, BTSpace.sm)
-        .frame(height: 34)
-        .background(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .fill(isSelected ? BTTheme.accentCyan.opacity(0.12) : BTTheme.chromeBase)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .strokeBorder(isSelected ? BTTheme.accentCyan.opacity(0.4) : BTTheme.hairline, lineWidth: 0.75)
-        )
-    }
-
-    private func addMaskLayer(mode: String) {
-        let instance = doc.addMaskedExposureLayer(
-            name: "AI \(mode.capitalized)",
-            mode: mode,
-            boostEv: 0.55,
-            invert: false
-        )
-        selectedMaskInstance = instance
-    }
-
-    private func maskParamBinding(instance: Int, key: String, fallback: Double) -> Binding<Double> {
-        Binding(
-            get: { doc.paramDouble(op: "exposure", instance: instance, key: key, fallback: fallback) },
-            set: { doc.setParam(op: "exposure", instance: instance, key: key, value: .double($0)) }
-        )
-    }
-
-    private func maskFeatherBinding(instance: Int) -> Binding<Double> {
-        Binding(
-            get: {
-                doc.ops.first { $0.op == "exposure" && $0.instance == instance }?
-                    .mask?["ai"]?.objectValue?["feather"]?.doubleValue ?? 0.02
-            },
-            set: { newValue in
-                guard let idx = doc.ops.firstIndex(where: { $0.op == "exposure" && $0.instance == instance }) else { return }
-                var mask = doc.ops[idx].mask ?? [:]
-                var ai = mask["ai"]?.objectValue ?? [:]
-                ai["feather"] = .double(newValue)
-                mask["ai"] = .object(ai)
-                doc.ops[idx].mask = mask
-                doc.pushToEngine()
-            }
-        )
-    }
-
-    private func maskOpacityBinding(instance: Int) -> Binding<Double> {
-        Binding(
-            get: {
-                doc.ops.first { $0.op == "exposure" && $0.instance == instance }?
-                    .mask?["opacity"]?.doubleValue ?? 100.0
-            },
-            set: { newValue in
-                guard let idx = doc.ops.firstIndex(where: { $0.op == "exposure" && $0.instance == instance }) else { return }
-                var mask = doc.ops[idx].mask ?? [:]
-                mask["opacity"] = .double(newValue)
-                doc.ops[idx].mask = mask
-                doc.pushToEngine()
-            }
-        )
-    }
-
-    private func maskIsInverted(instance: Int) -> Bool {
-        doc.ops.first { $0.op == "exposure" && $0.instance == instance }?
-            .mask?["ai"]?.objectValue?["invert"]?.boolValue ?? false
-    }
-
-    private func toggleMaskInvert(instance: Int) {
-        guard let idx = doc.ops.firstIndex(where: { $0.op == "exposure" && $0.instance == instance }) else { return }
-        let next = !maskIsInverted(instance: instance)
-        var mask = doc.ops[idx].mask ?? [:]
-        var ai = mask["ai"]?.objectValue ?? [:]
-        ai["invert"] = .bool(next)
-        mask["ai"] = .object(ai)
-        mask["invert"] = .bool(next)
-        doc.beginCoalescedEdit()
-        doc.ops[idx].mask = mask
-        doc.endCoalescedEdit()
-        doc.pushToEngine()
-    }
-
     private func applyDisplayNow() {
         if let eng = doc.engine {
             bt_set_display_options(
@@ -1821,426 +1280,876 @@ public struct FocusIntentPrototype: View {
         )
     }
 
-    // MARK: ⌘K Command & Module Palette
-
-    private var paletteActions: [FocusPaletteItem] {
-        [
-            FocusPaletteItem(
-                id: "action.autograde",
-                title: "Auto-Grade",
-                subtitle: "Solve exposure, tone and color into editable modules",
-                symbol: "wand.and.stars",
-                badge: "Action"
-            ) {
-                doc.runAutoGrade(impact: Float(autoImpact))
-            },
-            FocusPaletteItem(
-                id: "action.matchlook",
-                title: "Match Look…",
-                subtitle: "Copy the look of a reference photo or .btgrade",
-                symbol: "square.on.square.dashed",
-                badge: "Action"
-            ) {
-                presentMatchLook()
-            },
-            FocusPaletteItem(
-                id: "action.split",
-                title: "Toggle Split Compare",
-                subtitle: "Draggable before/after curtain across the canvas",
-                symbol: "rectangle.lefthalf.inset.filled",
-                badge: doc.compareMode == .splitWipe ? "On" : "Action"
-            ) {
-                doc.compareMode = doc.compareMode == .splitWipe ? .off : .splitWipe
-            },
-            FocusPaletteItem(
-                id: "action.sidebyside",
-                title: "Toggle Side-by-Side",
-                subtitle: "Original and edited frames side by side",
-                symbol: "rectangle.split.2x1",
-                badge: doc.compareMode == .sideBySide ? "On" : "Action"
-            ) {
-                doc.compareMode = doc.compareMode == .sideBySide ? .off : .sideBySide
-            },
-            FocusPaletteItem(
-                id: "action.crop",
-                title: "Toggle Crop",
-                subtitle: "On-canvas crop and straighten with aspect pills",
-                symbol: "crop",
-                badge: doc.cropModeActive ? "On" : "Action"
-            ) {
-                doc.setCropMode(!doc.cropModeActive)
-            },
-            FocusPaletteItem(
-                id: "action.subjectmask",
-                title: "AI Subject Mask",
-                subtitle: "One-click Neural Engine subject selection with exposure boost",
-                symbol: "person.fill",
-                badge: "AI"
-            ) {
-                addMaskLayer(mode: "subject")
-                doc.activeDevelopTab = FocusTab.masks.rawValue
-            },
-            FocusPaletteItem(
-                id: "action.skymask",
-                title: "AI Sky Mask",
-                subtitle: "Select the sky and grade it independently",
-                symbol: "cloud.sun.fill",
-                badge: "AI"
-            ) {
-                addMaskLayer(mode: "sky")
-                doc.activeDevelopTab = FocusTab.masks.rawValue
-            },
-            FocusPaletteItem(
-                id: "action.export",
-                title: "Export Full-Res",
-                subtitle: "Apple Media Engine HEIC/JPEG or 16-bit PNG/TIFF",
-                symbol: "arrow.up.right.square",
-                badge: "Action"
-            ) {
-                presentExportFull()
-            },
-            FocusPaletteItem(
-                id: "action.exporthdr",
-                title: "Export HDR Gain Map",
-                subtitle: "ISO 21496-1 adaptive HDR delivery",
-                symbol: "sparkles.rectangle.stack",
-                badge: "Action"
-            ) {
-                presentExportHdr()
-            },
-            FocusPaletteItem(
-                id: "action.savegrade",
-                title: "Save .btgrade Grade",
-                subtitle: "Native .btgrade sidecar for this photo",
-                symbol: "square.and.arrow.down",
-                badge: "Action"
-            ) {
-                presentSaveGrade()
-            },
-            FocusPaletteItem(
-                id: "action.sync",
-                title: "Sync Edits to All Picks",
-                subtitle: "Batch-write the current look to every picked photo",
-                symbol: "square.stack.3d.up",
-                badge: "Batch"
-            ) {
-                doc.syncEditsToPicks()
-            },
-            FocusPaletteItem(
-                id: "action.reset",
-                title: "Reset All Edits",
-                subtitle: "Return the pipeline to its neutral baseline",
-                symbol: "arrow.counterclockwise",
-                badge: "Action"
-            ) {
-                doc.resetEdits()
-            },
-            FocusPaletteItem(
-                id: "action.inspector",
-                title: "Toggle Solo Canvas",
-                subtitle: "Hide the inspector for a pure full-bleed canvas (Tab)",
-                symbol: "rectangle.center.inset.filled",
-                badge: doc.isSoloCanvas ? "On" : "Action"
-            ) {
-                withAnimation(.easeOut(duration: 0.18)) { doc.isSoloCanvas.toggle() }
-            }
-        ]
-    }
-
-    private var paletteResults: [FocusPaletteItem] {
-        let query = paletteQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let actions = paletteActions.filter { item in
-            query.isEmpty
-                || item.title.lowercased().contains(query)
-                || item.subtitle.lowercased().contains(query)
-        }
-        let modules = ModuleCatalog.search(query).prefix(query.isEmpty ? 8 : 24).map { spec in
-            FocusPaletteItem(
-                id: "module.\(spec.op)",
-                title: spec.displayName,
-                subtitle: spec.summary,
-                symbol: spec.category.symbolName,
-                badge: spec.tier == 1 ? "Core" : "Module"
-            ) {
-                activateModule(spec)
-            }
-        }
-        return actions + modules
-    }
-
-    private func activateModule(_ spec: ModuleSpec) {
-        doc.setOpEnabled(spec.op, true)
-        doc.activeDevelopTab = FocusTab.all.rawValue
-        categoryFilter = nil
-        catalogQuery = ""
-        expandedOp = spec.op
-        doc.showToast("\(spec.displayName) active")
-    }
-
-    private var commandPaletteOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.55)
-                .ignoresSafeArea()
-                .onTapGesture { dismissPalette() }
-
-            VStack(spacing: 0) {
-                HStack(spacing: BTSpace.sm) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(BTTheme.textMuted)
-                    TextField("Search actions and all 46 modules…", text: $paletteQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(BTTheme.textPrimary)
-                        .focused($paletteFocused)
-                        .onSubmit { runSelectedPaletteItem() }
-                        .onChange(of: paletteQuery) { _, _ in paletteSelection = 0 }
-                    Text("ESC")
-                        .font(BTTheme.fontBadge)
-                        .foregroundStyle(BTTheme.textMuted)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 3).fill(BTTheme.controlSurface)
-                        )
-                }
-                .padding(.horizontal, BTSpace.md)
-                .frame(height: 46)
-
-                Rectangle().fill(BTTheme.hairline).frame(height: 1)
-
-                let results = paletteResults
-                if results.isEmpty {
-                    VStack(spacing: BTSpace.xs) {
-                        Image(systemName: "questionmark.circle")
-                            .font(.system(size: 16))
-                            .foregroundStyle(BTTheme.textMuted)
-                        Text("No match for “\(paletteQuery)”")
-                            .font(BTTheme.fontLabel)
-                            .foregroundStyle(BTTheme.textMuted)
-                        Text("Try “dehaze”, “sharpen”, “film”, “noise” or “exposure”.")
-                            .font(BTTheme.fontCaption)
-                            .foregroundStyle(BTTheme.textMuted)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, BTSpace.xl)
-                } else {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: Self.paletteRowSpacing) {
-                            ForEach(Array(results.prefix(18).enumerated()), id: \.element.id) { index, item in
-                                paletteRow(item, index: index)
-                            }
-                            Color.clear.frame(height: Self.paletteRowHeight - Self.paletteRowSpacing)
-                        }
-                        .padding(BTSpace.xs)
-                    }
-                    .frame(height: Self.paletteListHeight)
-                }
-
-                Rectangle().fill(BTTheme.hairline).frame(height: 1)
-
-                HStack(spacing: BTSpace.md) {
-                    paletteHint("↩", "Run")
-                    paletteHint("⌘K", "Toggle")
-                    Spacer(minLength: 0)
-                    Text("\(results.count) result\(results.count == 1 ? "" : "s")")
-                        .font(BTTheme.fontCaption)
-                        .foregroundStyle(BTTheme.textMuted)
-                }
-                .padding(.horizontal, BTSpace.md)
-                .frame(height: 30)
-            }
-            .frame(width: 560)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.lg, style: .continuous)
-                    .fill(BTTheme.chromeBase)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.lg, style: .continuous)
-                    .strokeBorder(BTTheme.hairlineStrong, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: BTRadius.lg, style: .continuous))
-            .shadow(color: .black.opacity(0.55), radius: 34, y: 12)
-            .onAppear { paletteFocused = true }
-        }
-        .onExitCommand { dismissPalette() }
-    }
-
-    private func paletteRow(_ item: FocusPaletteItem, index: Int) -> some View {
-        let selected = index == paletteSelection
-        return Button {
-            paletteSelection = index
-            item.run()
-            dismissPalette()
-        } label: {
-            HStack(spacing: BTSpace.sm) {
-                Image(systemName: item.symbol)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(selected ? BTTheme.accentAmber : BTTheme.textSecondary)
-                    .frame(width: 18)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.title)
-                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(BTTheme.textPrimary)
-                        .lineLimit(1)
-                    Text(item.subtitle)
-                        .font(BTTheme.fontCaption)
-                        .foregroundStyle(BTTheme.textMuted)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: BTSpace.sm)
-
-                if let badge = item.badge {
-                    DarkroomBadge(
-                        badge,
-                        tint: badge == "Action" || badge == "On" ? BTTheme.accentAmber : BTTheme.accentCyan
-                    )
-                }
-            }
-            .padding(.horizontal, BTSpace.sm)
-            .frame(height: 38)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .fill(selected ? BTTheme.controlSurface : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func paletteHint(_ key: String, _ label: String) -> some View {
-        HStack(spacing: 3) {
-            Text(key)
-                .font(BTTheme.fontBadge)
-                .foregroundStyle(BTTheme.textSecondary)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1.5)
-                .background(RoundedRectangle(cornerRadius: 3).fill(BTTheme.controlSurface))
-            Text(label)
-                .font(BTTheme.fontCaption)
-                .foregroundStyle(BTTheme.textMuted)
-        }
-    }
-
-    private func runSelectedPaletteItem() {
-        let results = paletteResults
-        guard results.indices.contains(paletteSelection) else {
-            if let first = results.first {
-                first.run()
-                dismissPalette()
-            }
-            return
-        }
-        results[paletteSelection].run()
-        dismissPalette()
-    }
-
-    private func dismissPalette() {
-        paletteQuery = ""
-        paletteSelection = 0
-        showCommandPalette = false
-    }
-
-    // MARK: Shared Helpers
-
-    private func binding(op: String, instance: Int = 0, key: String, fallback: Double) -> Binding<Double> {
-        Binding(
-            get: { doc.paramDouble(op: op, instance: instance, key: key, fallback: fallback) },
-            set: { doc.setParam(op: op, instance: instance, key: key, value: .double($0)) }
-        )
-    }
-
-    private var coalesceHandler: (Bool) -> Void {
-        { editing in
-            if editing { doc.beginCoalescedEdit() } else { doc.endCoalescedEdit() }
-        }
-    }
-
-    private func toneEqBinding(lowBands: Bool) -> Binding<Double> {
-        Binding(
-            get: {
-                let bands = doc.paramArray(op: "toneequal", key: "ev", count: 9, fallback: 0.0)
-                return lowBands
-                    ? (bands[0] + bands[1] + bands[2]) / 3.0
-                    : (bands[6] + bands[7] + bands[8]) / 3.0
-            },
-            set: { newValue in
-                var bands = doc.paramArray(op: "toneequal", key: "ev", count: 9, fallback: 0.0)
-                let targets = lowBands ? [0, 1, 2] : [6, 7, 8]
-                for index in targets where bands.indices.contains(index) {
-                    bands[index] = min(2.0, max(-2.0, newValue))
-                }
-                doc.setParam(op: "toneequal", key: "ev", value: .array(bands.map { JSONVal.double($0) }))
-            }
-        )
-    }
-
-    private func displayName(for op: String) -> String {
-        ModuleCatalog.spec(for: op)?.displayName ?? op
-    }
-
     private func sectionLabel(_ text: String) -> some View {
         Text(text.uppercased())
             .font(BTTheme.fontSection)
             .tracking(0.8)
             .foregroundStyle(BTTheme.textSecondary)
     }
+}
 
-    private func subSectionLabel(_ text: String) -> some View {
-        Text(text)
-            .font(BTTheme.fontLabel)
+// MARK: - Shared Darkroom Panel Building Blocks (Develop + Canvas)
+
+fileprivate struct DarkroomToneSliders: View {
+    @Bindable var doc: PipeDocument
+    var contrastFallback: Double = 0.0
+
+    var body: some View {
+        OpticalSlider(
+            label: "Exposure",
+            value: doc.doubleBinding(op: "exposure", key: "exposure", fallback: 0.0),
+            range: -5.0...5.0,
+            defaultValue: 0.0,
+            unit: " EV",
+            precision: 2,
+            onEditingChanged: doc.coalesceHandler
+        )
+        OpticalSlider(
+            label: "Contrast",
+            value: doc.doubleBinding(op: "colorbalancergb", key: "contrast", fallback: contrastFallback),
+            range: -0.5...0.6,
+            defaultValue: contrastFallback,
+            precision: 2,
+            onEditingChanged: doc.coalesceHandler
+        )
+        OpticalSlider(
+            label: "Highlights",
+            value: doc.toneEqBinding(lowBands: false),
+            range: -2.0...2.0,
+            defaultValue: 0.0,
+            unit: " EV",
+            precision: 2,
+            onEditingChanged: doc.coalesceHandler
+        )
+        OpticalSlider(
+            label: "Shadows",
+            value: doc.toneEqBinding(lowBands: true),
+            range: -2.0...2.0,
+            defaultValue: 0.0,
+            unit: " EV",
+            precision: 2,
+            onEditingChanged: doc.coalesceHandler
+        )
+        OpticalSlider(
+            label: "Black Point",
+            value: doc.doubleBinding(op: "exposure", key: "black", fallback: 0.0),
+            range: -0.1...0.1,
+            defaultValue: 0.0,
+            precision: 4,
+            onEditingChanged: doc.coalesceHandler
+        )
+    }
+}
+
+fileprivate struct DarkroomWhiteBalanceSliders: View {
+    @Bindable var doc: PipeDocument
+
+    var body: some View {
+        OpticalSlider(
+            label: "Temperature",
+            value: doc.doubleBinding(op: "channelmixerrgb", key: "temperature", fallback: 5003.0),
+            range: 2000.0...12000.0,
+            defaultValue: 5003.0,
+            unit: " K",
+            precision: 0,
+            gradient: SliderGradient.temp.colors,
+            onEditingChanged: doc.coalesceHandler
+        )
+        OpticalSlider(
+            label: "Tint",
+            value: doc.doubleBinding(op: "channelmixerrgb", key: "y", fallback: 0.3290),
+            range: 0.15...0.65,
+            defaultValue: 0.3290,
+            precision: 4,
+            gradient: SliderGradient.tint.colors,
+            onEditingChanged: doc.coalesceHandler
+        )
+        OpticalSlider(
+            label: "Vibrance",
+            value: doc.doubleBinding(op: "colorbalancergb", key: "vibrance", fallback: 0.0),
+            range: -0.5...0.8,
+            defaultValue: 0.0,
+            precision: 2,
+            onEditingChanged: doc.coalesceHandler
+        )
+        OpticalSlider(
+            label: "Saturation",
+            value: doc.doubleBinding(op: "colorbalancergb", key: "saturation_global", fallback: 0.0),
+            range: -1.0...1.0,
+            defaultValue: 0.0,
+            precision: 2,
+            gradient: SliderGradient.saturation.colors,
+            onEditingChanged: doc.coalesceHandler
+        )
+    }
+}
+
+fileprivate struct DarkroomAiMaskPanel: View {
+    @Bindable var doc: PipeDocument
+    @Binding var selectedMaskInstance: Int?
+    var includeClickPinButton: Bool = false
+
+    private var maskedLayers: [PipeOpInstance] {
+        doc.maskedExposureInstances().filter { $0.mask != nil || !includeClickPinButton }
+    }
+
+    private var activeMaskInstance: Int? {
+        if let sel = selectedMaskInstance, maskedLayers.contains(where: { $0.instance == sel }) {
+            return sel
+        }
+        return maskedLayers.first?.instance
+    }
+
+    var body: some View {
+        Text("ADD A MASK")
+            .font(BTTheme.fontSection)
+            .tracking(0.8)
             .foregroundStyle(BTTheme.textSecondary)
+
+        SchemaFlowRow(spacing: BTSpace.xs) {
+            maskAddButton("Subject", symbol: "person.fill", mode: "subject")
+            maskAddButton("Sky", symbol: "cloud.sun.fill", mode: "sky")
+            maskAddButton("Skin", symbol: "face.smiling", mode: "skin")
+            maskAddButton("Background", symbol: "mountain.2.fill", mode: "background")
+            if includeClickPinButton {
+                maskAddButton("Click Pin", symbol: "hand.point.up.left", mode: "point")
+            }
+        }
+
+        Button {
+            doc.aiMaskPickMode.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: includeClickPinButton ? "scope" : "hand.point.up.left")
+                    .font(.system(size: 11, weight: .medium))
+                Text(doc.aiMaskPickMode
+                     ? (includeClickPinButton ? "Click on Photo\u{2026} (active)" : "Click on Canvas\u{2026} (active)")
+                     : (includeClickPinButton ? "Place Pins on Photo" : "Click on Canvas\u{2026}"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(doc.aiMaskPickMode ? BTTheme.canvasWell : BTTheme.textPrimary)
+            .padding(.horizontal, BTSpace.sm)
+            .frame(height: 30)
+            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(doc.aiMaskPickMode ? BTTheme.accentCyan : BTTheme.controlSurface))
+            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(doc.aiMaskPickMode ? Color.clear : BTTheme.hairline, lineWidth: 0.75))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        if doc.aiMaskPickMode {
+            Text("Click anywhere on the photo to place pins. Option-click adds an exclude pin.")
+                .font(BTTheme.fontCaption)
+                .foregroundStyle(BTTheme.accentCyan)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        Divider().overlay(BTTheme.hairline)
+
+        HStack(spacing: BTSpace.xs) {
+            Text("MASK LAYERS")
+                .font(BTTheme.fontSection)
+                .tracking(0.8)
+                .foregroundStyle(BTTheme.textSecondary)
+            DarkroomBadge("\(maskedLayers.count)", tint: BTTheme.accentCyan)
+            Spacer(minLength: 0)
+        }
+
+        if maskedLayers.isEmpty {
+            Text("No local adjustments yet. Pick a subject above — every mask is a real, removable layer.")
+                .font(BTTheme.fontCaption)
+                .foregroundStyle(BTTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            VStack(spacing: BTSpace.xs) {
+                ForEach(maskedLayers) { layer in
+                    maskLayerRow(layer)
+                }
+            }
+        }
+
+        if let inst = activeMaskInstance {
+            Divider().overlay(BTTheme.hairline)
+            Text("SELECTED MASK")
+                .font(BTTheme.fontSection)
+                .tracking(0.8)
+                .foregroundStyle(BTTheme.textSecondary)
+
+            OpticalSlider(
+                label: "Exposure",
+                value: doc.doubleBinding(op: "exposure", instance: inst, key: "exposure", fallback: 0.55),
+                range: -4.0...4.0,
+                defaultValue: 0.0,
+                unit: " EV",
+                precision: 2,
+                onEditingChanged: doc.coalesceHandler
+            )
+            OpticalSlider(
+                label: "Feather / Edge Diffusion",
+                value: doc.maskFeatherBinding(instance: inst),
+                range: 0.002...0.5,
+                defaultValue: 0.02,
+                precision: 3,
+                onEditingChanged: doc.coalesceHandler
+            )
+            OpticalSlider(
+                label: "Opacity",
+                value: doc.maskOpacityBinding(instance: inst),
+                range: 0.0...100.0,
+                defaultValue: 100.0,
+                unit: "%",
+                precision: 0,
+                onEditingChanged: doc.coalesceHandler
+            )
+
+            HStack(spacing: BTSpace.xs) {
+                Button {
+                    doc.toggleMaskInvert(instance: inst)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "circle.lefthalf.filled")
+                            .font(.system(size: 10.5))
+                        Text(doc.isMaskInverted(instance: inst) ? "Invert: On" : "Invert: Off")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(doc.isMaskInverted(instance: inst) ? BTTheme.accentCyan : BTTheme.textSecondary)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(doc.isMaskInverted(instance: inst) ? BTTheme.accentCyan.opacity(0.16) : BTTheme.controlSurface))
+                    .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+
+                let mode = maskedLayers.first(where: { $0.instance == inst })?.mask?["ai"]?.objectValue?["mode"]?.stringValue ?? "subject"
+                Text(mode.uppercased())
+                    .font(BTTheme.fontBadge)
+                    .foregroundStyle(BTTheme.textMuted)
+                    .lineLimit(1)
+            }
+        }
     }
 
-    // MARK: Panels
-
-    private func presentMatchLook() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Match"
-        panel.message = "Choose a reference image to copy its look"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        doc.runMatchLook(refURL: url, impact: Float(autoImpact))
+    private func maskAddButton(_ title: String, symbol: String, mode: String) -> some View {
+        Button {
+            selectedMaskInstance = doc.addMaskedExposureLayer(
+                name: "AI \(mode.capitalized)",
+                mode: mode,
+                boostEv: 0.55,
+                invert: false
+            )
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(BTTheme.textPrimary)
+            .padding(.horizontal, BTSpace.sm)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.controlSurface))
+            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Add a \(title) mask layer")
     }
 
-    private func presentSaveGrade() {
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = defaultBaseName() + ".btgrade"
-        panel.prompt = "Save"
-        panel.message = "Save a native Blazingtable .btgrade grade sidecar"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        doc.saveGrade(to: url)
+    private func maskLayerRow(_ layer: PipeOpInstance) -> some View {
+        let isSelected = activeMaskInstance == layer.instance
+        let mode = layer.mask?["ai"]?.objectValue?["mode"]?.stringValue ?? "subject"
+        let inverted = layer.mask?["ai"]?.objectValue?["invert"]?.boolValue ?? false
+        return HStack(spacing: BTSpace.xs) {
+            Button {
+                doc.setOpEnabled("exposure", instance: layer.instance, !layer.enabled)
+            } label: {
+                Image(systemName: layer.enabled ? "eye" : "eye.slash")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(layer.enabled ? BTTheme.accentCyan : BTTheme.textMuted)
+                    .frame(width: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                selectedMaskInstance = layer.instance
+            } label: {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(layer.multiName.isEmpty ? mode.capitalized : layer.multiName)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(isSelected ? BTTheme.textPrimary : BTTheme.textSecondary)
+                    HStack(spacing: 3) {
+                        Text(mode.uppercased())
+                            .font(BTTheme.fontBadge)
+                            .foregroundStyle(BTTheme.textMuted)
+                        if inverted {
+                            Text("INVERTED")
+                                .font(BTTheme.fontBadge)
+                                .foregroundStyle(BTTheme.accentCyan)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                doc.removeOpInstance("exposure", instance: layer.instance)
+                if selectedMaskInstance == layer.instance {
+                    selectedMaskInstance = nil
+                }
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 10))
+                    .foregroundStyle(BTTheme.textMuted)
+                    .frame(width: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, BTSpace.sm)
+        .frame(height: 34)
+        .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(isSelected ? BTTheme.accentCyan.opacity(0.12) : BTTheme.chromeBase))
+        .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(isSelected ? BTTheme.accentCyan.opacity(0.4) : BTTheme.hairline, lineWidth: 0.75))
+    }
+}
+
+// MARK: - Canvas-First Floating Darkroom Workspace (Consolidated into Shared Shell)
+
+fileprivate enum ApertureIntent: String, CaseIterable, Identifiable {
+    case auto, light, color, aiMask, crop, detail, catalog
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto:    return "Auto"
+        case .light:   return "Light"
+        case .color:   return "Color"
+        case .aiMask:  return "AI Mask"
+        case .crop:    return "Crop"
+        case .detail:  return "Detail"
+        case .catalog: return "All 46"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .auto:    return "wand.and.stars"
+        case .light:   return "sun.max"
+        case .color:   return "paintpalette"
+        case .aiMask:  return "circle.lefthalf.filled"
+        case .crop:    return "crop"
+        case .detail:  return "sparkles"
+        case .catalog: return "square.grid.2x2"
+        }
+    }
+    var accent: Color { self == .aiMask ? BTTheme.accentCyan : BTTheme.accentAmber }
+}
+
+fileprivate enum ApertureScrubChip: String, CaseIterable, Identifiable {
+    case exposure, contrast, shadows, highlights, saturation
+
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+    var unit: String {
+        switch self {
+        case .exposure, .shadows, .highlights: return " EV"
+        default: return ""
+        }
+    }
+    var sensitivity: Double {
+        switch self {
+        case .contrast, .shadows, .highlights: return 0.008
+        default: return 0.006
+        }
+    }
+}
+
+fileprivate enum ApertureColorDeck: String, CaseIterable, Identifiable {
+    case wheels, hsl
+
+    var id: String { rawValue }
+    var title: String { self == .wheels ? "Wheels" : "HSL" }
+    var symbol: String { self == .wheels ? "circle.grid.cross" : "paintpalette" }
+}
+
+public struct ApertureCanvasPrototype: View {
+    @Bindable var doc: PipeDocument
+
+    @State private var studioPanel = 0
+    @State private var activeIntent: ApertureIntent?
+    @State private var showScopePill: Bool = true
+    @State private var catalogQuery: String = ""
+    @State private var expandedOp: String?
+    @State private var showToneCurve: Bool = false
+    @State private var colorDeck: ApertureColorDeck = .wheels
+    @State private var scrubChip: ApertureScrubChip = .exposure
+    @State private var scrubStartValue: Double?
+    @State private var scrubLiveValue: Double?
+    @State private var isScrubbing: Bool = false
+    @State private var selectedMaskInstance: Int?
+
+    public init(doc: PipeDocument) {
+        self._doc = Bindable(doc)
     }
 
-    private func presentExportFull() {
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = defaultBaseName() + ".tiff"
-        panel.prompt = "Export"
-        panel.message = "Export full resolution"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let bpp = url.pathExtension.lowercased() == "png" || url.pathExtension.lowercased() == "tiff" ? 16 : 8
-        doc.exportFull(to: url, quality: 95, bpp: bpp)
+    private let cardWidth: CGFloat = 344
+    private let filmstripHeight: CGFloat = 96
+
+    private var bottomInset: CGFloat {
+        BTSpace.lg + 50 + (doc.showFilmstrip ? filmstripHeight + BTSpace.sm : 0)
     }
 
-    private func presentExportHdr() {
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = defaultBaseName() + "_hdr.heic"
-        panel.prompt = "Export HDR"
-        panel.message = "Export an ISO 21496-1 adaptive HDR gain map"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        doc.exportHdrGainMap(to: url, headroom: doc.hdrHeadroomEv, quality: 95)
+    public var body: some View {
+        ZStack {
+            BTTheme.canvasWell.ignoresSafeArea()
+            DarkroomCanvasContainer(doc: doc)
+
+            if doc.directCanvasScrubMode && doc.currentPhotoURL != nil {
+                directScrubLayer
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    scopeAndDisplayPill
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, BTSpace.lg + BTSpace.xs)
+            .padding(.top, BTSpace.lg)
+
+            VStack(spacing: BTSpace.sm) {
+                Spacer(minLength: 0)
+                HStack(alignment: .bottom, spacing: BTSpace.md) {
+                    Spacer(minLength: 0)
+                    if studioPanel == 1 {
+                        BranchGraphView(doc: doc).frame(width: cardWidth, height: 430)
+                    } else if studioPanel == 2 {
+                        AIEditLedgerView(doc: doc).frame(width: cardWidth, height: 430)
+                    } else if let intent = activeIntent {
+                        inspectorCard(for: intent)
+                    }
+                }
+                .padding(.horizontal, BTSpace.lg)
+
+                if doc.directCanvasScrubMode { scrubChipBar }
+                dockBar
+
+                if doc.showFilmstrip {
+                    DarkroomFilmstrip(doc: doc, cellWidth: 74, cellHeight: 56, cornerRadius: BTRadius.lg)
+                        .frame(height: filmstripHeight)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, BTSpace.lg)
+            .padding(.bottom, BTSpace.lg)
+            .animation(.easeOut(duration: 0.18), value: doc.showFilmstrip)
+            .animation(.easeOut(duration: 0.16), value: activeIntent)
+
+            if isScrubbing, let live = scrubLiveValue {
+                scrubValuePill(live)
+            }
+        }
+        .onChange(of: doc.currentPhotoURL) { _, _ in selectedMaskInstance = nil }
     }
 
-    private func defaultBaseName() -> String {
-        guard let url = doc.currentPhotoURL else { return "blazingtable_export" }
-        return url.deletingPathExtension().lastPathComponent
+    private var scopeAndDisplayPill: some View {
+        VStack(alignment: .trailing, spacing: BTSpace.sm) {
+            HStack(spacing: BTSpace.xs) {
+                if showScopePill {
+                    LiveScopeView(histogram: doc.histogram, height: 62, showHeader: true)
+                        .frame(width: 236)
+                        .clipShape(RoundedRectangle(cornerRadius: BTRadius.md))
+                }
+                glassToggle("waveform.path.ecg", isOn: showScopePill, hint: "Collapse scopes") { showScopePill.toggle() }
+            }
+            .padding(6)
+            .background(glassPillBackground)
+
+            HStack(spacing: BTSpace.xs) {
+                glassToggle("sparkles", isOn: doc.edrEnabled, hint: "EDR extended-range display") {
+                    doc.edrEnabled.toggle(); doc.applyDisplayOptions()
+                }
+                glassToggle("exclamationmark.triangle", isOn: doc.clippingZebras, hint: "Clipping zebras (J)") {
+                    doc.clippingZebras.toggle(); doc.applyDisplayOptions()
+                }
+                glassToggle("rectangle.split.2x1", isOn: doc.compareMode == .splitWipe, hint: "Split wipe compare") {
+                    doc.compareMode = doc.compareMode == .splitWipe ? .off : .splitWipe
+                }
+                glassToggle("rectangle.split.2x1", isOn: doc.compareMode == .sideBySide, hint: "Side-by-side original") {
+                    doc.compareMode = doc.compareMode == .sideBySide ? .off : .sideBySide
+                }
+                glassToggle("camera.aperture", isOn: doc.autoLensEnabled, hint: "Auto lens correction") {
+                    doc.autoLensEnabled.toggle(); doc.applyDisplayOptions()
+                }
+                glassToggle("slider.horizontal.3", isOn: studioPanel == 0, hint: "Sliders") { studioPanel = 0 }
+                glassToggle("point.topleft.down.curvedto.point.bottomright.up", isOn: studioPanel == 1, hint: "Branch graph") {
+                    studioPanel = studioPanel == 1 ? 0 : 1
+                }
+                glassToggle("list.bullet.rectangle", isOn: studioPanel == 2, hint: "AI edit ledger") {
+                    studioPanel = studioPanel == 2 ? 0 : 2
+                }
+                glassToggle("film", isOn: doc.showFilmstrip, hint: "Filmstrip (F)") { doc.showFilmstrip.toggle() }
+            }
+            .padding(6)
+            .background(glassPillBackground)
+        }
+    }
+
+    private func glassToggle(_ symbol: String, isOn: Bool, hint: String, action: @escaping () -> Void) -> some View {
+        CompactIconToggle(
+            systemImage: symbol,
+            isOn: isOn,
+            tint: isOn ? BTTheme.accentAmber : BTTheme.textPrimary,
+            helpText: hint,
+            action: action
+        )
+    }
+
+    private var glassPillBackground: some View {
+        RoundedRectangle(cornerRadius: BTRadius.lg)
+            .fill(BTTheme.chromeBase.opacity(0.82))
+            .background(RoundedRectangle(cornerRadius: BTRadius.lg).fill(.ultraThinMaterial))
+            .overlay(RoundedRectangle(cornerRadius: BTRadius.lg).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+            .shadow(color: .black.opacity(0.35), radius: 14, y: 4)
+    }
+
+    private var dockBar: some View {
+        HStack(spacing: BTSpace.xs) {
+            ForEach(ApertureIntent.allCases) { intent in
+                dockButton(title: intent.title, symbol: intent.symbol, isActive: activeIntent == intent, accent: intent.accent) {
+                    activeIntent = (activeIntent == intent) ? nil : intent
+                }
+            }
+            Rectangle().fill(BTTheme.hairline).frame(width: 1, height: 20).padding(.horizontal, 2)
+            dockButton(title: "Direct Scrub", symbol: "hand.draw", isActive: doc.directCanvasScrubMode, accent: BTTheme.accentCyan) {
+                doc.directCanvasScrubMode.toggle()
+                if !doc.directCanvasScrubMode {
+                    isScrubbing = false; scrubLiveValue = nil; scrubStartValue = nil
+                }
+            }
+        }
+        .padding(.horizontal, BTSpace.sm)
+        .padding(.vertical, 5)
+        .background(glassPillBackground)
+    }
+
+    private func dockButton(title: String, symbol: String, isActive: Bool, accent: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 12, weight: .medium))
+                Text(title).font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+            }
+            .foregroundStyle(isActive ? accent : BTTheme.textSecondary)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(isActive ? accent.opacity(0.16) : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(isActive ? accent.opacity(0.42) : Color.clear, lineWidth: 0.75))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+    }
+
+    private var scrubChipBar: some View {
+        HStack(spacing: BTSpace.xs) {
+            Image(systemName: "arrow.up.and.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(BTTheme.textMuted)
+            ForEach(ApertureScrubChip.allCases) { chip in
+                let active = scrubChip == chip
+                Button { scrubChip = chip } label: {
+                    Text(chip.title)
+                        .font(.system(size: 11, weight: active ? .semibold : .regular))
+                        .foregroundStyle(active ? BTTheme.accentCyan : BTTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Capsule().fill(active ? BTTheme.accentCyan.opacity(0.16) : Color.clear))
+                        .overlay(Capsule().strokeBorder(active ? BTTheme.accentCyan.opacity(0.42) : BTTheme.hairline, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, BTSpace.sm)
+        .padding(.vertical, 4)
+        .background(glassPillBackground)
+    }
+
+    private var directScrubLayer: some View {
+        Rectangle()
+            .fill(Color.clear)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !isScrubbing {
+                            isScrubbing = true
+                            scrubStartValue = currentScrubValue()
+                            doc.beginCoalescedEdit()
+                        }
+                        let next = clampScrub((scrubStartValue ?? currentScrubValue()) - Double(value.translation.height) * scrubChip.sensitivity)
+                        applyScrubValue(next)
+                        scrubLiveValue = next
+                    }
+                    .onEnded { _ in
+                        doc.endCoalescedEdit()
+                        isScrubbing = false; scrubStartValue = nil; scrubLiveValue = nil
+                    }
+            )
+    }
+
+    private func currentScrubValue() -> Double {
+        switch scrubChip {
+        case .exposure: return doc.paramDouble(op: "exposure", key: "exposure", fallback: 0.0)
+        case .contrast: return doc.paramDouble(op: "colorbalancergb", key: "contrast", fallback: 0.08)
+        case .shadows:  return doc.toneEqBinding(lowBands: true).wrappedValue
+        case .highlights: return doc.toneEqBinding(lowBands: false).wrappedValue
+        case .saturation: return doc.paramDouble(op: "colorbalancergb", key: "saturation_global", fallback: 0.0)
+        }
+    }
+
+    private func clampScrub(_ value: Double) -> Double {
+        switch scrubChip {
+        case .exposure: return min(5.0, max(-5.0, value))
+        case .contrast: return min(0.6, max(-0.5, value))
+        case .shadows, .highlights: return min(2.0, max(-2.0, value))
+        case .saturation: return min(1.0, max(-1.0, value))
+        }
+    }
+
+    private func applyScrubValue(_ value: Double) {
+        switch scrubChip {
+        case .exposure: doc.setParam(op: "exposure", key: "exposure", value: .double(value))
+        case .contrast: doc.setParam(op: "colorbalancergb", key: "contrast", value: .double(value))
+        case .shadows:  doc.toneEqBinding(lowBands: true).wrappedValue = value
+        case .highlights: doc.toneEqBinding(lowBands: false).wrappedValue = value
+        case .saturation: doc.setParam(op: "colorbalancergb", key: "saturation_global", value: .double(value))
+        }
+    }
+
+    private func scrubValuePill(_ value: Double) -> some View {
+        let text = String(format: "%.2f%@", value, scrubChip.unit)
+        return VStack(spacing: 2) {
+            Text(scrubChip.title).font(BTTheme.fontCaption).foregroundStyle(BTTheme.textSecondary)
+            Text(value > 0 && !scrubChip.unit.isEmpty ? "+\(text)" : text)
+                .font(BTTheme.fontNumeric).foregroundStyle(BTTheme.textPrimary).monospacedDigit()
+        }
+        .padding(.horizontal, BTSpace.md).padding(.vertical, BTSpace.sm)
+        .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.chromeBase.opacity(0.92))
+            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.accentCyan.opacity(0.45), lineWidth: 0.75)))
+        .shadow(color: .black.opacity(0.4), radius: 12, y: 3)
+        .allowsHitTesting(false)
+    }
+
+    private func inspectorCard(for intent: ApertureIntent) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: BTSpace.sm) {
+                Image(systemName: intent.symbol).font(.system(size: 12, weight: .semibold)).foregroundStyle(intent.accent)
+                Text(intent.title).font(.system(size: 12, weight: .semibold)).foregroundStyle(BTTheme.textPrimary)
+                Spacer(minLength: 0)
+                Button { activeIntent = nil } label: {
+                    Image(systemName: "xmark").font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(BTTheme.textSecondary).frame(width: 20, height: 20).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, BTSpace.md).padding(.top, BTSpace.md).padding(.bottom, BTSpace.sm)
+
+            Rectangle().fill(BTTheme.hairline).frame(height: 0.75)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: BTSpace.md) {
+                    switch intent {
+                    case .auto:    autoPanel
+                    case .light:   lightPanel
+                    case .color:   colorPanel
+                    case .aiMask:  DarkroomAiMaskPanel(doc: doc, selectedMaskInstance: $selectedMaskInstance, includeClickPinButton: false)
+                    case .crop:    cropPanel
+                    case .detail:  detailPanel
+                    case .catalog: catalogPanel
+                    }
+                }
+                .padding(BTSpace.md)
+            }
+            .frame(maxHeight: 430)
+        }
+        .frame(width: cardWidth)
+        .background(RoundedRectangle(cornerRadius: BTRadius.lg).fill(BTTheme.panelSurface.opacity(0.9))
+            .background(RoundedRectangle(cornerRadius: BTRadius.lg).fill(.ultraThinMaterial))
+            .overlay(RoundedRectangle(cornerRadius: BTRadius.lg).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+            .shadow(color: .black.opacity(0.45), radius: 22, y: 8))
+        .padding(.bottom, bottomInset)
+    }
+
+    private var autoPanel: some View {
+        VStack(alignment: .leading, spacing: BTSpace.md) {
+            DarkroomPillButton("Auto-Grade", systemImage: "wand.and.stars", isActive: true) {
+                doc.runAutoGrade(impact: Float(doc.autoGradeImpact))
+            }
+            OpticalSlider(label: "Grade Impact", value: $doc.autoGradeImpact, range: 0.0...1.0, defaultValue: 1.0, unit: "%", precision: 0)
+            DarkroomPillButton("Match Look\u{2026}", systemImage: "square.on.square.dashed") {
+                doc.presentMatchLookPanel()
+            }
+            if let spec = ModuleCatalog.spec(for: "agx") {
+                cardLabel("Look Presets")
+                SchemaFlowRow(spacing: BTSpace.xs) {
+                    ForEach(spec.presets) { preset in
+                        Button { doc.applyPreset(op: spec.op, instance: 0, preset: preset) } label: {
+                            Text(preset.name).font(.system(size: 10.5, weight: .medium)).foregroundStyle(BTTheme.textPrimary)
+                                .padding(.horizontal, 8).frame(height: 22)
+                                .background(Capsule().fill(BTTheme.controlSurface))
+                                .overlay(Capsule().strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+            cardLabel("Active Pipeline")
+            HStack(spacing: BTSpace.xs) {
+                ForEach(doc.ops.filter(\.enabled)) { item in
+                    DarkroomBadge(doc.displayName(for: item.op), tint: BTTheme.textSecondary)
+                }
+            }
+            DarkroomPillButton("Reset All Edits", systemImage: "arrow.counterclockwise") { doc.resetEdits() }
+        }
+    }
+
+    private var lightPanel: some View {
+        VStack(alignment: .leading, spacing: BTSpace.md) {
+            DarkroomToneSliders(doc: doc, contrastFallback: 0.08)
+            cardLabel("Tone Mapper")
+            ToneMapperSegmentedBar(doc: doc)
+            Button { withAnimation(.easeOut(duration: 0.14)) { showToneCurve.toggle() } } label: {
+                HStack(spacing: BTSpace.xs) {
+                    Image(systemName: showToneCurve ? "chevron.down" : "chevron.right").font(.system(size: 8.5, weight: .bold)).foregroundStyle(BTTheme.textMuted)
+                    Text("TONE CURVE").font(BTTheme.fontSection).tracking(0.6).foregroundStyle(BTTheme.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if showToneCurve { InteractiveToneCurveView(doc: doc) }
+        }
+    }
+
+    private var colorPanel: some View {
+        VStack(alignment: .leading, spacing: BTSpace.md) {
+            DarkroomWhiteBalanceSliders(doc: doc)
+            HStack(spacing: 2) {
+                ForEach(ApertureColorDeck.allCases) { deck in
+                    let active = colorDeck == deck
+                    Button { withAnimation(.easeOut(duration: 0.12)) { colorDeck = deck } } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: deck.symbol).font(.system(size: 9.5, weight: .semibold))
+                            Text(deck.title).font(.system(size: 11, weight: active ? .semibold : .medium)).lineLimit(1).fixedSize()
+                        }
+                        .foregroundStyle(active ? BTTheme.canvasWell : BTTheme.textSecondary)
+                        .frame(maxWidth: .infinity).frame(height: 24)
+                        .background(RoundedRectangle(cornerRadius: BTRadius.sm).fill(active ? BTTheme.accentAmber : Color.clear))
+                    }.buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.chromeBase))
+            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+
+            switch colorDeck {
+            case .wheels: FourWayColorWheelsView(doc: doc)
+            case .hsl:    VisualHSLEqualizerView(doc: doc)
+            }
+        }
+    }
+
+    private var cropPanel: some View {
+        VStack(alignment: .leading, spacing: BTSpace.md) {
+            DarkroomPillButton(doc.cropModeActive ? "Crop Active — Done" : "Interactive Crop",
+                               systemImage: "crop", isActive: doc.cropModeActive) {
+                doc.setCropMode(!doc.cropModeActive)
+            }
+            OpticalSlider(label: "Straighten", value: doc.doubleBinding(op: "ashift", key: "rotation", fallback: 0.0),
+                          range: -45.0...45.0, defaultValue: 0.0, unit: "°", precision: 2, onEditingChanged: doc.coalesceHandler)
+            cardLabel("Aspect Ratio")
+            HStack(spacing: BTSpace.xs) {
+                aspectChip("Free", ratio: nil); aspectChip("3:2", ratio: 1.5); aspectChip("4:5", ratio: 0.8)
+                aspectChip("16:9", ratio: 16.0 / 9.0); aspectChip("1:1", ratio: 1.0)
+            }
+            DarkroomPillButton("Reset Crop", systemImage: "arrow.counterclockwise") { doc.applyCropAspect(nil) }
+            if let spec = ModuleCatalog.spec(for: "ashift") {
+                DisclosureGroup { SchemaModuleEditor(doc: doc, spec: spec, instance: 0, showHeader: false) } label: {
+                    cardLabel("Perspective & Keystone")
+                }
+            }
+        }
+    }
+
+    private func aspectChip(_ title: String, ratio: Double?) -> some View {
+        Button { doc.applyCropAspect(ratio) } label: {
+            Text(title).font(.system(size: 10.5, weight: .medium)).foregroundStyle(BTTheme.textSecondary)
+                .padding(.horizontal, 7).frame(height: 22)
+                .background(Capsule().fill(BTTheme.controlSurface))
+                .overlay(Capsule().strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+        }.buttonStyle(.plain)
+    }
+
+    private var detailPanel: some View {
+        VStack(alignment: .leading, spacing: BTSpace.md) {
+            ForEach(["ai_raw_denoise", "ai_denoise", "diffuse", "hazeremoval"], id: \.self) { op in
+                if let spec = ModuleCatalog.spec(for: op) {
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { expandedOp == spec.op || op != "hazeremoval" },
+                        set: { if op != "hazeremoval" { expandedOp = $0 ? spec.op : nil } }
+                    )) {
+                        SchemaModuleEditor(doc: doc, spec: spec, instance: 0, showHeader: false)
+                    } label: {
+                        HStack(spacing: BTSpace.xs) {
+                            Text(spec.displayName).font(.system(size: 11, weight: .semibold)).foregroundStyle(BTTheme.textPrimary)
+                            Spacer(minLength: 0)
+                            if doc.isOpEnabled(spec.op) { Circle().fill(BTTheme.accentAmber).frame(width: 4, height: 4) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var catalogPanel: some View {
+        let results = ModuleCatalog.search(catalogQuery)
+        return VStack(alignment: .leading, spacing: BTSpace.sm) {
+            HStack(spacing: BTSpace.xs) {
+                Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(BTTheme.textMuted)
+                TextField("Search 46 tools", text: $catalogQuery).textFieldStyle(.plain).font(.system(size: 11.5)).foregroundStyle(BTTheme.textPrimary)
+            }
+            .padding(.horizontal, BTSpace.sm).frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.controlSurface))
+
+            VStack(spacing: 2) {
+                ForEach(results) { spec in
+                    let expanded = expandedOp == spec.op
+                    VStack(alignment: .leading, spacing: BTSpace.xs) {
+                        Button { expandedOp = expanded ? nil : spec.op } label: {
+                            HStack(spacing: BTSpace.xs) {
+                                Circle().fill(doc.isOpEnabled(spec.op) ? BTTheme.accentAmber : BTTheme.textMuted.opacity(0.5)).frame(width: 6, height: 6)
+                                Text(spec.displayName).font(.system(size: 11.5, weight: .medium)).foregroundStyle(BTTheme.textPrimary).lineLimit(1)
+                                Spacer(minLength: 0)
+                                DarkroomBadge(spec.technicalName, tint: BTTheme.textMuted)
+                            }
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        if expanded { SchemaModuleEditor(doc: doc, spec: spec, instance: 0, showHeader: false) }
+                    }
+                    .padding(BTSpace.sm)
+                    .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(expanded ? BTTheme.controlSurface.opacity(0.6) : Color.clear))
+                }
+            }
+        }
+    }
+
+    private func cardLabel(_ text: String) -> some View {
+        Text(text.uppercased()).font(BTTheme.fontSection).tracking(0.6).foregroundStyle(BTTheme.textSecondary)
     }
 }
 

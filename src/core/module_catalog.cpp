@@ -59,6 +59,365 @@ static bool valid_exemplar_box(const float box[4]) {
          box[2] > box[0] && box[3] > box[1];
 }
 
+static void add_mask_diag(std::vector<DiagnosticIssue>& diags,
+                          const std::string& code,
+                          const std::string& op,
+                          int32_t inst,
+                          const std::string& ptr,
+                          const std::string& msg) {
+  DiagnosticIssue d;
+  d.severity = "error";
+  d.code = code;
+  d.operation = op;
+  d.instance = inst;
+  d.json_pointer = ptr;
+  d.message = msg;
+  diags.push_back(std::move(d));
+}
+
+static bool validate_mask_json_impl(const JsonVal& jmask,
+                                    std::vector<DiagnosticIssue>& diags,
+                                    const std::string& ptr,
+                                    const std::string& op,
+                                    int32_t inst) {
+  const size_t start_diags = diags.size();
+  auto fail_diag = [&](const std::string& code, const std::string& subptr, const std::string& msg) {
+    add_mask_diag(diags, code, op, inst, subptr, msg);
+  };
+  auto check_finite_num = [&](const JsonVal& v, const std::string& subptr, const std::string& label) -> bool {
+    const double max_f = double(std::numeric_limits<float>::max());
+    if (!v.is_num() || !fp_bits_finite(v.num) || v.num < -max_f || v.num > max_f) {
+      fail_diag("INVALID_MASK_NUMERIC", subptr, label + " must be a finite number");
+      return false;
+    }
+    return true;
+  };
+  auto check_bool_or_num = [&](const JsonVal& v, const std::string& subptr, const std::string& label) {
+    if (!v.is_bool() && !(v.is_num() && fp_bits_finite(v.num))) {
+      fail_diag("INVALID_PARAM_VALUE", subptr, label + " must be a boolean");
+    }
+  };
+  auto join_table = [](const char* const* items, std::size_t count) {
+    std::string out;
+    for (std::size_t i = 0; i < count; ++i) {
+      if (i) out += ", ";
+      out += items[i];
+    }
+    return out;
+  };
+
+  if (!jmask.is_obj()) {
+    fail_diag("INVALID_PARAM_VALUE", ptr, "mask must be a JSON object");
+    return false;
+  }
+
+  if (const JsonVal* ev = jmask.get("enabled")) {
+    check_bool_or_num(*ev, ptr + "/enabled", "mask.enabled");
+  }
+  if (const JsonVal* iv = jmask.get("invert")) {
+    check_bool_or_num(*iv, ptr + "/invert", "mask.invert");
+  }
+  if (const JsonVal* ov = jmask.get("opacity")) {
+    check_finite_num(*ov, ptr + "/opacity", "mask.opacity");
+  }
+  if (const JsonVal* sp = jmask.get("space")) {
+    if (!sp->is_str() || !is_supported_mask_space(sp->str)) {
+      fail_diag("INVALID_PARAM_VALUE", ptr + "/space",
+                "Parameter 'mask.space' must be 'upright' or 'sensor'");
+    }
+  }
+  if (const JsonVal* cv = jmask.get("combine")) {
+    if (!cv->is_str() || !is_supported_mask_combine(cv->str)) {
+      const std::string got = cv->is_str() ? ("'" + cv->str + "'") : std::string("<non-string>");
+      fail_diag("INVALID_MASK_COMBINE", ptr + "/combine",
+                "Unsupported mask.combine " + got +
+                    "; mask.combine must be 'exclusive' (intersect AI with drawn/parametric/raster masks) "
+                    "or 'inclusive' (union). Hint: use mask.combine ('exclusive'|'inclusive') at the mask "
+                    "level, and shapes[].op ('union'|'intersect'|'diff') to combine individual drawn shapes");
+    }
+  }
+  if (const JsonVal* bmv = jmask.get("blend_mode")) {
+    if (!bmv->is_str() || !is_supported_mask_blend_mode(bmv->str)) {
+      const std::string got = bmv->is_str() ? ("'" + bmv->str + "'") : std::string("<non-string>");
+      fail_diag("INVALID_MASK_BLEND_MODE", ptr + "/blend_mode",
+                "Unsupported mask.blend_mode " + got + "; supported blend modes: " +
+                    join_table(kSupportedMaskBlendModes, kSupportedMaskBlendModeCount));
+    }
+  }
+
+  // Drawn shapes
+  if (const JsonVal* shapes = jmask.get("shapes")) {
+    if (!shapes->is_arr()) {
+      fail_diag("INVALID_MASK_SHAPE_TYPE", ptr + "/shapes", "mask.shapes must be an array of shape objects");
+    } else {
+      for (size_t i = 0; i < shapes->arr.size(); ++i) {
+        const auto& js = shapes->arr[i];
+        const std::string sptr = ptr + "/shapes/" + std::to_string(i);
+        const std::string slabel = "mask.shapes[" + std::to_string(i) + "]";
+        if (!js.is_obj()) {
+          fail_diag("INVALID_MASK_SHAPE_TYPE", sptr, slabel + " must be an object");
+          continue;
+        }
+        std::string shape_type = "ellipse";
+        if (const JsonVal* tv = js.get("type")) {
+          if (!tv->is_str()) {
+            fail_diag("INVALID_MASK_SHAPE_TYPE", sptr + "/type",
+                      slabel + ".type must be a string (supported: " +
+                          join_table(kSupportedMaskShapeTypes, kSupportedMaskShapeTypeCount) + ")");
+          } else if (!is_supported_mask_shape_type(tv->str)) {
+            std::string msg = "Unsupported mask shape type '" + tv->str + "'; supported types: " +
+                              join_table(kSupportedMaskShapeTypes, kSupportedMaskShapeTypeCount) + ".";
+            if (tv->str == "box" || tv->str == "rect") {
+              msg += " Hint: for a rectangular mask, use a 4-point 'path' shape: "
+                     "{\"type\":\"path\",\"points\":[[x0,y0],[x1,y0],[x1,y1],[x0,y1]]}";
+            }
+            fail_diag("INVALID_MASK_SHAPE_TYPE", sptr + "/type", msg);
+          } else {
+            shape_type = tv->str;
+          }
+        }
+        if (const JsonVal* sop = js.get("op")) {
+          if (!sop->is_str() || !is_supported_mask_shape_op(sop->str)) {
+            const std::string got = sop->is_str() ? ("'" + sop->str + "'") : std::string("<non-string>");
+            fail_diag("INVALID_MASK_SHAPE_OP", sptr + "/op",
+                      "Unsupported mask shape op " + got + "; supported shapes[].op values: " +
+                          join_table(kSupportedMaskShapeOps, kSupportedMaskShapeOpCount));
+          }
+        }
+        if (const JsonVal* siv = js.get("invert")) {
+          check_bool_or_num(*siv, sptr + "/invert", slabel + ".invert");
+        }
+        for (const char* nf : {"cx", "cy", "rx", "ry", "radius", "width", "rotation_deg", "feather", "opacity"}) {
+          if (const JsonVal* nv = js.get(nf)) {
+            check_finite_num(*nv, sptr + "/" + nf, slabel + "." + nf);
+          }
+        }
+        if (const JsonVal* pts = js.get("points")) {
+          if (!pts->is_arr()) {
+            fail_diag("INVALID_MASK_NUMERIC", sptr + "/points",
+                      slabel + ".points must be an array of [x, y] or {x, y} points");
+          } else {
+            for (size_t pidx = 0; pidx < pts->arr.size(); ++pidx) {
+              const auto& pt = pts->arr[pidx];
+              const std::string pptr = sptr + "/points/" + std::to_string(pidx);
+              if (pt.is_arr()) {
+                if (shape_type == "brush" && pt.arr.size() >= 3) {
+                  fail_diag("INVALID_MASK_BRUSH_POINT", pptr,
+                            "Brush point [" + std::to_string(pidx) + "] has " +
+                                std::to_string(pt.arr.size()) +
+                                " elements ([x,y,r] per-point radius is not supported); pass 2-element [x, y] "
+                                "points and set stroke width via 'width', 'rx', or 'radius' on the brush shape");
+                } else if (pt.arr.size() != 2) {
+                  fail_diag("INVALID_MASK_NUMERIC", pptr,
+                            slabel + ".points[" + std::to_string(pidx) +
+                                "] must be a 2-element [x, y] array or {x, y} object");
+                } else {
+                  if (!pt.arr[0].is_num() || !fp_bits_finite(pt.arr[0].num) ||
+                      !pt.arr[1].is_num() || !fp_bits_finite(pt.arr[1].num)) {
+                    fail_diag("INVALID_MASK_NUMERIC", pptr,
+                              slabel + ".points[" + std::to_string(pidx) +
+                                  "] coordinates must be finite numbers");
+                  }
+                }
+              } else if (pt.is_obj()) {
+                if (shape_type == "brush" &&
+                    (pt.get("r") != nullptr || pt.get("radius") != nullptr || pt.get("width") != nullptr)) {
+                  fail_diag("INVALID_MASK_BRUSH_POINT", pptr,
+                            "Per-point radius/width on brush points is not supported; pass {x, y} "
+                            "and set stroke width via 'width', 'rx', or 'radius' on the brush shape");
+                }
+                const JsonVal* vx = pt.get("x");
+                const JsonVal* vy = pt.get("y");
+                if (!vx || !vy || !vx->is_num() || !fp_bits_finite(vx->num) ||
+                    !vy->is_num() || !fp_bits_finite(vy->num)) {
+                  fail_diag("INVALID_MASK_NUMERIC", pptr,
+                            slabel + ".points[" + std::to_string(pidx) +
+                                "] {x, y} must have finite numeric x and y");
+                }
+              } else {
+                fail_diag("INVALID_MASK_NUMERIC", pptr,
+                          slabel + ".points[" + std::to_string(pidx) + "] must be [x, y] or {x, y}");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Parametric mask (Jz / Cz / hz / gray / R / G / B)
+  if (const JsonVal* param = jmask.get("parametric")) {
+    if (!param->is_obj()) {
+      fail_diag("INVALID_PARAM_VALUE", ptr + "/parametric", "mask.parametric must be an object");
+    } else {
+      const JsonVal* raw_bf = param->get("blendif");
+      const bool has_raw_bf = raw_bf && raw_bf->is_num() && fp_bits_finite(raw_bf->num);
+      if (raw_bf && !has_raw_bf) {
+        fail_diag("INVALID_MASK_NUMERIC", ptr + "/parametric/blendif",
+                  "mask.parametric.blendif must be a finite integer");
+      }
+      uint32_t blendif_bits = has_raw_bf ? uint32_t(static_cast<uint32_t>(int64_t(raw_bf->num))) : 0u;
+      for (const char* pf : {"feathering_radius", "feather", "blur_radius", "blur"}) {
+        if (const JsonVal* pfv = param->get(pf)) {
+          check_finite_num(*pfv, ptr + "/parametric/" + pf, std::string("mask.parametric.") + pf);
+        }
+      }
+      struct ChanInfo { const char* key; int idx; };
+      static const ChanInfo kChans[] = {
+          {"gray", 0}, {"red", 1}, {"green", 2}, {"blue", 3}, {"Jz", 8}, {"Cz", 9}, {"hz", 10}};
+      for (const auto& ch : kChans) {
+        const JsonVal* jc = param->get(ch.key);
+        if (!jc) continue;
+        if (!jc->is_obj()) {
+          fail_diag("INVALID_PARAM_VALUE", ptr + "/parametric/" + ch.key,
+                    std::string("mask.parametric.") + ch.key + " must be an object");
+          continue;
+        }
+        blendif_bits |= (1u << 31) | (1u << ch.idx);
+        if (ch.idx == 10) {
+          for (const char* hf : {"min", "low", "high", "max"}) {
+            const JsonVal* fv = jc->get(hf);
+            if (!fv) continue;
+            if (!fv->is_num()) {
+              fail_diag("INVALID_PARAMETRIC_HZ_RANGE", ptr + "/parametric/hz/" + hf,
+                        "parametric.hz." + std::string(hf) +
+                            " must be a finite number normalized in [0.0, 1.0] (degrees / 360.0)");
+            } else if (!fp_bits_finite(fv->num) || fv->num < 0.0 || fv->num > 1.0) {
+              fail_diag("INVALID_PARAMETRIC_HZ_RANGE", ptr + "/parametric/hz/" + hf,
+                        format_hz_range_error(hf, fv->num));
+            }
+          }
+          if (const JsonVal* bv = jc->get("boost")) {
+            check_finite_num(*bv, ptr + "/parametric/hz/boost", "mask.parametric.hz.boost");
+          }
+        } else {
+          for (const char* cf : {"min", "low", "high", "max", "boost"}) {
+            if (const JsonVal* fv = jc->get(cf)) {
+              check_finite_num(*fv, ptr + "/parametric/" + ch.key + "/" + cf,
+                               std::string("mask.parametric.") + ch.key + "." + cf);
+            }
+          }
+        }
+      }
+      if (!has_raw_bf && (blendif_bits & 0x7FFFu) == 0) {
+        fail_diag("EMPTY_PARAMETRIC_MASK", ptr + "/parametric",
+                  "Parametric mask specified with no active channel (expected Jz, Cz, hz, gray, red, green, or blue)");
+      }
+    }
+  }
+
+  // Raster mask reference
+  if (const JsonVal* rast = jmask.get("raster")) {
+    if (!rast->is_obj()) {
+      fail_diag("INVALID_RASTER_MASK_REF", ptr + "/raster",
+                "mask.raster must be an object with keys {source, instance, id, invert}");
+    } else {
+      for (const auto& [k, v] : rast->obj) {
+        (void)v;
+        if (k != "source" && k != "instance" && k != "id" && k != "invert") {
+          fail_diag("INVALID_RASTER_MASK_REF", ptr + "/raster/" + k,
+                    "Unknown key '" + k + "' in mask.raster (allowed keys: source, instance, id, invert). "
+                    "Define raster path/space on a producer op {\"op\":\"rasterfile\",\"instance\":0,"
+                    "\"params\":{\"path\":\"...\",\"space\":\"upright\"}} and reference it from mask.raster");
+        }
+      }
+      if (const JsonVal* sv = rast->get("source")) {
+        if (!sv->is_str() || is_blank_str(sv->str)) {
+          fail_diag("INVALID_RASTER_MASK_REF", ptr + "/raster/source",
+                    "mask.raster.source must be a non-empty string (e.g. 'rasterfile')");
+        }
+      }
+    }
+  }
+
+  // AI mask
+  if (const JsonVal* ai = jmask.get("ai")) {
+    if (!ai->is_obj()) {
+      fail_diag("INVALID_PARAM_VALUE", ptr + "/ai", "mask.ai must be an object");
+    } else {
+      bool mode_valid_type = true;
+      std::string mode = "subject";
+      if (const JsonVal* mv = ai->get("mode")) {
+        if (!mv->is_str()) {
+          mode_valid_type = false;
+          fail_diag("INVALID_PARAM_VALUE", ptr + "/ai/mode", "Parameter 'mask.ai.mode' must be a string");
+        } else {
+          mode = mv->str;
+        }
+      }
+      if (mode_valid_type && !is_supported_ai_mode(mode)) {
+        fail_diag("UNKNOWN_AI_MODE", ptr + "/ai/mode",
+                  "Unsupported AI mask mode '" + mode + "'; supported modes: " + kSupportedAiModesList);
+      }
+      std::string prompt;
+      if (const JsonVal* pv = ai->get("prompt")) {
+        if (!pv->is_str()) {
+          fail_diag("INVALID_PARAM_VALUE", ptr + "/ai/prompt", "Parameter 'mask.ai.prompt' must be a string");
+        } else {
+          prompt = pv->str;
+        }
+      }
+      if (const JsonVal* fv = ai->get("feather")) {
+        check_finite_num(*fv, ptr + "/ai/feather", "mask.ai.feather");
+      }
+      if (const JsonVal* iv = ai->get("invert")) {
+        check_bool_or_num(*iv, ptr + "/ai/invert", "mask.ai.invert");
+      }
+      if (const JsonVal* pts = ai->get("points")) {
+        if (!pts->is_arr()) {
+          fail_diag("INVALID_PARAM_VALUE", ptr + "/ai/points", "mask.ai.points must be an array");
+        } else {
+          for (size_t pidx = 0; pidx < pts->arr.size(); ++pidx) {
+            const auto& pt = pts->arr[pidx];
+            const std::string pptr = ptr + "/ai/points/" + std::to_string(pidx);
+            if (!pt.is_obj()) {
+              fail_diag("INVALID_MASK_NUMERIC", pptr, "mask.ai.points entry must be {x, y, label}");
+              continue;
+            }
+            const JsonVal* vx = pt.get("x");
+            const JsonVal* vy = pt.get("y");
+            if (!vx || !vy || !vx->is_num() || !fp_bits_finite(vx->num) ||
+                !vy->is_num() || !fp_bits_finite(vy->num)) {
+              fail_diag("INVALID_MASK_NUMERIC", pptr, "mask.ai.points entry requires finite numeric x and y");
+            }
+          }
+        }
+      }
+      bool has_box = false;
+      bool box_valid_nums = false;
+      float box[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+      if (const JsonVal* bx = ai->get("box")) {
+        if (bx->is_arr() && bx->arr.size() == 4) {
+          box_valid_nums = true;
+          for (int i = 0; i < 4; ++i) {
+            if (!bx->arr[i].is_num() || !fp_bits_finite(bx->arr[i].num)) {
+              box_valid_nums = false;
+              fail_diag("INVALID_MASK_NUMERIC", ptr + "/ai/box/" + std::to_string(i),
+                        "mask.ai.box elements must be finite numbers");
+              break;
+            }
+            box[i] = float(bx->arr[i].num);
+          }
+          if (box_valid_nums) has_box = true;
+        } else if (mode != "exemplar") {
+          fail_diag("INVALID_MASK_NUMERIC", ptr + "/ai/box", "mask.ai.box must be a 4-element number array");
+        }
+      }
+      if (mode_valid_type && mode == "text" && is_blank_str(prompt)) {
+        fail_diag("MISSING_AI_PROMPT", ptr + "/ai/prompt",
+                  "AI mask mode 'text' requires a non-empty string 'prompt' (e.g. \"red scarf\")");
+      }
+      if (mode_valid_type && mode == "exemplar" &&
+          (!has_box || !box_valid_nums || !valid_exemplar_box(box))) {
+        fail_diag("MISSING_EXEMPLAR_BOX", ptr + "/ai/box",
+                  "AI mask mode 'exemplar' requires 'box': [x0, y0, x1, y1] with 4 finite normalized coordinates in [0, 1] (x1 > x0, y1 > y0)");
+      }
+    }
+  }
+
+  return diags.size() == start_diags;
+}
+
 // -----------------------------------------------------------------------------
 // Minimal, zero-dependency, strict RFC 8259 JSON parser (for --edit-json)
 static void parse_json_mask(const JsonVal& jmask,
@@ -66,8 +425,10 @@ static void parse_json_mask(const JsonVal& jmask,
                             ModuleMask& out,
                             std::vector<DiagnosticIssue>& diags,
                             const std::string& ptr,
-                            bool transform_to_sensor) {
-  if (!jmask.is_obj()) return;
+                            bool transform_to_sensor,
+                            const std::string& op = "",
+                            int32_t inst = 0) {
+  if (!validate_mask_json_impl(jmask, diags, ptr, op, inst)) return;
   if (!jmask.get_b("enabled", true)) {
     out.enabled = false;
     return;
@@ -88,19 +449,7 @@ static void parse_json_mask(const JsonVal& jmask,
   else if (bm == "chroma") bp.blend_mode = 20;
   else bp.blend_mode = 24;  // DEVELOP_BLEND_NORMAL2
 
-  std::string space = "upright";
-  if (const auto* sp = jmask.get("space")) {
-    if (!sp->is_str() || (sp->str != "upright" && sp->str != "sensor")) {
-      DiagnosticIssue d;
-      d.severity = "error";
-      d.code = "INVALID_PARAM_VALUE";
-      d.json_pointer = ptr + "/space";
-      d.message = "Parameter 'mask.space' must be 'upright' or 'sensor'";
-      diags.push_back(std::move(d));
-    } else {
-      space = sp->str;
-    }
-  }
+  const std::string space = jmask.get_s("space", "upright");
   const bool upright = (space != "sensor");
   const bool do_rotate = transform_to_sensor && upright;
   out.space = transform_to_sensor ? std::string("sensor") : space;
@@ -121,8 +470,23 @@ static void parse_json_mask(const JsonVal& jmask,
 
       float x = js.get_f("cx", 0.5f);
       float y = js.get_f("cy", 0.5f);
-      float rx = js.get_f("rx", js.get_f("radius", 0.25f));
-      float ry = js.get_f("ry", rx);
+      float rx = 0.25f;
+      float ry = 0.25f;
+      if (s.kind == MaskShapeKind::Brush) {
+        float half_w = kDefaultBrushHalfWidth;
+        if (js.get("width") != nullptr) {
+          half_w = js.get_f("width", kDefaultBrushHalfWidth * 2.0f) * 0.5f;
+        } else if (js.get("rx") != nullptr) {
+          half_w = js.get_f("rx", kDefaultBrushHalfWidth);
+        } else if (js.get("radius") != nullptr) {
+          half_w = js.get_f("radius", kDefaultBrushHalfWidth);
+        }
+        rx = std::max(0.002f, half_w);
+        ry = rx;
+      } else {
+        rx = js.get_f("rx", js.get_f("radius", 0.25f));
+        ry = js.get_f("ry", rx);
+      }
       float deg = js.get_f("rotation_deg", 0.0f);
       if (do_rotate && exif_orient != 1) {
         upright_to_sensor_point(x, y, exif_orient, s.cx, s.cy);
@@ -180,17 +544,8 @@ static void parse_json_mask(const JsonVal& jmask,
   if (const auto* param = jmask.get("parametric"); param && param->is_obj()) {
     bp.mask_mode |= 5u;  // DEVELOP_MASK_ENABLED | DEVELOP_MASK_CONDITIONAL
     out.parametric.enabled = true;
-    // The canonical dump publishes the raw channel bitfield next to the
-    // named channel objects. Honouring it keeps a condition-less parametric mask
-    // (`blendif == 0`, where the mask is fully open and only the blend
-    // opacity gates the module) round-tripping byte-exactly instead of being
-    // rewritten into an EMPTY_PARAMETRIC_MASK export failure.
     const JsonVal* raw_bf = param->get("blendif");
-    const bool has_raw_bf = raw_bf && raw_bf->is_num();
-    if (has_raw_bf) bp.blendif |= uint32_t(static_cast<uint32_t>(int64_t(raw_bf->num)));
-    // Spatial refinement of the parametric mask (blendop v14 feathering_radius /
-    // blur_radius). Accepted under both the long field names and the short
-    // `feather` / `blur` spellings the mask JSON publishes.
+    if (raw_bf && raw_bf->is_num()) bp.blendif |= uint32_t(static_cast<uint32_t>(int64_t(raw_bf->num)));
     bp.feathering_radius = std::clamp(param->get_f("feathering_radius",
                                                    param->get_f("feather", bp.feathering_radius)),
                                       0.0f, 1000.0f);
@@ -200,39 +555,10 @@ static void parse_json_mask(const JsonVal& jmask,
       const auto* jc = param->get(key);
       if (!jc || !jc->is_obj()) return;
       bp.blendif |= (1u << 31) | (1u << ch_idx);
-      const double d_min = jc->get_num("min", 0.0);
-      const double d_low = jc->get_num("low", 0.0);
-      const double d_high = jc->get_num("high", 1.0);
-      const double d_max = jc->get_num("max", 1.0);
-      if (ch_idx == 10) {
-        const struct { const char* name; double val; } hz_fields[4] = {
-            {"min", d_min}, {"low", d_low}, {"high", d_high}, {"max", d_max}};
-        for (const auto& f : hz_fields) {
-          const JsonVal* fv = jc->get(f.name);
-          if (fv && !fv->is_num()) {
-            DiagnosticIssue d;
-            d.severity = "error";
-            d.code = "INVALID_PARAMETRIC_HZ_RANGE";
-            d.json_pointer = ptr + "/parametric/hz/" + f.name;
-            d.message = "parametric.hz." + std::string(f.name) +
-                        " must be a finite number normalized in [0.0, 1.0] (degrees / 360.0)";
-            diags.push_back(std::move(d));
-            continue;
-          }
-          if (!fp_bits_finite(f.val) || f.val < 0.0 || f.val > 1.0) {
-            DiagnosticIssue d;
-            d.severity = "error";
-            d.code = "INVALID_PARAMETRIC_HZ_RANGE";
-            d.json_pointer = ptr + "/parametric/hz/" + f.name;
-            d.message = format_hz_range_error(f.name, f.val);
-            diags.push_back(std::move(d));
-          }
-        }
-      }
-      bp.blendif_parameters[ch_idx * 4 + 0] = float(d_min);
-      bp.blendif_parameters[ch_idx * 4 + 1] = float(d_low);
-      bp.blendif_parameters[ch_idx * 4 + 2] = float(d_high);
-      bp.blendif_parameters[ch_idx * 4 + 3] = float(d_max);
+      bp.blendif_parameters[ch_idx * 4 + 0] = jc->get_f("min", 0.0f);
+      bp.blendif_parameters[ch_idx * 4 + 1] = jc->get_f("low", 0.0f);
+      bp.blendif_parameters[ch_idx * 4 + 2] = jc->get_f("high", 1.0f);
+      bp.blendif_parameters[ch_idx * 4 + 3] = jc->get_f("max", 1.0f);
       bp.blendif_boost_factors[ch_idx] = jc->get_f("boost", 0.0f);
     };
     load_chan("gray", 0);
@@ -242,100 +568,22 @@ static void parse_json_mask(const JsonVal& jmask,
     load_chan("Jz", 8);
     load_chan("Cz", 9);
     load_chan("hz", 10);
-    if (!has_raw_bf && (bp.blendif & 0x7FFFu) == 0) {
-      DiagnosticIssue d;
-      d.severity = "error";
-      d.code = "EMPTY_PARAMETRIC_MASK";
-      d.json_pointer = ptr + "/parametric";
-      d.message = "Parametric mask specified with no active channel (expected Jz, Cz, hz, gray, red, green, or blue)";
-      diags.push_back(std::move(d));
-    }
   }
 
-  // Raster mask reference (strict schema: only source, instance, id, invert).
-  // Misplaced keys such as `path`, `file`, or `space` belong on a producer op
-  // `{"op":"rasterfile","instance":0,"params":{"path":"...","space":"upright"}}`.
-  if (const auto* rast = jmask.get("raster")) {
-    if (!rast->is_obj()) {
-      DiagnosticIssue d;
-      d.severity = "error";
-      d.code = "INVALID_RASTER_MASK_REF";
-      d.json_pointer = ptr + "/raster";
-      d.message = "mask.raster must be an object with keys {source, instance, id, invert}";
-      diags.push_back(std::move(d));
-    } else {
-      for (const auto& [k, v] : rast->obj) {
-        if (k != "source" && k != "instance" && k != "id" && k != "invert") {
-          DiagnosticIssue d;
-          d.severity = "error";
-          d.code = "INVALID_RASTER_MASK_REF";
-          d.json_pointer = ptr + "/raster/" + k;
-          d.message = "Unknown key '" + k + "' in mask.raster (allowed keys: source, instance, id, invert). "
-                      "Define raster path/space on a producer op {\"op\":\"rasterfile\",\"instance\":0,"
-                      "\"params\":{\"path\":\"...\",\"space\":\"upright\"}} and reference it from mask.raster";
-          diags.push_back(std::move(d));
-        }
-      }
-      if (const auto* sv = rast->get("source")) {
-        if (!sv->is_str() || is_blank_str(sv->str)) {
-          DiagnosticIssue d;
-          d.severity = "error";
-          d.code = "INVALID_RASTER_MASK_REF";
-          d.json_pointer = ptr + "/raster/source";
-          d.message = "mask.raster.source must be a non-empty string (e.g. 'rasterfile')";
-          diags.push_back(std::move(d));
-        }
-      }
-      bp.mask_mode |= 9u;  // DEVELOP_MASK_ENABLED | DEVELOP_MASK_RASTER
-      bp.raster_mask_source = rast->get_s("source", "rasterfile");
-      bp.raster_mask_instance = rast->get_i("instance", 0);
-      bp.raster_mask_id = rast->get_i("id", 0);
-      bp.raster_mask_invert = rast->get_b("invert", false);
-    }
+  // Raster mask reference
+  if (const auto* rast = jmask.get("raster"); rast && rast->is_obj()) {
+    bp.mask_mode |= 9u;  // DEVELOP_MASK_ENABLED | DEVELOP_MASK_RASTER
+    bp.raster_mask_source = rast->get_s("source", "rasterfile");
+    bp.raster_mask_instance = rast->get_i("instance", 0);
+    bp.raster_mask_id = rast->get_i("id", 0);
+    bp.raster_mask_invert = rast->get_b("invert", false);
   }
 
-  // v0.9.0 Native CoreML SAM 3.1 + BiRefNet v2 AI mask (8 semantic presets +
-  // point / box / open-vocabulary text / visual exemplar). `kSupportedAiModes`
-  // is the one list; an unknown or non-string mode is a typed error here.
+  // v0.9.0 Native CoreML SAM 3.1 + BiRefNet v2 AI mask
   if (const auto* ai = jmask.get("ai"); ai && ai->is_obj()) {
     out.ai.enabled = true;
-    bool mode_valid_type = true;
-    if (const auto* mv = ai->get("mode")) {
-      if (!mv->is_str()) {
-        mode_valid_type = false;
-        DiagnosticIssue d;
-        d.severity = "error";
-        d.code = "INVALID_PARAM_VALUE";
-        d.json_pointer = ptr + "/ai/mode";
-        d.message = "Parameter 'mask.ai.mode' must be a string";
-        diags.push_back(std::move(d));
-      } else {
-        out.ai.mode = mv->str;
-      }
-    } else {
-      out.ai.mode = "subject";
-    }
-    if (mode_valid_type && !is_supported_ai_mode(out.ai.mode)) {
-      DiagnosticIssue d;
-      d.severity = "error";
-      d.code = "UNKNOWN_AI_MODE";
-      d.json_pointer = ptr + "/ai/mode";
-      d.message = "Unsupported AI mask mode '" + out.ai.mode + "'; supported modes: " +
-                  kSupportedAiModesList;
-      diags.push_back(std::move(d));
-    }
-    if (const auto* pv = ai->get("prompt")) {
-      if (!pv->is_str()) {
-        DiagnosticIssue d;
-        d.severity = "error";
-        d.code = "INVALID_PARAM_VALUE";
-        d.json_pointer = ptr + "/ai/prompt";
-        d.message = "Parameter 'mask.ai.prompt' must be a string";
-        diags.push_back(std::move(d));
-      } else {
-        out.ai.prompt = pv->str;
-      }
-    }
+    out.ai.mode = ai->get_s("mode", "subject");
+    out.ai.prompt = ai->get_s("prompt", "");
     out.ai.feather = std::clamp(ai->get_f("feather", 0.02f), 0.002f, 0.5f);
     out.ai.invert = ai->get_b("invert", false);
     out.ai.export_png_path = ai->get_s("export_png", "");
@@ -343,41 +591,12 @@ static void parse_json_mask(const JsonVal& jmask,
     if (const auto* pts = ai->get("points"); pts && pts->is_arr()) {
       for (const auto& pt : pts->arr) {
         if (!pt.is_obj()) continue;
-        AiMaskPoint p;
-        p.x = pt.get_f("x", 0.5f);
-        p.y = pt.get_f("y", 0.5f);
-        p.label = pt.get_i("label", 1);
-        out.ai.points.push_back(p);
+        out.ai.points.push_back({pt.get_f("x", 0.5f), pt.get_f("y", 0.5f), pt.get_i("label", 1)});
       }
     }
-    bool box_valid_nums = false;
     if (const auto* bx = ai->get("box"); bx && bx->is_arr() && bx->arr.size() == 4) {
-      box_valid_nums = true;
-      for (int i = 0; i < 4; ++i) {
-        if (!bx->arr[i].is_num() || !fp_bits_finite(bx->arr[i].num)) {
-          box_valid_nums = false;
-          break;
-        }
-        out.ai.box[i] = float(bx->arr[i].num);
-      }
-      if (box_valid_nums) out.ai.has_box = true;
-    }
-    if (mode_valid_type && out.ai.mode == "text" && is_blank_str(out.ai.prompt)) {
-      DiagnosticIssue d;
-      d.severity = "error";
-      d.code = "MISSING_AI_PROMPT";
-      d.json_pointer = ptr + "/ai/prompt";
-      d.message = "AI mask mode 'text' requires a non-empty string 'prompt' (e.g. \"red scarf\")";
-      diags.push_back(std::move(d));
-    }
-    if (mode_valid_type && out.ai.mode == "exemplar" &&
-        (!out.ai.has_box || !box_valid_nums || !valid_exemplar_box(out.ai.box))) {
-      DiagnosticIssue d;
-      d.severity = "error";
-      d.code = "MISSING_EXEMPLAR_BOX";
-      d.json_pointer = ptr + "/ai/box";
-      d.message = "AI mask mode 'exemplar' requires 'box': [x0, y0, x1, y1] with 4 finite normalized coordinates in [0, 1] (x1 > x0, y1 > y0)";
-      diags.push_back(std::move(d));
+      out.ai.has_box = true;
+      for (int i = 0; i < 4; ++i) out.ai.box[i] = float(bx->arr[i].num);
     }
   }
 
@@ -497,6 +716,10 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
       emit_json_number(os, s.rx, "mask.shape.rx");
       os << ",\"ry\":";
       emit_json_number(os, s.ry, "mask.shape.ry");
+      if (s.kind == MaskShapeKind::Brush) {
+        os << ",\"width\":";
+        emit_json_number(os, s.rx * 2.0f, "mask.shape.width");
+      }
       os << ",\"rotation_deg\":";
       emit_json_number(os, rad_to_deg(s.rotation), "mask.shape.rotation_deg");
       os << ",\"feather\":";
@@ -505,7 +728,7 @@ static void emit_mask_json(std::ostringstream& os, const ModuleMask& m) {
       emit_json_number(os, (s.opacity > 0.0f) ? s.opacity : 1.0f, "mask.shape.opacity");
       os << ",\"invert\":" << (s.invert ? "true" : "false")
          << ",\"op\":\"" << mask_shape_op_name(s.state) << "\"";
-      if (s.points.size() >= 4) {
+      if (s.points.size() >= 2) {
         os << ",\"points\":[";
         for (size_t p = 0; p + 1 < s.points.size(); p += 2) {
           if (p) os << ",";
@@ -596,14 +819,14 @@ static bool mask_is_meaningful(const ModuleMask& m) {
          m.ai.enabled || (m.blend.mask_mode & 0x0Eu) != 0u;
 }
 
-enum class ParamKind { Float, Int, UInt, Bool, String };
+enum class ParamKind { Float, Int, UInt, Bool, String, Points };
 
 struct ParamSpec {
   const char* key;
   ParamKind kind;
-  int count;
-  double def;
-  void* (*at)(PipeState&);
+  int count = 1;
+  double def = 0.0;
+  void* (*at)(PipeState&) = nullptr;
   std::vector<int> values = {};
   const char* alias = nullptr;
   // native_only: the field is carried through the grade graph and the .btgrade
@@ -611,6 +834,13 @@ struct ParamSpec {
   // therefore NOT part of the published rendered contract (schema / describe):
   // advertising a parameter that cannot change a pixel would be a lie.
   bool native_only = false;
+  bool optional = false;
+  const char* effect = "pixels";
+  // Closed string enum (e.g. ai_mask.mode, rasterfile.space). Empty == any string.
+  std::vector<std::string> allowed = {};
+  bool strict_bool = false;
+  // Backward alias target (e.g. colorequal scalar `sat_red` -> `sat[0]`).
+  std::string alias_of = {};
 };
 
 struct OpSpec {
@@ -618,7 +848,23 @@ struct OpSpec {
   bool* (*enabled)(PipeState&);
   ModuleMask* (*mask)(PipeState&);
   std::vector<ParamSpec> params;
+  // custom_lowering: op uses non-trivial PipeState layout/units (multi-instance
+  // vectors, temperature G-ratio, rasterfiles, ai_mask, rgblevels[3], colorequal
+  // per-band scalar aliases). Simple ops lower and emit purely from OpSpec.
+  bool custom_lowering = false;
+  // -1 inherits (mask != nullptr); 0/1 overrides catalog metadata flag.
+  int schema_mask = -1;
+  const char* normalized = nullptr;
 };
+
+static std::vector<std::string> ai_mode_enum() {
+  std::vector<std::string> v;
+  v.reserve(kSupportedAiModeCount);
+  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) v.emplace_back(kSupportedAiModes[i]);
+  return v;
+}
+
+static const char* const kColorEqualNames[8] = {"red", "orange", "yellow", "green", "cyan", "blue", "lavender", "magenta"};
 
 #define BT_AT(expr) [](PipeState& s) -> void* { return &(s.expr); }
 #define BT_EN(expr) [](PipeState& s) -> bool* { return &(s.expr); }
@@ -631,8 +877,8 @@ struct OpSpec {
 #define BT_X_I(op, field, def) ParamSpec{#field, ParamKind::Int, 1, def, BT_AT(op.field), {}, nullptr, true}
 #define BT_X_B(op, field, def) ParamSpec{#field, ParamKind::Bool, 1, def, BT_AT(op.field), {}, nullptr, true}
 
-static const std::vector<OpSpec>& op_specs() {
-  static const std::vector<OpSpec> specs = {
+static std::vector<OpSpec> build_all_op_specs() {
+  std::vector<OpSpec> specs = {
       {"toneequal", BT_EN(toneequal.enabled), BT_MASK(toneequal.mask),
        // feathering/contrast_boost live in the toneequal v2 blob (offsets 44 and
        // 52) next to the guided-filter working range. They must stay carried so
@@ -641,7 +887,8 @@ static const std::vector<OpSpec>& op_specs() {
        // never published as a rendered contract key.
        {ParamSpec{"ev", ParamKind::Float, 9, 0.0, BT_AT(toneequal.ev)},
         BT_F(toneequal, smoothing, 1.41421356), BT_F(toneequal, exposure_boost, 0.0),
-        BT_X_F(toneequal, feathering, 1.0), BT_X_F(toneequal, contrast_boost, 0.0)}},
+        BT_X_F(toneequal, feathering, 1.0), BT_X_F(toneequal, contrast_boost, 0.0)},
+       true},
       {"denoiseprofile", BT_EN(denoiseprofile.enabled), nullptr, {BT_F(denoiseprofile, strength, 1.0)}},
       {"diffuse", BT_EN(diffuse.enabled), BT_MASK(diffuse.mask),
        {BT_I(diffuse, iterations, 8), BT_F(diffuse, sharpness, 0.25)}},
@@ -725,17 +972,7 @@ static const std::vector<OpSpec>& op_specs() {
         BT_I(sigmoid, color_processing, 0, 0, 1), BT_F(sigmoid, hue_preservation, 100.0),
         BT_F(sigmoid, red_inset, 0.0), BT_F(sigmoid, green_inset, 0.0), BT_F(sigmoid, blue_inset, 0.0)}},
       {"agx", BT_EN(agx.enabled), nullptr,
-       // Canonical agx parameter order. Everything the AgX stage consumes is a
-       // published rendered knob: the look (lift/slope/brightness/saturation/
-       // original-hue mix/chroma-gain ceiling), the relative-EV range, the curve,
-       // the primaries ladder (inset fractions, per-primary rotations, outsets,
-       // unrotations, master ratios, base primaries) and the primaries kill
-       // switch. The remaining struct fields (dynamic-range scaling, the linear
-       // pivot ratios, auto gamma, completely reverse primaries, white target
-       // from output, hdr purity and master_unrotation_ratio, which can only move
-       // a pixel once a `*_unrotation` is non-zero) stay carried native_only so a
-       // loaded .btgrade keeps them verbatim without promising a pixel change
-       // nothing implements.
+       // Canonical agx parameter order (rendered + carried native_only fields).
        {BT_F(agx, look_lift, 0.0), BT_F(agx, look_slope, 1.0), BT_F(agx, look_brightness, 1.0),
         BT_F(agx, look_saturation, 1.0), BT_F(agx, look_original_hue_mix_ratio, 0.70),
         BT_F(agx, look_chroma_gain_limit, 0.25),
@@ -772,7 +1009,89 @@ static const std::vector<OpSpec>& op_specs() {
       {"ai_upscale", BT_EN(ane.upscale.enabled), nullptr,
        {ParamSpec{"scale", ParamKind::UInt, 1, 2.0, BT_AT(ane.upscale.scale), {2, 4}},
         BT_F(ane.upscale, sharpness, 0.0)}},
+      {"ai_mask", BT_EN(ane.mask.enabled), nullptr,
+       {ParamSpec{"mode", ParamKind::String, 1, 0.0, nullptr, {}, nullptr, false, false, "pixels", ai_mode_enum()},
+        ParamSpec{"prompt", ParamKind::String, 1, 0.0, nullptr, {}, nullptr, false, true},
+        ParamSpec{"feather", ParamKind::Float, 1, 0.02},
+        ParamSpec{"invert", ParamKind::Bool, 1, 0.0, nullptr, {}, nullptr, false, false, "pixels", {}, true},
+        ParamSpec{"export_png", ParamKind::String, 1, 0.0, nullptr, {}, nullptr, false, true, "writes_file"},
+        ParamSpec{"points", ParamKind::Points, 1, 0.0, nullptr, {}, nullptr, false, true},
+        ParamSpec{"box", ParamKind::Float, 4, 0.0, nullptr, {}, nullptr, false, true}},
+       true},
+      {"colorbalancergb", BT_EN(colorbalancergb.enabled), BT_MASK(colorbalancergb.mask),
+       {BT_F(colorbalancergb, shadows_Y, 0.0), BT_F(colorbalancergb, shadows_C, 0.0), BT_F(colorbalancergb, shadows_H, 0.0),
+        BT_F(colorbalancergb, midtones_Y, 0.0), BT_F(colorbalancergb, midtones_C, 0.0), BT_F(colorbalancergb, midtones_H, 0.0),
+        BT_F(colorbalancergb, highlights_Y, 0.0), BT_F(colorbalancergb, highlights_C, 0.0), BT_F(colorbalancergb, highlights_H, 0.0),
+        BT_F(colorbalancergb, global_Y, 0.0), BT_F(colorbalancergb, global_C, 0.0), BT_F(colorbalancergb, global_H, 0.0),
+        BT_F(colorbalancergb, shadows_weight, 1.0), BT_F(colorbalancergb, highlights_weight, 1.0),
+        BT_F(colorbalancergb, chroma_shadows, 0.0), BT_F(colorbalancergb, chroma_midtones, 0.0),
+        BT_F(colorbalancergb, chroma_highlights, 0.0), BT_F(colorbalancergb, chroma_global, 0.0),
+        BT_F(colorbalancergb, saturation_shadows, 0.0), BT_F(colorbalancergb, saturation_midtones, 0.0),
+        BT_F(colorbalancergb, saturation_highlights, 0.0), BT_F(colorbalancergb, saturation_global, 0.0),
+        BT_F(colorbalancergb, brilliance_shadows, 0.0), BT_F(colorbalancergb, brilliance_midtones, 0.0),
+        BT_F(colorbalancergb, brilliance_highlights, 0.0), BT_F(colorbalancergb, brilliance_global, 0.0),
+        BT_F(colorbalancergb, mask_grey_fulcrum, 0.1845), BT_F(colorbalancergb, vibrance, 0.0),
+        BT_F(colorbalancergb, contrast, 0.0), BT_F(colorbalancergb, grey_fulcrum, 0.1845),
+        BT_F(colorbalancergb, hue_angle, 0.0),
+        ParamSpec{"saturation_formula", ParamKind::Int, 1, 1.0, BT_AT(colorbalancergb.saturation_formula)}},
+       true},
+      {"colorequal", BT_EN(colorequal.enabled), BT_MASK(colorequal.mask), {}, true},
+      {"crop", BT_EN(crop.enabled), nullptr,
+       {BT_F(crop, cx, 0.0), BT_F(crop, cy, 0.0), BT_F(crop, cw, 1.0), BT_F(crop, ch, 1.0)}},
+      {"exposure", BT_EN(exposure.enabled), BT_MASK(exposure.mask),
+       {ParamSpec{"exposure", ParamKind::Float, 1, 0.0, BT_AT(exposure.ev), {}, "ev"},
+        BT_F(exposure, black, 0.0)},
+       true},
+      {"flip", BT_EN(flip.enabled), nullptr, {BT_I(flip, orientation, -1)}},
+      {"rasterfile", nullptr, nullptr,
+       {ParamSpec{"mode", ParamKind::Int}, ParamSpec{"path", ParamKind::String},
+        ParamSpec{"file", ParamKind::String},
+        ParamSpec{"space", ParamKind::String, 1, 0.0, nullptr, {}, nullptr, false, true, "pixels", {"sensor", "upright"}}},
+       true},
+      {"rgblevels", BT_EN(rgblevels.enabled), BT_MASK(rgblevels.mask),
+       {ParamSpec{"black", ParamKind::Float, 1, 0.0, BT_AT(rgblevels.levels[0][0])},
+        ParamSpec{"gray", ParamKind::Float, 1, 0.5, BT_AT(rgblevels.levels[0][1])},
+        ParamSpec{"white", ParamKind::Float, 1, 1.0, BT_AT(rgblevels.levels[0][2])}},
+       true, 0},
+      {"temperature", BT_EN(temperature.enabled), nullptr,
+       {ParamSpec{"red", ParamKind::Float, 1, 1.0},
+        ParamSpec{"green", ParamKind::Float, 1, 1.0},
+        ParamSpec{"blue", ParamKind::Float, 1, 1.0}},
+       true, -1, "red and blue are stored as ratios to green"},
   };
+  // Append colorequal base array keys + 24 named scalar aliases (e.g. sat_red -> sat[0]).
+  for (auto& spec : specs) {
+    if (std::string(spec.op) != "colorequal") continue;
+    spec.params = {
+        BT_F(colorequal, hue_shift, 0.0),
+        BT_F(colorequal, smoothing_hue, 1.0),
+        BT_F(colorequal, threshold, 0.1),
+        ParamSpec{"sat", ParamKind::Float, 8, 1.0, BT_AT(colorequal.sat)},
+        ParamSpec{"hue", ParamKind::Float, 8, 0.0, BT_AT(colorequal.hue)},
+        ParamSpec{"bright", ParamKind::Float, 8, 1.0, BT_AT(colorequal.bright)},
+    };
+    for (int i = 0; i < 8; ++i) {
+      for (const char* prefix : {"sat", "hue", "bright"}) {
+        // Static storage so ParamSpec::key pointer lives for process lifetime.
+        static std::vector<std::string> kColorEqualKeyNames;
+        kColorEqualKeyNames.reserve(24);
+        kColorEqualKeyNames.push_back(std::string(prefix) + "_" + kColorEqualNames[i]);
+        ParamSpec alias_spec;
+        alias_spec.key = kColorEqualKeyNames.back().c_str();
+        alias_spec.kind = ParamKind::Float;
+        alias_spec.count = 1;
+        alias_spec.def = (std::string(prefix) == "hue") ? 0.0 : 1.0;
+        alias_spec.alias_of = std::string(prefix) + "[" + std::to_string(i) + "]";
+        spec.params.push_back(std::move(alias_spec));
+      }
+    }
+    break;
+  }
+  return specs;
+}
+
+static const std::vector<OpSpec>& op_specs() {
+  static const std::vector<OpSpec> specs = build_all_op_specs();
   return specs;
 }
 
@@ -781,74 +1100,14 @@ static const std::vector<OpSpec>& op_specs() {
 #undef BT_MASK
 #undef BT_F
 #undef BT_I
+#undef BT_X_F
+#undef BT_X_I
+#undef BT_X_B
 
 static const OpSpec* find_op_spec(const std::string& op) {
   const std::string name = (op == "cacorrect") ? "cacorrectrgb" : op;
   for (const auto& s : op_specs()) if (name == s.op) return &s;
   return nullptr;
-}
-
-static const char* const kColorEqualNames[8] = {"red", "orange", "yellow", "green", "cyan", "blue", "lavender", "magenta"};
-
-struct CustomKey {
-  std::string key;
-  const char* type;
-  int count = 1;
-  std::string alias = {};
-  bool optional = false;
-  const char* effect = "pixels";
-  // Closed string enum (e.g. ai_mask.mode). Empty == any string. Published in the
-  // op catalog as `"allowed":[...]` so introspection and validation cannot
-  // disagree about which values the renderer can actually execute.
-  std::vector<std::string> allowed = {};
-};
-
-// The canonical `ai.mode` closed enum as a vector, for the custom-op key table.
-static std::vector<std::string> ai_mode_enum() {
-  std::vector<std::string> v;
-  v.reserve(kSupportedAiModeCount);
-  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) v.emplace_back(kSupportedAiModes[i]);
-  return v;
-}
-
-static const std::map<std::string, std::vector<CustomKey>>& custom_op_keys() {
-  static const std::map<std::string, std::vector<CustomKey>> keys = [] {
-    auto nums = [](std::initializer_list<const char*> names) {
-      std::vector<CustomKey> v;
-      for (const char* n : names) v.push_back({n, "number"});
-      return v;
-    };
-    std::map<std::string, std::vector<CustomKey>> k = {
-        {"exposure", {{"exposure", "number"}, {"ev", "number", 1, "exposure"}, {"black", "number"}}},
-        {"temperature", nums({"red", "green", "blue"})},
-        {"flip", {{"orientation", "integer"}}},
-        {"crop", nums({"cx", "cy", "cw", "ch"})},
-        {"rgblevels", nums({"black", "gray", "white"})},
-        {"rasterfile", {{"mode", "integer"}, {"path", "string"}, {"file", "string"},
-                        {"space", "string", 1, "", true, "pixels", {"sensor", "upright"}}}},
-        {"ai_mask", {{std::string("mode"), "string", 1, "", false, "pixels", ai_mode_enum()},
-                     {"prompt", "string", 1, "", true},
-                     {"feather", "number"}, {"invert", "boolean"},
-                     {"export_png", "string", 1, "", true, "writes_file"},
-                     {"points", "points", 1, "", true}, {"box", "number", 4, "", true}}},
-        {"colorbalancergb",
-         nums({"shadows_Y", "shadows_C", "shadows_H", "midtones_Y", "midtones_C", "midtones_H", "highlights_Y",
-               "highlights_C", "highlights_H", "global_Y", "global_C", "global_H", "shadows_weight",
-               "highlights_weight", "chroma_shadows", "chroma_midtones", "chroma_highlights", "chroma_global",
-               "saturation_shadows", "saturation_midtones", "saturation_highlights", "saturation_global",
-               "brilliance_shadows", "brilliance_midtones", "brilliance_highlights", "brilliance_global",
-               "mask_grey_fulcrum", "vibrance", "contrast", "grey_fulcrum", "hue_angle"})},
-        {"colorequal", {{"hue_shift", "number"}, {"smoothing_hue", "number"}, {"threshold", "number"},
-                        {"sat", "number", 8}, {"hue", "number", 8}, {"bright", "number", 8}}},
-    };
-    k["colorbalancergb"].push_back({"saturation_formula", "integer"});
-    for (int i = 0; i < 8; ++i)
-      for (const char* p : {"sat", "hue", "bright"})
-        k["colorequal"].push_back({std::string(p) + "_" + kColorEqualNames[i], "number", 1,
-                                   std::string(p) + "[" + std::to_string(i) + "]"});
-    return k;
-  }();
-  return keys;
 }
 
 static bool op_accepts_key(const std::string& op, const std::string& key) {
@@ -857,9 +1116,6 @@ static bool op_accepts_key(const std::string& op, const std::string& key) {
       if (key == p.key || (p.alias && key == p.alias)) return true;
     return false;
   }
-  const auto& custom = custom_op_keys();
-  if (auto it = custom.find(op); it != custom.end())
-    return std::any_of(it->second.begin(), it->second.end(), [&](const CustomKey& c) { return c.key == key; });
   return true;
 }
 
@@ -875,13 +1131,14 @@ static void add_param_diag(std::vector<DiagnosticIssue>& diags, const std::strin
   diags.push_back(std::move(d));
 }
 
-static bool json_matches_kind(const JsonVal& v, ParamKind kind) {
+static bool json_matches_kind(const JsonVal& v, ParamKind kind, bool strict_bool = false) {
   switch (kind) {
-    case ParamKind::Bool: return v.is_bool() || v.is_num();
+    case ParamKind::Bool: return strict_bool ? v.is_bool() : (v.is_bool() || v.is_num());
     case ParamKind::String: return v.is_str();
     case ParamKind::Int:
     case ParamKind::UInt: return v.is_num() && v.num == std::floor(v.num);
     case ParamKind::Float: return v.is_num();
+    case ParamKind::Points: return v.is_arr();
   }
   return false;
 }
@@ -908,7 +1165,8 @@ static bool number_fits_kind(double v, ParamKind kind) {
     case ParamKind::Int: return number_is_int_representable(v, false);
     case ParamKind::UInt: return number_is_int_representable(v, true);
     case ParamKind::Bool: return fp_bits_finite(v) && v >= 0.0 && v <= 1.0;
-    case ParamKind::String: return false;
+    case ParamKind::String:
+    case ParamKind::Points: return false;
   }
   return false;
 }
@@ -931,7 +1189,8 @@ static void assign_param(const ParamSpec& p, void* dst, int idx, double v) {
     case ParamKind::Int: static_cast<int32_t*>(dst)[idx] = int32_t(std::llround(v)); break;
     case ParamKind::UInt: static_cast<uint32_t*>(dst)[idx] = uint32_t(std::llround(v)); break;
     case ParamKind::Bool: static_cast<bool*>(dst)[idx] = v != 0.0; break;
-    case ParamKind::String: break;
+    case ParamKind::String:
+    case ParamKind::Points: break;
   }
 }
 
@@ -939,6 +1198,7 @@ static void apply_op_spec(const OpSpec& spec, PipeState& st, const JsonVal* para
                           const std::string& ptr) {
   if (!params || !params->is_obj()) return;
   for (const auto& p : spec.params) {
+    if (!p.at) continue;
     void* dst = p.at(st);
     if (p.kind == ParamKind::String) {
       *static_cast<std::string*>(dst) = std::string();
@@ -1005,6 +1265,7 @@ static void emit_param_value(std::ostringstream& os, const ParamSpec& p, const v
     case ParamKind::UInt: emit_json_number(os, canonical_enum(p, static_cast<const uint32_t*>(src)[idx])); break;
     case ParamKind::Bool: os << (static_cast<const bool*>(src)[idx] ? "true" : "false"); break;
     case ParamKind::String: os << "\"" << json_escape(*static_cast<const std::string*>(src)) << "\""; break;
+    case ParamKind::Points: break;
   }
 }
 
@@ -1029,6 +1290,7 @@ static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeSta
   os << "\"params\":{";
   bool first = true;
   for (const auto& p : spec.params) {
+    if (!p.at) continue;
     if (p.native_only && !include_native_only) continue;
     os << (first ? "" : ",") << "\"" << p.key << "\":";
     first = false;
@@ -1075,6 +1337,7 @@ const char* engine_param_type(ParamKind k) {
     case ParamKind::Float: return "number";
     case ParamKind::Bool: return "boolean";
     case ParamKind::String: return "string";
+    case ParamKind::Points: return "points";
     case ParamKind::Int:
     case ParamKind::UInt: return "integer";
   }
@@ -1086,12 +1349,13 @@ const char* engine_param_type(ParamKind k) {
 const std::vector<EngineOpMeta>& engine_op_catalog() {
   static const std::vector<EngineOpMeta> catalog = [] {
     std::vector<EngineOpMeta> out;
-    out.reserve(op_specs().size() + custom_op_keys().size());
+    out.reserve(op_specs().size());
     for (const auto& spec : op_specs()) {
       EngineOpMeta m;
       m.op = spec.op;
-      m.mask = spec.mask != nullptr;
+      m.mask = (spec.schema_mask >= 0) ? (spec.schema_mask != 0) : (spec.mask != nullptr);
       m.multi_instance = multi_instance_op(m.op);
+      if (spec.normalized) m.normalized = spec.normalized;
       for (const auto& p : spec.params) {
         EngineParamMeta pm;
         pm.key = p.key;
@@ -1099,12 +1363,12 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
         pm.count = p.count;
         for (int v : p.values) pm.values.push_back(v);
         pm.native_only = p.native_only;
-        if (p.native_only) pm.effect = "carried";
-        // A ParamSpec alias ("gray" -> grey_source) is published as its own
-        // entry pointing at the canonical key, never as an alias_of on the
-        // canonical parameter itself: reverting that direction made
-        // `--print-schema` advertise `grey_source` as an alias of `gray`, so
-        // the contract, the canonical dump and the public reference disagreed.
+        pm.optional = p.optional;
+        pm.effect = p.native_only ? "carried" : p.effect;
+        pm.allowed = p.allowed;
+        if (!p.alias_of.empty()) pm.alias_of = p.alias_of;
+        // A ParamSpec alias ("gray" -> grey_source, "ev" -> exposure) is published
+        // as its own entry pointing at the canonical key.
         const char* alias = p.alias;
         const EngineParamMeta canonical = pm;
         m.params.push_back(std::move(pm));
@@ -1114,25 +1378,6 @@ const std::vector<EngineOpMeta>& engine_op_catalog() {
           am.alias_of = canonical.key;
           m.params.push_back(std::move(am));
         }
-      }
-      out.push_back(std::move(m));
-    }
-    for (const auto& [op, keys] : custom_op_keys()) {
-      EngineOpMeta m;
-      m.op = op;
-      m.mask = (op == "exposure" || op == "colorbalancergb" || op == "colorequal");
-      m.multi_instance = multi_instance_op(op);
-      if (op == "temperature") m.normalized = "red and blue are stored as ratios to green";
-      for (const auto& k : keys) {
-        EngineParamMeta pm;
-        pm.key = k.key;
-        pm.type = k.type;
-        pm.count = k.count;
-        if (!k.alias.empty()) pm.alias_of = k.alias;
-        pm.optional = k.optional;
-        pm.effect = k.effect;
-        pm.allowed = k.allowed;
-        m.params.push_back(std::move(pm));
       }
       out.push_back(std::move(m));
     }
@@ -1241,33 +1486,63 @@ std::string engine_op_catalog_json() {
   return os.str();
 }
 
+static std::string json_string_array(const char* const* items, std::size_t count) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < count; ++i) {
+    if (i) out += ",";
+    out += "\"" + json_escape(items[i]) + "\"";
+  }
+  out += "]";
+  return out;
+}
+
 std::string engine_mask_schema_json() {
   std::ostringstream os;
-  // The AI mode list is generated from `kSupportedAiModes`, never retyped: this
-  // is the same table `parse_json_mask()`, the `ai_mask` op validator and
-  // `grade.validate` consult, so the advertised contract cannot drift from what
-  // the ANE engine can segment.
-  std::string ai_modes;
-  for (std::size_t i = 0; i < kSupportedAiModeCount; ++i) {
-    ai_modes += (i ? ",\"" : "\"");
-    ai_modes += kSupportedAiModes[i];
-    ai_modes += "\"";
-  }
-  os << "{\"space\":[\"upright\",\"sensor\"],\"default_space\":\"upright\""
-     << ",\"shapes\":[\"ellipse\",\"circle\",\"gradient\",\"brush\",\"path\"]"
-     << ",\"shape_ops\":[\"union\",\"intersect\",\"diff\"],"
-     << "\"shape_fields\":[\"type\",\"cx\",\"cy\",\"rx\",\"ry\",\"rotation_deg\",\"feather\","
-     << "\"opacity\",\"invert\",\"op\",\"points\"],"
-     << "\"parametric_channels\":[\"Jz\",\"Cz\",\"hz\",\"gray\",\"red\",\"green\",\"blue\"],"
-     << "\"parametric_fields\":[\"min\",\"low\",\"high\",\"max\",\"boost\",\"feather\",\"blur\"],"
-     << "\"parametric_notes\":{\"hz\":\"normalized [0.0, 1.0] = degrees / 360.0 (values outside [0, 1] fail with INVALID_PARAMETRIC_HZ_RANGE)\"},"
+  os << std::setprecision(std::numeric_limits<float>::max_digits10);
+  // Every enum list (space, shapes, shape_ops, blend_modes, combine, ai.modes)
+  // is generated from the canonical tables in module_catalog.h so schema,
+  // validate_mask_json(), and runtime execution cannot drift.
+  os << "{\"space\":" << json_string_array(kSupportedMaskSpaces, kSupportedMaskSpaceCount)
+     << ",\"default_space\":\"upright\""
+     << ",\"shapes\":" << json_string_array(kSupportedMaskShapeTypes, kSupportedMaskShapeTypeCount)
+     << ",\"shape_ops\":" << json_string_array(kSupportedMaskShapeOps, kSupportedMaskShapeOpCount)
+     << ",\"shape_fields\":[\"type\",\"cx\",\"cy\",\"rx\",\"ry\",\"radius\",\"width\",\"rotation_deg\",\"feather\","
+     << "\"opacity\",\"invert\",\"op\",\"points\"]"
+     << ",\"shape_notes\":{\"brush\":\"stroke half-width uses width*0.5, rx, or radius (default half-width "
+     << kDefaultBrushHalfWidth
+     << " when omitted); points must be [x,y] or {x,y} pairs (3-tuple [x,y,r] is rejected with INVALID_MASK_BRUSH_POINT)\","
+     << "\"box_or_rect\":\"rectangular shapes are unsupported as type='box'|'rect'; use a 4-point 'path' [[x0,y0],[x1,y0],[x1,y1],[x0,y1]]\"}"
+     << ",\"brush_defaults\":{\"default_half_width\":" << kDefaultBrushHalfWidth
+     << ",\"width_fields\":[\"width\",\"rx\",\"radius\"],\"points_format\":\"[x,y] or {x,y}\"}"
+     << ",\"parametric_channels\":[\"Jz\",\"Cz\",\"hz\",\"gray\",\"red\",\"green\",\"blue\"]"
+     << ",\"parametric_fields\":[\"min\",\"low\",\"high\",\"max\",\"boost\",\"feather\",\"blur\"]"
+     << ",\"parametric_notes\":{\"hz\":\"normalized [0.0, 1.0] = degrees / 360.0 (values outside [0, 1] fail with INVALID_PARAMETRIC_HZ_RANGE)\"},"
      << "\"raster\":{\"fields\":[\"source\",\"instance\",\"id\",\"invert\"],"
-     << "\"sources\":[\"rasterfile\"],\"spaces\":[\"sensor\",\"upright\"],\"default_space\":\"sensor\"},"
-     << "\"ai\":{\"modes\":[" << ai_modes << "],"
+     << "\"sources\":[\"rasterfile\"],\"spaces\":"
+     << json_string_array(kSupportedMaskSpaces, kSupportedMaskSpaceCount)
+     << ",\"default_space\":\"sensor\"},"
+     << "\"ai\":{\"modes\":" << json_string_array(kSupportedAiModes, kSupportedAiModeCount) << ","
      << "\"fields\":[\"mode\",\"prompt\",\"feather\",\"invert\",\"points\",\"box\"],"
      << "\"requirements\":{\"text\":\"requires non-empty string prompt\",\"exemplar\":\"requires normalized box [x0,y0,x1,y1] with x1>x0, y1>y0\"}},"
-     << "\"blend_modes\":[\"normal\",\"multiply\",\"luminance\",\"chroma\"],"
-     << "\"combine\":[\"exclusive\",\"inclusive\"]}";
+     << "\"blend_modes\":" << json_string_array(kSupportedMaskBlendModes, kSupportedMaskBlendModeCount)
+     << ",\"combine\":" << json_string_array(kSupportedMaskCombines, kSupportedMaskCombineCount)
+     << ",\"combine_notes\":{\"exclusive\":\"intersect ai with drawn/parametric/raster masks\","
+     << "\"inclusive\":\"union ai with drawn/parametric/raster masks (distinct from shapes[].op)\"}}";
+  return os.str();
+}
+
+bool validate_mask_json(const JsonVal& jmask,
+                        std::vector<DiagnosticIssue>& diags,
+                        const std::string& ptr,
+                        const std::string& op,
+                        int32_t inst) {
+  return validate_mask_json_impl(jmask, diags, ptr, op, inst);
+}
+
+std::string emit_mask_json_text(const ModuleMask& mask) {
+  std::ostringstream os;
+  os << std::setprecision(std::numeric_limits<float>::max_digits10);
+  emit_mask_json(os, mask);
   return os.str();
 }
 
@@ -1404,74 +1679,16 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
     os << "}";
   };
   auto emit_cb = [&](const ColorBalanceRGBParams& cb, bool with_instance) {
+    const OpSpec* spec = find_op_spec("colorbalancergb");
+    if (!spec) return;
+    PipeState one = st;
+    one.colorbalancergb = cb;
     sep();
     os << "    {\"op\":\"colorbalancergb\",\"enabled\":" << (cb.enabled ? "true" : "false");
     if (with_instance)
       os << ",\"instance\":" << cb.multi_priority << ",\"multi_name\":\"" << json_escape(cb.multi_name) << "\"";
-    os << ",\"params\":{\"shadows_Y\":";
-    emit_json_number(os, cb.shadows_Y, "shadows_Y");
-    os << ",\"shadows_C\":";
-    emit_json_number(os, cb.shadows_C, "shadows_C");
-    os << ",\"shadows_H\":";
-    emit_json_number(os, cb.shadows_H, "shadows_H");
-    os << ",\"midtones_Y\":";
-    emit_json_number(os, cb.midtones_Y, "midtones_Y");
-    os << ",\"midtones_C\":";
-    emit_json_number(os, cb.midtones_C, "midtones_C");
-    os << ",\"midtones_H\":";
-    emit_json_number(os, cb.midtones_H, "midtones_H");
-    os << ",\"highlights_Y\":";
-    emit_json_number(os, cb.highlights_Y, "highlights_Y");
-    os << ",\"highlights_C\":";
-    emit_json_number(os, cb.highlights_C, "highlights_C");
-    os << ",\"highlights_H\":";
-    emit_json_number(os, cb.highlights_H, "highlights_H");
-    os << ",\"global_Y\":";
-    emit_json_number(os, cb.global_Y, "global_Y");
-    os << ",\"global_C\":";
-    emit_json_number(os, cb.global_C, "global_C");
-    os << ",\"global_H\":";
-    emit_json_number(os, cb.global_H, "global_H");
-    os << ",\"shadows_weight\":";
-    emit_json_number(os, cb.shadows_weight, "shadows_weight");
-    os << ",\"highlights_weight\":";
-    emit_json_number(os, cb.highlights_weight, "highlights_weight");
-    os << ",\"chroma_shadows\":";
-    emit_json_number(os, cb.chroma_shadows, "chroma_shadows");
-    os << ",\"chroma_midtones\":";
-    emit_json_number(os, cb.chroma_midtones, "chroma_midtones");
-    os << ",\"chroma_highlights\":";
-    emit_json_number(os, cb.chroma_highlights, "chroma_highlights");
-    os << ",\"chroma_global\":";
-    emit_json_number(os, cb.chroma_global, "chroma_global");
-    os << ",\"saturation_shadows\":";
-    emit_json_number(os, cb.saturation_shadows, "saturation_shadows");
-    os << ",\"saturation_midtones\":";
-    emit_json_number(os, cb.saturation_midtones, "saturation_midtones");
-    os << ",\"saturation_highlights\":";
-    emit_json_number(os, cb.saturation_highlights, "saturation_highlights");
-    os << ",\"saturation_global\":";
-    emit_json_number(os, cb.saturation_global, "saturation_global");
-    os << ",\"brilliance_shadows\":";
-    emit_json_number(os, cb.brilliance_shadows, "brilliance_shadows");
-    os << ",\"brilliance_midtones\":";
-    emit_json_number(os, cb.brilliance_midtones, "brilliance_midtones");
-    os << ",\"brilliance_highlights\":";
-    emit_json_number(os, cb.brilliance_highlights, "brilliance_highlights");
-    os << ",\"brilliance_global\":";
-    emit_json_number(os, cb.brilliance_global, "brilliance_global");
-    os << ",\"mask_grey_fulcrum\":";
-    emit_json_number(os, cb.mask_grey_fulcrum, "mask_grey_fulcrum");
-    os << ",\"vibrance\":";
-    emit_json_number(os, cb.vibrance, "vibrance");
-    os << ",\"contrast\":";
-    emit_json_number(os, cb.contrast, "contrast");
-    os << ",\"grey_fulcrum\":";
-    emit_json_number(os, cb.grey_fulcrum, "grey_fulcrum");
-    os << ",\"hue_angle\":";
-    emit_json_number(os, cb.hue_angle, "hue_angle");
-    os << ",\"saturation_formula\":" << cb.saturation_formula;
-    os << "}";
+    os << ",";
+    emit_spec_params(os, *spec, one, include_native_only);
     emit_mask_tail(cb.mask);
     os << "}";
   };
@@ -1487,10 +1704,7 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
     emit_json_number(os, st.temperature.mul[2] * green, "temperature.blue");
     os << "}}";
   }
-  if (st.flip.enabled) {
-    sep();
-    os << "    {\"op\":\"flip\",\"enabled\":true,\"params\":{\"orientation\":" << st.flip.orientation << "}}";
-  }
+  emit_spec("flip");
   for (const auto& rf : st.rasterfiles) {
     sep();
     os << "    {\"op\":\"rasterfile\",\"enabled\":" << (rf.enabled ? "true" : "false")
@@ -1525,18 +1739,7 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
     emit_mask_tail(st.exposure.mask);
     os << "}";
   }
-  if (st.crop.enabled) {
-    sep();
-    os << "    {\"op\":\"crop\",\"enabled\":true,\"params\":{\"cx\":";
-    emit_json_number(os, st.crop.cx, "crop.cx");
-    os << ",\"cy\":";
-    emit_json_number(os, st.crop.cy, "crop.cy");
-    os << ",\"cw\":";
-    emit_json_number(os, st.crop.cw, "crop.cw");
-    os << ",\"ch\":";
-    emit_json_number(os, st.crop.ch, "crop.ch");
-    os << "}}";
-  }
+  emit_spec("crop");
   if (!st.toneequal_instances.empty()) {
     for (const auto& te : st.toneequal_instances) emit_te(te, true);
   } else {
@@ -1736,10 +1939,10 @@ bool parse_ops_to_declarative(const JsonVal& ops_array,
         op.params.emplace_back(key, declarative_param_from_json(meta, key, value));
       }
     }
-    if (const JsonVal* mask = jo.get("mask"); mask && mask->is_obj()) {
+    if (const JsonVal* mask = jo.get("mask"); mask && mask->kind != JsonVal::Null) {
       op.has_mask = true;
       parse_json_mask(*mask, exif_orientation, op.mask, out_diags,
-                      "/ops/" + std::to_string(i) + "/mask", false);
+                      "/ops/" + std::to_string(i) + "/mask", false, op.op, op.instance);
     }
     out_ops.push_back(std::move(op));
   }
@@ -1870,30 +2073,68 @@ bool parse_cli_ai_mask_arg(const std::string& arg,
 // a type mismatch and happily converts 1e400 into a float infinity. This routine
 // is the single gate in front of them: it enforces the declared type, the exact
 // array length, the finite/representable float range and alias consistency.
-static void validate_custom_params(const std::string& op,
+static const ParamSpec* find_param_spec(const OpSpec& spec, const std::string& key) {
+  for (const auto& p : spec.params) {
+    if (key == p.key || (p.alias && key == p.alias)) return &p;
+  }
+  return nullptr;
+}
+
+static void validate_op_aliases(const OpSpec& spec,
+                                const JsonVal& params,
+                                int32_t inst,
+                                const std::string& ptr,
+                                std::vector<DiagnosticIssue>& diags) {
+  for (const auto& p : spec.params) {
+    if (p.alias != nullptr) {
+      const JsonVal* canon_val = params.get(p.key);
+      const JsonVal* alias_val = params.get(p.alias);
+      if (canon_val && alias_val && canon_val->is_num() && alias_val->is_num() &&
+          std::fabs(canon_val->num - alias_val->num) >
+              1e-9 * std::max(1.0, std::fabs(alias_val->num))) {
+        add_param_diag(diags, "ALIAS_CONFLICT", spec.op, inst, ptr + "/params/" + p.alias,
+                       "Parameter '" + std::string(p.alias) + "' conflicts with alias target '" + p.key +
+                           "' for operation '" + spec.op + "'; provide only one of them or identical values");
+      }
+    }
+    if (p.alias_of.empty()) continue;
+    const JsonVal* alias_val = params.get(p.key);
+    const std::string& target = p.alias_of;
+    if (const auto* arr = params.get(target); arr && arr->is_arr()) continue;
+    auto bracket = target.find('[');
+    if (bracket != std::string::npos) {
+      const std::string base = target.substr(0, bracket);
+      const size_t idx = size_t(std::atoi(target.c_str() + bracket + 1));
+      const JsonVal* arr = params.get(base);
+      if (!arr || !arr->is_arr() || idx >= arr->arr.size() || !alias_val) continue;
+      const double a = alias_val->is_num() ? alias_val->num : 0.0;
+      const double b = arr->arr[idx].is_num() ? arr->arr[idx].num : 0.0;
+      if (alias_val->is_num() && arr->arr[idx].is_num() &&
+          std::fabs(a - b) > 1e-9 * std::max(1.0, std::fabs(a))) {
+        add_param_diag(diags, "ALIAS_CONFLICT", spec.op, inst, ptr + "/params/" + p.key,
+                       "Parameter '" + std::string(p.key) + "' conflicts with alias target '" + p.alias_of +
+                           "' for operation '" + spec.op + "'; provide only one of them or identical values");
+      }
+    }
+  }
+}
+
+static void validate_custom_params(const OpSpec& spec,
                                    const JsonVal& params,
                                    int32_t inst,
                                    const std::string& ptr,
                                    std::vector<DiagnosticIssue>& diags) {
-  const auto& custom = custom_op_keys();
-  auto it = custom.find(op);
-  if (it == custom.end()) return;
-  const auto& keys = it->second;
-
+  const std::string op = spec.op;
   for (const auto& [key, value] : params.obj) {
     const std::string kp = ptr + "/params/" + key;
-    const CustomKey* ck = nullptr;
-    for (const auto& c : keys) {
-      if (c.key == key) { ck = &c; break; }
-    }
+    const ParamSpec* ck = find_param_spec(spec, key);
     if (!ck) {
       add_param_diag(diags, "UNKNOWN_PARAM", op, inst, kp,
                      "Unknown parameter '" + key + "' for operation '" + op +
                          "'; check for a typo or consult --print-schema");
       continue;
     }
-    const std::string type = ck->type;
-    if (type == "string") {
+    if (ck->kind == ParamKind::String) {
       if (!value.is_str()) {
         add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
                        "Parameter '" + key + "' for operation '" + op + "' must be a string");
@@ -1912,14 +2153,14 @@ static void validate_custom_params(const std::string& op,
       }
       continue;
     }
-    if (type == "boolean") {
-      if (!value.is_bool()) {
+    if (ck->kind == ParamKind::Bool) {
+      if (ck->strict_bool ? !value.is_bool() : (!value.is_bool() && !value.is_num())) {
         add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
                        "Parameter '" + key + "' for operation '" + op + "' must be a boolean");
       }
       continue;
     }
-    if (type == "points") {
+    if (ck->kind == ParamKind::Points) {
       if (!value.is_arr()) {
         add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
                        "Parameter '" + key + "' for operation '" + op +
@@ -1951,7 +2192,7 @@ static void validate_custom_params(const std::string& op,
       continue;
     }
 
-    const bool wants_integer = (type == "integer");
+    const bool wants_integer = (ck->kind == ParamKind::Int || ck->kind == ParamKind::UInt);
     if (ck->count > 1) {
       if (!value.is_arr() || int(value.arr.size()) != ck->count) {
         add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
@@ -1962,7 +2203,7 @@ static void validate_custom_params(const std::string& op,
       for (size_t i = 0; i < value.arr.size(); ++i) {
         const auto& e = value.arr[i];
         if (!e.is_num() || !number_is_float_representable(e.num) ||
-            (wants_integer && !number_is_int_representable(e.num, false))) {
+            (wants_integer && !number_is_int_representable(e.num, ck->kind == ParamKind::UInt))) {
           add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp + "/" + std::to_string(i),
                          "Parameter '" + key + "' for operation '" + op +
                              "' must contain only " + (wants_integer ? "integers" : "finite numbers") +
@@ -1978,44 +2219,13 @@ static void validate_custom_params(const std::string& op,
       continue;
     }
     if (!number_is_float_representable(value.num) ||
-        (wants_integer && !number_is_int_representable(value.num, false))) {
+        (wants_integer && !number_is_int_representable(value.num, ck->kind == ParamKind::UInt))) {
       add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, kp,
-                     number_convert_error(key, value.num, wants_integer ? ParamKind::Int : ParamKind::Float) + " for operation '" + op + "'");
+                     number_convert_error(key, value.num, ck->kind) + " for operation '" + op + "'");
     }
   }
 
-  // Alias conflicts: an alias and its target are the same field, so
-  // supplying both with different values is ambiguous and must be rejected.
-  for (const auto& c : keys) {
-    if (c.alias.empty()) continue;
-    const JsonVal* alias_val = params.get(c.key);
-    std::string target = c.alias;
-    if (const auto* arr = params.get(target); arr && arr->is_arr()) continue;
-    auto bracket = target.find('[');
-    if (bracket != std::string::npos) {
-      const std::string base = target.substr(0, bracket);
-      const size_t idx = size_t(std::atoi(target.c_str() + bracket + 1));
-      const JsonVal* arr = params.get(base);
-      if (!arr || !arr->is_arr() || idx >= arr->arr.size() || !alias_val) continue;
-      const double a = alias_val->is_num() ? alias_val->num : 0.0;
-      const double b = arr->arr[idx].is_num() ? arr->arr[idx].num : 0.0;
-      if (alias_val->is_num() && arr->arr[idx].is_num() &&
-          std::fabs(a - b) > 1e-9 * std::max(1.0, std::fabs(a))) {
-        add_param_diag(diags, "ALIAS_CONFLICT", op, inst, ptr + "/params/" + c.key,
-                       "Parameter '" + c.key + "' conflicts with alias target '" + c.alias +
-                           "' for operation '" + op + "'; provide only one of them or identical values");
-      }
-      continue;
-    }
-    const JsonVal* target_val = params.get(target);
-    if (!alias_val || !target_val || !alias_val->is_num() || !target_val->is_num()) continue;
-    if (std::fabs(alias_val->num - target_val->num) >
-        1e-9 * std::max(1.0, std::fabs(alias_val->num))) {
-      add_param_diag(diags, "ALIAS_CONFLICT", op, inst, ptr + "/params/" + c.key,
-                     "Parameter '" + c.key + "' conflicts with alias target '" + c.alias +
-                         "' for operation '" + op + "'; provide only one of them or identical values");
-    }
-  }
+  validate_op_aliases(spec, params, inst, ptr, diags);
 
   // Mode-dependent required fields for standalone `ai_mask` op.
   if (op == "ai_mask") {
@@ -2066,7 +2276,9 @@ bool lower_edit_spec(const std::string& json_text,
     const int32_t inst = jo.get_i("instance", 0);
     const std::string mname = jo.get_s("multi_name", "");
     const JsonVal* params = jo.get("params");
-    const JsonVal* mask = jo.get("mask");
+    const JsonVal* raw_mask = jo.get("mask");
+    const JsonVal* mask = (raw_mask && raw_mask->kind != JsonVal::Null) ? raw_mask : nullptr;
+    const OpSpec* spec = find_op_spec(op);
 
     if (params && params->is_obj()) {
       for (const auto& [key, value] : params->obj) {
@@ -2077,9 +2289,13 @@ bool lower_edit_spec(const std::string& json_text,
                              "'; check for a typo or consult --print-schema");
         }
       }
-      // Type / length / finite-range / alias validation for the operations that
-      // are parsed outside the OpSpec table.
-      validate_custom_params(op, *params, inst, ptr, out_state.diagnostics);
+      if (spec) {
+        if (spec->custom_lowering) {
+          validate_custom_params(*spec, *params, inst, ptr, out_state.diagnostics);
+        } else {
+          validate_op_aliases(*spec, *params, inst, ptr, out_state.diagnostics);
+        }
+      }
     }
 
     if (jo.get_b("opaque", false)) {
@@ -2090,19 +2306,14 @@ bool lower_edit_spec(const std::string& json_text,
     }
 
     if (op == "toneequal") {
-      // toneequal instances keep their own curve AND their own mask. Collapsing
-      // them onto one slot silently dropped every instance after the first (and
-      // rewrote the survivor), so instances are keyed by multi_priority exactly
-      // like exposure / colorbalancergb.
+      // toneequal instances keep their own curve AND their own mask.
       PipeState scratch;
-      if (const OpSpec* ts = find_op_spec("toneequal")) {
-        apply_op_spec(*ts, scratch, params, inst, ptr);
-      }
+      apply_op_spec(*spec, scratch, params, inst, ptr);
       ToneEqualParams te = scratch.toneequal;
       te.enabled = enabled;
       te.multi_priority = inst;
       te.multi_name = mname;
-      if (mask) parse_json_mask(*mask, exif_orient, te.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
+      if (mask) parse_json_mask(*mask, exif_orient, te.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
       bool replaced = false;
       for (auto& existing : out_state.toneequal_instances) {
         if (existing.multi_priority == inst) { existing = te; replaced = true; break; }
@@ -2111,7 +2322,7 @@ bool lower_edit_spec(const std::string& json_text,
       out_state.toneequal = te;
       return;
     }
-    if (const OpSpec* spec = find_op_spec(op)) {
+    if (spec && !spec->custom_lowering) {
       *spec->enabled(out_state) = enabled;
       apply_op_spec(*spec, out_state, params, inst, ptr);
       if (op == "channelmixerrgb") {
@@ -2120,7 +2331,13 @@ bool lower_edit_spec(const std::string& json_text,
       }
       if (op == "diffuse") out_state.diffuse.iterations = std::clamp(out_state.diffuse.iterations, 1, 32);
       if (op.rfind("ai_", 0) == 0) out_state.ane.enabled = true;
-      if (mask && spec->mask) parse_json_mask(*mask, exif_orient, *spec->mask(out_state), out_state.diagnostics, ptr + "/mask", transform_to_sensor);
+      if (mask) {
+        if (spec->mask) {
+          parse_json_mask(*mask, exif_orient, *spec->mask(out_state), out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+        } else {
+          validate_mask_json(*mask, out_state.diagnostics, ptr + "/mask", op, inst);
+        }
+      }
       return;
     }
     if (op == "exposure") {
@@ -2132,8 +2349,7 @@ bool lower_edit_spec(const std::string& json_text,
         ep.black = params->get_f("black", 0.0f);
         ep.ev = params->get_f("exposure", params->get_f("ev", 0.0f));
       }
-      if (mask) parse_json_mask(*mask, exif_orient, ep.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
-      // Replace existing instance if present, else append
+      if (mask) parse_json_mask(*mask, exif_orient, ep.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
       bool replaced = false;
       for (auto& existing : out_state.exposure_instances) {
         if (existing.multi_priority == inst) { existing = ep; replaced = true; break; }
@@ -2154,81 +2370,28 @@ bool lower_edit_spec(const std::string& json_text,
           out_state.temperature.mul[3] = 1.0f;
         }
       }
-    } else if (op == "flip") {
-      out_state.flip.enabled = enabled;
-      if (params && params->is_obj()) out_state.flip.orientation = params->get_i("orientation", -1);
-    } else if (op == "crop") {
-      out_state.crop.enabled = enabled;
-      if (params && params->is_obj()) {
-        out_state.crop.cx = params->get_f("cx", 0.0f);
-        out_state.crop.cy = params->get_f("cy", 0.0f);
-        out_state.crop.cw = params->get_f("cw", 1.0f);
-        out_state.crop.ch = params->get_f("ch", 1.0f);
-      }
+      if (mask) validate_mask_json(*mask, out_state.diagnostics, ptr + "/mask", op, inst);
     } else if (op == "colorequal") {
+      PipeState scratch;
+      if (spec) apply_op_spec(*spec, scratch, params, inst, ptr);
+      out_state.colorequal = scratch.colorequal;
       out_state.colorequal.enabled = enabled;
       if (params && params->is_obj()) {
-        out_state.colorequal.threshold = params->get_f("threshold", 0.1f);
-        out_state.colorequal.smoothing_hue = params->get_f("smoothing_hue", 1.0f);
-        out_state.colorequal.hue_shift = params->get_f("hue_shift", 0.0f);
-        auto read8 = [&](const char* k, float dst[8]) {
-          if (const auto* a = params->get(k); a && a->is_arr()) {
-            for (size_t i = 0; i < std::min<size_t>(8, a->arr.size()); ++i) {
-              if (a->arr[i].is_num()) dst[i] = float(a->arr[i].num);
-            }
-          }
-        };
-        read8("sat", out_state.colorequal.sat);
-        read8("hue", out_state.colorequal.hue);
-        read8("bright", out_state.colorequal.bright);
-        const char* names[8] = {"red","orange","yellow","green","cyan","blue","lavender","magenta"};
         for (int i = 0; i < 8; ++i) {
-          out_state.colorequal.sat[i] = params->get_f(std::string("sat_") + names[i], out_state.colorequal.sat[i]);
-          out_state.colorequal.hue[i] = params->get_f(std::string("hue_") + names[i], out_state.colorequal.hue[i]);
-          out_state.colorequal.bright[i] = params->get_f(std::string("bright_") + names[i], out_state.colorequal.bright[i]);
+          out_state.colorequal.sat[i] = params->get_f(std::string("sat_") + kColorEqualNames[i], out_state.colorequal.sat[i]);
+          out_state.colorequal.hue[i] = params->get_f(std::string("hue_") + kColorEqualNames[i], out_state.colorequal.hue[i]);
+          out_state.colorequal.bright[i] = params->get_f(std::string("bright_") + kColorEqualNames[i], out_state.colorequal.bright[i]);
         }
       }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.colorequal.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
+      if (mask) parse_json_mask(*mask, exif_orient, out_state.colorequal.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
     } else if (op == "colorbalancergb") {
-      ColorBalanceRGBParams cb;
+      PipeState scratch;
+      if (spec) apply_op_spec(*spec, scratch, params, inst, ptr);
+      ColorBalanceRGBParams cb = scratch.colorbalancergb;
       cb.enabled = enabled;
       cb.multi_priority = inst;
       cb.multi_name = mname;
-      if (params && params->is_obj()) {
-        cb.shadows_Y = params->get_f("shadows_Y", 0.0f);
-        cb.shadows_C = params->get_f("shadows_C", 0.0f);
-        cb.shadows_H = params->get_f("shadows_H", 0.0f);
-        cb.midtones_Y = params->get_f("midtones_Y", 0.0f);
-        cb.midtones_C = params->get_f("midtones_C", 0.0f);
-        cb.midtones_H = params->get_f("midtones_H", 0.0f);
-        cb.highlights_Y = params->get_f("highlights_Y", 0.0f);
-        cb.highlights_C = params->get_f("highlights_C", 0.0f);
-        cb.highlights_H = params->get_f("highlights_H", 0.0f);
-        cb.global_Y = params->get_f("global_Y", 0.0f);
-        cb.global_C = params->get_f("global_C", 0.0f);
-        cb.global_H = params->get_f("global_H", 0.0f);
-        cb.chroma_shadows = params->get_f("chroma_shadows", 0.0f);
-        cb.chroma_midtones = params->get_f("chroma_midtones", 0.0f);
-        cb.chroma_highlights = params->get_f("chroma_highlights", 0.0f);
-        cb.chroma_global = params->get_f("chroma_global", 0.0f);
-        cb.saturation_shadows = params->get_f("saturation_shadows", 0.0f);
-        cb.saturation_midtones = params->get_f("saturation_midtones", 0.0f);
-        cb.saturation_highlights = params->get_f("saturation_highlights", 0.0f);
-        cb.saturation_global = params->get_f("saturation_global", 0.0f);
-        cb.brilliance_shadows = params->get_f("brilliance_shadows", 0.0f);
-        cb.brilliance_midtones = params->get_f("brilliance_midtones", 0.0f);
-        cb.brilliance_highlights = params->get_f("brilliance_highlights", 0.0f);
-        cb.brilliance_global = params->get_f("brilliance_global", 0.0f);
-        cb.vibrance = params->get_f("vibrance", 0.0f);
-        cb.contrast = params->get_f("contrast", 0.0f);
-        cb.grey_fulcrum = params->get_f("grey_fulcrum", 0.1845f);
-        cb.shadows_weight = params->get_f("shadows_weight", 1.0f);
-        cb.highlights_weight = params->get_f("highlights_weight", 1.0f);
-        cb.mask_grey_fulcrum = params->get_f("mask_grey_fulcrum", 0.1845f);
-        cb.hue_angle = params->get_f("hue_angle", 0.0f);
-        cb.saturation_formula = params->get_i("saturation_formula", 1);
-      }
-      if (mask) parse_json_mask(*mask, exif_orient, cb.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
+      if (mask) parse_json_mask(*mask, exif_orient, cb.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
       bool replaced = false;
       for (auto& existing : out_state.colorbalancergb_instances) {
         if (existing.multi_priority == inst) { existing = cb; replaced = true; break; }
@@ -2246,6 +2409,7 @@ bool lower_edit_spec(const std::string& json_text,
         rf.file = params->get_s("file", "");
         rf.space = params->get_s("space", "sensor");
       }
+      if (mask) validate_mask_json(*mask, out_state.diagnostics, ptr + "/mask", op, inst);
       bool replaced = false;
       for (auto& existing : out_state.rasterfiles) {
         if (existing.multi_priority == inst) { existing = rf; replaced = true; break; }
@@ -2271,6 +2435,7 @@ bool lower_edit_spec(const std::string& json_text,
           for (int i = 0; i < 4; ++i) out_state.ane.mask.box[i] = float(bx->arr[i].num);
         }
       }
+      if (mask) validate_mask_json(*mask, out_state.diagnostics, ptr + "/mask", op, inst);
     } else if (op == "rgblevels") {
       out_state.rgblevels.enabled = enabled;
       if (params && params->is_obj()) {
@@ -2281,14 +2446,11 @@ bool lower_edit_spec(const std::string& json_text,
           out_state.rgblevels.levels[c][2] = wh;
         }
       }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.rgblevels.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor);
+      if (mask) parse_json_mask(*mask, exif_orient, out_state.rgblevels.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
     } else if (enabled) {
       DiagnosticIssue d;
       d.severity = "error";
-      // GRADE_-prefixed like btgrade_boundary's BoundaryError::UnsupportedOp so
-    // `render --validate` diagnostics name themselves in the GRADE_ namespace
-    // (still contains UNSUPPORTED_OP for the P1 contract greps).
-    d.code = "GRADE_UNSUPPORTED_OP";
+      d.code = "GRADE_UNSUPPORTED_OP";
       d.operation = op;
       d.instance = inst;
       d.json_pointer = ptr;
@@ -2370,7 +2532,7 @@ bool lower_edit_spec(const std::string& json_text,
     }
   };
   for (const auto& spec : op_specs()) {
-    if (spec.mask && spec.enabled && *spec.enabled(out_state)) {
+    if (!multi_instance_op(spec.op) && spec.mask && spec.enabled && *spec.enabled(out_state)) {
       check_raster_ref(spec.op, 0, *spec.mask(out_state));
     }
   }
@@ -2392,8 +2554,6 @@ bool lower_edit_spec(const std::string& json_text,
   } else if (out_state.colorbalancergb.enabled) {
     check_raster_ref("colorbalancergb", out_state.colorbalancergb.multi_priority, out_state.colorbalancergb.mask);
   }
-  if (out_state.colorequal.enabled) check_raster_ref("colorequal", 0, out_state.colorequal.mask);
-  if (out_state.rgblevels.enabled) check_raster_ref("rgblevels", 0, out_state.rgblevels.mask);
 
   for (const auto& d : out_state.diagnostics) {
     if (d.severity == "error") {
@@ -2461,10 +2621,11 @@ std::string get_edit_spec_schema() {
           "mask": {
             "type": "object",
             "properties": {
-              "space": { "type": "string", "enum": ["upright", "sensor"], "default": "upright" },
+              "space": { "type": "string", "enum": @MASK_SPACES@, "default": "upright" },
               "opacity": { "type": "number", "minimum": 0, "maximum": 100, "default": 100 },
               "invert": { "type": "boolean", "default": false },
-              "blend_mode": { "type": "string", "enum": ["normal", "multiply", "luminance", "chroma"], "default": "normal" },
+              "combine": { "type": "string", "enum": @MASK_COMBINE@, "default": "exclusive" },
+              "blend_mode": { "type": "string", "enum": @MASK_BLEND_MODES@, "default": "normal" },
               "shapes": { "type": "array" },
               "parametric": { "type": "object", "description": "Channels: Jz, Cz, hz ([0.0, 1.0] = degrees / 360.0), gray, red, green, blue with {min, low, high, max, boost}" },
               "raster": { "type": "object", "description": "{source, instance, id, invert}; rasterfile supports single full path + space ('sensor' default or 'upright')" },
@@ -2483,12 +2644,16 @@ std::string get_edit_spec_schema() {
   std::string ops = "[";
   for (const auto& m : engine_op_catalog()) ops += std::string(ops.size() > 1 ? "," : "") + "\"" + m.op + "\"";
   ops += "]";
-  const size_t o = schema.find("@OPS@");
-  if (o != std::string::npos) schema.replace(o, 5, ops);
-  const size_t c = schema.find("@CONTRACT@");
-  if (c != std::string::npos) schema.replace(c, 10, engine_op_catalog_json());
-  const size_t mk = schema.find("@MASK@");
-  if (mk != std::string::npos) schema.replace(mk, 6, engine_mask_schema_json());
+  auto replace_tok = [&](const char* tok, const std::string& val) {
+    const size_t pos = schema.find(tok);
+    if (pos != std::string::npos) schema.replace(pos, std::strlen(tok), val);
+  };
+  replace_tok("@OPS@", ops);
+  replace_tok("@MASK_SPACES@", json_string_array(kSupportedMaskSpaces, kSupportedMaskSpaceCount));
+  replace_tok("@MASK_COMBINE@", json_string_array(kSupportedMaskCombines, kSupportedMaskCombineCount));
+  replace_tok("@MASK_BLEND_MODES@", json_string_array(kSupportedMaskBlendModes, kSupportedMaskBlendModeCount));
+  replace_tok("@CONTRACT@", engine_op_catalog_json());
+  replace_tok("@MASK@", engine_mask_schema_json());
   return schema;
 }
 

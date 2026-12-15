@@ -66,31 +66,6 @@ std::string fnum(float v) {
   return os.str();
 }
 
-const GradeParamValue* find_param(const GradeNode& n, const std::string& key) {
-  for (const auto& p : n.params) {
-    if (p.key == key) return &p;
-  }
-  return nullptr;
-}
-
-int32_t node_i(const GradeNode& n, const char* key, int32_t def) {
-  const GradeParamValue* p = find_param(n, key);
-  if (!p || p->kind != ParamKind::Int32 || p->ints.empty()) return def;
-  return p->ints[0];
-}
-
-bool node_b(const GradeNode& n, const char* key, bool def) {
-  const GradeParamValue* p = find_param(n, key);
-  if (!p || p->kind != ParamKind::Bool) return def;
-  return p->boolean;
-}
-
-std::string node_s(const GradeNode& n, const char* key, const std::string& def) {
-  const GradeParamValue* p = find_param(n, key);
-  if (!p || p->kind != ParamKind::String) return def;
-  return p->str;
-}
-
 // ---------------------------------------------------------------------------
 // Mask lowering (GradeMask <-> ModuleMask). Shapes are sensor space in both.
 // ---------------------------------------------------------------------------
@@ -105,6 +80,85 @@ MaskShapeKind to_studio_kind(bt::MaskShapeKind k) {
     case bt::MaskShapeKind::Path: return MaskShapeKind::Path;
   }
   return MaskShapeKind::Ellipse;
+}
+
+bt::MaskShapeKind to_core_kind(MaskShapeKind k) {
+  switch (k) {
+    case MaskShapeKind::Circle: return bt::MaskShapeKind::Circle;
+    case MaskShapeKind::Ellipse: return bt::MaskShapeKind::Ellipse;
+    case MaskShapeKind::Gradient: return bt::MaskShapeKind::Gradient;
+    case MaskShapeKind::Brush: return bt::MaskShapeKind::Brush;
+    case MaskShapeKind::Path: return bt::MaskShapeKind::Path;
+  }
+  return bt::MaskShapeKind::Ellipse;
+}
+
+ModuleMask to_core_mask(const GradeMask& m) {
+  ModuleMask out;
+  out.enabled = m.enabled;
+  out.space = m.space.empty() ? "upright" : m.space;
+  out.invert = m.invert;
+  out.has_blend = true;
+  out.blend.opacity = m.opacity > 0.0f ? m.opacity : 100.0f;
+  out.opacity = std::clamp(out.blend.opacity / 100.0f, 0.0f, 1.0f);
+  out.blend.mask_combine = (m.invert ? 1u : 0u) | (m.combine == "inclusive" ? 2u : 0u);
+  if (m.blend_mode == "multiply") out.blend.blend_mode = 9;
+  else if (m.blend_mode == "luminance" || m.blend_mode == "lightness") out.blend.blend_mode = 19;
+  else if (m.blend_mode == "chroma") out.blend.blend_mode = 20;
+  else out.blend.blend_mode = 24;
+  if (!m.shapes.empty()) {
+    out.blend.mask_mode |= 3u;
+    for (const auto& s : m.shapes) {
+      MaskShape sh;
+      sh.kind = to_core_kind(s.kind);
+      sh.form_id = s.form_id;
+      sh.cx = s.cx;
+      sh.cy = s.cy;
+      sh.rx = s.rx;
+      sh.ry = s.ry;
+      sh.rotation = s.rotation;
+      sh.feather = s.feather;
+      sh.opacity = s.opacity > 0.0f ? s.opacity : 1.0f;
+      sh.state = s.state;
+      sh.invert = s.invert;
+      sh.points = s.points;
+      out.shapes.push_back(std::move(sh));
+    }
+  }
+  if (m.parametric.enabled) {
+    out.blend.mask_mode |= 5u;
+    out.parametric.enabled = true;
+    out.blend.blendif = m.parametric.blendif;
+    for (size_t c = 0; c < m.parametric.channels.size(); ++c) {
+      out.blend.blendif_parameters[c] = m.parametric.channels[c];
+    }
+    for (size_t c = 0; c < m.parametric.boost.size(); ++c) {
+      out.blend.blendif_boost_factors[c] = m.parametric.boost[c];
+    }
+    out.blend.feathering_radius = m.parametric.feather;
+    out.blend.blur_radius = m.parametric.blur;
+  }
+  if (m.raster.enabled) {
+    out.blend.mask_mode |= 9u;
+    out.blend.raster_mask_source = m.raster.source;
+    out.blend.raster_mask_instance = m.raster.instance;
+    out.blend.raster_mask_id = m.raster.id;
+    out.blend.raster_mask_invert = m.raster.invert;
+  }
+  if (m.ai.enabled) {
+    out.ai.enabled = true;
+    out.ai.mode = m.ai.mode;
+    out.ai.prompt = m.ai.prompt;
+    out.ai.feather = m.ai.feather;
+    out.ai.invert = m.ai.invert;
+    for (size_t i = 0; i < m.ai.points.size(); ++i) {
+      const int32_t label = i < m.ai.point_labels.size() ? m.ai.point_labels[i] : 1;
+      out.ai.points.push_back({m.ai.points[i][0], m.ai.points[i][1], label});
+    }
+    out.ai.has_box = m.ai.has_box;
+    for (int i = 0; i < 4; ++i) out.ai.box[i] = m.ai.box[i];
+  }
+  return out;
 }
 
 GradeMask capture_mask(const ModuleMask& m) {
@@ -172,16 +226,6 @@ GradeMask capture_mask(const ModuleMask& m) {
 // ---------------------------------------------------------------------------
 bool is_representable_op(const std::string& op) { return find_engine_op(op) != nullptr; }
 
-bool is_multi_instance_op(const std::string& op) {
-  const EngineOpMeta* meta = find_engine_op(op);
-  return meta != nullptr && meta->multi_instance;
-}
-
-bool is_known_param_key(const std::string& op, const std::string& key) {
-  const EngineOpMeta* meta = find_engine_op(op);
-  return meta != nullptr && find_engine_op_param(*meta, key) != nullptr;
-}
-
 std::string param_value_json(const GradeParamValue& p) {
   std::ostringstream os;
   switch (p.kind) {
@@ -238,105 +282,7 @@ std::string points_value_json(const std::vector<float>& flat) {
   return os.str();
 }
 
-std::string mask_to_json(const GradeMask& m) {
-  std::ostringstream os;
-  os << "{\"enabled\":" << (m.enabled ? "true" : "false");
-  os << ",\"space\":" << q(m.space.empty() ? "upright" : m.space);
-  os << ",\"opacity\":" << fnum(m.opacity);
-  os << ",\"invert\":" << (m.invert ? "true" : "false");
-  os << ",\"combine\":" << q(m.combine);
-  os << ",\"blend_mode\":" << q(m.blend_mode);
-  if (!m.shapes.empty()) {
-    os << ",\"shapes\":[";
-    for (size_t i = 0; i < m.shapes.size(); ++i) {
-      const GradeMaskShape& s = m.shapes[i];
-      if (i) os << ",";
-      const char* kind = "ellipse";
-      if (s.kind == MaskShapeKind::Circle) kind = "circle";
-      else if (s.kind == MaskShapeKind::Gradient) kind = "gradient";
-      else if (s.kind == MaskShapeKind::Path) kind = "path";
-      else if (s.kind == MaskShapeKind::Brush) kind = "brush";
-      const char* opn = "union";
-      if (s.state & MASK_STATE_INTERSECTION) opn = "intersect";
-      else if (s.state & MASK_STATE_DIFFERENCE) opn = "diff";
-      os << "{\"type\":" << q(kind) << ",\"cx\":" << fnum(s.cx) << ",\"cy\":" << fnum(s.cy)
-         << ",\"rx\":" << fnum(s.rx) << ",\"ry\":" << fnum(s.ry)
-         << ",\"rotation_deg\":" << fnum(rad_to_deg(s.rotation))
-         << ",\"feather\":" << fnum(s.feather) << ",\"opacity\":" << fnum(s.opacity)
-         << ",\"invert\":" << (s.invert ? "true" : "false") << ",\"op\":" << q(opn);
-      if (s.points.size() >= 4) {
-        os << ",\"points\":[";
-        for (size_t p = 0; p + 1 < s.points.size(); p += 2) {
-          if (p) os << ",";
-          os << "[" << fnum(s.points[p]) << "," << fnum(s.points[p + 1]) << "]";
-        }
-        os << "]";
-      }
-      os << "}";
-    }
-    os << "]";
-  }
-  if (m.parametric.enabled) {
-    static const char* const kChan[15] = {"gray", "red", "green", "blue", "gray", "red", "green",
-                                         "blue", "Jz", "Cz", "hz", "Jz", "Cz", "hz", nullptr};
-    os << ",\"parametric\":{";
-    // Always publish the raw channel bitfield: a condition-less
-    // parametric mask (blendif == 0) is fully open and gated only by the blend
-    // opacity, so the compiler must be able to tell it apart from "no parametric
-    // block at all" instead of rejecting the exported mask.
-    os << "\"blendif\":" << m.parametric.blendif;
-    os << ",\"feather\":" << fnum(m.parametric.feather)
-       << ",\"blur\":" << fnum(m.parametric.blur);
-    bool first = false;
-    std::vector<std::string> emitted;
-    for (int c = 0; c < 15; ++c) {
-      if (!(m.parametric.blendif & (1u << c)) || kChan[c] == nullptr) continue;
-      if (std::find(emitted.begin(), emitted.end(), kChan[c]) != emitted.end()) continue;
-      emitted.push_back(kChan[c]);
-      if (!first) os << ",";
-      first = false;
-      os << q(kChan[c]) << ":{\"min\":" << fnum(m.parametric.channels[c * 4 + 0])
-         << ",\"low\":" << fnum(m.parametric.channels[c * 4 + 1])
-         << ",\"high\":" << fnum(m.parametric.channels[c * 4 + 2])
-         << ",\"max\":" << fnum(m.parametric.channels[c * 4 + 3])
-         << ",\"boost\":" << fnum(m.parametric.boost[c]) << "}";
-    }
-    os << "}";
-  }
-  if (m.raster.enabled) {
-    os << ",\"raster\":{\"source\":" << q(m.raster.source) << ",\"instance\":" << m.raster.instance
-       << ",\"id\":" << m.raster.id << ",\"invert\":" << (m.raster.invert ? "true" : "false") << "}";
-  }
-  if (m.ai.enabled) {
-    os << ",\"ai\":{\"mode\":" << q(m.ai.mode);
-    if (!m.ai.prompt.empty()) {
-      os << ",\"prompt\":" << q(m.ai.prompt);
-    }
-    os << ",\"feather\":" << fnum(m.ai.feather)
-       << ",\"invert\":" << (m.ai.invert ? "true" : "false");
-    if (!m.ai.points.empty()) {
-      os << ",\"points\":[";
-      for (size_t i = 0; i < m.ai.points.size(); ++i) {
-        if (i) os << ",";
-        const int32_t label = i < m.ai.point_labels.size() ? m.ai.point_labels[i] : 1;
-        os << "{\"x\":" << fnum(m.ai.points[i][0]) << ",\"y\":" << fnum(m.ai.points[i][1])
-           << ",\"label\":" << label << "}";
-      }
-      os << "]";
-    }
-    if (m.ai.has_box) {
-      os << ",\"box\":[";
-      for (int i = 0; i < 4; ++i) {
-        if (i) os << ",";
-        os << fnum(m.ai.box[i]);
-      }
-      os << "]";
-    }
-    os << "}";
-  }
-  os << "}";
-  return os.str();
-}
+std::string mask_to_json(const GradeMask& m) { return bt::emit_mask_json_text(to_core_mask(m)); }
 
 }  // namespace
 
@@ -463,26 +409,26 @@ bool import_btgrade_text(const std::string& json_text, GradeGraph& out_graph,
   JsonParser parser(json_text);
   std::string perr;
   if (!parser.parse(root, perr) || !root.is_obj()) {
-    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": " +
-          (perr.empty() ? "document root must be an object" : perr);
+    err = format_grade_error(boundary_error_name(BoundaryError::ParseFailed),
+                             perr.empty() ? "document root must be an object" : perr);
     return false;
   }
   const std::string format = root.get_s("format", "");
   if (format != kBtGradeFormat) {
-    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": expected format '" +
-          kBtGradeFormat + "', got '" + format + "'";
+    err = format_grade_error(boundary_error_name(BoundaryError::ParseFailed),
+                             "expected format '" + std::string(kBtGradeFormat) + "', got '" + format + "'");
     return false;
   }
   const int32_t version = root.get_i("version", 0);
   if (version != kBtGradeVersion) {
-    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) +
-          ": unsupported .btgrade version " + std::to_string(version);
+    err = format_grade_error(boundary_error_name(BoundaryError::ParseFailed),
+                             "unsupported .btgrade version " + std::to_string(version));
     return false;
   }
   const int32_t orient = root.get_i("exif_orientation", 1);
   const JsonVal* ops = root.get("ops");
   if (ops == nullptr || !ops->is_arr()) {
-    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": document has no 'ops' array";
+    err = format_grade_error(boundary_error_name(BoundaryError::ParseFailed), "document has no 'ops' array");
     return false;
   }
 
@@ -490,7 +436,7 @@ bool import_btgrade_text(const std::string& json_text, GradeGraph& out_graph,
   std::vector<DiagnosticIssue> diags;
   std::string derr;
   if (!parse_ops_to_declarative(*ops, orient, decl_ops, diags, derr)) {
-    err = std::string(boundary_error_name(BoundaryError::ParseFailed)) + ": " + derr;
+    err = format_grade_error(boundary_error_name(BoundaryError::ParseFailed), derr);
     return false;
   }
   for (const auto& d : diags) {
@@ -550,40 +496,11 @@ bool import_btgrade_text(const std::string& json_text, GradeGraph& out_graph,
   out_graph = normalize_graph(std::move(graph));
   std::string verr;
   if (!validate_graph(out_graph, verr)) {
-    err = std::string(boundary_error_name(BoundaryError::InvalidGraph)) + ": " + verr;
+    err = format_grade_error(boundary_error_name(BoundaryError::InvalidGraph), verr);
     return false;
   }
   if (out_meta != nullptr) {
-    BtGradeMeta m;
-    m.version = version;
-    m.exif_orientation = orient;
-    if (const JsonVal* src = root.get("source"); src && src->is_obj()) {
-      m.source_kind = src->get_s("kind", m.source_kind);
-      m.source_sha256 = src->get_s("sha256", "");
-      m.source_path_hint = src->get_s("path_hint", "");
-      m.source_backend = src->get_s("backend", "");
-      m.source_width = uint32_t(src->get_i("width", 0));
-      m.source_height = uint32_t(src->get_i("height", 0));
-      m.source_camera_make = src->get_s("camera_make", "");
-      m.source_camera_model = src->get_s("camera_model", "");
-      if (const JsonVal* mat = src->get("cam_to_rec2020"); mat && mat->is_arr() && mat->arr.size() >= 9) {
-        for (size_t i = 0; i < 9; ++i) {
-          m.source_cam_to_rec2020[i] = mat->arr[i].is_num() ? float(mat->arr[i].num) : 0.0f;
-        }
-      }
-    }
-    m.graph_hash = root.get_s("graph_hash", "");
-    m.parent = root.get_s("parent", "");
-    m.ledger_head = root.get_s("ledger_head", "");
-    if (const JsonVal* out = root.get("output"); out && out->is_obj()) {
-      m.out_width = uint32_t(out->get_i("width", 0));
-      m.out_height = uint32_t(out->get_i("height", 0));
-      m.out_format = out->get_s("format", "");
-      m.out_icc = out->get_s("icc", "");
-      m.out_quality = out->get_i("quality", 95);
-      m.out_bit_depth = out->get_i("bit_depth", 16);
-    }
-    *out_meta = std::move(m);
+    *out_meta = parse_btgrade_meta(root, version);
   }
   return true;
 }
@@ -593,24 +510,10 @@ bool import_btgrade_to_graph(const std::string& path, GradeGraph& out_graph,
                              BtGradeMeta* out_meta) {
   out_warnings.clear();
   err.clear();
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    err = std::string(boundary_error_name(BoundaryError::IoError)) + ": no such file: " + path;
-    return false;
-  }
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    err = std::string(boundary_error_name(BoundaryError::IoError)) + ": cannot open: " + path;
-    return false;
-  }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  std::string ierr;
-  if (!import_btgrade_text(ss.str(), out_graph, out_warnings, ierr, out_meta)) {
-    err = ierr;
-    return false;
-  }
-  return true;
+  std::string text;
+  const char* io_name = boundary_error_name(BoundaryError::IoError);
+  if (!read_text_file(path, text, err, io_name, io_name)) return false;
+  return import_btgrade_text(text, out_graph, out_warnings, err, out_meta);
 }
 
 bool export_graph_to_btgrade_code(const GradeGraph& graph, const BtGradeMeta& meta_in,
@@ -699,27 +602,7 @@ bool export_graph_to_btgrade_code(const GradeGraph& graph, const BtGradeMeta& me
   if (graph_hash(graph, ghash, herr)) meta.graph_hash = ghash;
   if (meta.source_backend.empty()) meta.source_backend = "libraw";
 
-  std::ostringstream os;
-  os << "{\n";
-  os << "  \"format\": \"" << kBtGradeFormat << "\",\n";
-  os << "  \"version\": " << kBtGradeVersion << ",\n";
-  os << "  \"source\": " << emit_btgrade_source_json(meta) << ",\n";
-  os << "  \"graph_hash\": \"" << json_escape(meta.graph_hash) << "\",\n";
-  os << "  \"parent\": \"" << json_escape(meta.parent) << "\",\n";
-  os << "  \"ledger_head\": \"" << json_escape(meta.ledger_head) << "\",\n";
-  os << "  \"exif_orientation\": " << meta.exif_orientation << ",\n";
-  os << "  \"ops\": [" << ops_array_text(edit_json) << "],\n";
-  os << "  \"output\": {\"width\": " << meta.out_width << ", \"height\": " << meta.out_height
-     << ", \"format\": \"" << json_escape(meta.out_format) << "\", \"icc\": \""
-     << json_escape(meta.out_icc) << "\", \"quality\": " << meta.out_quality
-     << ", \"bit_depth\": " << meta.out_bit_depth << "},\n";
-  os << "  \"view\": {\"zoom\": " << meta.view_zoom << ", \"pan\": [" << meta.view_pan_x << ", "
-     << meta.view_pan_y << "]},\n";
-  os << "  \"metadata\": {\"exif\": " << (meta.metadata_exif ? "true" : "false") << ", \"iptc\": "
-     << (meta.metadata_iptc ? "true" : "false") << ", \"icc\": "
-     << (meta.metadata_icc ? "true" : "false") << "}\n";
-  os << "}\n";
-  out_doc = os.str();
+  out_doc = emit_btgrade_from_ops_json(ops_array_text(edit_json), meta);
   return true;
 }
 

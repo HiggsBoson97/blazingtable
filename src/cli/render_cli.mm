@@ -126,7 +126,6 @@ int run_render(int argc, char** argv) {
     float jpeg_quality = 0.95f;
     int png_bpp = 16;
     int tiff_bpp = 16;
-    bt::UnsupportedPolicy unsup_policy = bt::UnsupportedPolicy::Error;
     std::vector<bt::DiagnosticIssue> cli_diags;
 
     for (int i = 1; i < argc; ++i) {
@@ -414,14 +413,8 @@ int run_render(int argc, char** argv) {
       // a GRADE_* code; surface it as a structured diagnostic instead of an empty
       // array, so `--validate` is actionable without re-running the render.
       if (!ok && !err.empty() && st.diagnostics.empty()) {
-        std::string code = "GRADE_REJECTED";
-        const size_t colon = err.find(':');
-        if (colon != std::string::npos && colon > 0 && colon < 48) {
-          const std::string head = err.substr(0, colon);
-          if (head.rfind("GRADE_", 0) == 0) code = head;
-        }
-        bt::DiagnosticIssue d{"error", code, "", 0, "", 0, "", err};
-        st.diagnostics.push_back(d);
+        st.diagnostics.push_back({"error", bt::extract_grade_error_code(err, "GRADE_REJECTED"),
+                                  "", 0, "", 0, "", err});
       }
       emit_json(bt::format_diagnostics_json(st.diagnostics, ok, validate_path));
       return ok ? kExitOk : kExitGradeRejected;
@@ -456,18 +449,34 @@ int run_render(int argc, char** argv) {
     if (!edit_json_path.empty() && !fs::exists(edit_json_path)) return fail_fast(kExitUsage, "EDIT_JSON_NOT_FOUND", "Edit JSON not found: " + edit_json_path);
     if (!icc_file_path.empty() && !fs::exists(icc_file_path)) return fail_fast(kExitUsage, "ICC_NOT_FOUND", "ICC profile file not found: " + icc_file_path);
 
-    // Pre-init: validate an explicit grade BEFORE Metal init so a bad sidecar
-    // fails in microseconds instead of after a RAW decode.
+    // Pre-init: validate an explicit grade or --edit-json BEFORE Metal init
+    // and BEFORE creating output directories, so rejected grades fail in
+    // microseconds with exit 3 and zero outputs created.
+    auto emit_grade_rejection = [&](const std::string& src_path,
+                                    const bt::PipeState& bad_st,
+                                    const std::string& perr) {
+      for (const auto& d : bad_st.diagnostics) cli_diags.push_back(d);
+      if (cli_diags.empty() && !perr.empty()) {
+        cli_diags.push_back({"error", bt::extract_grade_error_code(perr), "", 0, "", 0, "", perr});
+      }
+      if (log_json) emit_json(bt::format_diagnostics_json(cli_diags, false, src_path));
+      else std::fprintf(stderr, "Grade validation error (%s): %s\n", src_path.c_str(), perr.c_str());
+      return kExitGradeRejected;
+    };
     if (!explicit_grade.empty() && edit_json_path.empty()) {
-      bt::PipeState check_st; bt::BtGradeMeta check_meta; std::string perr;
+      bt::PipeState check_st;
+      bt::BtGradeMeta check_meta;
+      std::string perr;
       if (!bt::load_btgrade_file(explicit_grade, nullptr, check_st, check_meta, perr)) {
-        for (const auto& d : check_st.diagnostics) cli_diags.push_back(d);
-        if (cli_diags.empty() && !perr.empty()) {
-          cli_diags.push_back({"error", "GRADE_VALIDATION_FAILED", "", 0, "", 0, "", perr});
-        }
-        if (log_json) emit_json(bt::format_diagnostics_json(cli_diags, false, explicit_grade));
-        else std::fprintf(stderr, "Grade validation error (%s): %s\n", explicit_grade.c_str(), perr.c_str());
-        return kExitGradeRejected;
+        return emit_grade_rejection(explicit_grade, check_st, perr);
+      }
+    }
+    if (!edit_json_path.empty()) {
+      bt::PipeState check_st;
+      std::string jtxt, jerr;
+      if (!read_file_all(edit_json_path, jtxt, jerr)) return fail_fast(kExitUsage, "READ_FAILED", jerr);
+      if (!bt::lower_edit_spec(jtxt, nullptr, check_st, jerr)) {
+        return emit_grade_rejection(edit_json_path, check_st, jerr);
       }
     }
 

@@ -981,12 +981,6 @@ public struct SchemaModuleEditor: View {
 
     private var enabled: Bool { doc.isOpEnabled(spec.op, instance: instance) }
 
-    private var coalesceHandler: (Bool) -> Void {
-        { editing in
-            if editing { doc.beginCoalescedEdit() } else { doc.endCoalescedEdit() }
-        }
-    }
-
     public var body: some View {
         VStack(alignment: .leading, spacing: BTSpace.sm) {
             if showHeader {
@@ -1014,6 +1008,13 @@ public struct SchemaModuleEditor: View {
 
             ForEach(spec.params) { param in
                 paramRow(param)
+            }
+
+            if spec.params.isEmpty {
+                Text(spec.summary)
+                    .font(BTTheme.fontCaption)
+                    .foregroundStyle(BTTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .opacity(enabled ? 1.0 : 0.62)
@@ -1064,13 +1065,13 @@ public struct SchemaModuleEditor: View {
         case .slider:
             OpticalSlider(
                 label: param.label,
-                value: doubleBinding(param),
+                value: doc.doubleBinding(op: spec.op, instance: instance, key: param.id, fallback: param.defaultValue),
                 range: param.min < param.max ? param.min...param.max : param.min...(param.min + 1.0),
                 defaultValue: param.defaultValue,
                 unit: param.unit,
                 precision: param.precision,
                 gradient: param.gradient?.colors,
-                onEditingChanged: coalesceHandler
+                onEditingChanged: doc.coalesceHandler
             )
 
         case .toggle:
@@ -1107,14 +1108,23 @@ public struct SchemaModuleEditor: View {
                     .font(BTTheme.fontLabel)
                     .foregroundStyle(BTTheme.textSecondary)
                     .lineLimit(1)
-                Spacer(minLength: 0)
-                Text(
-                    doc.paramString(op: spec.op, instance: instance, key: param.id, fallback: "Not set")
-                )
-                .font(BTTheme.fontNumeric)
-                .foregroundStyle(BTTheme.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+                Spacer(minLength: BTSpace.xs)
+                let current = doc.paramString(op: spec.op, instance: instance, key: param.id, fallback: "")
+                Text(current.isEmpty ? "None" : URL(fileURLWithPath: current).lastPathComponent)
+                    .font(BTTheme.fontNumeric)
+                    .foregroundStyle(current.isEmpty ? BTTheme.textMuted : BTTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Button("Choose\u{2026}") {
+                    chooseFile(param)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(BTTheme.accentAmber)
+                .padding(.horizontal, 8)
+                .frame(height: 20)
+                .background(RoundedRectangle(cornerRadius: BTRadius.sm).fill(BTTheme.controlSurface))
+                .overlay(RoundedRectangle(cornerRadius: BTRadius.sm).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
             }
 
         case .evBands9:
@@ -1132,11 +1142,14 @@ public struct SchemaModuleEditor: View {
         }
     }
 
-    private func doubleBinding(_ param: ParamSpec) -> Binding<Double> {
-        Binding(
-            get: { doc.paramDouble(op: spec.op, instance: instance, key: param.id, fallback: param.defaultValue) },
-            set: { doc.setParam(op: spec.op, instance: instance, key: param.id, value: .double($0)) }
-        )
+    private func chooseFile(_ param: ParamSpec) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            doc.setParam(op: spec.op, instance: instance, key: param.id, value: .string(url.path))
+        }
     }
 
     private func boolBinding(_ param: ParamSpec) -> Binding<Bool> {
@@ -1151,6 +1164,135 @@ public struct SchemaModuleEditor: View {
             get: { doc.paramInt(op: spec.op, instance: instance, key: param.id, fallback: Int(param.defaultValue)) },
             set: { doc.setParam(op: spec.op, instance: instance, key: param.id, value: .int($0)) }
         )
+    }
+}
+
+// MARK: - Shared Darkroom Filmstrip & Tone Mapper Bar
+
+public struct DarkroomFilmstrip: View {
+    @Bindable public var doc: PipeDocument
+    public var cellWidth: CGFloat = 68
+    public var cellHeight: CGFloat = 52
+    public var cornerRadius: CGFloat = 0
+
+    public init(doc: PipeDocument, cellWidth: CGFloat = 68, cellHeight: CGFloat = 52, cornerRadius: CGFloat = 0) {
+        self._doc = Bindable(doc)
+        self.cellWidth = cellWidth
+        self.cellHeight = cellHeight
+        self.cornerRadius = cornerRadius
+    }
+
+    public static func pickColor(for flag: String) -> Color {
+        switch flag {
+        case "pick":   return BTTheme.pickGreen
+        case "review": return BTTheme.accentAmber
+        case "reject": return BTTheme.rejectRed
+        default:       return BTTheme.textMuted.opacity(0.6)
+        }
+    }
+
+    public var body: some View {
+        ZStack {
+            if cornerRadius > 0 {
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(BTTheme.chromeBase.opacity(0.86))
+                    .overlay(RoundedRectangle(cornerRadius: cornerRadius).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+            } else {
+                BTTheme.chromeBase
+            }
+            let items = doc.filteredPhotos
+            if items.isEmpty {
+                HStack(spacing: BTSpace.sm) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 12))
+                        .foregroundStyle(BTTheme.textMuted)
+                    Text("No photos in folder")
+                        .font(BTTheme.fontCaption)
+                        .foregroundStyle(BTTheme.textMuted)
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: BTSpace.xs) {
+                        ForEach(items) { photo in
+                            let selected = photo.url == doc.currentPhotoURL
+                            Button {
+                                doc.loadPhoto(photo.url)
+                            } label: {
+                                ZStack(alignment: .topTrailing) {
+                                    Group {
+                                        if let thumb = photo.thumbnail {
+                                            Image(nsImage: thumb)
+                                                .resizable()
+                                                .aspectRatio(contentMode: .fill)
+                                        } else {
+                                            RoundedRectangle(cornerRadius: BTRadius.sm)
+                                                .fill(BTTheme.panelSurface)
+                                                .overlay(
+                                                    Image(systemName: "photo")
+                                                        .font(.system(size: 12))
+                                                        .foregroundStyle(BTTheme.textMuted)
+                                                )
+                                        }
+                                    }
+                                    .frame(width: cellWidth, height: cellHeight)
+                                    .clipShape(RoundedRectangle(cornerRadius: BTRadius.sm))
+
+                                    Circle()
+                                        .fill(Self.pickColor(for: photo.pickFlag))
+                                        .frame(width: 6, height: 6)
+                                        .padding(4)
+                                }
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: BTRadius.sm)
+                                        .strokeBorder(selected ? BTTheme.accentAmber : BTTheme.hairline, lineWidth: selected ? 1.5 : 0.75)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(photo.filename)
+                        }
+                    }
+                    .padding(.horizontal, BTSpace.md)
+                    .padding(.vertical, BTSpace.xs)
+                }
+            }
+        }
+    }
+}
+
+public struct ToneMapperSegmentedBar: View {
+    @Bindable public var doc: PipeDocument
+
+    public init(doc: PipeDocument) {
+        self._doc = Bindable(doc)
+    }
+
+    public var body: some View {
+        HStack(spacing: 2) {
+            chip("AgX", op: "agx")
+            chip("Sigmoid", op: "sigmoid")
+            chip("Filmic", op: "filmicrgb")
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.chromeBase))
+        .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+    }
+
+    private func chip(_ title: String, op: String) -> some View {
+        let active = doc.activeToneMapper == op
+        return Button {
+            doc.setToneMapper(op)
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? BTTheme.canvasWell : BTTheme.textSecondary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 22)
+                .background(RoundedRectangle(cornerRadius: BTRadius.sm).fill(active ? BTTheme.accentAmber : Color.clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(title) tone mapping")
     }
 }
 
