@@ -89,7 +89,11 @@ static uint64_t hash_mask(const ModuleMask& m, uint32_t w, uint32_t h, uint32_t 
     k = fnv_val(k, s.feather); k = fnv_val(k, s.opacity); k = fnv_val(k, s.state);
     for (float p : s.points) k = fnv_val(k, p);
   }
-  // Parametric feathering / blur radii (blendop v14 feathering_radius / blur_radius).
+  // Parametric mask blendif parameters & boost factors also affect mask output
+  if (m.blend.blendif != 0u || m.parametric.enabled) {
+    k = fnv_mix(k, m.blend.blendif_parameters.data(), sizeof(m.blend.blendif_parameters));
+    k = fnv_mix(k, m.blend.blendif_boost_factors.data(), sizeof(m.blend.blendif_boost_factors));
+  }
   k = fnv_val(k, m.blend.feathering_radius); k = fnv_val(k, m.blend.blur_radius);
   k = fnv_val(k, m.parametric.enabled);
   // AI (CoreML SAM 3.1 + BiRefNet v2) prompts & authored mask space
@@ -104,240 +108,7 @@ static uint64_t hash_mask(const ModuleMask& m, uint32_t w, uint32_t h, uint32_t 
   return k;
 }
 
-// GPU Uniform Structs
-struct RawPrepFP32UniformsGPU {
-  uint32_t raw_width, raw_height, crop_left, crop_top;
-  uint32_t out_width, out_height, cfa_pattern, hl_enabled;
-  float black[4];
-  float wb_mul[4];
-  float white, hl_clip, rcd_inv_scale, _pad;
-};
-
-struct alignas(16) XTransPrepUniformsGPU {
-  uint32_t raw_width, raw_height, crop_left, crop_top;
-  uint32_t out_width, out_height, hl_enabled, _pad0;
-  float black[4];
-  float wb_mul[4];
-  float white, hl_clip, rcd_inv_scale, _pad1;
-  uint8_t xtrans[36];
-  uint8_t _pad2[12];
-};
-static_assert(sizeof(XTransPrepUniformsGPU) == 128, "XTransPrepUniformsGPU layout must match Metal XTransPrepUniforms");
-
-struct FlipCropUniformsGPU {
-  uint32_t src_w, src_h, dst_w, dst_h, flip_mode, aa_mode;
-  float cx, cy, cw, ch;
-};
-
-struct MaskShapeF32GPU {
-  uint32_t kind, pt_offset, pt_count, state;
-  float cx, cy, rx, ry, rotation, feather, opacity, _pad;
-};
-
-struct MaskEvalUniformsGPU {
-  uint32_t width, height, mask_mode, mask_combine;
-  uint32_t shape_count, blendif, raster_w, raster_h;
-  uint32_t raster_invert, flip_mode;
-  float opacity, crop_cx, crop_cy, crop_cw, crop_ch;
-  float feather_radius, blur_radius;  // blendop v14 parametric mask refinement
-  // MSL `float4 blendif_params[16]` forces 16-byte alignment, so the array starts
-  // at byte 80, NOT at the host's natural byte 68. Without this pad the shader
-  // read every parametric channel range 12 bytes off (= garbage), which made
-  // EVERY parametric/blendif mask evaluate to 0 (and hid `feathering_radius`).
-  float _align_pad[3];
-  float blendif_params[64];
-  float blendif_boost[16];
-};
-static_assert(sizeof(MaskEvalUniformsGPU) == 80 + 64 * 4 + 16 * 4,
-              "MaskEvalUniformsGPU layout must match Metal MaskEvalUniforms");
-
-struct MaskBlurUniformsGPU {
-  uint32_t width, height, radius, dir;  // dir: 0 = horizontal, 1 = vertical
-  uint32_t guided;
-  float inv_sigma_s, inv_sigma_r, _pad;
-};
-
-struct CombineAiDrawnMaskUniformsGPU {
-  uint32_t width, height, combine_op, invert_out;
-  float opacity, _pad0, _pad1, _pad2;
-};
-
-struct ExposureInstUniformsGPU {
-  uint32_t width, height, has_mask, blend_mode;
-  float black, scale, opacity, _pad;
-};
-
-struct ColorInUniformsGPU {
-  uint32_t width, height, has_tc, _pad0;
-  float row0[4], row1[4], row2[4];
-  uint32_t hsm_dims[4];
-  uint32_t look_dims[4];
-  float flare_k, flare_s, flare_a, _pad2;
-};
-
-struct Mat3UniformsGPU {
-  uint32_t width, height, has_mask, clip_neg;
-  float row0[4], row1[4], row2[4];
-  float gamut, opacity, _pad0, _pad1;
-};
-
-struct ColorEqualUniformsGPU {
-  uint32_t width, height, has_mask;
-  float opacity, threshold, smoothing_hue, hue_shift_rad, _pad0;
-  float sat[8], hue[8], bright[8];
-};
-
-struct ColorBalanceRGBUniformsGPU {
-  uint32_t width, height, has_mask, blend_mode;
-  float opacity;
-  float shadows_Y, shadows_C, shadows_H;
-  float midtones_Y, midtones_C, midtones_H;
-  float highlights_Y, highlights_C, highlights_H;
-  float global_Y, global_C, global_H;
-  float shadows_weight, white_fulcrum, highlights_weight;
-  float chroma_shadows, chroma_midtones, chroma_highlights, chroma_global;
-  float sat_shadows, sat_midtones, sat_highlights, sat_global;
-  float brill_shadows, brill_midtones, brill_highlights, brill_global;
-  float mask_grey_fulcrum, vibrance, grey_fulcrum, contrast, hue_angle_rad;
-  uint32_t sat_formula;
-};
-
-struct AgXUniformsGPU {
-  uint32_t width, height;
-  float look_lift, look_slope, look_brightness, look_saturation, look_hue_mix;
-  float black_ev, white_ev, pivot_x, pivot_y, contrast, toe_power, shoulder_power, gamma;
-  float target_black, target_white, chroma_gain, _pad1, _pad2;
-  float inset_row0[4], inset_row1[4], inset_row2[4];
-  float outset_row0[4], outset_row1[4], outset_row2[4];
-};
-
-struct SigmoidUniformsGPU {
-  uint32_t width, height, color_processing;
-  float contrast, skew, white_target, black_target, hue_preservation;
-  float inset_row0[4], inset_row1[4], inset_row2[4];
-  float outset_row0[4], outset_row1[4], outset_row2[4];
-};
-
-struct FilmicUniformsGPU {
-  uint32_t width, height;
-  float grey_source, black_ev, white_ev, contrast, saturation, output_power;
-};
-
-struct ColorOutUniformsGPU {
-  uint32_t width, height, transfer_mode, _pad0;
-  float row0[4], row1[4], row2[4];
-  // Output primaries <-> XYZ (D65) for the constant-hue gamut roll-off:
-  // ox = out-linear -> XYZ, ix = XYZ -> out-linear (its exact inverse).
-  float ox[12], ix[12];
-};
-
-struct HdrGainMapUniformsGPU {
-  uint32_t out_w, out_h, hdr_w, hdr_h;
-  uint32_t transfer_mode;
-  float max_ev, offset_k, knee;
-  float row0[4], row1[4], row2[4], lum_w[4];
-};
-
-struct SpatialF32UniformsGPU {
-  uint32_t width, height, param0, param1;
-  float f0, f1, f2, f3;
-};
-
-struct ToneEqApplyF32UniformsGPU {
-  uint32_t width, height;
-  float ev[9];
-  float exposure_boost;
-  uint32_t has_mask;
-  float opacity;
-  float _pad0;
-  float _pad1;
-};
-
-struct ToneEqBlurUniformsGPU {
-  uint32_t full_w, full_h, map_w, map_h;
-  float exposure_boost, sigma_range, _pad0, _pad1;
-};
-
-struct AiPreviewUniformsGPU {
-  uint32_t src_w, src_h, dst_w, dst_h;
-  float exposure, _pad0, _pad1, _pad2;
-};
-struct AiMaskPreviewSampleUniformsGPU {
-  uint32_t dst_w, dst_h, src_w, src_h, flip_mode, _pad0, _pad1, _pad2;
-  float crop[4];
-  float row0[4], row1[4], row2[4];  // cam_to_rec2020 (identity for RGB input)
-  float exposure;
-  float _pad3, _pad4, _pad5;
-  // Stage 2.5 ashift+lens warp, filled from the shared build_ashift_lens_uniforms
-  // output so ai_mask_preview_sample_f4 samples the exact render geometry.
-  uint32_t has_geo_warp, _pad6, _pad7, _pad8;
-  float geo_row0[4], geo_row1[4], geo_row2[4];
-  float par, k1, k2, _pad9;
-};
-
-struct AiMaskRefineUniformsGPU {
-  uint32_t width, height, raw_mask_w, raw_mask_h;
-  uint32_t invert, has_box, has_fg_seed, _pad0;
-  float feather, opacity;
-  float _align_pad[2];
-  float box[4], fg_color[4], bg_color[4];
-};
-
-struct AiMaskSensorRefineUniformsGPU {
-  uint32_t width, height, src_w, src_h;
-  uint32_t raw_mask_w, raw_mask_h;
-  uint32_t flip_mode, invert, has_box, has_fg_seed;
-  float feather, _pad0;
-  float crop[4], box[4], fg_color[4], bg_color[4];
-  // Inverse Stage 2.5 geometry (geo_row0..2 = H^-1) for the canonical sensor matte.
-  // _pad1a/_pad1b keep geo_row0 on a 16-byte boundary: MSL aligns float4 to 16 B
-  // even after the 8-byte has_geo_warp/_pad1 pair, so the host layout must pad to
-  // match field-for-field or the kernel reads a scrambled homography (R1 B-1).
-  uint32_t has_geo_warp, _pad1, _pad1a, _pad1b;
-  float geo_row0[4], geo_row1[4], geo_row2[4];
-  float par, k1, k2, _pad2;
-};
-
-// Host/Metal uniform-layout lock: MSL float4 is 16-byte aligned, so every geo
-// row must start on a 16 B boundary and the structs must stay 192 B total.
-// Drift here silently scrambles the sensor-matte homography (R1 blocker B-1).
-static_assert(offsetof(AiMaskPreviewSampleUniformsGPU, crop) % 16 == 0 &&
-                  offsetof(AiMaskPreviewSampleUniformsGPU, row0) % 16 == 0 &&
-                  offsetof(AiMaskPreviewSampleUniformsGPU, row1) % 16 == 0 &&
-                  offsetof(AiMaskPreviewSampleUniformsGPU, row2) % 16 == 0 &&
-                  offsetof(AiMaskPreviewSampleUniformsGPU, geo_row0) % 16 == 0 &&
-                  offsetof(AiMaskPreviewSampleUniformsGPU, geo_row0) == 128 &&
-                  offsetof(AiMaskPreviewSampleUniformsGPU, par) == 176 &&
-                  sizeof(AiMaskPreviewSampleUniformsGPU) == 192,
-              "AiMaskPreviewSampleUniformsGPU layout must match Metal AiMaskPreviewSampleUniforms");
-static_assert(offsetof(AiMaskSensorRefineUniformsGPU, crop) % 16 == 0 &&
-                  offsetof(AiMaskSensorRefineUniformsGPU, box) % 16 == 0 &&
-                  offsetof(AiMaskSensorRefineUniformsGPU, fg_color) % 16 == 0 &&
-                  offsetof(AiMaskSensorRefineUniformsGPU, bg_color) % 16 == 0 &&
-                  offsetof(AiMaskSensorRefineUniformsGPU, geo_row0) % 16 == 0 &&
-                  offsetof(AiMaskSensorRefineUniformsGPU, geo_row0) == 128 &&
-                  offsetof(AiMaskSensorRefineUniformsGPU, geo_row1) == 144 &&
-                  offsetof(AiMaskSensorRefineUniformsGPU, geo_row2) == 160 &&
-                  offsetof(AiMaskSensorRefineUniformsGPU, par) == 176 &&
-                  sizeof(AiMaskSensorRefineUniformsGPU) == 192,
-              "AiMaskSensorRefineUniformsGPU layout must match Metal AiMaskSensorRefineUniforms");
-
-// v0.4.0 Modern IOP Uniforms
-struct HotPixelsUniformsGPU { uint32_t raw_width, raw_height; float threshold, strength; };
-struct CaCorrectRgbUniformsGPU { uint32_t width, height; float radius, strength; };
-struct LensSharpUniformsGPU { uint32_t width, height; float strength, _pad0; };
-struct HazeUniformsGPU { uint32_t width, height; float strength, distance; float airlight[4]; };
-struct Lut3DUniformsGPU {
-  uint32_t width, height, colorspace, has_mask;
-  float opacity, _pad0, _pad1, _pad2;
-  float dom_min[4], dom_max[4];
-};
-struct LocalContrastUniformsGPU { uint32_t width, height, mode, radius; float f0, f1, f2, f3; };
-struct BlurCensorUniformsGPU { uint32_t width, height, mode, radius; float angle_rad, pixelate; uint32_t has_mask; float opacity; };
-struct GrainDitherUniformsGPU { uint32_t width, height, grain_en, dither_en; float grain_strength, grain_scale, midtones_bias, dither_amp; };
-struct BordersUniformsGPU { uint32_t src_w, src_h, dst_w, dst_h, off_x, off_y, _pad0, _pad1; float fill_color[4]; };
-
-// Exact Linear Matrices (D65)
+// Matrix & Color Space Helpers (Exact Linear Matrices, D65)
 static constexpr float kRec2020ToSrgb[9] = {
      1.6604910f, -0.5876411f, -0.0728499f,
     -0.1245505f,  1.1328999f, -0.0083494f,
@@ -585,10 +356,10 @@ static void build_inset_matrix(float r_in, float g_in, float b_in, float out_m[9
   }
 }
 
-static void set_mat3_rows(float r0[4], float r1[4], float r2[4], const float m[9]) {
-  r0[0] = m[0]; r0[1] = m[1]; r0[2] = m[2]; r0[3] = 0.0f;
-  r1[0] = m[3]; r1[1] = m[4]; r1[2] = m[5]; r1[3] = 0.0f;
-  r2[0] = m[6]; r2[1] = m[7]; r2[2] = m[8]; r2[3] = 0.0f;
+static void set_mat3_rows(simd_float4& r0, simd_float4& r1, simd_float4& r2, const float m[9]) {
+  r0 = simd_float4{m[0], m[1], m[2], 0.0f};
+  r1 = simd_float4{m[3], m[4], m[5], 0.0f};
+  r2 = simd_float4{m[6], m[7], m[8], 0.0f};
 }
 
 // ============================================================================
@@ -603,7 +374,7 @@ static void set_mat3_rows(float r0[4], float r1[4], float r2[4], const float m[9
 static bool build_ashift_lens_uniforms(const PipeState& state,
                                        const LoadedRaw& raw,
                                        uint32_t work_w, uint32_t work_h,
-                                       AShiftLensUniformsGPU& alu,
+                                       AShiftLensUniforms& alu,
                                        bool& need_geo,
                                        bool& identity_geo) {
   alu.src_w = work_w; alu.src_h = work_h; alu.dst_w = work_w; alu.dst_h = work_h;
@@ -647,38 +418,22 @@ static bool build_ashift_lens_uniforms(const PipeState& state,
   return need_geo;
 }
 
-static void set_mat3_packed12(float dst[12], const float m[9]) {
-  dst[0] = m[0]; dst[1] = m[1]; dst[2] = m[2]; dst[3] = 0.0f;
-  dst[4] = m[3]; dst[5] = m[4]; dst[6] = m[5]; dst[7] = 0.0f;
-  dst[8] = m[6]; dst[9] = m[7]; dst[10] = m[8]; dst[11] = 0.0f;
-}
-
-// Output primaries <-> XYZ (D65) rows for the constant-hue output gamut roll-off.
-// `omat` is Rec2020-linear -> output-linear, so xyz -> out is `omat * kXYZToRec2020`
-// and its exact inverse is out -> xyz. Both are well conditioned for every output
-// space we ship (sRGB, Display P3, Adobe RGB, Rec2020), so one inverse per frame is
-// safe; on the impossible failure we fall back to identity (roll-off becomes a
-// plain clamp) instead of emitting garbage.
-static void set_gamut_xyz_rows(float ox[12], float ix[12], const float omat[9]) {
-  float xyz_to_out[9];
+static void compute_gamut_xyz_mats(const float omat[9], float ox[9], float ix[9]) {
   for (int r = 0; r < 3; ++r) {
     for (int c = 0; c < 3; ++c) {
       double acc = 0.0;
       for (int k = 0; k < 3; ++k) acc += double(omat[r * 3 + k]) * double(kXYZToRec2020[k * 3 + c]);
-      xyz_to_out[r * 3 + c] = float(acc);
+      ix[r * 3 + c] = float(acc);
     }
   }
-  float out_to_xyz[9];
-  if (!mat3_inv(xyz_to_out, out_to_xyz)) {
-    std::memcpy(xyz_to_out, kIdentity3, sizeof(xyz_to_out));
-    std::memcpy(out_to_xyz, kIdentity3, sizeof(out_to_xyz));
+  if (!mat3_inv(ix, ox)) {
+    std::memcpy(ix, kIdentity3, sizeof(kIdentity3));
+    std::memcpy(ox, kIdentity3, sizeof(kIdentity3));
   }
-  set_mat3_packed12(ox, out_to_xyz);
-  set_mat3_packed12(ix, xyz_to_out);
 }
 
 // Canonical pointwise stage order. The fused kernel, the --no-fusion reference
-// walk and the modern creative tail all iterate exactly this order, so every
+// walk and the general segment fuser all iterate exactly this order, so every
 // fusion mode evaluates the same math in the same sequence.
 static const uint32_t kPointwiseStageOrder[] = {
     STAGE_COLORIN, STAGE_EXPOSURE, STAGE_TONEEQUAL, STAGE_CHANNELMIXER,
@@ -686,7 +441,7 @@ static const uint32_t kPointwiseStageOrder[] = {
     STAGE_COLORBALANCERGB, STAGE_COLORHARMONIZER, STAGE_MONOCHROME,
     STAGE_COLORCONTRAST, STAGE_SPLITTONING, STAGE_GRADUATEDND,
     STAGE_VIGNETTE, STAGE_SIGMOID, STAGE_AGX, STAGE_FILMICRGB,
-    STAGE_SPEKTRAFILM};
+    STAGE_SPEKTRAFILM, STAGE_GRAIN_DITHER};
 
 static void dispatch_2d(id<MTLComputeCommandEncoder> enc,
                         id<MTLComputePipelineState> pso,
@@ -729,6 +484,8 @@ void MetalEngine::commit_cache_state(const CacheCommit& c) {
 void MetalEngine::invalidate_cache_state() {
   demosaic_cache_valid_ = false;
   spatial_cache_valid_ = false;
+  ai_preview_valid_ = false;
+  ai_preview_bgra_valid_ = false;
   cached_spatial_hash_ = 0;
   cached_te_hash_ = 0;
   cached_mask_exp_hash_ = 0;
@@ -823,31 +580,23 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
   buf_audit_ = [device_ newBufferWithLength:sizeof(uint32_t) * 2 options:MTLResourceStorageModeShared];
   buf_scopes_hist_ = [device_ newBufferWithLength:sizeof(uint32_t) * 1024 options:MTLResourceStorageModeShared];
 
-  fuser_ = std::make_unique<ShaderGraphFuser>(device_);
+  fuser_ = std::make_unique<ShaderGraphFuser>(device_, spatial_lib_);
   ane_ = std::make_unique<AneEngine>(device_);
   neural_ = std::make_unique<NeuralDenoiseSrEngine>();
   return true;
 }
 
 bool MetalEngine::load_raw(const std::string& path, std::string& err) {
-  demosaic_cache_valid_ = false;
-  spatial_cache_valid_ = false;
+  invalidate_cache_state();
   raster_cache_.clear();
-  cached_te_hash_ = 0;
-  cached_mask_exp_hash_ = 0;
-  cached_mask_cb_hash_ = 0;
   if (!load_raw_zero_copy(device_, path, raw_, err)) return false;
   ++raw_generation_;
   return true;
 }
 
 void MetalEngine::set_preloaded_raw(LoadedRaw&& raw) {
-  demosaic_cache_valid_ = false;
-  spatial_cache_valid_ = false;
+  invalidate_cache_state();
   raster_cache_.clear();
-  cached_te_hash_ = 0;
-  cached_mask_exp_hash_ = 0;
-  cached_mask_cb_hash_ = 0;
   raw_ = std::move(raw);
   ++raw_generation_;
 }
@@ -932,6 +681,8 @@ bool MetalEngine::ensure_rasters(const PipeState& state, std::string& err) {
       return false;
     }
     raster_cache_[rf.multi_priority] = std::move(lr);
+    cached_mask_exp_hash_ = 0;
+    cached_mask_cb_hash_ = 0;
   }
   return true;
 }
@@ -974,10 +725,12 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
                                  const CropParams& crop,
                                  uint32_t& dispatch_count,
                                  uint32_t& mask_passes) {
-  std::vector<MaskShapeF32GPU> gpu_shapes;
-  std::vector<float> verts;
+  auto& gpu_shapes = mask_pool_.scratch_shapes;
+  auto& verts = mask_pool_.scratch_verts;
+  gpu_shapes.clear();
+  verts.clear();
   for (const auto& s : mask.shapes) {
-    MaskShapeF32GPU gs{};
+    MaskShapeF32 gs{};
     gs.kind = uint32_t(s.kind);
     gs.pt_offset = uint32_t(verts.size() / 2);
     gs.pt_count = uint32_t(s.points.size() / 2);
@@ -987,17 +740,29 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
     gpu_shapes.push_back(gs);
     verts.insert(verts.end(), s.points.begin(), s.points.end());
   }
-  if (gpu_shapes.empty()) gpu_shapes.push_back(MaskShapeF32GPU{});
+  if (gpu_shapes.empty()) gpu_shapes.push_back(MaskShapeF32{});
   if (verts.empty()) verts.resize(2, 0.0f);
 
-  id<MTLBuffer> shape_buf = [device_ newBufferWithBytes:gpu_shapes.data()
-                                                 length:gpu_shapes.size() * sizeof(MaskShapeF32GPU)
-                                                options:MTLResourceStorageModeShared];
-  id<MTLBuffer> vert_buf = [device_ newBufferWithBytes:verts.data()
-                                                length:verts.size() * sizeof(float)
-                                               options:MTLResourceStorageModeShared];
+  const size_t shapes_bytes = gpu_shapes.size() * sizeof(MaskShapeF32);
+  const size_t verts_bytes = verts.size() * sizeof(float);
+  auto bind_pooled = [&](std::vector<id<MTLBuffer>>& pool, size_t slot,
+                         const void* src, size_t bytes, NSUInteger idx) {
+    if (bytes <= 4096u) {
+      [enc setBytes:src length:bytes atIndex:idx];
+      return;
+    }
+    if (slot >= pool.size()) pool.resize(slot + 1, nil);
+    id<MTLBuffer> b = pool[slot];
+    if (!b || b.length < bytes) {
+      b = [device_ newBufferWithLength:std::max<size_t>(bytes, 256u)
+                               options:MTLResourceStorageModeShared];
+      pool[slot] = b;
+    }
+    std::memcpy(b.contents, src, bytes);
+    [enc setBuffer:b offset:0 atIndex:idx];
+  };
 
-  MaskEvalUniformsGPU mu{};
+  MaskEvalUniforms mu{};
   mu.width = w; mu.height = h;
   mu.mask_mode = mask.has_blend ? mask.blend.mask_mode : (mask.shapes.empty() ? 0u : 3u);
   if (mask.parametric.enabled) mu.mask_mode |= 5u;
@@ -1010,6 +775,7 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
   mu.crop_cy = crop.enabled ? crop.cy : 0.0f;
   mu.crop_cw = crop.enabled ? crop.cw : 1.0f;
   mu.crop_ch = crop.enabled ? crop.ch : 1.0f;
+  static_assert(sizeof(mu.blendif_params) == sizeof(mask.blend.blendif_parameters));
   std::memcpy(mu.blendif_params, mask.blend.blendif_parameters.data(), sizeof(mu.blendif_params));
   std::memcpy(mu.blendif_boost, mask.blend.blendif_boost_factors.data(), sizeof(mu.blendif_boost));
   mu.feather_radius = mask.blend.feathering_radius;
@@ -1028,8 +794,9 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
 
   [enc setBuffer:img_buf offset:0 atIndex:0];
   [enc setBuffer:dst_mask_buf offset:0 atIndex:1];
-  [enc setBuffer:shape_buf offset:0 atIndex:2];
-  [enc setBuffer:vert_buf offset:0 atIndex:3];
+  bind_pooled(mask_pool_.shape_bufs, mask_pool_.cursor, gpu_shapes.data(), shapes_bytes, 2);
+  bind_pooled(mask_pool_.vert_bufs, mask_pool_.cursor, verts.data(), verts_bytes, 3);
+  if (shapes_bytes > 4096u || verts_bytes > 4096u) ++mask_pool_.cursor;
   [enc setBuffer:raster_buf offset:0 atIndex:4];
   [enc setBytes:&mu length:sizeof(mu) atIndex:5];
   dispatch_2d(enc, pso_mask_eval_f4_, w, h);
@@ -1057,10 +824,10 @@ void MetalEngine::encode_mask_f4(id<MTLComputeCommandEncoder> enc,
       if (!buf_mask_scratch_a_f32_ || !buf_mask_scratch_b_f32_) return;  // out of memory: keep the sharp mask
       const float sigma_s = std::max(radius * 0.5f, 0.5f);
       const float sigma_r = 0.08f;  // edge tolerance on the scene-linear guide
-      MaskBlurUniformsGPU bu{};
+      MaskBlurUniforms bu{};
       bu.width = w;
       bu.height = h;
-      bu.radius = uint32_t(radius);
+      bu.radius = int32_t(radius);
       bu.inv_sigma_s = 1.0f / sigma_s;
       bu.inv_sigma_r = 1.0f / sigma_r;
       // Pass 1: horizontal, pass 2: vertical. `guided` only for feathering: a
@@ -1135,7 +902,7 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                            uint32_t sensor_src_h,
                                            uint32_t flip_mode,
                                            const CropParams& crop,
-                                           const AShiftLensUniformsGPU* geo_alu,
+                                           const AShiftLensUniforms* geo_alu,
                                            bool geo_has_warp) {
   const double t0 = now_ms();
   // 1280 keeps ~2.1x the linear detail of the old 768 preview: faces that only
@@ -1162,7 +929,15 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
     pw = std::max(16u, uint32_t(std::lround(photo_w * s)));
     ph = std::max(16u, uint32_t(std::lround(photo_h * s)));
   }
-  id<MTLBuffer> prev_buf = [device_ newBufferWithLength:size_t(pw) * ph * 4 options:MTLResourceStorageModeShared];
+  const size_t bgra_bytes = size_t(pw) * ph * 4;
+  if (!buf_ai_preview_bgra_ || ai_preview_bgra_w_ != pw || ai_preview_bgra_h_ != ph ||
+      buf_ai_preview_bgra_.length < bgra_bytes) {
+    buf_ai_preview_bgra_ = [device_ newBufferWithLength:bgra_bytes options:MTLResourceStorageModeShared];
+    ai_preview_bgra_w_ = pw;
+    ai_preview_bgra_h_ = ph;
+    ai_preview_bgra_valid_ = false;
+  }
+  id<MTLBuffer> prev_buf = buf_ai_preview_bgra_;
   // The ANE preview is snapshotted ONCE per render from the pre-grade sensor
   // frame (see ai_mask_preview_sample_f4): identical bytes for every AI mask in
   // this render and for the canonical `ai_mask export_png` matte, independent of
@@ -1176,21 +951,25 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
                                                options:MTLResourceStorageModeShared];
       ai_preview_w_ = pw; ai_preview_h_ = ph;
       ai_preview_valid_ = false;
-  ai_preview_exposure_ = 1.0f;
+      ai_preview_bgra_valid_ = false;
+      ai_preview_exposure_ = 1.0f;
     }
-    // Geometry-change guard: the snapshot must be rebuilt whenever the Stage 2.5
-      // ashift/lens/crop/flip geometry (or the source) changed on this engine
-      // instance, even if a future refactor skips the per-render reset above.
-      uint64_t geo_key = 14695981039346656037ULL;
-      geo_key = fnv_val(geo_key, raw_generation_);
-      geo_key = fnv_val(geo_key, flip_mode);
-      geo_key = fnv_val(geo_key, crop.enabled);
-      geo_key = fnv_val(geo_key, crop.cx); geo_key = fnv_val(geo_key, crop.cy);
-      geo_key = fnv_val(geo_key, crop.cw); geo_key = fnv_val(geo_key, crop.ch);
-      geo_key = fnv_val(geo_key, pw); geo_key = fnv_val(geo_key, ph);
-      geo_key = fnv_val(geo_key, sensor_src_w); geo_key = fnv_val(geo_key, sensor_src_h);
-      geo_key = fnv_val(geo_key, uint32_t(geo_alu && geo_has_warp ? 1 : 0));
-      if (geo_alu) {
+    // Geometry + color-matrix guard: rebuild snapshot whenever Stage 2.5
+    // ashift/lens/crop/flip geometry, WB active color matrix, or raw source changes.
+    uint64_t geo_key = 14695981039346656037ULL;
+    geo_key = fnv_val(geo_key, raw_generation_);
+    geo_key = fnv_val(geo_key, raw_.info.is_rgb_input);
+    if (!raw_.info.is_rgb_input) {
+      geo_key = fnv_mix(geo_key, cam_to_rec2020_active_, sizeof(cam_to_rec2020_active_));
+    }
+    geo_key = fnv_val(geo_key, flip_mode);
+    geo_key = fnv_val(geo_key, crop.enabled);
+    geo_key = fnv_val(geo_key, crop.cx); geo_key = fnv_val(geo_key, crop.cy);
+    geo_key = fnv_val(geo_key, crop.cw); geo_key = fnv_val(geo_key, crop.ch);
+    geo_key = fnv_val(geo_key, pw); geo_key = fnv_val(geo_key, ph);
+    geo_key = fnv_val(geo_key, sensor_src_w); geo_key = fnv_val(geo_key, sensor_src_h);
+    geo_key = fnv_val(geo_key, uint32_t(geo_alu && geo_has_warp ? 1 : 0));
+    if (geo_alu) {
       for (int i = 0; i < 4; ++i) {
         geo_key = fnv_val(geo_key, geo_alu->h_row0[i]);
         geo_key = fnv_val(geo_key, geo_alu->h_row1[i]);
@@ -1199,37 +978,34 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
       geo_key = fnv_val(geo_key, geo_alu->k1);
       geo_key = fnv_val(geo_key, geo_alu->k2);
       geo_key = fnv_val(geo_key, geo_alu->par);
-      }
-      if (ai_preview_geo_key_ != geo_key) {
+    }
+    if (ai_preview_geo_key_ != geo_key) {
       ai_preview_geo_key_ = geo_key;
       ai_preview_valid_ = false;
-      }
-      if (!ai_preview_valid_) {
-      AiMaskPreviewSampleUniformsGPU su{};
+      ai_preview_bgra_valid_ = false;
+    }
+    if (!ai_preview_valid_) {
+      AiMaskPreviewSampleUniforms su{};
       su.dst_w = pw; su.dst_h = ph;
       su.src_w = sensor_src_w ? sensor_src_w : sensor_w;
       su.src_h = sensor_src_h ? sensor_src_h : sensor_h;
       su.flip_mode = flip_mode;
-      su.crop[0] = crop.enabled ? crop.cx : 0.0f; su.crop[1] = crop.enabled ? crop.cy : 0.0f;
-      su.crop[2] = crop.enabled ? crop.cw : 1.0f; su.crop[3] = crop.enabled ? crop.ch : 1.0f;
+      su.crop = simd_float4{crop.enabled ? crop.cx : 0.0f, crop.enabled ? crop.cy : 0.0f,
+                            crop.enabled ? crop.cw : 1.0f, crop.enabled ? crop.ch : 1.0f};
       su.has_geo_warp = (geo_alu && geo_has_warp) ? 1u : 0u;
       if (geo_alu) {
-        for (int i = 0; i < 4; ++i) {
-          su.geo_row0[i] = geo_alu->h_row0[i];
-          su.geo_row1[i] = geo_alu->h_row1[i];
-          su.geo_row2[i] = geo_alu->h_row2[i];
-        }
+        su.geo_row0 = geo_alu->h_row0;
+        su.geo_row1 = geo_alu->h_row1;
+        su.geo_row2 = geo_alu->h_row2;
         su.par = geo_alu->par; su.k1 = geo_alu->k1; su.k2 = geo_alu->k2;
       } else {
-        for (int i = 0; i < 4; ++i) { su.geo_row0[i] = 0.0f; su.geo_row1[i] = 0.0f; su.geo_row2[i] = 0.0f; }
+        su.geo_row0 = simd_float4{0.0f, 0.0f, 0.0f, 0.0f};
+        su.geo_row1 = simd_float4{0.0f, 0.0f, 0.0f, 0.0f};
+        su.geo_row2 = simd_float4{0.0f, 0.0f, 0.0f, 0.0f};
         su.par = 1.0f; su.k1 = 0.0f; su.k2 = 0.0f;
       }
-      static constexpr float kIdentity3[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
       const float* cm = raw_.info.is_rgb_input ? kIdentity3 : cam_to_rec2020_active_;
-      for (int c = 0; c < 4; ++c) { su.row0[c] = 0.0f; su.row1[c] = 0.0f; su.row2[c] = 0.0f; }
-      su.row0[0] = cm[0]; su.row0[1] = cm[1]; su.row0[2] = cm[2];
-      su.row1[0] = cm[3]; su.row1[1] = cm[4]; su.row1[2] = cm[5];
-      su.row2[0] = cm[6]; su.row2[1] = cm[7]; su.row2[2] = cm[8];
+      set_mat3_rows(su.row0, su.row1, su.row2, cm);
       su.exposure = 1.0f;
       id<MTLCommandBuffer> scb = [queue_ commandBuffer];
       id<MTLComputeCommandEncoder> senc = [scb computeCommandEncoder];
@@ -1246,41 +1022,21 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
           : ai_preview_exposure_gain_rec2020(
                 static_cast<const float*>(buf_ai_preview_f4_.contents), pw, ph);
       ai_preview_valid_ = true;
+      ai_preview_bgra_valid_ = false;
     }
     if (std::fabs(ai_preview_exposure_ - 1.0f) > 1e-4f) stats.ai_preview_exposure = ai_preview_exposure_;
     preview_src = buf_ai_preview_f4_;
     preview_src_w = pw; preview_src_h = ph;
   }
-  {
-    id<MTLCommandBuffer> pcb = [queue_ commandBuffer];
-    id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
-    AiPreviewUniformsGPU pu{preview_src_w, preview_src_h, pw, ph,
-                            can_snapshot ? ai_preview_exposure_ : 1.0f, 0.0f, 0.0f, 0.0f};
-    [penc setBuffer:preview_src offset:0 atIndex:0];
-    [penc setBuffer:prev_buf offset:0 atIndex:1];
-    [penc setBytes:&pu length:sizeof(pu) atIndex:2];
-    dispatch_2d(penc, pso_ai_preview_bgra_, pw, ph);
-    [penc endEncoding];
-    [pcb commit];
-    [pcb waitUntilCompleted];
-    stats.dispatch_count += 1;
-  }
 
-  AiMaskRefineUniformsGPU ru{};
-  ru.width = w; ru.height = h;
-  ru.invert = (spec.invert ^ invert_override) ? 1u : 0u;
-  // Clip to box ONLY for explicit mode=="box"; exemplar matches across the ENTIRE frame!
-  ru.has_box = (spec.has_box && spec.mode == "box") ? 1u : 0u;
-  ru.has_fg_seed = 0u;
-  ru.feather = spec.feather;
-  ru.opacity = std::clamp(opacity, 0.0f, 1.0f);
-  for (int i = 0; i < 4; ++i) ru.box[i] = spec.box[i];
-  const uint8_t* pbytes = static_cast<const uint8_t*>(prev_buf.contents);
-
-  // Stable per-frame key so SAM 3.1 ImageEncoder & BiRefNet v2 features are cached
-  // across multiple AI masks on the same photo/preview.
+  // Stable per-frame key so SAM 3.1 ImageEncoder, BiRefNet v2 features AND the
+  // Metal ai_preview_bgra8_from_f4 output are all cached across AI masks / scrub!
   uint64_t frame_key = 14695981039346656037ULL;
   frame_key = fnv_val(frame_key, raw_generation_);
+  frame_key = fnv_val(frame_key, raw_.info.is_rgb_input);
+  if (!raw_.info.is_rgb_input) {
+    frame_key = fnv_mix(frame_key, cam_to_rec2020_active_, sizeof(cam_to_rec2020_active_));
+  }
   frame_key = fnv_val(frame_key, pw);
   frame_key = fnv_val(frame_key, ph);
   frame_key = fnv_val(frame_key, flip_mode);
@@ -1290,9 +1046,6 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
   frame_key = fnv_val(frame_key, crop.cw);
   frame_key = fnv_val(frame_key, crop.ch);
   frame_key = fnv_val(frame_key, can_snapshot ? ai_preview_exposure_ : 1.0f);
-  // Stage 2.5 geometry MUST be part of the ANE feature-cache key: an ashift/lens
-  // change repositions the preview content even though the pixels came from the
-  // same RAW, so cached SAM 3.1 detections would land misaligned without this.
   frame_key = fnv_val(frame_key, uint32_t(geo_alu && geo_has_warp ? 1 : 0));
   if (geo_alu) {
     for (int i = 0; i < 4; ++i) {
@@ -1304,6 +1057,38 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
     frame_key = fnv_val(frame_key, geo_alu->k2);
     frame_key = fnv_val(frame_key, geo_alu->par);
   }
+
+  if (!can_snapshot || !ai_preview_bgra_valid_ || ai_preview_bgra_key_ != frame_key) {
+    id<MTLCommandBuffer> pcb = [queue_ commandBuffer];
+    id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+    AiPreviewUniforms pu{preview_src_w, preview_src_h, pw, ph,
+                         can_snapshot ? ai_preview_exposure_ : 1.0f, 0.0f, 0.0f, 0.0f};
+    [penc setBuffer:preview_src offset:0 atIndex:0];
+    [penc setBuffer:prev_buf offset:0 atIndex:1];
+    [penc setBytes:&pu length:sizeof(pu) atIndex:2];
+    dispatch_2d(penc, pso_ai_preview_bgra_, pw, ph);
+    [penc endEncoding];
+    [pcb commit];
+    [pcb waitUntilCompleted];
+    stats.dispatch_count += 1;
+    if (can_snapshot && pcb.error == nil) {
+      ai_preview_bgra_valid_ = true;
+      ai_preview_bgra_key_ = frame_key;
+    } else {
+      ai_preview_bgra_valid_ = false;
+    }
+  }
+
+  AiMaskRefineUniforms ru{};
+  ru.width = w; ru.height = h;
+  ru.invert = (spec.invert ^ invert_override) ? 1u : 0u;
+  // Clip to box ONLY for explicit mode=="box"; exemplar matches across the ENTIRE frame!
+  ru.has_box = (spec.has_box && spec.mode == "box") ? 1u : 0u;
+  ru.has_fg_seed = 0u;
+  ru.feather = spec.feather;
+  ru.opacity = std::clamp(opacity, 0.0f, 1.0f);
+  ru.box = simd_float4{spec.box[0], spec.box[1], spec.box[2], spec.box[3]};
+  const uint8_t* pbytes = static_cast<const uint8_t*>(prev_buf.contents);
 
   // `pbytes` is already in cropped upright orientation (ai_mask_preview_sample_f4 applied flip_mode),
   // and ai_mask_guided_refine_f4 / ai_mask_sensor_refine_f4 expect upright coarse_buf.
@@ -1357,7 +1142,7 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
       if (can_export_sensor) {
         id<MTLBuffer> sensor_mask = [device_ newBufferWithLength:size_t(sensor_w) * sensor_h * sizeof(float)
                                                     options:MTLResourceStorageModeShared];
-        AiMaskSensorRefineUniformsGPU su{};
+        AiMaskSensorRefineUniforms su{};
         su.width = sensor_w; su.height = sensor_h;
         su.src_w = sensor_src_w ? sensor_src_w : sensor_w;
         su.src_h = sensor_src_h ? sensor_src_h : sensor_h;
@@ -1365,20 +1150,22 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
         su.flip_mode = flip_mode;
         su.invert = ru.invert; su.has_box = ru.has_box; su.has_fg_seed = ru.has_fg_seed;
         su.feather = ru.feather;
-        su.crop[0] = crop.enabled ? crop.cx : 0.0f; su.crop[1] = crop.enabled ? crop.cy : 0.0f;
-        su.crop[2] = crop.enabled ? crop.cw : 1.0f; su.crop[3] = crop.enabled ? crop.ch : 1.0f;
+        su.crop = simd_float4{crop.enabled ? crop.cx : 0.0f, crop.enabled ? crop.cy : 0.0f,
+                              crop.enabled ? crop.cw : 1.0f, crop.enabled ? crop.ch : 1.0f};
         // Canonical sensor matte: apply the INVERSE of the Stage 2.5 warp so the
         // exported sensor-space matte aligns with the same warped content the
         // render (and the AI preview) saw. H is inverted host-side below.
         su.has_geo_warp = (geo_alu && geo_has_warp) ? 1u : 0u;
         float geo_hinv[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
         if (geo_alu && geo_has_warp) {
-          const float* m = &geo_alu->h_row0[0];
-          const float a = m[0], b = m[1], c = m[2];
-          const float d = m[4], e = m[5], f = m[6];
-          const float g = m[8], h = m[9], i2 = m[10];
-          const float A =  (e * i2 - f * h), B = -(d * i2 - f * g), C =  (d * h - e * g);
-          const float D = -(b * i2 - c * h), E =  (a * i2 - c * g), F = -(a * h - b * g);
+          const float* m0 = reinterpret_cast<const float*>(&geo_alu->h_row0);
+          const float* m1 = reinterpret_cast<const float*>(&geo_alu->h_row1);
+          const float* m2 = reinterpret_cast<const float*>(&geo_alu->h_row2);
+          const float a = m0[0], b = m0[1], c = m0[2];
+          const float d = m1[0], e = m1[1], f = m1[2];
+          const float g = m2[0], h2 = m2[1], i2 = m2[2];
+          const float A =  (e * i2 - f * h2), B = -(d * i2 - f * g), C =  (d * h2 - e * g);
+          const float D = -(b * i2 - c * h2), E =  (a * i2 - c * g), F = -(a * h2 - b * g);
           const float G =  (b * f - c * e), H2 = -(a * f - c * d), I =  (a * e - b * d);
           float det = a * A + b * B + c * C;
           if (std::fabs(det) < 1e-12f) det = 1e-12f * (det >= 0.0f ? 1.0f : -1.0f);
@@ -1387,16 +1174,11 @@ bool MetalEngine::compute_ai_mask_into_buf(id<MTLBuffer> img_buf,
           geo_hinv[3] = B * invdet; geo_hinv[4] = E * invdet; geo_hinv[5] = H2 * invdet;
           geo_hinv[6] = C * invdet; geo_hinv[7] = F * invdet; geo_hinv[8] = I * invdet;
         }
-        for (int i = 0; i < 3; ++i) {
-          su.geo_row0[i] = geo_hinv[i];
-          su.geo_row1[i] = geo_hinv[3 + i];
-          su.geo_row2[i] = geo_hinv[6 + i];
-        }
-        su.geo_row0[3] = su.geo_row1[3] = su.geo_row2[3] = 0.0f;
+        set_mat3_rows(su.geo_row0, su.geo_row1, su.geo_row2, geo_hinv);
         su.par = geo_alu ? geo_alu->par : 1.0f;
         su.k1 = geo_alu ? geo_alu->k1 : 0.0f;
         su.k2 = geo_alu ? geo_alu->k2 : 0.0f;
-        for (int i = 0; i < 4; ++i) { su.box[i] = ru.box[i]; su.fg_color[i] = ru.fg_color[i]; su.bg_color[i] = ru.bg_color[i]; }
+        su.box = ru.box; su.fg_color = ru.fg_color; su.bg_color = ru.bg_color;
         id<MTLCommandBuffer> ecb = [queue_ commandBuffer];
         id<MTLComputeCommandEncoder> eenc = [ecb computeCommandEncoder];
         [eenc setBuffer:sensor_img offset:0 atIndex:0];
@@ -1510,127 +1292,128 @@ void MetalEngine::update_active_color_matrix(const PipeState& state) {
   }
 }
 
-void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
-                                           uint32_t w,
-                                           uint32_t h,
-                                           bool include_colorin,
-                                           bool has_exp_mask,
-                                           bool has_cb_mask,
-                                           uint32_t out_mode_bit,
-                                           uint32_t& out_stage_bits,
-                                           uint32_t& out_mask_bits,
-                                           FusedPointwiseUniforms& u) const {
-  u = FusedPointwiseUniforms{};
-  u.width = w; u.height = h;
-  uint32_t sb = 0, mb = 0;
+void MetalEngine::fill_colorin_stage(FusedPointwiseUniforms& u) const {
+  set_mat3_rows(u.cam_r0, u.cam_r1, u.cam_r2, cam_to_rec2020_active_);
+  const DngColorProfile& prof = raw_.info.dng;
+  if (dng_has_hsm_ && prof.has_hue_sat_map) {
+    u.dng_hsm_dims = simd_uint4{prof.hsm_dims[0], prof.hsm_dims[1], prof.hsm_dims[2], prof.hsm_encoding};
+  } else {
+    u.dng_hsm_dims = simd_uint4{0, 0, 0, 0};
+  }
+  if (dng_has_look_ && prof.has_look_table) {
+    u.dng_look_dims = simd_uint4{prof.look_dims[0], prof.look_dims[1], prof.look_dims[2], prof.look_encoding};
+  } else {
+    u.dng_look_dims = simd_uint4{0, 0, 0, 0};
+  }
+  u.dng_has_tc = dng_has_tc_ ? 1u : 0u;
+  // DNG 1.4 DefaultBlackRender = Auto (0 / absent): smooth C^inf optical viewing-flare
+  // toe f(p) = s * p * (p + a) / (p + k) with positive shadow slope m0 = s*a/k (~0.266,
+  // zero deep-shadow crush), anchored at mid-gray 0.18 (f(0.18) = 0.18), and smoothly
+  // blended back to exact identity f(x) = x above 0.55 (zero HDR knee boost). Skipped
+  // for RGB inputs, when a DNG ships ProfileToneCurve, or when DefaultBlackRender == 1.
+  const bool apply_flare = !raw_.info.is_rgb_input && !dng_has_tc_ &&
+                           !(prof.valid && prof.has_default_black_render && prof.default_black_render == 1);
+  u.dng_flare_k = apply_flare ? 0.016f : 0.0f;
+  u.dng_flare_a = apply_flare ? 0.004f : 0.0f;
+  u.dng_flare_s = apply_flare ? ((0.18f + 0.016f) / (0.18f + 0.004f)) : 1.0f;
+}
 
-  if (include_colorin) {
-    sb |= STAGE_COLORIN;
-    set_mat3_packed12(u.cam_to_rec2020, cam_to_rec2020_active_);
-    const DngColorProfile& prof = raw_.info.dng;
-    if (dng_has_hsm_ && prof.has_hue_sat_map) {
-      u.dng_hsm_dims[0] = prof.hsm_dims[0];
-      u.dng_hsm_dims[1] = prof.hsm_dims[1];
-      u.dng_hsm_dims[2] = prof.hsm_dims[2];
-      u.dng_hsm_dims[3] = prof.hsm_encoding;
-    }
-    if (dng_has_look_ && prof.has_look_table) {
-      u.dng_look_dims[0] = prof.look_dims[0];
-      u.dng_look_dims[1] = prof.look_dims[1];
-      u.dng_look_dims[2] = prof.look_dims[2];
-      u.dng_look_dims[3] = prof.look_encoding;
-    }
-    u.dng_has_tc = dng_has_tc_ ? 1u : 0u;
-    // DNG 1.4 DefaultBlackRender = Auto (0 / absent): smooth C^inf optical viewing-flare
-    // toe f(p) = s * p * (p + a) / (p + k) with positive shadow slope m0 = s*a/k (~0.266,
-    // zero deep-shadow crush), anchored at mid-gray 0.18 (f(0.18) = 0.18), and smoothly
-    // blended back to exact identity f(x) = x above 0.55 (zero HDR knee boost). Skipped
-    // for RGB inputs, when a DNG ships ProfileToneCurve, or when DefaultBlackRender == 1.
-    const bool apply_flare = !raw_.info.is_rgb_input && !dng_has_tc_ &&
-                             !(prof.valid && prof.has_default_black_render && prof.default_black_render == 1);
-    u.dng_flare_k = apply_flare ? 0.016f : 0.0f;
-    u.dng_flare_a = apply_flare ? 0.004f : 0.0f;
-    u.dng_flare_s = apply_flare ? ((0.18f + 0.016f) / (0.18f + 0.004f)) : 1.0f;
+void MetalEngine::fill_exposure_stage(const ExposureParams& ep, bool has_mask, FusedPointwiseUniforms& u) const {
+  u.exp_black = ep.black;
+  u.exp_scale = std::exp2(ep.ev);
+  u.exp_blend_mode = ep.mask.has_blend ? ep.mask.blend.blend_mode : 24u;
+  u.exp_opacity = ep.mask.has_blend ? std::clamp(ep.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+  if (has_mask) u.mask_flags |= 1u; else u.mask_flags &= ~1u;
+}
+
+void MetalEngine::fill_toneequal_stage(const ToneEqualParams& te, FusedPointwiseUniforms& u) const {
+  for (int i = 0; i < 9; ++i) u.te_ev[i] = te.ev[i];
+  u.te_exposure_boost = te.exposure_boost;
+}
+
+void MetalEngine::fill_channelmixer_stage(const ChannelMixerRGBParams& cm, FusedPointwiseUniforms& u) const {
+  if (!matrix_memo_.chmix_valid ||
+      matrix_memo_.chmix_adapt != cm.adaptation ||
+      matrix_memo_.chmix_xy[0] != cm.x ||
+      matrix_memo_.chmix_xy[1] != cm.y ||
+      std::memcmp(matrix_memo_.chmix_in, cm.matrix, sizeof(cm.matrix)) != 0) {
+    compute_channelmixerrgb_matrix(cm, matrix_memo_.chmix_out);
+    std::memcpy(matrix_memo_.chmix_in, cm.matrix, sizeof(cm.matrix));
+    matrix_memo_.chmix_adapt = cm.adaptation;
+    matrix_memo_.chmix_xy[0] = cm.x;
+    matrix_memo_.chmix_xy[1] = cm.y;
+    matrix_memo_.chmix_valid = true;
   }
-  const ExposureParams& ep = state.exposure_instances.empty() ? state.exposure : state.exposure_instances.front();
-  if (ep.enabled) {
-    sb |= STAGE_EXPOSURE;
-    u.exp_black = ep.black;
-    u.exp_scale = std::exp2(ep.ev);
-    u.exp_blend_mode = ep.mask.has_blend ? ep.mask.blend.blend_mode : 24u;
-    u.exp_opacity = ep.mask.has_blend ? std::clamp(ep.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-    if (has_exp_mask) mb |= 1u;
+  set_mat3_rows(u.cm_r0, u.cm_r1, u.cm_r2, matrix_memo_.chmix_out);
+  u.chmix_clip = cm.clip ? 1.0f : 0.0f;
+  u.chmix_opacity = cm.mask.has_blend ? std::clamp(cm.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+}
+
+void MetalEngine::fill_colorequal_stage(const ColorEqualParams& ce, FusedPointwiseUniforms& u) const {
+  u.ce_threshold = ce.threshold;
+  u.ce_smoothing = ce.smoothing_hue;
+  u.ce_hue_shift = ce.hue_shift * 3.14159265f / 180.0f;
+  u.ce_opacity = ce.mask.has_blend ? std::clamp(ce.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+  for (int i = 0; i < 8; ++i) {
+    u.ce_sat[i] = ce.sat[i];
+    u.ce_hue[i] = ce.hue[i] * 3.14159265f / 180.0f;
+    u.ce_bright[i] = ce.bright[i];
   }
-  if (state.toneequal.enabled) {
-    sb |= STAGE_TONEEQUAL;
-    for (int i = 0; i < 9; ++i) u.te_ev[i] = state.toneequal.ev[i];
-    u.te_exposure_boost = state.toneequal.exposure_boost;
-  }
-  if (state.channelmixerrgb.enabled) {
-    sb |= STAGE_CHANNELMIXER;
-    float m[9];
-    compute_channelmixerrgb_matrix(state.channelmixerrgb, m);
-    set_mat3_packed12(u.chmix, m);
-    u.chmix_clip = state.channelmixerrgb.clip ? 1.0f : 0.0f;
-    u.chmix_opacity = state.channelmixerrgb.mask.has_blend
-                          ? std::clamp(state.channelmixerrgb.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-  }
+}
+
+void MetalEngine::fill_colorbalancergb_stage(const ColorBalanceRGBParams& cb, bool has_mask, FusedPointwiseUniforms& u) const {
+  u.cb_shadows_Y = cb.shadows_Y; u.cb_shadows_C = cb.shadows_C; u.cb_shadows_H = cb.shadows_H; u.cb_shadows_weight = cb.shadows_weight;
+  u.cb_midtones_Y = cb.midtones_Y; u.cb_midtones_C = cb.midtones_C; u.cb_midtones_H = cb.midtones_H; u.cb_mask_grey = cb.mask_grey_fulcrum;
+  u.cb_highlights_Y = cb.highlights_Y; u.cb_highlights_C = cb.highlights_C; u.cb_highlights_H = cb.highlights_H; u.cb_highlights_weight = cb.highlights_weight;
+  u.cb_global_Y = cb.global_Y; u.cb_global_C = cb.global_C; u.cb_global_H = cb.global_H;
+  u.cb_opacity = cb.mask.has_blend ? std::clamp(cb.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+  u.cb_blend_mode = cb.mask.has_blend ? cb.mask.blend.blend_mode : 24u;
+  u.cb_chroma_sh = cb.chroma_shadows; u.cb_chroma_mi = cb.chroma_midtones; u.cb_chroma_hi = cb.chroma_highlights; u.cb_chroma_gl = cb.chroma_global;
+  u.cb_sat_sh = cb.saturation_shadows; u.cb_sat_mi = cb.saturation_midtones; u.cb_sat_hi = cb.saturation_highlights; u.cb_sat_gl = cb.saturation_global;
+  u.cb_brill_sh = cb.brilliance_shadows; u.cb_brill_mi = cb.brilliance_midtones; u.cb_brill_hi = cb.brilliance_highlights; u.cb_brill_gl = cb.brilliance_global;
+  u.cb_vibrance = cb.vibrance; u.cb_grey_fulcrum = cb.grey_fulcrum; u.cb_contrast = cb.contrast;
+  u.cb_hue_rad = cb.hue_angle * 3.14159265f / 180.0f;
+  u.cb_sat_formula = (cb.saturation_formula != 0) ? 1u : 0u;
+  if (has_mask) u.mask_flags |= 2u; else u.mask_flags &= ~2u;
+}
+
+uint32_t MetalEngine::fill_creative_tail_stages(const PipeState& state, bool allow_tonemappers, FusedPointwiseUniforms& u) const {
+  uint32_t sb = 0u;
   if (state.primaries.enabled) {
     sb |= STAGE_PRIMARIES;
     float pm[9];
     build_inset_matrix(-state.primaries.red_purity * 0.5f,
                        -state.primaries.green_purity * 0.5f,
                        -state.primaries.blue_purity * 0.5f, pm);
-    set_mat3_packed12(u.primaries_mat, pm);
+    set_mat3_rows(u.pr_r0, u.pr_r1, u.pr_r2, pm);
     float th = state.primaries.achromatic_tint_hue * 3.14159265f / 180.0f;
     float tp = state.primaries.achromatic_tint_purity * 0.25f;
-    u.primaries_tint[0] = tp * std::cos(th);
-    u.primaries_tint[1] = tp * (-0.5f * std::cos(th) + 0.866f * std::sin(th));
-    u.primaries_tint[2] = tp * (-0.5f * std::cos(th) - 0.866f * std::sin(th));
+    u.primaries_tint = simd_float4{
+        tp * std::cos(th),
+        tp * (-0.5f * std::cos(th) + 0.866f * std::sin(th)),
+        tp * (-0.5f * std::cos(th) - 0.866f * std::sin(th)),
+        0.0f};
   }
   if (state.negadoctor.enabled) {
     sb |= STAGE_NEGADOCTOR;
     u.neg_dmax = state.negadoctor.dmax;
     u.neg_black = state.negadoctor.black;
     u.neg_gamma = state.negadoctor.gamma;
-    for (int i = 0; i < 4; ++i) { u.neg_dmin[i] = state.negadoctor.dmin[i]; u.neg_wb[i] = state.negadoctor.wb_high[i]; }
+    u.neg_dmin = simd_float4{state.negadoctor.dmin[0], state.negadoctor.dmin[1], state.negadoctor.dmin[2], state.negadoctor.dmin[3]};
+    u.neg_wb = simd_float4{state.negadoctor.wb_high[0], state.negadoctor.wb_high[1], state.negadoctor.wb_high[2], state.negadoctor.wb_high[3]};
   }
   if (state.rgblevels.enabled) {
     sb |= STAGE_RGBLEVELS;
+    float lb[4]{}, lg[4]{}, lw[4]{};
     for (int c = 0; c < 3; ++c) {
-      u.lv_black[c] = state.rgblevels.levels[c][0];
+      lb[c] = state.rgblevels.levels[c][0];
       float mid = std::clamp(state.rgblevels.levels[c][1], 0.05f, 0.95f);
-      u.lv_gamma[c] = std::log(0.5f) / std::log(mid);
-      u.lv_white[c] = std::max(state.rgblevels.levels[c][2], u.lv_black[c] + 1e-4f);
+      lg[c] = std::log(0.5f) / std::log(mid);
+      lw[c] = std::max(state.rgblevels.levels[c][2], lb[c] + 1e-4f);
     }
-  }
-  if (state.colorequal.enabled) {
-    sb |= STAGE_COLOREQUAL;
-    u.ce_threshold = state.colorequal.threshold;
-    u.ce_smoothing = state.colorequal.smoothing_hue;
-    u.ce_hue_shift = state.colorequal.hue_shift * 3.14159265f / 180.0f;
-    u.ce_opacity = state.colorequal.mask.has_blend ? std::clamp(state.colorequal.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-    for (int i = 0; i < 8; ++i) {
-      u.ce_sat[i] = state.colorequal.sat[i];
-      u.ce_hue[i] = state.colorequal.hue[i] * 3.14159265f / 180.0f;
-      u.ce_bright[i] = state.colorequal.bright[i];
-    }
-  }
-  const ColorBalanceRGBParams& cb = state.colorbalancergb_instances.empty() ? state.colorbalancergb : state.colorbalancergb_instances.front();
-  if (cb.enabled) {
-    sb |= STAGE_COLORBALANCERGB;
-    u.cb_shadows_Y = cb.shadows_Y; u.cb_shadows_C = cb.shadows_C; u.cb_shadows_H = cb.shadows_H; u.cb_shadows_weight = cb.shadows_weight;
-    u.cb_midtones_Y = cb.midtones_Y; u.cb_midtones_C = cb.midtones_C; u.cb_midtones_H = cb.midtones_H; u.cb_mask_grey = cb.mask_grey_fulcrum;
-    u.cb_highlights_Y = cb.highlights_Y; u.cb_highlights_C = cb.highlights_C; u.cb_highlights_H = cb.highlights_H; u.cb_highlights_weight = cb.highlights_weight;
-    u.cb_global_Y = cb.global_Y; u.cb_global_C = cb.global_C; u.cb_global_H = cb.global_H;
-    u.cb_opacity = cb.mask.has_blend ? std::clamp(cb.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-    u.cb_chroma_sh = cb.chroma_shadows; u.cb_chroma_mi = cb.chroma_midtones; u.cb_chroma_hi = cb.chroma_highlights; u.cb_chroma_gl = cb.chroma_global;
-    u.cb_sat_sh = cb.saturation_shadows; u.cb_sat_mi = cb.saturation_midtones; u.cb_sat_hi = cb.saturation_highlights; u.cb_sat_gl = cb.saturation_global;
-    u.cb_brill_sh = cb.brilliance_shadows; u.cb_brill_mi = cb.brilliance_midtones; u.cb_brill_hi = cb.brilliance_highlights; u.cb_brill_gl = cb.brilliance_global;
-    u.cb_vibrance = cb.vibrance; u.cb_grey_fulcrum = cb.grey_fulcrum; u.cb_contrast = cb.contrast;
-    u.cb_hue_rad = cb.hue_angle * 3.14159265f / 180.0f;
-    u.cb_sat_formula = (cb.saturation_formula != 0) ? 1u : 0u;
-    if (has_cb_mask) mb |= 2u;
+    u.lv_black = simd_float4{lb[0], lb[1], lb[2], 0.0f};
+    u.lv_gamma = simd_float4{lg[0], lg[1], lg[2], 0.0f};
+    u.lv_white = simd_float4{lw[0], lw[1], lw[2], 1.0f};
   }
   if (state.colorharmonizer.enabled) {
     sb |= STAGE_COLORHARMONIZER;
@@ -1663,53 +1446,80 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
     u.vig_brightness = state.vignette.brightness; u.vig_sat = state.vignette.saturation;
     u.vig_cx = state.vignette.cx; u.vig_cy = state.vignette.cy; u.vig_ratio = state.vignette.ratio;
   }
-  // the canonical order runs sigmoid (45.3), agx (45.5), filmicrgb (46.5) and
-  // spektrafilm (46.7) as *independent* modules: enabling two of them runs both,
-  // in that order. These used to be an else-if chain, so a style that carried
-  // both a sigmoid and an agx row executed only the sigmoid and silently
-  // dropped the agx stage (a rendered no-op). Each enabled display transform now
-  // contributes its own stage bit, and kPointwiseStageOrder applies them in
-  // the canonical order on both the fused and the unfused tail.
-  if (state.sigmoid.enabled) {
-    sb |= STAGE_SIGMOID;
-    u.sig_color_proc = uint32_t(state.sigmoid.color_processing);
-    u.sig_contrast = state.sigmoid.middle_grey_contrast; u.sig_skew = state.sigmoid.contrast_skewness;
-    u.sig_white = std::max(state.sigmoid.display_white_target * 0.01f, 0.2f);
-    u.sig_black = std::max(state.sigmoid.display_black_target * 0.01f, 0.0f);
-    u.sig_hue_pres = std::clamp(state.sigmoid.hue_preservation * 0.01f, 0.0f, 1.0f);
-    float ins[9], outs[9];
-    build_inset_matrix(state.sigmoid.red_inset, state.sigmoid.green_inset, state.sigmoid.blue_inset, ins);
-    if (!mat3_inv(ins, outs)) std::memcpy(outs, kIdentity3, sizeof(outs));
-    set_mat3_packed12(u.sig_inset, ins); set_mat3_packed12(u.sig_outset, outs);
+  if (allow_tonemappers) {
+    if (state.sigmoid.enabled) {
+      sb |= STAGE_SIGMOID;
+      u.sig_color_proc = uint32_t(state.sigmoid.color_processing);
+      u.sig_contrast = state.sigmoid.middle_grey_contrast; u.sig_skew = state.sigmoid.contrast_skewness;
+      u.sig_white = std::max(state.sigmoid.display_white_target * 0.01f, 0.2f);
+      u.sig_black = std::max(state.sigmoid.display_black_target * 0.01f, 0.0f);
+      u.sig_hue_pres = std::clamp(state.sigmoid.hue_preservation * 0.01f, 0.0f, 1.0f);
+      const float sk[3] = {state.sigmoid.red_inset, state.sigmoid.green_inset, state.sigmoid.blue_inset};
+      if (!matrix_memo_.sig_valid || std::memcmp(matrix_memo_.sig_key, sk, sizeof(sk)) != 0) {
+        build_inset_matrix(sk[0], sk[1], sk[2], matrix_memo_.sig_inset);
+        if (!mat3_inv(matrix_memo_.sig_inset, matrix_memo_.sig_outset)) {
+          std::memcpy(matrix_memo_.sig_outset, kIdentity3, sizeof(matrix_memo_.sig_outset));
+        }
+        std::memcpy(matrix_memo_.sig_key, sk, sizeof(sk));
+        matrix_memo_.sig_valid = true;
+      }
+      set_mat3_rows(u.sig_in0, u.sig_in1, u.sig_in2, matrix_memo_.sig_inset);
+      set_mat3_rows(u.sig_out0, u.sig_out1, u.sig_out2, matrix_memo_.sig_outset);
+    }
+    if (state.agx.enabled) {
+      sb |= STAGE_AGX;
+      u.agx_lift = state.agx.look_lift; u.agx_slope = state.agx.look_slope;
+      u.agx_brightness = state.agx.look_brightness; u.agx_sat = state.agx.look_saturation;
+      u.agx_black_ev = state.agx.range_black_relative_ev; u.agx_white_ev = state.agx.range_white_relative_ev;
+      u.agx_pivot_x = state.agx.curve_pivot_x; u.agx_pivot_y = state.agx.curve_pivot_y_linear_output;
+      u.agx_contrast = state.agx.curve_contrast_around_pivot; u.agx_toe_p = state.agx.curve_toe_power;
+      u.agx_sh_p = state.agx.curve_shoulder_power; u.agx_gamma = state.agx.curve_gamma;
+      u.agx_target_black = state.agx.curve_target_display_black_ratio; u.agx_target_white = state.agx.curve_target_display_white_ratio;
+      u.agx_hue_mix = std::clamp(state.agx.look_original_hue_mix_ratio, 0.0f, 1.0f);
+      u.agx_chroma_gain = std::max(state.agx.look_chroma_gain_limit, 0.0f);
+      const float ak[14] = {
+          state.agx.red_inset, state.agx.green_inset, state.agx.blue_inset,
+          state.agx.red_outset, state.agx.green_outset, state.agx.blue_outset,
+          state.agx.red_rotation, state.agx.green_rotation, state.agx.blue_rotation,
+          state.agx.red_unrotation, state.agx.green_unrotation, state.agx.blue_unrotation,
+          state.agx.master_outset_ratio, state.agx.master_unrotation_ratio};
+      if (!matrix_memo_.agx_valid ||
+          matrix_memo_.agx_disable_primaries != state.agx.disable_primaries_adjustments ||
+          matrix_memo_.agx_base_primaries != state.agx.base_primaries ||
+          std::memcmp(matrix_memo_.agx_key, ak, sizeof(ak)) != 0) {
+        build_agx_matrices(state.agx, matrix_memo_.agx_inset, matrix_memo_.agx_outset);
+        matrix_memo_.agx_disable_primaries = state.agx.disable_primaries_adjustments;
+        matrix_memo_.agx_base_primaries = state.agx.base_primaries;
+        std::memcpy(matrix_memo_.agx_key, ak, sizeof(ak));
+        matrix_memo_.agx_valid = true;
+      }
+      set_mat3_rows(u.agx_in0, u.agx_in1, u.agx_in2, matrix_memo_.agx_inset);
+      set_mat3_rows(u.agx_out0, u.agx_out1, u.agx_out2, matrix_memo_.agx_outset);
+    }
+    if (state.filmicrgb.enabled) {
+      sb |= STAGE_FILMICRGB;
+      u.filmic_grey = state.filmicrgb.grey_source; u.filmic_black_ev = state.filmicrgb.black_ev;
+      u.filmic_white_ev = state.filmicrgb.white_ev; u.filmic_contrast = state.filmicrgb.contrast;
+      u.filmic_sat = state.filmicrgb.saturation; u.filmic_out_pow = state.filmicrgb.output_power;
+    }
+    if (state.spektrafilm.enabled) {
+      sb |= STAGE_SPEKTRAFILM;
+      u.spektra_contrast = state.spektrafilm.contrast; u.spektra_sat = state.spektrafilm.saturation;
+    }
   }
-  if (state.agx.enabled) {
-    sb |= STAGE_AGX;
-    u.agx_lift = state.agx.look_lift; u.agx_slope = state.agx.look_slope;
-    u.agx_brightness = state.agx.look_brightness; u.agx_sat = state.agx.look_saturation;
-    u.agx_black_ev = state.agx.range_black_relative_ev; u.agx_white_ev = state.agx.range_white_relative_ev;
-    u.agx_pivot_x = state.agx.curve_pivot_x; u.agx_pivot_y = state.agx.curve_pivot_y_linear_output;
-    u.agx_contrast = state.agx.curve_contrast_around_pivot; u.agx_toe_p = state.agx.curve_toe_power;
-    u.agx_sh_p = state.agx.curve_shoulder_power; u.agx_gamma = state.agx.curve_gamma;
-    u.agx_target_black = state.agx.curve_target_display_black_ratio; u.agx_target_white = state.agx.curve_target_display_white_ratio;
-    // Oklab hue restoration + chroma-gain ceiling (applied after the outset).
-    u.agx_hue_mix = std::clamp(state.agx.look_original_hue_mix_ratio, 0.0f, 1.0f);
-    u.agx_chroma_gain = std::max(state.agx.look_chroma_gain_limit, 0.0f);
-    float ins[9], outs[9];
-    build_agx_matrices(state.agx, ins, outs);
-    set_mat3_packed12(u.agx_inset, ins); set_mat3_packed12(u.agx_outset, outs);
-  }
-  if (state.filmicrgb.enabled) {
-    sb |= STAGE_FILMICRGB;
-    u.filmic_grey = state.filmicrgb.grey_source; u.filmic_black_ev = state.filmicrgb.black_ev;
-    u.filmic_white_ev = state.filmicrgb.white_ev; u.filmic_contrast = state.filmicrgb.contrast;
-    u.filmic_sat = state.filmicrgb.saturation; u.filmic_out_pow = state.filmicrgb.output_power;
-  }
-  if (state.spektrafilm.enabled) {
-    sb |= STAGE_SPEKTRAFILM;
-    u.spektra_contrast = state.spektrafilm.contrast; u.spektra_sat = state.spektrafilm.saturation;
-  }
+  return sb;
+}
 
-  sb |= out_mode_bit;
+void MetalEngine::fill_grain_dither_stage(const PipeState& state, bool pack_16bit, FusedPointwiseUniforms& u) const {
+  u.grain_en = state.grain.enabled ? 1u : 0u;
+  u.dither_en = state.dither.enabled ? 1u : 0u;
+  u.grain_strength = state.grain.strength * 0.01f;
+  u.grain_scale = state.grain.scale;
+  u.midtones_bias = state.grain.midtones_bias;
+  u.dither_amp = pack_16bit ? (1.0f / 65535.0f) : (1.0f / 255.0f);
+}
+
+void MetalEngine::fill_colorout_stage(const PipeState& state, uint32_t out_mode_bit, FusedPointwiseUniforms& u) const {
   OutputColorSpace ocs = state.colorout.color_space;
   if (state.colorout.display_p3 && ocs == OutputColorSpace::SRGB) ocs = OutputColorSpace::DisplayP3;
   const float* omat = kRec2020ToSrgb;
@@ -1717,11 +1527,72 @@ void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
   if (ocs == OutputColorSpace::DisplayP3) omat = kRec2020ToDisplayP3;
   else if (ocs == OutputColorSpace::AdobeRGB) { omat = kRec2020ToAdobeRGB; u.transfer_mode = 1u; }
   else if (ocs == OutputColorSpace::Rec2020) { omat = kIdentity3; }
-  set_mat3_packed12(u.work_to_out, omat);
-  set_gamut_xyz_rows(u.out_oxyz, u.out_ixyz, omat);
+  const int32_t ocs_key = int32_t(ocs);
+  if (!matrix_memo_.colorout_valid || matrix_memo_.colorout_key != ocs_key) {
+    compute_gamut_xyz_mats(omat, matrix_memo_.colorout_ox, matrix_memo_.colorout_ix);
+    matrix_memo_.colorout_key = ocs_key;
+    matrix_memo_.colorout_valid = true;
+  }
+  set_mat3_rows(u.out_r0, u.out_r1, u.out_r2, omat);
+  set_mat3_rows(u.out_ox0, u.out_ox1, u.out_ox2, matrix_memo_.colorout_ox);
+  set_mat3_rows(u.out_ix0, u.out_ix1, u.out_ix2, matrix_memo_.colorout_ix);
+  (void)out_mode_bit;
+}
 
-  u.flags = sb; u.mask_flags = mb;
-  out_stage_bits = sb; out_mask_bits = mb;
+void MetalEngine::fill_fused_fp32_uniforms(const PipeState& state,
+                                           uint32_t w,
+                                           uint32_t h,
+                                           bool include_colorin,
+                                           bool has_exp_mask,
+                                           bool has_cb_mask,
+                                           bool pack_16bit,
+                                           uint32_t out_mode_bit,
+                                           uint32_t& out_stage_bits,
+                                           uint32_t& out_mask_bits,
+                                           FusedPointwiseUniforms& u) const {
+  u = FusedPointwiseUniforms{};
+  u.width = w; u.height = h;
+  uint32_t sb = 0u;
+
+  if (include_colorin) {
+    sb |= STAGE_COLORIN;
+    fill_colorin_stage(u);
+  }
+  const ExposureParams& ep = state.exposure_instances.empty() ? state.exposure : state.exposure_instances.front();
+  if (ep.enabled) {
+    sb |= STAGE_EXPOSURE;
+    fill_exposure_stage(ep, has_exp_mask, u);
+  }
+  if (state.toneequal.enabled) {
+    sb |= STAGE_TONEEQUAL;
+    fill_toneequal_stage(state.toneequal, u);
+  }
+  if (state.channelmixerrgb.enabled) {
+    sb |= STAGE_CHANNELMIXER;
+    fill_channelmixer_stage(state.channelmixerrgb, u);
+  }
+  if (state.colorequal.enabled) {
+    sb |= STAGE_COLOREQUAL;
+    fill_colorequal_stage(state.colorequal, u);
+  }
+  const ColorBalanceRGBParams& cb = state.colorbalancergb_instances.empty() ? state.colorbalancergb : state.colorbalancergb_instances.front();
+  if (cb.enabled) {
+    sb |= STAGE_COLORBALANCERGB;
+    fill_colorbalancergb_stage(cb, has_cb_mask, u);
+  }
+  sb |= fill_creative_tail_stages(state, true, u);
+  if (state.grain.enabled || state.dither.enabled) {
+    sb |= STAGE_GRAIN_DITHER;
+    fill_grain_dither_stage(state, pack_16bit, u);
+  }
+  if (out_mode_bit != 0u) {
+    sb |= out_mode_bit;
+    fill_colorout_stage(state, out_mode_bit, u);
+  }
+
+  u.flags = sb;
+  out_stage_bits = sb;
+  out_mask_bits = u.mask_flags;
 }
 
 bool MetalEngine::execute(const PipeState& state,
@@ -1741,10 +1612,7 @@ bool MetalEngine::execute(const PipeState& state,
   // errors) invalidates instead, so a warm retry can never reuse pixels that
   // were never written by an abandoned render.
   CacheCommit commit{};
-  // The ANE preview snapshot is rebuilt from this render's demosaic output (see
-  // compute_ai_mask_into_buf): one snapshot, shared by every AI mask below.
-  ai_preview_valid_ = false;
-  ai_preview_exposure_ = 1.0f;
+  mask_pool_.cursor = 0;
   auto abort_render = [&](const std::string& msg) {
     // Nothing this render encoded can be trusted to have reached its
     // destination buffer (the command buffer is dropped uncommitted, or it
@@ -1849,39 +1717,6 @@ bool MetalEngine::execute(const PipeState& state,
   sh = fnv_val(sh, state.soften.enabled); sh = fnv_val(sh, state.soften.amount);
   sh = fnv_val(sh, state.censorize.enabled); sh = fnv_val(sh, state.censorize.pixelate);
   sh = fnv_val(sh, hash_mask(state.censorize.mask, work_w, work_h, flip_mode, state.crop));
-  sh = fnv_val(sh, state.lut3d.enabled);
-  // Multi-instance stacks participate in the spatial fingerprint through every
-  // instance, not just the first one: otherwise two grade stacks that differ only
-  // in their second instance would share a cached spatial snapshot.
-  for (const auto& te : state.toneequal_instances) {
-    sh = fnv_val(sh, te.enabled); sh = fnv_val(sh, te.smoothing); sh = fnv_val(sh, te.exposure_boost);
-    for (int i = 0; i < 9; ++i) sh = fnv_val(sh, te.ev[i]);
-  }
-  // Multi-instance colorbalancergb: hash EVERY instance (all 22 tone params plus
-  // the mask), otherwise instance #2 changing highlights_C reused the cached
-  // snapshot of instance #1.
-  for (const auto& cb : state.colorbalancergb_instances) {
-    sh = fnv_val(sh, cb.enabled); sh = fnv_val(sh, cb.multi_priority);
-    sh = fnv_val(sh, cb.shadows_Y); sh = fnv_val(sh, cb.shadows_C); sh = fnv_val(sh, cb.shadows_H); sh = fnv_val(sh, cb.shadows_weight);
-    sh = fnv_val(sh, cb.midtones_Y); sh = fnv_val(sh, cb.midtones_C); sh = fnv_val(sh, cb.midtones_H);
-    sh = fnv_val(sh, cb.highlights_Y); sh = fnv_val(sh, cb.highlights_C); sh = fnv_val(sh, cb.highlights_H); sh = fnv_val(sh, cb.highlights_weight);
-    sh = fnv_val(sh, cb.global_Y); sh = fnv_val(sh, cb.global_C); sh = fnv_val(sh, cb.global_H);
-    sh = fnv_val(sh, cb.chroma_shadows); sh = fnv_val(sh, cb.chroma_midtones);
-    sh = fnv_val(sh, cb.chroma_highlights); sh = fnv_val(sh, cb.chroma_global);
-    sh = fnv_val(sh, cb.saturation_shadows); sh = fnv_val(sh, cb.saturation_midtones);
-    sh = fnv_val(sh, cb.saturation_highlights); sh = fnv_val(sh, cb.saturation_global);
-    sh = fnv_val(sh, cb.brilliance_shadows); sh = fnv_val(sh, cb.brilliance_midtones);
-    sh = fnv_val(sh, cb.brilliance_highlights); sh = fnv_val(sh, cb.brilliance_global);
-    sh = fnv_val(sh, cb.white_fulcrum); sh = fnv_val(sh, cb.mask_grey_fulcrum);
-    sh = fnv_val(sh, cb.vibrance); sh = fnv_val(sh, cb.grey_fulcrum); sh = fnv_val(sh, cb.contrast);
-    sh = fnv_val(sh, cb.hue_angle);
-    sh = fnv_val(sh, cb.saturation_formula);
-    sh = fnv_val(sh, hash_mask(cb.mask, work_w, work_h, flip_mode, state.crop));
-  }
-  // AI RGB denoise canonical route (strength/detail/chroma), never a legacy
-  // strength-only fallback.
-  sh = fnv_val(sh, state.ane.rgb_denoise.enabled); sh = fnv_val(sh, state.ane.rgb_denoise.strength);
-  sh = fnv_val(sh, state.ane.rgb_denoise.detail_recovery); sh = fnv_val(sh, state.ane.rgb_denoise.chroma_strength);
 
   // Check if we can take the ULTRA-FAST 1-DISPATCH FUSED FP32 PATH!
   const bool has_multi_exp = state.exposure_instances.size() > 1;
@@ -1899,16 +1734,8 @@ bool MetalEngine::execute(const PipeState& state,
   const bool has_ai_ops = state.ane.mask.enabled || state.ane.ai_subject_mask ||
                           state.ane.rgb_denoise.enabled ||
                           state.ane.upscale.enabled || any_inst_ai_mask;
-  const bool has_post_spatial = state.grain.enabled || state.dither.enabled ||
-                                state.borders.enabled || state.enlargecanvas.enabled ||
+  const bool has_post_spatial = state.borders.enabled || state.enlargecanvas.enabled ||
                                 state.lut3d.enabled || state.export_masks;
-  const int simple_pw_count = (!raw_.info.is_rgb_input ? 1 : 0) + (exp0.enabled ? 1 : 0) +
-                              (state.toneequal.enabled ? 1 : 0) + (state.channelmixerrgb.enabled ? 1 : 0) +
-                              (state.colorequal.enabled ? 1 : 0) + (cb0.enabled ? 1 : 0) +
-                              (state.sigmoid.enabled || state.agx.enabled || state.filmicrgb.enabled ? 1 : 0);
-  // Avoid ~180 ms one-shot MSL JIT overhead on cold trivial <=2-op proxies when precompiled PSOs run in <0.5 ms!
-  const bool cold_trivial_skip = false;
-  (void)simple_pw_count;
   const bool has_hdr_or_edr = state.colorout.hdr_gainmap || state.colorout.hdr_pq ||
                               state.colorout.edr_linear || state.colorout.clipping_zebras ||
                               drawable_tex != nil;
@@ -1923,8 +1750,7 @@ bool MetalEngine::execute(const PipeState& state,
   // walked one stage per dispatch, in the exact same order. fused_ops_count is
   // only ever incremented when a stage really was fused.
   const bool fusion_allowed = state.enable_fusion;
-  const bool single_pass_eligible = !cold_trivial_skip && !has_multi_exp && !has_multi_cb &&
-                                    !has_multi_te &&
+  const bool single_pass_eligible = !has_multi_exp && !has_multi_cb && !has_multi_te &&
                                     !has_ai_ops && !has_post_spatial && !has_hdr_or_edr &&
                                     !masked_pointwise_needs_reference_path;
 
@@ -1973,12 +1799,14 @@ bool MetalEngine::execute(const PipeState& state,
             cached_raw_denoise_blend_ != raw_den_blend || state.hotpixels.enabled;
 
         if (demosaic_dirty) {
+          ai_preview_valid_ = false;
+          ai_preview_bgra_valid_ = false;
           id<MTLBuffer> cfa_source = raw_.raw_buffer;
           const size_t raw_bytes = size_t(raw_.info.raw_width) * raw_.info.raw_height * sizeof(uint16_t);
           if (state.hotpixels.enabled) {
             if (!buf_raw_denoised_ || buf_raw_denoised_.length < raw_bytes)
               buf_raw_denoised_ = [device_ newBufferWithLength:raw_bytes options:MTLResourceStorageModeShared];
-            HotPixelsUniformsGPU hpu{raw_.info.raw_width, raw_.info.raw_height, state.hotpixels.threshold, state.hotpixels.strength};
+            HotPixelsUniforms hpu{raw_.info.raw_width, raw_.info.raw_height, state.hotpixels.threshold, state.hotpixels.strength};
             [enc setBuffer:cfa_source offset:0 atIndex:0];
             [enc setBuffer:buf_raw_denoised_ offset:0 atIndex:1];
             [enc setBytes:&hpu length:sizeof(hpu) atIndex:2];
@@ -2043,14 +1871,15 @@ bool MetalEngine::execute(const PipeState& state,
           }
 
           if (raw_.info.is_xtrans) {
-            XTransPrepUniformsGPU xtu{};
+            XTransPrepUniforms xtu{};
             xtu.raw_width = raw_.info.raw_width; xtu.raw_height = raw_.info.raw_height;
             xtu.crop_left = raw_.info.crop_left + rp_l; xtu.crop_top = raw_.info.crop_top + rp_t;
             xtu.out_width = full_w; xtu.out_height = full_h;
             xtu.hl_enabled = state.highlights.enabled ? 1u : 0u;
-            for (int i = 0; i < 4; ++i) xtu.black[i] = state.rawprepare.override_levels ? state.rawprepare.black[i] : raw_.info.black[i];
+            const float* blk = state.rawprepare.override_levels ? state.rawprepare.black : raw_.info.black;
+            xtu.black = simd_float4{blk[0], blk[1], blk[2], blk[3]};
             xtu.white = state.rawprepare.override_levels ? state.rawprepare.white : raw_.info.white;
-            xtu.wb_mul[0] = wb[0]; xtu.wb_mul[1] = wb[1]; xtu.wb_mul[2] = wb[2]; xtu.wb_mul[3] = 1.0f;
+            xtu.wb_mul = simd_float4{wb[0], wb[1], wb[2], 1.0f};
             xtu.hl_clip = state.highlights.clip;
             xtu.rcd_inv_scale = 1.0f / std::max(1.0f, std::max({wb[0], wb[1], wb[2]}));
             for (int y = 0; y < 6; ++y)
@@ -2063,14 +1892,15 @@ bool MetalEngine::execute(const PipeState& state,
             [enc dispatchThreadgroups:MTLSizeMake((full_w + 15) / 16, (full_h + 15) / 16, 1)
                 threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
           } else {
-            RawPrepFP32UniformsGPU rpu{};
+            RawPrepFP32Uniforms rpu{};
             rpu.raw_width = raw_.info.raw_width; rpu.raw_height = raw_.info.raw_height;
             rpu.crop_left = raw_.info.crop_left + rp_l; rpu.crop_top = raw_.info.crop_top + rp_t;
             rpu.out_width = full_w; rpu.out_height = full_h; rpu.cfa_pattern = uint32_t(raw_.info.cfa);
             rpu.hl_enabled = state.highlights.enabled ? 1u : 0u;
-            for (int i = 0; i < 4; ++i) rpu.black[i] = state.rawprepare.override_levels ? state.rawprepare.black[i] : raw_.info.black[i];
+            const float* blk = state.rawprepare.override_levels ? state.rawprepare.black : raw_.info.black;
+            rpu.black = simd_float4{blk[0], blk[1], blk[2], blk[3]};
             rpu.white = state.rawprepare.override_levels ? state.rawprepare.white : raw_.info.white;
-            rpu.wb_mul[0] = wb[0]; rpu.wb_mul[1] = wb[1]; rpu.wb_mul[2] = wb[2]; rpu.wb_mul[3] = 1.0f;
+            rpu.wb_mul = simd_float4{wb[0], wb[1], wb[2], 1.0f};
             rpu.hl_clip = state.highlights.clip;
             rpu.rcd_inv_scale = 1.0f / std::max(1.0f, std::max({wb[0], wb[1], wb[2]}));
             [enc setComputePipelineState:pso_rcd_f4_];
@@ -2091,7 +1921,7 @@ bool MetalEngine::execute(const PipeState& state,
 
       // Stage 2: EXIF Flip + Crop + Scale
       {
-        FlipCropUniformsGPU fcu{};
+        FlipCropUniforms fcu{};
         fcu.src_w = full_w; fcu.src_h = full_h; fcu.dst_w = work_w; fcu.dst_h = work_h; fcu.flip_mode = flip_mode;
         fcu.aa_mode = fcu_aa_mode;
         fcu.cx = state.crop.enabled ? state.crop.cx : 0.0f; fcu.cy = state.crop.enabled ? state.crop.cy : 0.0f;
@@ -2107,7 +1937,7 @@ bool MetalEngine::execute(const PipeState& state,
       // Stage 2.5: Geometry & Lens (ashift homography + native Brown-Conrady / --auto-lens + Lens Sharpness Opt)
       const bool run_lens = state.lens.enabled || state.lens.auto_lens;
       if (state.ashift.enabled || run_lens || state.scalepixels.enabled) {
-        AShiftLensUniformsGPU alu{};   // filled by the ONE shared Stage 2.5 helper
+        AShiftLensUniforms alu{};   // filled by the ONE shared Stage 2.5 helper
         bool stage25_need_geo = false, stage25_identity_geo = false;
         build_ashift_lens_uniforms(state, raw_, work_w, work_h, alu,
                                      stage25_need_geo, stage25_identity_geo);
@@ -2120,7 +1950,7 @@ bool MetalEngine::execute(const PipeState& state,
           stats.dispatch_count += 1; stats.spatial_passes += 1;
         }
         if (alu.lens_sharpness > 1e-4f) {
-          LensSharpUniformsGPU lsu{work_w, work_h, std::clamp(alu.lens_sharpness, 0.0f, 1.5f), 0.0f};
+          LensSharpUniforms lsu{work_w, work_h, std::clamp(alu.lens_sharpness, 0.0f, 1.5f), 0.0f};
           [enc setBuffer:cur offset:0 atIndex:0];
           [enc setBuffer:buf_orig_f4_ offset:0 atIndex:1];
           [enc setBytes:&lsu length:sizeof(lsu) atIndex:2];
@@ -2137,7 +1967,7 @@ bool MetalEngine::execute(const PipeState& state,
 
       // Stage 3: Pre-ColorIn Denoise / CA / Haze / Spatial Filters
       if (state.denoiseprofile.enabled || state.nlmeans.enabled) {
-        SpatialF32UniformsGPU du{};
+        SpatialF32Uniforms du{};
         du.width = work_w; du.height = work_h;
         float str = state.denoiseprofile.enabled ? state.denoiseprofile.strength : (state.nlmeans.strength * 0.02f);
         du.f0 = 0.002f * std::max(str, 0.1f); du.f1 = 0.0025f * str; du.f2 = 0.0015f * str;
@@ -2149,8 +1979,8 @@ bool MetalEngine::execute(const PipeState& state,
         stats.dispatch_count += 1; stats.spatial_passes += 1;
       }
       if (state.cacorrectrgb.enabled || state.cacorrect.enabled) {
-        CaCorrectRgbUniformsGPU cau{work_w, work_h, state.cacorrectrgb.enabled ? state.cacorrectrgb.radius : 4.0f,
-                                    state.cacorrectrgb.enabled ? state.cacorrectrgb.strength : 0.75f};
+        CaCorrectRgbUniforms cau{work_w, work_h, state.cacorrectrgb.enabled ? state.cacorrectrgb.radius : 4.0f,
+                                 state.cacorrectrgb.enabled ? state.cacorrectrgb.strength : 0.75f};
         [enc setBuffer:cur offset:0 atIndex:0];
         [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setBytes:&cau length:sizeof(cau) atIndex:2];
@@ -2159,7 +1989,8 @@ bool MetalEngine::execute(const PipeState& state,
         stats.dispatch_count += 1; stats.spatial_passes += 1;
       }
       if (state.hazeremoval.enabled) {
-        HazeUniformsGPU hu{work_w, work_h, state.hazeremoval.strength, state.hazeremoval.distance, {0.95f, 0.95f, 0.98f, 1.0f}};
+        HazeUniforms hu{work_w, work_h, state.hazeremoval.strength, state.hazeremoval.distance,
+                        simd_float4{0.95f, 0.95f, 0.98f, 1.0f}};
         [enc setBuffer:cur offset:0 atIndex:0];
         [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setBytes:&hu length:sizeof(hu) atIndex:2];
@@ -2193,9 +2024,9 @@ bool MetalEngine::execute(const PipeState& state,
             enc = [cb computeCommandEncoder];
             const float d_op = dm.has_blend ? std::clamp(dm.blend.opacity / 100.0f, 0.0f, 1.0f)
                                            : dm.opacity;
-            AShiftLensUniformsGPU d_geo{}; bool d_need = false, d_ident = false;
+            AShiftLensUniforms d_geo{}; bool d_need = false, d_ident = false;
             build_ashift_lens_uniforms(state, raw_, work_w, work_h, d_geo, d_need, d_ident);
-              if (!compute_ai_mask_into_buf(cur, dm.ai, d_has_non_ai ? 1.0f : d_op,
+            if (!compute_ai_mask_into_buf(cur, dm.ai, d_has_non_ai ? 1.0f : d_op,
                                           d_has_non_ai ? false : dm.invert,
                                           work_w, work_h, stats, err,
                                           ai_preview_sensor_frame(), full_w, full_h, full_w, full_h,
@@ -2214,7 +2045,7 @@ bool MetalEngine::execute(const PipeState& state,
               }
               encode_mask_f4(enc, cur, buf_mask_drawn_f32_, drawn_only, work_w, work_h, flip_mode, state.crop,
                              stats.dispatch_count, stats.mask_passes);
-              CombineAiDrawnMaskUniformsGPU cmu{};
+              CombineAiDrawnMaskUniforms cmu{};
               cmu.width = work_w;
               cmu.height = work_h;
               const bool inclusive = dm.has_blend && ((dm.blend.mask_combine & 2u) != 0u);
@@ -2238,9 +2069,9 @@ bool MetalEngine::execute(const PipeState& state,
                            stats.dispatch_count, stats.mask_passes);
           }
         }
-        SpatialF32UniformsGPU du{work_w, work_h, d_needs_mask ? 1u : 0u, 0,
-                                  state.diffuse.sharpness, state.diffuse.speed,
-                                  state.diffuse.anisotropy, 0.0f};
+        SpatialF32Uniforms du{work_w, work_h, d_needs_mask ? 1u : 0u, 0u,
+                              state.diffuse.sharpness, state.diffuse.speed,
+                              state.diffuse.anisotropy, 0.0f};
         for (int p = 0; p < passes; ++p) {
           [enc setBuffer:cur offset:0 atIndex:0];
           [enc setBuffer:nxt offset:0 atIndex:1];
@@ -2253,7 +2084,7 @@ bool MetalEngine::execute(const PipeState& state,
       }
       // Multi-band local contrast / sharpen / highpass / lowpass / soften
       auto run_lc = [&](uint32_t mode, uint32_t rad, float f0, float f1, float f2, float f3) {
-        LocalContrastUniformsGPU lcu{work_w, work_h, mode, rad, f0, f1, f2, f3};
+        LocalContrastUniforms lcu{work_w, work_h, mode, rad, f0, f1, f2, f3};
         [enc setBuffer:cur offset:0 atIndex:0];
         [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setBytes:&lcu length:sizeof(lcu) atIndex:2];
@@ -2263,9 +2094,6 @@ bool MetalEngine::execute(const PipeState& state,
       };
       if (state.contrastntexture.enabled) run_lc(0, 4, state.contrastntexture.gain_coarse, state.contrastntexture.gain_medium, state.contrastntexture.gain_fine, 0.04f);
       // bilat: f0=detail, f1=midtone fulcrum, f2=sigma_r (range), f3=sigma_s (spatial).
-      // The `rad` slot carries the bilat sub-mode (1 = fulcrum detail return,
-      // 2 = plain bilateral detail boost); the laplacian radius is meaningless
-      // for a bilateral base, so the slot would otherwise be dead.
       if (state.bilat.enabled)
         run_lc(1, uint32_t(std::clamp(state.bilat.mode, 1, 2)), state.bilat.detail,
                state.bilat.midtone, state.bilat.sigma_r, state.bilat.sigma_s);
@@ -2274,7 +2102,7 @@ bool MetalEngine::execute(const PipeState& state,
       if (state.lowpass.enabled) run_lc(4, uint32_t(std::clamp(state.lowpass.radius * 0.4f, 1.0f, 6.0f)), state.lowpass.contrast, state.lowpass.brightness, 0, 0.25f);
       if (state.soften.enabled) run_lc(5, 4, state.soften.amount * 0.01f, 0, 0, 0.2f);
       if (state.blurs.enabled || state.censorize.enabled) {
-        BlurCensorUniformsGPU bcu{};
+        BlurCensorUniforms bcu{};
         bcu.width = work_w; bcu.height = work_h;
         if (state.censorize.enabled) {
           bcu.mode = 2u; bcu.pixelate = state.censorize.pixelate; bcu.opacity = 1.0f;
@@ -2308,10 +2136,7 @@ bool MetalEngine::execute(const PipeState& state,
     }
 
     // =========================================================================
-    // POINTWISE STAGE PLAN: 1-DISPATCH PURE FP32 RUNTIME MSL SHADER-GRAPH FUSION
-    // when PipeState::enable_fusion is set (120 Hz ProMotion 4K Scrubbing +
-    // Minimal-Bandwidth 24 MP Export!), otherwise the very same stage plan is
-    // walked one stage per dispatch (--no-fusion reference path).
+    // POINTWISE STAGE PLAN: PRECOMPILED FUNCTION-CONSTANT FUSED FP32 PIPELINE
     // =========================================================================
     if (single_pass_eligible) {
       id<MTLBuffer> base_in = buf_spatial_cache_f4_;
@@ -2322,13 +2147,13 @@ bool MetalEngine::execute(const PipeState& state,
         const float eff_te_black = exp0.enabled ? exp0.black : 0.0f;
         uint64_t teh = fnv_val(fnv_val(fnv_val(sh, state.toneequal.smoothing), eff_te_boost), eff_te_black);
         if (teh != cached_te_hash_) {
-          SpatialF32UniformsGPU tu{work_w, work_h, te_map_w_, te_map_h_, eff_te_boost, eff_te_black, 0, 0};
+          SpatialF32Uniforms tu{work_w, work_h, te_map_w_, te_map_h_, eff_te_boost, eff_te_black, 0.0f, 0.0f};
           [enc setBuffer:base_in offset:0 atIndex:0];
           [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:1];
           [enc setBytes:&tu length:sizeof(tu) atIndex:2];
           dispatch_2d(enc, pso_te_ext_f4_, te_map_w_, te_map_h_);
 
-          ToneEqBlurUniformsGPU tbu{work_w, work_h, te_map_w_, te_map_h_, eff_te_boost, std::max(0.25f, state.toneequal.smoothing), 0, 0};
+          ToneEqUniforms tbu{work_w, work_h, te_map_w_, te_map_h_, eff_te_boost, std::max(0.25f, state.toneequal.smoothing), 0.0f, 0.0f};
           [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:0];
           [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:1];
           [enc setBytes:&tbu length:sizeof(tbu) atIndex:2];
@@ -2371,7 +2196,7 @@ bool MetalEngine::execute(const PipeState& state,
       uint32_t sbits = 0, mbits = 0, fused_ops = 0;
       FusedPointwiseUniforms fu{};
       fill_fused_fp32_uniforms(state, work_w, work_h, !raw_.info.is_rgb_input,
-                               exp_has_mask, cb_has_mask, out_mode_bit, sbits, mbits, fu);
+                               exp_has_mask, cb_has_mask, pack_16bit, out_mode_bit, sbits, mbits, fu);
 
       id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
       if (custom_out_buf && drawable_tex == nil) {
@@ -2408,11 +2233,8 @@ bool MetalEngine::execute(const PipeState& state,
         stats.dispatch_count += 1;
         stats.fused_ops_count = fused_ops;
       } else {
-        // `--no-fusion`: the SAME stage plan, one dispatch per stage, in exactly
-        // the order the fused kernel evaluates it. Every intermediate result is
-        // written back as float4 (identical FP32 values, no precision change), so
-        // the reference path is pixel-identical to the fused path by construction
-        // while performing N real round-trips through memory.
+        // `--no-fusion`: the SAME stage plan, one dispatch per stage, in exact
+        // canonical order, zero cross-stage fusion (`fused_ops_count == 0`).
         const uint32_t pointwise_bits = sbits & ~out_mode_bit;
         id<MTLBuffer> step_src = base_in;
         id<MTLBuffer> step_dst = buf_ping_f4_;
@@ -2469,20 +2291,122 @@ bool MetalEngine::execute(const PipeState& state,
           }
           stats.dispatch_count += 1;
         }
-        // Nothing was fused: fused_ops_count stays 0 for the reference path.
       }
       [enc endEncoding];
     } else {
       // =======================================================================
       // GENERAL MULTI-INSTANCE / AI / LUT3D / POST-TONE FP32 PATH
+      // Reads buf_spatial_cache_f4_ directly without a blit copy, and fuses
+      // contiguous pointwise segments around spatial/multi-instance/AI barriers!
       // =======================================================================
-      // Copy spatial cache into cur
-      [enc endEncoding];
-      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-      [blit copyFromBuffer:buf_spatial_cache_f4_ sourceOffset:0 toBuffer:cur destinationOffset:0
-                      size:size_t(work_w) * work_h * sizeof(float) * 4];
-      [blit endEncoding];
-      enc = [cb computeCommandEncoder];
+      cur = buf_spatial_cache_f4_;
+      nxt = buf_ping_f4_;
+      auto advance_io = [&]() {
+        cur = nxt;
+        nxt = (cur == buf_ping_f4_) ? buf_pong_f4_ : buf_ping_f4_;
+      };
+      uint64_t content_hash = sh;
+
+      uint32_t seg_sbits = 0u;
+      uint32_t seg_mbits = 0u;
+      FusedPointwiseUniforms seg_u{};
+      seg_u.width = work_w;
+      seg_u.height = work_h;
+      id<MTLBuffer> seg_exp_mask = buf_dummy_f32_;
+      id<MTLBuffer> seg_cb_mask = buf_dummy_f32_;
+
+      auto reset_segment = [&]() {
+        seg_sbits = 0u;
+        seg_mbits = 0u;
+        seg_u = FusedPointwiseUniforms{};
+        seg_u.width = work_w;
+        seg_u.height = work_h;
+        seg_exp_mask = buf_dummy_f32_;
+        seg_cb_mask = buf_dummy_f32_;
+      };
+
+      auto flush_segment = [&](uint32_t out_mode_bit = 0u, id<MTLBuffer> custom_pack_out = nil) -> bool {
+        if (seg_sbits == 0u && out_mode_bit == 0u) return true;
+        if (out_mode_bit != 0u) {
+          seg_sbits |= out_mode_bit;
+          fill_colorout_stage(state, out_mode_bit, seg_u);
+        }
+        seg_u.flags = seg_sbits;
+        seg_u.mask_flags = seg_mbits;
+        id<MTLBuffer> dst_buf = (out_mode_bit != 0u && custom_pack_out != nil) ? custom_pack_out : nxt;
+
+        if (fusion_allowed) {
+          uint32_t fops = 0u;
+          id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(seg_sbits, seg_mbits, fops);
+          if (!pso) {
+            err = "FP32 ShaderGraphFuser segment pipeline compile failed";
+            return false;
+          }
+          [enc setBuffer:cur offset:0 atIndex:0];
+          [enc setBuffer:dst_buf offset:0 atIndex:1];
+          [enc setBytes:&seg_u length:sizeof(seg_u) atIndex:2];
+          [enc setBuffer:((seg_mbits & 1u) ? seg_exp_mask : buf_dummy_f32_) offset:0 atIndex:3];
+          [enc setBuffer:((seg_mbits & 2u) ? seg_cb_mask : buf_dummy_f32_) offset:0 atIndex:4];
+          [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+          [enc setBuffer:((dng_has_hsm_ && (seg_sbits & STAGE_COLORIN)) ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:6];
+          [enc setBuffer:((dng_has_look_ && (seg_sbits & STAGE_COLORIN)) ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:7];
+          [enc setBuffer:((dng_has_tc_ && (seg_sbits & STAGE_COLORIN)) ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:8];
+          [enc setTexture:tex_te_q4_ atIndex:0];
+          dispatch_2d(enc, pso, work_w, work_h);
+          stats.dispatch_count += 1;
+          stats.fused_ops_count += fops;
+          if (out_mode_bit == 0u) advance_io();
+        } else {
+          const uint32_t pw_bits = seg_sbits & ~out_mode_bit;
+          for (uint32_t stage_bit : kPointwiseStageOrder) {
+            if ((pw_bits & stage_bit) == 0u) continue;
+            uint32_t smb = 0u;
+            if (stage_bit == STAGE_EXPOSURE && (seg_mbits & 1u)) smb = 1u;
+            else if (stage_bit == STAGE_COLORBALANCERGB && (seg_mbits & 2u)) smb = 2u;
+            uint32_t unused_ops = 0u;
+            id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(stage_bit, smb, unused_ops);
+            if (!pso) {
+              err = "FP32 single-stage pipeline compile failed for unfused general segment";
+              return false;
+            }
+            [enc setBuffer:cur offset:0 atIndex:0];
+            [enc setBuffer:nxt offset:0 atIndex:1];
+            [enc setBytes:&seg_u length:sizeof(seg_u) atIndex:2];
+            [enc setBuffer:((smb & 1u) ? seg_exp_mask : buf_dummy_f32_) offset:0 atIndex:3];
+            [enc setBuffer:((smb & 2u) ? seg_cb_mask : buf_dummy_f32_) offset:0 atIndex:4];
+            [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+            [enc setBuffer:((dng_has_hsm_ && stage_bit == STAGE_COLORIN) ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:6];
+            [enc setBuffer:((dng_has_look_ && stage_bit == STAGE_COLORIN) ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:7];
+            [enc setBuffer:((dng_has_tc_ && stage_bit == STAGE_COLORIN) ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:8];
+            [enc setTexture:tex_te_q4_ atIndex:0];
+            dispatch_2d(enc, pso, work_w, work_h);
+            advance_io();
+            stats.dispatch_count += 1;
+          }
+          if (out_mode_bit != 0u) {
+            uint32_t unused_ops = 0u;
+            id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(out_mode_bit, 0u, unused_ops);
+            if (!pso) {
+              err = "FP32 colorout pipeline compile failed for unfused general segment";
+              return false;
+            }
+            [enc setBuffer:cur offset:0 atIndex:0];
+            [enc setBuffer:dst_buf offset:0 atIndex:1];
+            [enc setBytes:&seg_u length:sizeof(seg_u) atIndex:2];
+            [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3];
+            [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
+            [enc setBuffer:buf_audit_ offset:0 atIndex:5];
+            [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:6];
+            [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:7];
+            [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:8];
+            [enc setTexture:tex_te_q4_ atIndex:0];
+            dispatch_2d(enc, pso, work_w, work_h);
+            stats.dispatch_count += 1;
+          }
+        }
+        reset_segment();
+        return true;
+      };
 
       auto flush_for_sync = [&]() {
         [enc endEncoding];
@@ -2496,54 +2420,39 @@ bool MetalEngine::execute(const PipeState& state,
         cb = [queue_ commandBuffer];
         enc = [cb computeCommandEncoder];
       };
-      auto maybe_export_mask = [&](const std::string& op_name, int32_t inst) {
+      auto maybe_export_mask = [&](const std::string& op_name, int32_t inst, id<MTLBuffer> mbuf) {
         if (!state.export_masks || state.export_masks_prefix.empty()) return;
         flush_for_sync();
         std::string mpath = state.export_masks_prefix + "_" + op_name + "_" + std::to_string(inst) + "_mask.png";
         std::string merr;
-        export_mask_png16(mpath, static_cast<const float*>(buf_mask_f32_.contents), work_w, work_h, merr);
+        export_mask_png16(mpath, static_cast<const float*>(mbuf.contents), work_w, work_h, merr);
       };
 
       // ColorIn (RAW -> linear Rec2020 + DNG 1.4 Profile Tables & Flare Toe)
       if (!raw_.info.is_rgb_input) {
-        ColorInUniformsGPU cu{}; cu.width = work_w; cu.height = work_h;
-        set_mat3_rows(cu.row0, cu.row1, cu.row2, cam_to_rec2020_active_);
-        const DngColorProfile& prof = raw_.info.dng;
-        if (dng_has_hsm_ && prof.has_hue_sat_map) {
-          cu.hsm_dims[0] = prof.hsm_dims[0]; cu.hsm_dims[1] = prof.hsm_dims[1];
-          cu.hsm_dims[2] = prof.hsm_dims[2]; cu.hsm_dims[3] = prof.hsm_encoding;
-        }
-        if (dng_has_look_ && prof.has_look_table) {
-          cu.look_dims[0] = prof.look_dims[0]; cu.look_dims[1] = prof.look_dims[1];
-          cu.look_dims[2] = prof.look_dims[2]; cu.look_dims[3] = prof.look_encoding;
-        }
-        cu.has_tc = dng_has_tc_ ? 1u : 0u;
-        const bool apply_flare = !dng_has_tc_ &&
-                                 !(prof.valid && prof.has_default_black_render && prof.default_black_render == 1);
-        cu.flare_k = apply_flare ? 0.016f : 0.0f;
-        cu.flare_a = apply_flare ? 0.004f : 0.0f;
-        cu.flare_s = apply_flare ? ((0.18f + 0.016f) / (0.18f + 0.004f)) : 1.0f;
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setBytes:&cu length:sizeof(cu) atIndex:2];
-        [enc setBuffer:(dng_has_hsm_ ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:3];
-        [enc setBuffer:(dng_has_look_ ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:4];
-        [enc setBuffer:(dng_has_tc_ ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:5];
-        dispatch_2d(enc, pso_colorin_f4_, work_w, work_h);
-        swap_io(); stats.dispatch_count += 1;
+        seg_sbits |= STAGE_COLORIN;
+        fill_colorin_stage(seg_u);
+        content_hash = fnv_val(content_hash, STAGE_COLORIN);
+        content_hash = fnv_mix(content_hash, cam_to_rec2020_active_, sizeof(cam_to_rec2020_active_));
+        content_hash = fnv_val(content_hash, dng_has_hsm_);
+        content_hash = fnv_val(content_hash, cached_dng_hsm_weight_);
+        content_hash = fnv_val(content_hash, dng_has_look_);
+        content_hash = fnv_val(content_hash, dng_has_tc_);
       }
 
       // Standalone AI Mask (--ai-mask / --ane)
       if (state.ane.mask.enabled || (state.ane.enabled && state.ane.ai_subject_mask)) {
+        if (!flush_segment()) {
+          [enc endEncoding];
+          return abort_render(err);
+        }
         AiMaskSpec top_spec = state.ane.mask;
         if (!top_spec.enabled) { top_spec.enabled = true; top_spec.mode = "subject"; }
         flush_for_sync();
-        // The exported matte must land at rawprepare sensor dimensions in sensor
-        // orientation (what `rasterfile` re-imports), independent of the render
-        // size/orientation: hand the pre-flip sensor frame to the exporter.
         id<MTLBuffer> sensor_frame = ai_preview_sensor_frame();
-        AShiftLensUniformsGPU s_geo{}; bool s_need = false, s_ident = false;
+        AShiftLensUniforms s_geo{}; bool s_need = false, s_ident = false;
         build_ashift_lens_uniforms(state, raw_, work_w, work_h, s_geo, s_need, s_ident);
-          if (!compute_ai_mask_into_buf(cur, top_spec, state.ane.ai_mask_strength, false, work_w, work_h,
+        if (!compute_ai_mask_into_buf(cur, top_spec, state.ane.ai_mask_strength, false, work_w, work_h,
                                       stats, err, sensor_frame,
                                       full_w, full_h, full_w, full_h, flip_mode, state.crop,
                                       &s_geo, s_need && !s_ident)) {
@@ -2551,16 +2460,18 @@ bool MetalEngine::execute(const PipeState& state,
           return abort_render(err);
         }
         if (state.ane.ai_subject_mask && std::fabs(state.ane.ai_mask_exposure_boost) > 1e-4f) {
-          ExposureInstUniformsGPU eu{work_w, work_h, 1u, 24u, 0.0f, std::exp2(state.ane.ai_mask_exposure_boost), state.ane.ai_mask_strength, 0.0f};
+          ExposureInstUniforms eu{work_w, work_h, 1u, 24u, 0.0f, std::exp2(state.ane.ai_mask_exposure_boost), state.ane.ai_mask_strength, 0.0f};
           [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
           [enc setBuffer:buf_mask_f32_ offset:0 atIndex:2]; [enc setBytes:&eu length:sizeof(eu) atIndex:3];
           dispatch_2d(enc, pso_exposure_f4_, work_w, work_h);
-          swap_io(); stats.dispatch_count += 1;
+          advance_io(); stats.dispatch_count += 1;
+          content_hash = fnv_val(content_hash, state.ane.ai_mask_exposure_boost);
+          content_hash = fnv_val(content_hash, state.ane.ai_mask_strength);
         }
       }
 
-      auto eval_module_mask = [&](const ModuleMask& m, const std::string& op_name, int32_t inst,
-                                  bool& out_needs_mask) -> bool {
+      auto eval_module_mask_to = [&](const ModuleMask& m, const std::string& op_name, int32_t inst,
+                                      id<MTLBuffer> dst_mask_buf, bool& out_needs_mask) -> bool {
         const bool uses_ai = m.ai.enabled;
         const bool has_non_ai = m.enabled &&
             ((m.has_blend && (m.blend.mask_mode & 0x0Eu)) || !m.shapes.empty() || m.parametric.enabled);
@@ -2569,9 +2480,9 @@ bool MetalEngine::execute(const PipeState& state,
         const float op = m.has_blend ? std::clamp(m.blend.opacity / 100.0f, 0.0f, 1.0f) : m.opacity;
         if (uses_ai) {
           flush_for_sync();
-          AShiftLensUniformsGPU m_geo{}; bool m_need = false, m_ident = false;
+          AShiftLensUniforms m_geo{}; bool m_need = false, m_ident = false;
           build_ashift_lens_uniforms(state, raw_, work_w, work_h, m_geo, m_need, m_ident);
-            if (!compute_ai_mask_into_buf(cur, m.ai, has_non_ai ? 1.0f : op,
+          if (!compute_ai_mask_into_buf(cur, m.ai, has_non_ai ? 1.0f : op,
                                         has_non_ai ? false : m.invert,
                                         work_w, work_h, stats, err,
                                         ai_preview_sensor_frame(), full_w, full_h, full_w, full_h,
@@ -2589,7 +2500,7 @@ bool MetalEngine::execute(const PipeState& state,
             }
             encode_mask_f4(enc, cur, buf_mask_drawn_f32_, drawn_only, work_w, work_h, flip_mode, state.crop,
                            stats.dispatch_count, stats.mask_passes);
-            CombineAiDrawnMaskUniformsGPU cmu{};
+            CombineAiDrawnMaskUniforms cmu{};
             cmu.width = work_w;
             cmu.height = work_h;
             const bool inclusive = m.has_blend && ((m.blend.mask_combine & 2u) != 0u);
@@ -2602,178 +2513,296 @@ bool MetalEngine::execute(const PipeState& state,
             cmu.opacity = op;
             [enc setBuffer:buf_mask_f32_ offset:0 atIndex:0];
             [enc setBuffer:buf_mask_drawn_f32_ offset:0 atIndex:1];
-            [enc setBuffer:buf_mask_f32_ offset:0 atIndex:2];
+            [enc setBuffer:dst_mask_buf offset:0 atIndex:2];
             [enc setBytes:&cmu length:sizeof(cmu) atIndex:3];
             dispatch_2d(enc, pso_combine_ai_drawn_mask_, work_w, work_h);
             stats.dispatch_count += 1;
             stats.mask_passes += 1;
           }
-          maybe_export_mask(op_name, inst);
+          maybe_export_mask(op_name, inst, has_non_ai ? dst_mask_buf : buf_mask_f32_);
         } else {
-          encode_mask_f4(enc, cur, buf_mask_f32_, m, work_w, work_h, flip_mode, state.crop,
+          encode_mask_f4(enc, cur, dst_mask_buf, m, work_w, work_h, flip_mode, state.crop,
                          stats.dispatch_count, stats.mask_passes);
-          maybe_export_mask(op_name, inst);
+          maybe_export_mask(op_name, inst, dst_mask_buf);
         }
         return true;
       };
 
-      // Multi-Instance Exposure (unlimited instances — Bug 1 & Bug 2 immune!)
+      auto mask_needs_pixels = [](const ModuleMask& m) -> bool {
+        return m.ai.enabled ||
+               (m.has_blend && (m.blend.mask_mode & 4u) && (m.blend.blendif & 0x7FFFu)) ||
+               m.parametric.enabled ||
+               (m.blend.feathering_radius > 0.0f);
+      };
+      auto mask_has_active = [](const ModuleMask& m) -> bool {
+        return m.ai.enabled ||
+               (m.enabled && ((m.has_blend && (m.blend.mask_mode & 0x0Eu)) || !m.shapes.empty() || m.parametric.enabled));
+      };
+
+      // Multi-Instance Exposure (prefix fuses directly with ColorIn!)
       std::vector<ExposureParams> exp_list = state.exposure_instances;
       if (exp_list.empty() && state.exposure.enabled) exp_list.push_back(state.exposure);
+      size_t exp_idx = 0;
       for (const auto& ep : exp_list) {
         if (!ep.enabled) continue;
+        if ((seg_sbits & STAGE_EXPOSURE) != 0u) {
+          if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
+        }
+        const bool m_active = mask_has_active(ep.mask);
+        const bool m_pix = m_active && mask_needs_pixels(ep.mask);
+        if (m_active && (m_pix || state.export_masks)) {
+          if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
+        }
         bool needs_mask = false;
-        if (!eval_module_mask(ep.mask, "exposure", ep.multi_priority, needs_mask)) {
-          [enc endEncoding];
-          return abort_render(err);
-        }
-        ExposureInstUniformsGPU eu{work_w, work_h, needs_mask ? 1u : 0u, ep.mask.has_blend ? ep.mask.blend.blend_mode : 24u,
-                                   ep.black, std::exp2(ep.ev),
-                                   ep.mask.has_blend ? std::clamp(ep.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f, 0.0f};
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setBuffer:(needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2];
-        [enc setBytes:&eu length:sizeof(eu) atIndex:3];
-        dispatch_2d(enc, pso_exposure_f4_, work_w, work_h);
-        swap_io(); stats.dispatch_count += 1;
-      }
-
-      // ToneEqualizer — every instance of the stack, in multi_priority order.
-      bool te_mask_failed = false;
-      const auto apply_toneequal = [&](const ToneEqualParams& te, int32_t inst) {
-        commit.te = true;
-        commit.te_hash = 0;
-        SpatialF32UniformsGPU tu{work_w, work_h, te_map_w_, te_map_h_, te.exposure_boost, 0, 0, 0};
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:1]; [enc setBytes:&tu length:sizeof(tu) atIndex:2];
-        dispatch_2d(enc, pso_te_ext_f4_, te_map_w_, te_map_h_);
-        ToneEqBlurUniformsGPU tbu{work_w, work_h, te_map_w_, te_map_h_, te.exposure_boost, std::max(0.25f, te.smoothing), 0, 0};
-        [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:0]; [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:1]; [enc setBytes:&tbu length:sizeof(tbu) atIndex:2];
-        dispatch_2d(enc, pso_te_q4_h_, te_map_w_, te_map_h_);
-        [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:0]; [enc setTexture:tex_te_q4_ atIndex:0]; [enc setBytes:&tbu length:sizeof(tbu) atIndex:1];
-        dispatch_2d(enc, pso_te_q4_v_, te_map_w_, te_map_h_);
-        bool te_needs_mask = false;
-        if (!eval_module_mask(te.mask, "toneequal", inst, te_needs_mask)) {
-          te_mask_failed = true;
-          return;
-        }
-        ToneEqApplyF32UniformsGPU tau{}; tau.width = work_w; tau.height = work_h; tau.exposure_boost = te.exposure_boost;
-        tau.has_mask = te_needs_mask ? 1u : 0u;
-        tau.opacity = te.mask.has_blend ? std::clamp(te.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-        for (int i = 0; i < 9; ++i) tau.ev[i] = te.ev[i];
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setTexture:tex_te_q4_ atIndex:0]; [enc setBytes:&tau length:sizeof(tau) atIndex:2];
-        [enc setBuffer:(te_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
-        dispatch_2d(enc, pso_te_apply_f4_, work_w, work_h);
-        swap_io(); stats.dispatch_count += 4; stats.spatial_passes += 1;
-      };
-      if (state.toneequal_instances.empty()) {
-        if (state.toneequal.enabled) apply_toneequal(state.toneequal, 0);
-      } else {
-        for (const auto& te : state.toneequal_instances) {
-          if (te.enabled) {
-            apply_toneequal(te, te.multi_priority);
-            if (te_mask_failed) break;
+        id<MTLBuffer> exp_mbuf = buf_mask_f32_;
+        if (m_active) {
+          const bool cache_exp = (exp_idx == 0 && !ep.mask.ai.enabled && !state.export_masks);
+          if (cache_exp) {
+            exp_mbuf = buf_mask_exp_f32_;
+            uint64_t mh = hash_mask(ep.mask, work_w, work_h, flip_mode, state.crop) ^ (m_pix ? content_hash : 0ULL);
+            if (mh == 0ULL) mh = 1ULL;
+            if (mh != cached_mask_exp_hash_) {
+              if (!eval_module_mask_to(ep.mask, "exposure", ep.multi_priority, buf_mask_exp_f32_, needs_mask)) {
+                [enc endEncoding];
+                return abort_render(err);
+              }
+              commit.mask_exp = true;
+              commit.mask_exp_hash = mh;
+            } else {
+              needs_mask = true;
+            }
+          } else {
+            if (!eval_module_mask_to(ep.mask, "exposure", ep.multi_priority, buf_mask_f32_, needs_mask)) {
+              [enc endEncoding];
+              return abort_render(err);
+            }
           }
         }
+        seg_sbits |= STAGE_EXPOSURE;
+        fill_exposure_stage(ep, needs_mask, seg_u);
+        seg_mbits = seg_u.mask_flags;
+        if (needs_mask) seg_exp_mask = exp_mbuf;
+        content_hash = fnv_val(content_hash, ep.black);
+        content_hash = fnv_val(content_hash, ep.ev);
+        content_hash = fnv_val(content_hash, ep.mask.has_blend ? ep.mask.blend.blend_mode : 24u);
+        content_hash = fnv_val(content_hash, ep.mask.has_blend ? ep.mask.blend.opacity : 100.0f);
+        if (needs_mask) content_hash = fnv_val(content_hash, hash_mask(ep.mask, work_w, work_h, flip_mode, state.crop));
+        ++exp_idx;
       }
-      if (te_mask_failed) {
-        [enc endEncoding];
-        return abort_render(err);
+
+      // ToneEqualizer — dirty-tracked 1/4-res guide map + fused apply when unmasked!
+      std::vector<ToneEqualParams> te_list = state.toneequal_instances;
+      if (te_list.empty() && state.toneequal.enabled) te_list.push_back(state.toneequal);
+      size_t enabled_te_count = 0;
+      for (const auto& te : te_list) if (te.enabled) ++enabled_te_count;
+      for (const auto& te : te_list) {
+        if (!te.enabled) continue;
+        // Guide extract reads post-ColorIn/Exposure pixels from `cur`.
+        if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
+        bool run_te_map = true;
+        if (enabled_te_count == 1) {
+          uint64_t teh = fnv_val(fnv_val(fnv_val(content_hash, te.smoothing), te.exposure_boost), te.multi_priority);
+          if (teh == 0ULL) teh = 1ULL;
+          if (teh == cached_te_hash_) {
+            run_te_map = false;
+          } else {
+            commit.te = true;
+            commit.te_hash = teh;
+          }
+        } else {
+          commit.te = true;
+          commit.te_hash = 0;
+        }
+        if (run_te_map) {
+          SpatialF32Uniforms tu{work_w, work_h, te_map_w_, te_map_h_, te.exposure_boost, 0.0f, 0.0f, 0.0f};
+          [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:1]; [enc setBytes:&tu length:sizeof(tu) atIndex:2];
+          dispatch_2d(enc, pso_te_ext_f4_, te_map_w_, te_map_h_);
+          ToneEqUniforms tbu{work_w, work_h, te_map_w_, te_map_h_, te.exposure_boost, std::max(0.25f, te.smoothing), 0.0f, 0.0f};
+          [enc setBuffer:buf_te_q4_a_ offset:0 atIndex:0]; [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:1]; [enc setBytes:&tbu length:sizeof(tbu) atIndex:2];
+          dispatch_2d(enc, pso_te_q4_h_, te_map_w_, te_map_h_);
+          [enc setBuffer:buf_te_q4_b_ offset:0 atIndex:0]; [enc setTexture:tex_te_q4_ atIndex:0]; [enc setBytes:&tbu length:sizeof(tbu) atIndex:1];
+          dispatch_2d(enc, pso_te_q4_v_, te_map_w_, te_map_h_);
+          stats.dispatch_count += 3; stats.spatial_passes += 1;
+        }
+        const bool te_m_active = mask_has_active(te.mask);
+        const bool te_has_blend_op = te.mask.has_blend && (te.mask.blend.opacity < 99.99f);
+        if (te_m_active || te_has_blend_op) {
+          bool te_needs_mask = false;
+          if (!eval_module_mask_to(te.mask, "toneequal", te.multi_priority, buf_mask_f32_, te_needs_mask)) {
+            [enc endEncoding];
+            return abort_render(err);
+          }
+          ToneEqApplyF32Uniforms tau{};
+          tau.width = work_w; tau.height = work_h; tau.exposure_boost = te.exposure_boost;
+          tau.has_mask = te_needs_mask ? 1u : 0u;
+          tau.opacity = te.mask.has_blend ? std::clamp(te.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+          for (int i = 0; i < 9; ++i) tau.ev[i] = te.ev[i];
+          [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
+          [enc setTexture:tex_te_q4_ atIndex:0]; [enc setBytes:&tau length:sizeof(tau) atIndex:2];
+          [enc setBuffer:(te_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:3];
+          dispatch_2d(enc, pso_te_apply_f4_, work_w, work_h);
+          advance_io(); stats.dispatch_count += 1;
+        } else {
+          seg_sbits |= STAGE_TONEEQUAL;
+          fill_toneequal_stage(te, seg_u);
+        }
+        if (!run_te_map) stats.spatial_passes += 1;
+        content_hash = fnv_val(content_hash, te.smoothing);
+        content_hash = fnv_val(content_hash, te.exposure_boost);
+        for (int i = 0; i < 9; ++i) content_hash = fnv_val(content_hash, te.ev[i]);
+        if (te_m_active) content_hash = fnv_val(content_hash, hash_mask(te.mask, work_w, work_h, flip_mode, state.crop));
       }
 
       // ChannelMixerRGB
       if (state.channelmixerrgb.enabled) {
-        bool cm_needs_mask = false;
-        if (!eval_module_mask(state.channelmixerrgb.mask, "channelmixerrgb", state.channelmixerrgb.multi_priority, cm_needs_mask)) {
-          [enc endEncoding];
-          return abort_render(err);
+        const bool cm_active = mask_has_active(state.channelmixerrgb.mask);
+        if (cm_active) {
+          if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
+          bool cm_needs_mask = false;
+          if (!eval_module_mask_to(state.channelmixerrgb.mask, "channelmixerrgb", state.channelmixerrgb.multi_priority, buf_mask_f32_, cm_needs_mask)) {
+            [enc endEncoding];
+            return abort_render(err);
+          }
+          FusedPointwiseUniforms tmp_cm{};
+          fill_channelmixer_stage(state.channelmixerrgb, tmp_cm);
+          Mat3Uniforms mu{}; mu.width = work_w; mu.height = work_h;
+          mu.clip_neg = state.channelmixerrgb.clip ? 1u : 0u;
+          mu.has_mask = cm_needs_mask ? 1u : 0u;
+          mu.row0 = tmp_cm.cm_r0; mu.row1 = tmp_cm.cm_r1; mu.row2 = tmp_cm.cm_r2;
+          mu.opacity = tmp_cm.chmix_opacity;
+          [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
+          [enc setBuffer:(cm_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2]; [enc setBytes:&mu length:sizeof(mu) atIndex:3];
+          dispatch_2d(enc, pso_chmix_f4_, work_w, work_h);
+          advance_io(); stats.dispatch_count += 1;
+        } else {
+          seg_sbits |= STAGE_CHANNELMIXER;
+          fill_channelmixer_stage(state.channelmixerrgb, seg_u);
         }
-        float m[9]; compute_channelmixerrgb_matrix(state.channelmixerrgb, m);
-        Mat3UniformsGPU mu{}; mu.width = work_w; mu.height = work_h; mu.clip_neg = state.channelmixerrgb.clip ? 1u : 0u;
-        mu.has_mask = cm_needs_mask ? 1u : 0u;
-        set_mat3_rows(mu.row0, mu.row1, mu.row2, m);
-        mu.opacity = state.channelmixerrgb.mask.has_blend ? std::clamp(state.channelmixerrgb.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setBuffer:(cm_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2]; [enc setBytes:&mu length:sizeof(mu) atIndex:3];
-        dispatch_2d(enc, pso_chmix_f4_, work_w, work_h);
-        swap_io(); stats.dispatch_count += 1;
+        content_hash = fnv_val(content_hash, state.channelmixerrgb.adaptation);
+        content_hash = fnv_val(content_hash, state.channelmixerrgb.x);
+        content_hash = fnv_val(content_hash, state.channelmixerrgb.y);
+        content_hash = fnv_mix(content_hash, state.channelmixerrgb.matrix, sizeof(state.channelmixerrgb.matrix));
+        content_hash = fnv_val(content_hash, state.channelmixerrgb.clip);
       }
 
-      // LUT3D (.cube Hardware 3D Texture!)
+      // LUT3D (.cube Hardware 3D Texture — flush pointwise barrier first!)
       if (state.lut3d.enabled && lut3d_cache_.tex != nil) {
+        if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
         bool lm = false;
-        if (!eval_module_mask(state.lut3d.mask, "lut3d", 0, lm)) {
+        if (!eval_module_mask_to(state.lut3d.mask, "lut3d", 0, buf_mask_f32_, lm)) {
           [enc endEncoding];
           return abort_render(err);
         }
-        Lut3DUniformsGPU lu{};
+        Lut3DUniforms lu{};
         lu.width = work_w; lu.height = work_h; lu.colorspace = uint32_t(state.lut3d.colorspace);
         lu.has_mask = lm ? 1u : 0u;
         lu.opacity = state.lut3d.mask.has_blend ? std::clamp(state.lut3d.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-        for (int i = 0; i < 3; ++i) { lu.dom_min[i] = lut3d_cache_.dom_min[i]; lu.dom_max[i] = lut3d_cache_.dom_max[i]; }
+        lu.dom_min = simd_float4{lut3d_cache_.dom_min[0], lut3d_cache_.dom_min[1], lut3d_cache_.dom_min[2], 0.0f};
+        lu.dom_max = simd_float4{lut3d_cache_.dom_max[0], lut3d_cache_.dom_max[1], lut3d_cache_.dom_max[2], 0.0f};
         [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
         [enc setBuffer:(lm ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2];
         [enc setTexture:lut3d_cache_.tex atIndex:0];
         [enc setBytes:&lu length:sizeof(lu) atIndex:3];
         dispatch_2d(enc, pso_lut3d_f4_, work_w, work_h);
-        swap_io(); stats.dispatch_count += 1;
+        advance_io(); stats.dispatch_count += 1;
+        content_hash = fnv_val(content_hash, state.lut3d.colorspace);
+        content_hash = fnv_mix(content_hash, state.lut3d.filepath.data(), state.lut3d.filepath.size());
       }
 
-      // ColorEqual
+      // ColorEqual (fuses with ToneEqual + ColorBalanceRGB when unmasked!)
       if (state.colorequal.enabled) {
-        bool ce_needs_mask = false;
-        if (!eval_module_mask(state.colorequal.mask, "colorequal", state.colorequal.multi_priority, ce_needs_mask)) {
-          [enc endEncoding];
-          return abort_render(err);
+        const bool ce_active = mask_has_active(state.colorequal.mask);
+        if (ce_active) {
+          if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
+          bool ce_needs_mask = false;
+          if (!eval_module_mask_to(state.colorequal.mask, "colorequal", state.colorequal.multi_priority, buf_mask_f32_, ce_needs_mask)) {
+            [enc endEncoding];
+            return abort_render(err);
+          }
+          ColorEqualUniforms ceu{}; ceu.width = work_w; ceu.height = work_h;
+          ceu.has_mask = ce_needs_mask ? 1u : 0u;
+          ceu.opacity = state.colorequal.mask.has_blend ? std::clamp(state.colorequal.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+          ceu.threshold = state.colorequal.threshold; ceu.smoothing_hue = state.colorequal.smoothing_hue;
+          ceu.hue_shift_rad = state.colorequal.hue_shift * 3.14159265f / 180.0f;
+          for (int i = 0; i < 8; ++i) {
+            ceu.sat[i] = state.colorequal.sat[i]; ceu.hue[i] = state.colorequal.hue[i] * 3.14159265f / 180.0f;
+            ceu.bright[i] = state.colorequal.bright[i];
+          }
+          [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
+          [enc setBuffer:(ce_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2]; [enc setBytes:&ceu length:sizeof(ceu) atIndex:3];
+          dispatch_2d(enc, pso_colorequal_f4_, work_w, work_h);
+          advance_io(); stats.dispatch_count += 1;
+        } else {
+          seg_sbits |= STAGE_COLOREQUAL;
+          fill_colorequal_stage(state.colorequal, seg_u);
         }
-        ColorEqualUniformsGPU ceu{}; ceu.width = work_w; ceu.height = work_h;
-        ceu.has_mask = ce_needs_mask ? 1u : 0u;
-        ceu.opacity = state.colorequal.mask.has_blend ? std::clamp(state.colorequal.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-        ceu.threshold = state.colorequal.threshold; ceu.smoothing_hue = state.colorequal.smoothing_hue;
-        ceu.hue_shift_rad = state.colorequal.hue_shift * 3.14159265f / 180.0f;
-        for (int i = 0; i < 8; ++i) {
-          ceu.sat[i] = state.colorequal.sat[i]; ceu.hue[i] = state.colorequal.hue[i] * 3.14159265f / 180.0f;
-          ceu.bright[i] = state.colorequal.bright[i];
-        }
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setBuffer:(ce_needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2]; [enc setBytes:&ceu length:sizeof(ceu) atIndex:3];
-        dispatch_2d(enc, pso_colorequal_f4_, work_w, work_h);
-        swap_io(); stats.dispatch_count += 1;
+        content_hash = fnv_val(content_hash, state.colorequal.threshold);
+        content_hash = fnv_val(content_hash, state.colorequal.smoothing_hue);
+        content_hash = fnv_val(content_hash, state.colorequal.hue_shift);
+        content_hash = fnv_mix(content_hash, state.colorequal.sat, sizeof(state.colorequal.sat));
+        content_hash = fnv_mix(content_hash, state.colorequal.hue, sizeof(state.colorequal.hue));
+        content_hash = fnv_mix(content_hash, state.colorequal.bright, sizeof(state.colorequal.bright));
       }
 
-      // Multi-Instance ColorBalanceRGB
+      // Multi-Instance ColorBalanceRGB (every instance fuses with surrounding unmasked stages!)
       std::vector<ColorBalanceRGBParams> cb_list = state.colorbalancergb_instances;
       if (cb_list.empty() && state.colorbalancergb.enabled) cb_list.push_back(state.colorbalancergb);
+      size_t cb_idx = 0;
       for (const auto& cb_p : cb_list) {
         if (!cb_p.enabled) continue;
-        bool needs_mask = false;
-        if (!eval_module_mask(cb_p.mask, "colorbalancergb", cb_p.multi_priority, needs_mask)) {
-          [enc endEncoding];
-          return abort_render(err);
+        if ((seg_sbits & STAGE_COLORBALANCERGB) != 0u) {
+          if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
         }
-        ColorBalanceRGBUniformsGPU cbu{};
-        cbu.width = work_w; cbu.height = work_h; cbu.has_mask = needs_mask ? 1u : 0u;
-        cbu.blend_mode = cb_p.mask.has_blend ? cb_p.mask.blend.blend_mode : 24u;
-        cbu.opacity = cb_p.mask.has_blend ? std::clamp(cb_p.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
-        cbu.shadows_Y = cb_p.shadows_Y; cbu.shadows_C = cb_p.shadows_C; cbu.shadows_H = cb_p.shadows_H;
-        cbu.midtones_Y = cb_p.midtones_Y; cbu.midtones_C = cb_p.midtones_C; cbu.midtones_H = cb_p.midtones_H;
-        cbu.highlights_Y = cb_p.highlights_Y; cbu.highlights_C = cb_p.highlights_C; cbu.highlights_H = cb_p.highlights_H;
-        cbu.global_Y = cb_p.global_Y; cbu.global_C = cb_p.global_C; cbu.global_H = cb_p.global_H;
-        cbu.shadows_weight = cb_p.shadows_weight; cbu.white_fulcrum = cb_p.white_fulcrum; cbu.highlights_weight = cb_p.highlights_weight;
-        cbu.chroma_shadows = cb_p.chroma_shadows; cbu.chroma_midtones = cb_p.chroma_midtones; cbu.chroma_highlights = cb_p.chroma_highlights; cbu.chroma_global = cb_p.chroma_global;
-        cbu.sat_shadows = cb_p.saturation_shadows; cbu.sat_midtones = cb_p.saturation_midtones; cbu.sat_highlights = cb_p.saturation_highlights; cbu.sat_global = cb_p.saturation_global;
-        cbu.brill_shadows = cb_p.brilliance_shadows; cbu.brill_midtones = cb_p.brilliance_midtones; cbu.brill_highlights = cb_p.brilliance_highlights; cbu.brill_global = cb_p.brilliance_global;
-        cbu.mask_grey_fulcrum = cb_p.mask_grey_fulcrum; cbu.vibrance = cb_p.vibrance; cbu.grey_fulcrum = cb_p.grey_fulcrum;
-        cbu.contrast = cb_p.contrast; cbu.hue_angle_rad = cb_p.hue_angle * 3.14159265f / 180.0f;
-        cbu.sat_formula = (cb_p.saturation_formula != 0) ? 1u : 0u;
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-        [enc setBuffer:(needs_mask ? buf_mask_f32_ : buf_dummy_f32_) offset:0 atIndex:2];
-        [enc setBytes:&cbu length:sizeof(cbu) atIndex:3];
-        dispatch_2d(enc, pso_cbrgb_f4_, work_w, work_h);
-        swap_io(); stats.dispatch_count += 1;
+        const bool m_active = mask_has_active(cb_p.mask);
+        const bool m_pix = m_active && mask_needs_pixels(cb_p.mask);
+        if (m_active && (m_pix || state.export_masks)) {
+          if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
+        }
+        bool needs_mask = false;
+        id<MTLBuffer> cb_mbuf = buf_mask_f32_;
+        if (m_active) {
+          const bool cache_cb = (cb_idx == 0 && !cb_p.mask.ai.enabled && !state.export_masks);
+          if (cache_cb) {
+            cb_mbuf = buf_mask_cb_f32_;
+            uint64_t mh = hash_mask(cb_p.mask, work_w, work_h, flip_mode, state.crop) ^ (m_pix ? content_hash : 0ULL);
+            if (mh == 0ULL) mh = 1ULL;
+            if (mh != cached_mask_cb_hash_) {
+              if (!eval_module_mask_to(cb_p.mask, "colorbalancergb", cb_p.multi_priority, buf_mask_cb_f32_, needs_mask)) {
+                [enc endEncoding];
+                return abort_render(err);
+              }
+              commit.mask_cb = true;
+              commit.mask_cb_hash = mh;
+            } else {
+              needs_mask = true;
+            }
+          } else {
+            if ((seg_mbits & 1u) && seg_exp_mask == buf_mask_f32_) {
+              if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
+            }
+            if (!eval_module_mask_to(cb_p.mask, "colorbalancergb", cb_p.multi_priority, buf_mask_f32_, needs_mask)) {
+              [enc endEncoding];
+              return abort_render(err);
+            }
+          }
+        }
+        seg_sbits |= STAGE_COLORBALANCERGB;
+        fill_colorbalancergb_stage(cb_p, needs_mask, seg_u);
+        seg_mbits = seg_u.mask_flags;
+        if (needs_mask) seg_cb_mask = cb_mbuf;
+        content_hash = fnv_val(content_hash, cb_p.contrast);
+        content_hash = fnv_val(content_hash, cb_p.vibrance);
+        content_hash = fnv_val(content_hash, cb_p.shadows_Y);
+        content_hash = fnv_val(content_hash, cb_p.midtones_Y);
+        content_hash = fnv_val(content_hash, cb_p.highlights_Y);
+        content_hash = fnv_val(content_hash, cb_p.global_Y);
+        if (needs_mask) content_hash = fnv_val(content_hash, hash_mask(cb_p.mask, work_w, work_h, flip_mode, state.crop));
+        ++cb_idx;
       }
 
       // v0.7.0 Snapshot pure FP32 scene-linear Rec2020 BEFORE SDR tone-mapping for ISO 21496-1 Gain Map!
       if (state.colorout.hdr_gainmap) {
+        if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
         const size_t hdr_bytes = size_t(work_w) * work_h * sizeof(float) * 4;
         if (!buf_hdr_linear_f4_ || alloc_hdr_linear_bytes_ < hdr_bytes) {
           buf_hdr_linear_f4_ = [device_ newBufferWithLength:hdr_bytes options:MTLResourceStorageModeShared];
@@ -2786,70 +2815,15 @@ bool MetalEngine::execute(const PipeState& state,
         enc = [cb computeCommandEncoder];
       }
 
-      // Modern Creative Pointwise Tail (primaries/rgblevels/harmonizer/negadoctor/monochrome/colorcontrast/splittoning/gnd/vignette/tone-mapper -> float4)
-      // Fused when PipeState::enable_fusion is set (1 dispatch for the whole
-      // tail); with --no-fusion each enabled stage runs through its own
-      // single-stage FP32 kernel and the fused_ops counter stays at 0.
-      {
-        uint32_t sbits = 0, mbits = 0, fops = 0;
-        FusedPointwiseUniforms fu{};
-        PipeState tail = state;
-        tail.exposure.enabled = false; tail.exposure_instances.clear();
-        tail.toneequal.enabled = false;
-        tail.channelmixerrgb.enabled = false;
-        tail.colorequal.enabled = false;
-        tail.colorbalancergb.enabled = false; tail.colorbalancergb_instances.clear();
-        // True EDR / PQ HDR modes preserve scene-linear highlight headroom above 1.0!
-        if (state.colorout.hdr_pq || state.colorout.edr_linear) {
-          tail.agx.enabled = false;
-          tail.sigmoid.enabled = false;
-          tail.filmicrgb.enabled = false;
-        }
-        fill_fused_fp32_uniforms(tail, work_w, work_h, false, false, false, 0u, sbits, mbits, fu);
-        if (sbits != 0u) {
-          if (fusion_allowed) {
-            id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(sbits, 0u, fops);
-            if (pso) {
-              [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-              [enc setBytes:&fu length:sizeof(fu) atIndex:2];
-              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
-              [enc setBuffer:buf_audit_ offset:0 atIndex:5];
-              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:6]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:7];
-              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:8]; [enc setTexture:tex_te_q4_ atIndex:0];
-              dispatch_2d(enc, pso, work_w, work_h);
-              swap_io(); stats.dispatch_count += 1; stats.fused_ops_count += fops;
-            }
-          } else {
-            // Unfused tail: one dispatch per enabled stage, in pipeline order
-            // (identical per-stage math, but no cross-stage fusion and a real
-            // float4 round-trip through memory between dispatches).
-            for (uint32_t stage_bit : kPointwiseStageOrder) {
-              if ((sbits & stage_bit) == 0u) continue;
-              uint32_t single_ops = 0;
-              id<MTLComputePipelineState> pso = fuser_->get_fused_pipeline(stage_bit, 0u, single_ops);
-              if (!pso) {
-                [enc endEncoding];
-                return abort_render("FP32 single-stage pipeline compile failed for unfused tail");
-              }
-              [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1];
-              [enc setBytes:&fu length:sizeof(fu) atIndex:2];
-              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:3]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:4];
-              [enc setBuffer:buf_audit_ offset:0 atIndex:5];
-              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:6]; [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:7];
-              [enc setBuffer:buf_dummy_f32_ offset:0 atIndex:8]; [enc setTexture:tex_te_q4_ atIndex:0];
-              dispatch_2d(enc, pso, work_w, work_h);
-              swap_io(); stats.dispatch_count += 1;
-            }
-          }
-        }
-      }
+      // Modern Creative Pointwise Tail (fuses cleanly with trailing CBRGB + Grain/Dither!)
+      const bool allow_tm = !(state.colorout.hdr_pq || state.colorout.edr_linear);
+      seg_sbits |= fill_creative_tail_stages(state, allow_tm, seg_u);
 
       // v0.9.0 Neural Post-Demosaic RGB Denoise (CoreML SCUNet-color-real-psnr, CPU_AND_GPU).
-      // Zero Metal opponent-DWT fallback; fails loudly with [MODEL_NOT_INSTALLED] when missing.
-      // `strength == 0` is a documented bit-exact identity skip.
       const float rgb_denoise_strength = state.ane.rgb_denoise.strength;
       if (state.ane.rgb_denoise.enabled &&
           std::clamp(rgb_denoise_strength, 0.0f, 1.0f) > 1e-6f) {
+        if (!flush_segment()) { [enc endEncoding]; return abort_render(err); }
         const size_t f4_bytes = size_t(work_w) * work_h * sizeof(float) * 4;
         id<MTLBuffer> scunet_in = [device_ newBufferWithLength:f4_bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> scunet_out = [device_ newBufferWithLength:f4_bytes options:MTLResourceStorageModeShared];
@@ -2878,7 +2852,7 @@ bool MetalEngine::execute(const PipeState& state,
         [bl2 copyFromBuffer:scunet_out sourceOffset:0 toBuffer:nxt destinationOffset:0 size:f4_bytes];
         [bl2 endEncoding];
         enc = [cb computeCommandEncoder];
-        swap_io();
+        advance_io();
         stats.used_ane = true;
         stats.ane_ms += sc_ms;
         stats.ai_rgb_denoise_ms += sc_ms;
@@ -2886,175 +2860,202 @@ bool MetalEngine::execute(const PipeState& state,
         stats.ai_rgb_denoise_iso = (raw_.info.iso > 1.0f && !raw_.info.is_rgb_input) ? raw_.info.iso : 0.0f;
       }
 
-      // Film Grain & TPDF Dither
+      // Film Grain & TPDF Dither (part of FusedPointwiseUniforms!)
       if (state.grain.enabled || state.dither.enabled) {
-        GrainDitherUniformsGPU gdu{work_w, work_h, state.grain.enabled ? 1u : 0u, state.dither.enabled ? 1u : 0u,
-                                   state.grain.strength * 0.01f, state.grain.scale, state.grain.midtones_bias,
-                                   pack_16bit ? (1.0f / 65535.0f) : (1.0f / 255.0f)};
-        [enc setBuffer:cur offset:0 atIndex:0]; [enc setBuffer:nxt offset:0 atIndex:1]; [enc setBytes:&gdu length:sizeof(gdu) atIndex:2];
-        dispatch_2d(enc, pso_grain_dither_f4_, work_w, work_h);
-        swap_io(); stats.dispatch_count += 1;
+        seg_sbits |= STAGE_GRAIN_DITHER;
+        fill_grain_dither_stage(state, pack_16bit, seg_u);
       }
 
-      uint32_t out_w = work_w, out_h = work_h;
-      id<MTLBuffer> final_f4 = cur;
-
-      // Borders & EnlargeCanvas
-      if (state.borders.enabled || state.enlargecanvas.enabled) {
-        uint32_t pl = 0, pr = 0, pt = 0, pb = 0;
-        float fc[4] = {1, 1, 1, 1};
-        if (state.borders.enabled) {
-          uint32_t bpx = std::max(1u, uint32_t(std::lround(std::min(out_w, out_h) * std::clamp(state.borders.size, 0.005f, 0.4f))));
-          pl = pr = pt = pb = bpx;
-          fc[0] = state.borders.color[0]; fc[1] = state.borders.color[1]; fc[2] = state.borders.color[2];
-        } else {
-          pl = uint32_t(std::lround(out_w * std::max(0.0f, state.enlargecanvas.percent_left * 0.01f)));
-          pr = uint32_t(std::lround(out_w * std::max(0.0f, state.enlargecanvas.percent_right * 0.01f)));
-          pt = uint32_t(std::lround(out_h * std::max(0.0f, state.enlargecanvas.percent_top * 0.01f)));
-          pb = uint32_t(std::lround(out_h * std::max(0.0f, state.enlargecanvas.percent_bottom * 0.01f)));
-          fc[0] = state.enlargecanvas.color[0]; fc[1] = state.enlargecanvas.color[1]; fc[2] = state.enlargecanvas.color[2];
-        }
-        uint32_t nw = out_w + pl + pr, nh = out_h + pt + pb;
-        id<MTLBuffer> bbuf = [device_ newBufferWithLength:size_t(nw) * nh * sizeof(float) * 4 options:MTLResourceStorageModePrivate];
-        BordersUniformsGPU bu{out_w, out_h, nw, nh, pl, pt, 0, 0, {fc[0], fc[1], fc[2], 1.0f}};
-        [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setBuffer:bbuf offset:0 atIndex:1]; [enc setBytes:&bu length:sizeof(bu) atIndex:2];
-        dispatch_2d(enc, pso_borders_f4_, nw, nh);
-        final_f4 = bbuf; out_w = nw; out_h = nh;
-        cur_w_ = out_w; cur_h_ = out_h; stats.out_width = out_w; stats.out_height = out_h;
-        size_t need = size_t(out_w) * out_h * sizeof(uint16_t) * 4;
-        if (need > alloc_out_pack_bytes_ || !buf_out_pack_) {
-          buf_out_pack_ = [device_ newBufferWithLength:need options:MTLResourceStorageModeShared];
-          alloc_out_pack_bytes_ = need;
-        }
-        stats.dispatch_count += 1;
-      }
-
-      // v0.9.0 Print-Safe Neural Super-Resolution (CoreML RealPLKSR 2x / 4x, CPU_AND_GPU).
-      // Zero game-scaler fallback; fails loudly with [MODEL_NOT_INSTALLED] when model is missing.
-      if (state.ane.upscale.enabled && (state.ane.upscale.scale == 2u || state.ane.upscale.scale == 4u) &&
-          drawable_tex == nil && custom_out_buf == nil) {
-        const uint32_t scale = state.ane.upscale.scale;
-        uint32_t target_w = out_w * scale, target_h = out_h * scale;
-        if (!state.borders.enabled && !state.enlargecanvas.enabled &&
-            (viewport_w > 0u || viewport_h > 0u)) {
-          const double sx = (viewport_w > 0u) ? (double(viewport_w) / double(cropped_w)) : 1e9;
-          const double sy = (viewport_h > 0u) ? (double(viewport_h) / double(cropped_h)) : 1e9;
-          double base_s = std::min(sx, sy);
-          if (!state.upscale) base_s = std::min(base_s, 1.0);
-          target_w = std::max(1u, uint32_t(std::lround(double(cropped_w) * base_s * double(scale))));
-          target_h = std::max(1u, uint32_t(std::lround(double(cropped_h) * base_s * double(scale))));
-        }
-        const size_t in_bytes = size_t(out_w) * out_h * sizeof(float) * 4;
-        const size_t out_bytes = size_t(target_w) * target_h * sizeof(float) * 4;
-        id<MTLBuffer> sr_in = [device_ newBufferWithLength:in_bytes options:MTLResourceStorageModeShared];
-        id<MTLBuffer> sr_out = [device_ newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
-        [enc endEncoding];
-        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-        [bl copyFromBuffer:final_f4 sourceOffset:0 toBuffer:sr_in destinationOffset:0 size:in_bytes];
-        [bl endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        if (!sync_failed && cb.error) {
-          sync_failed = true;
-          sync_err = std::string("Metal command buffer error (ai_upscale sync): ") +
-                     cb.error.localizedDescription.UTF8String;
-        }
-        std::string up_backend;
-        double up_ms = 0.0;
-        if (!neural_->run_realplksr_upscale_f4(
-                static_cast<const float*>(sr_in.contents),
-                static_cast<float*>(sr_out.contents),
-                out_w, out_h, state.ane.upscale, up_backend, up_ms, err, "",
-                target_w, target_h)) {
-          return abort_render(err);
-        }
-        cb = [queue_ commandBuffer];
-        enc = [cb computeCommandEncoder];
-        final_f4 = sr_out;
-        out_w = target_w; out_h = target_h;
-        cur_w_ = out_w; cur_h_ = out_h;
-        stats.out_width = out_w; stats.out_height = out_h;
-        const size_t need = size_t(out_w) * out_h * sizeof(uint16_t) * 4;
-        if (need > alloc_out_pack_bytes_ || !buf_out_pack_) {
-          buf_out_pack_ = [device_ newBufferWithLength:need options:MTLResourceStorageModeShared];
-          alloc_out_pack_bytes_ = need;
-        }
-        stats.used_ane = true;
-        stats.ane_ms += up_ms;
-        stats.ai_upscale_ms += up_ms;
-        stats.ai_upscale_backend = up_backend;
-      }
-
-      // ColorOut + OETF + Atomic NaN/Inf Audit + Zero-Copy Pack
-      ColorOutUniformsGPU cou{}; cou.width = out_w; cou.height = out_h;
-      OutputColorSpace ocs = state.colorout.color_space;
-      if (state.colorout.display_p3 && ocs == OutputColorSpace::SRGB) ocs = OutputColorSpace::DisplayP3;
-      const float* omat = kRec2020ToSrgb;
-      cou.transfer_mode = state.colorout.hdr_pq ? 5u : (state.colorout.edr_linear ? 4u : 0u);
-      const uint32_t headroom_q4 = uint32_t(std::clamp(std::exp2(state.colorout.hdr_headroom_ev) * 16.0f, 16.0f, 255.0f));
-      cou._pad0 = (state.colorout.clipping_zebras ? 1u : 0u) | (headroom_q4 << 8u);
-      if (state.colorout.hdr_pq) { omat = kIdentity3; }
-      else if (ocs == OutputColorSpace::DisplayP3) omat = kRec2020ToDisplayP3;
-      else if (ocs == OutputColorSpace::AdobeRGB) { omat = kRec2020ToAdobeRGB; if (!state.colorout.edr_linear) cou.transfer_mode = 1u; }
-      else if (ocs == OutputColorSpace::Rec2020) { omat = kIdentity3; }
-      set_mat3_rows(cou.row0, cou.row1, cou.row2, omat);
-      set_gamut_xyz_rows(cou.ox, cou.ix, omat);
-
-      if (drawable_tex != nil) {
-        std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
-        [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setTexture:drawable_tex atIndex:0];
-        [enc setBuffer:buf_audit_ offset:0 atIndex:1]; [enc setBytes:&cou length:sizeof(cou) atIndex:2];
-        dispatch_2d(enc, pso_blit_f4_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height));
-        // Live 120 Hz GPU Scopes (256-bin R/G/B/Luma histogram, < 0.15 ms!)
-        [enc setBuffer:final_f4 offset:0 atIndex:0];
-        [enc setBuffer:buf_scopes_hist_ offset:0 atIndex:1];
-        [enc setBytes:&cou length:sizeof(cou) atIndex:2];
-        dispatch_2d(enc, pso_scopes_f4_, (out_w + 1u) / 2u, (out_h + 1u) / 2u);
-        stats.dispatch_count += 2;
-      } else {
+      const bool has_borders = state.borders.enabled || state.enlargecanvas.enabled;
+      const bool has_upscale = state.ane.upscale.enabled &&
+                               (state.ane.upscale.scale == 2u || state.ane.upscale.scale == 4u) &&
+                               drawable_tex == nil && custom_out_buf == nil;
+      if (!has_borders && !has_upscale && !has_hdr_or_edr && drawable_tex == nil) {
+        // Direct fused pack to output buffer (zero intermediate float4 round-trip!)
         id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
         if (custom_out_buf) {
-          const size_t need = size_t(out_w) * out_h * (pack_16bit ? 8u : 4u);
+          const size_t need = size_t(work_w) * work_h * (pack_16bit ? 8u : 4u);
           if (custom_out_buf.length < need) {
             [enc endEncoding];
             return abort_render("Custom output buffer too small for export: need " + std::to_string(need) +
                                 " bytes, have " + std::to_string(custom_out_buf.length));
           }
         }
-        [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setBuffer:target_out offset:0 atIndex:1];
-        [enc setBuffer:buf_audit_ offset:0 atIndex:2]; [enc setBytes:&cou length:sizeof(cou) atIndex:3];
-        dispatch_2d(enc, pack_16bit ? pso_pack16_f4_ : pso_pack8_f4_, out_w, out_h);
-        stats.dispatch_count += 1;
+        const uint32_t out_mode_bit = pack_16bit ? STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8;
+        if (!flush_segment(out_mode_bit, target_out)) {
+          [enc endEncoding];
+          return abort_render(err);
+        }
+      } else {
+        if (!flush_segment()) {
+          [enc endEncoding];
+          return abort_render(err);
+        }
+        uint32_t out_w = work_w, out_h = work_h;
+        id<MTLBuffer> final_f4 = cur;
 
-        if (state.colorout.hdr_gainmap && !pack_16bit && buf_hdr_linear_f4_) {
-          const size_t gm_bytes = size_t(out_w) * out_h;
-          if (!buf_hdr_gainmap_u8_ || alloc_hdr_gainmap_bytes_ < gm_bytes) {
-            buf_hdr_gainmap_u8_ = [device_ newBufferWithLength:gm_bytes options:MTLResourceStorageModeShared];
-            alloc_hdr_gainmap_bytes_ = gm_bytes;
-          }
-          HdrGainMapUniformsGPU gmu{};
-          gmu.out_w = out_w; gmu.out_h = out_h;
-          gmu.hdr_w = work_w; gmu.hdr_h = work_h;
-          gmu.transfer_mode = cou.transfer_mode;
-          gmu.max_ev = std::clamp(state.colorout.hdr_headroom_ev, 0.5f, 4.0f);
-          gmu.offset_k = 0.015625f;
-          gmu.knee = 0.85f;
-          set_mat3_rows(gmu.row0, gmu.row1, gmu.row2, omat);
-          if (ocs == OutputColorSpace::DisplayP3) {
-            gmu.lum_w[0] = 0.2289746f; gmu.lum_w[1] = 0.6917385f; gmu.lum_w[2] = 0.0792869f; gmu.lum_w[3] = 0.0f;
-          } else if (ocs == OutputColorSpace::AdobeRGB) {
-            gmu.lum_w[0] = 0.2973449f; gmu.lum_w[1] = 0.6273636f; gmu.lum_w[2] = 0.0752915f; gmu.lum_w[3] = 0.0f;
-          } else if (ocs == OutputColorSpace::Rec2020) {
-            gmu.lum_w[0] = 0.2627002f; gmu.lum_w[1] = 0.6779981f; gmu.lum_w[2] = 0.0593017f; gmu.lum_w[3] = 0.0f;
+        // Borders & EnlargeCanvas
+        if (has_borders) {
+          uint32_t pl = 0, pr = 0, pt = 0, pb = 0;
+          float fc[4] = {1, 1, 1, 1};
+          if (state.borders.enabled) {
+            uint32_t bpx = std::max(1u, uint32_t(std::lround(std::min(out_w, out_h) * std::clamp(state.borders.size, 0.005f, 0.4f))));
+            pl = pr = pt = pb = bpx;
+            fc[0] = state.borders.color[0]; fc[1] = state.borders.color[1]; fc[2] = state.borders.color[2];
           } else {
-            gmu.lum_w[0] = 0.2126729f; gmu.lum_w[1] = 0.7151522f; gmu.lum_w[2] = 0.0721750f; gmu.lum_w[3] = 0.0f;
+            pl = uint32_t(std::lround(out_w * std::max(0.0f, state.enlargecanvas.percent_left * 0.01f)));
+            pr = uint32_t(std::lround(out_w * std::max(0.0f, state.enlargecanvas.percent_right * 0.01f)));
+            pt = uint32_t(std::lround(out_h * std::max(0.0f, state.enlargecanvas.percent_top * 0.01f)));
+            pb = uint32_t(std::lround(out_h * std::max(0.0f, state.enlargecanvas.percent_bottom * 0.01f)));
+            fc[0] = state.enlargecanvas.color[0]; fc[1] = state.enlargecanvas.color[1]; fc[2] = state.enlargecanvas.color[2];
           }
-          [enc setBuffer:target_out offset:0 atIndex:0];
-          [enc setBuffer:buf_hdr_linear_f4_ offset:0 atIndex:1];
-          [enc setBuffer:buf_hdr_gainmap_u8_ offset:0 atIndex:2];
-          [enc setBytes:&gmu length:sizeof(gmu) atIndex:3];
-          dispatch_2d(enc, pso_hdr_gainmap_f4_, out_w, out_h);
+          uint32_t nw = out_w + pl + pr, nh = out_h + pt + pb;
+          id<MTLBuffer> bbuf = [device_ newBufferWithLength:size_t(nw) * nh * sizeof(float) * 4 options:MTLResourceStorageModePrivate];
+          BordersUniforms bu{out_w, out_h, nw, nh, pl, pt, 0u, 0u, simd_float4{fc[0], fc[1], fc[2], 1.0f}};
+          [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setBuffer:bbuf offset:0 atIndex:1]; [enc setBytes:&bu length:sizeof(bu) atIndex:2];
+          dispatch_2d(enc, pso_borders_f4_, nw, nh);
+          final_f4 = bbuf; out_w = nw; out_h = nh;
+          cur_w_ = out_w; cur_h_ = out_h; stats.out_width = out_w; stats.out_height = out_h;
+          size_t need = size_t(out_w) * out_h * sizeof(uint16_t) * 4;
+          if (need > alloc_out_pack_bytes_ || !buf_out_pack_) {
+            buf_out_pack_ = [device_ newBufferWithLength:need options:MTLResourceStorageModeShared];
+            alloc_out_pack_bytes_ = need;
+          }
           stats.dispatch_count += 1;
+        }
+
+        // v0.9.0 Print-Safe Neural Super-Resolution (CoreML RealPLKSR 2x / 4x, CPU_AND_GPU).
+        if (has_upscale) {
+          const uint32_t scale = state.ane.upscale.scale;
+          uint32_t target_w = out_w * scale, target_h = out_h * scale;
+          if (!state.borders.enabled && !state.enlargecanvas.enabled &&
+              (viewport_w > 0u || viewport_h > 0u)) {
+            const double sx = (viewport_w > 0u) ? (double(viewport_w) / double(cropped_w)) : 1e9;
+            const double sy = (viewport_h > 0u) ? (double(viewport_h) / double(cropped_h)) : 1e9;
+            double base_s = std::min(sx, sy);
+            if (!state.upscale) base_s = std::min(base_s, 1.0);
+            target_w = std::max(1u, uint32_t(std::lround(double(cropped_w) * base_s * double(scale))));
+            target_h = std::max(1u, uint32_t(std::lround(double(cropped_h) * base_s * double(scale))));
+          }
+          const size_t in_bytes = size_t(out_w) * out_h * sizeof(float) * 4;
+          const size_t out_bytes = size_t(target_w) * target_h * sizeof(float) * 4;
+          id<MTLBuffer> sr_in = [device_ newBufferWithLength:in_bytes options:MTLResourceStorageModeShared];
+          id<MTLBuffer> sr_out = [device_ newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
+          [enc endEncoding];
+          id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+          [bl copyFromBuffer:final_f4 sourceOffset:0 toBuffer:sr_in destinationOffset:0 size:in_bytes];
+          [bl endEncoding];
+          [cb commit];
+          [cb waitUntilCompleted];
+          if (!sync_failed && cb.error) {
+            sync_failed = true;
+            sync_err = std::string("Metal command buffer error (ai_upscale sync): ") +
+                       cb.error.localizedDescription.UTF8String;
+          }
+          std::string up_backend;
+          double up_ms = 0.0;
+          if (!neural_->run_realplksr_upscale_f4(
+                  static_cast<const float*>(sr_in.contents),
+                  static_cast<float*>(sr_out.contents),
+                  out_w, out_h, state.ane.upscale, up_backend, up_ms, err, "",
+                  target_w, target_h)) {
+            return abort_render(err);
+          }
+          cb = [queue_ commandBuffer];
+          enc = [cb computeCommandEncoder];
+          final_f4 = sr_out;
+          out_w = target_w; out_h = target_h;
+          cur_w_ = out_w; cur_h_ = out_h;
+          stats.out_width = out_w; stats.out_height = out_h;
+          const size_t need = size_t(out_w) * out_h * sizeof(uint16_t) * 4;
+          if (need > alloc_out_pack_bytes_ || !buf_out_pack_) {
+            buf_out_pack_ = [device_ newBufferWithLength:need options:MTLResourceStorageModeShared];
+            alloc_out_pack_bytes_ = need;
+          }
+          stats.used_ane = true;
+          stats.ane_ms += up_ms;
+          stats.ai_upscale_ms += up_ms;
+          stats.ai_upscale_backend = up_backend;
+        }
+
+        // ColorOut + OETF + Atomic NaN/Inf Audit + Zero-Copy Pack
+        ColorOutUniforms cou{}; cou.width = out_w; cou.height = out_h;
+        OutputColorSpace ocs = state.colorout.color_space;
+        if (state.colorout.display_p3 && ocs == OutputColorSpace::SRGB) ocs = OutputColorSpace::DisplayP3;
+        const float* omat = kRec2020ToSrgb;
+        cou.transfer_mode = state.colorout.hdr_pq ? 5u : (state.colorout.edr_linear ? 4u : 0u);
+        const uint32_t headroom_q4 = uint32_t(std::clamp(std::exp2(state.colorout.hdr_headroom_ev) * 16.0f, 16.0f, 255.0f));
+        cou.flags = (state.colorout.clipping_zebras ? 1u : 0u) | (headroom_q4 << 8u);
+        if (state.colorout.hdr_pq) { omat = kIdentity3; }
+        else if (ocs == OutputColorSpace::DisplayP3) omat = kRec2020ToDisplayP3;
+        else if (ocs == OutputColorSpace::AdobeRGB) { omat = kRec2020ToAdobeRGB; if (!state.colorout.edr_linear) cou.transfer_mode = 1u; }
+        else if (ocs == OutputColorSpace::Rec2020) { omat = kIdentity3; }
+        set_mat3_rows(cou.row0, cou.row1, cou.row2, omat);
+        const int32_t ocs_key = state.colorout.hdr_pq ? int32_t(OutputColorSpace::Rec2020) : int32_t(ocs);
+        if (!matrix_memo_.colorout_valid || matrix_memo_.colorout_key != ocs_key) {
+          compute_gamut_xyz_mats(omat, matrix_memo_.colorout_ox, matrix_memo_.colorout_ix);
+          matrix_memo_.colorout_key = ocs_key;
+          matrix_memo_.colorout_valid = true;
+        }
+        set_mat3_rows(cou.ox0, cou.ox1, cou.ox2, matrix_memo_.colorout_ox);
+        set_mat3_rows(cou.ix0, cou.ix1, cou.ix2, matrix_memo_.colorout_ix);
+
+        if (drawable_tex != nil) {
+          std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
+          [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setTexture:drawable_tex atIndex:0];
+          [enc setBuffer:buf_audit_ offset:0 atIndex:1]; [enc setBytes:&cou length:sizeof(cou) atIndex:2];
+          dispatch_2d(enc, pso_blit_f4_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height));
+          // Live 120 Hz GPU Scopes (256-bin R/G/B/Luma histogram, < 0.15 ms!)
+          [enc setBuffer:final_f4 offset:0 atIndex:0];
+          [enc setBuffer:buf_scopes_hist_ offset:0 atIndex:1];
+          [enc setBytes:&cou length:sizeof(cou) atIndex:2];
+          dispatch_2d(enc, pso_scopes_f4_, (out_w + 1u) / 2u, (out_h + 1u) / 2u);
+          stats.dispatch_count += 2;
+        } else {
+          id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
+          if (custom_out_buf) {
+            const size_t need = size_t(out_w) * out_h * (pack_16bit ? 8u : 4u);
+            if (custom_out_buf.length < need) {
+              [enc endEncoding];
+              return abort_render("Custom output buffer too small for export: need " + std::to_string(need) +
+                                  " bytes, have " + std::to_string(custom_out_buf.length));
+            }
+          }
+          [enc setBuffer:final_f4 offset:0 atIndex:0]; [enc setBuffer:target_out offset:0 atIndex:1];
+          [enc setBuffer:buf_audit_ offset:0 atIndex:2]; [enc setBytes:&cou length:sizeof(cou) atIndex:3];
+          dispatch_2d(enc, pack_16bit ? pso_pack16_f4_ : pso_pack8_f4_, out_w, out_h);
+          stats.dispatch_count += 1;
+
+          if (state.colorout.hdr_gainmap && !pack_16bit && buf_hdr_linear_f4_) {
+            const size_t gm_bytes = size_t(out_w) * out_h;
+            if (!buf_hdr_gainmap_u8_ || alloc_hdr_gainmap_bytes_ < gm_bytes) {
+              buf_hdr_gainmap_u8_ = [device_ newBufferWithLength:gm_bytes options:MTLResourceStorageModeShared];
+              alloc_hdr_gainmap_bytes_ = gm_bytes;
+            }
+            HdrGainMapUniforms gmu{};
+            gmu.out_w = out_w; gmu.out_h = out_h;
+            gmu.hdr_w = work_w; gmu.hdr_h = work_h;
+            gmu.transfer_mode = cou.transfer_mode;
+            gmu.max_ev = std::clamp(state.colorout.hdr_headroom_ev, 0.5f, 4.0f);
+            gmu.offset_k = 0.015625f;
+            gmu.knee = 0.85f;
+            set_mat3_rows(gmu.row0, gmu.row1, gmu.row2, omat);
+            if (ocs == OutputColorSpace::DisplayP3) {
+              gmu.lum_w = simd_float4{0.2289746f, 0.6917385f, 0.0792869f, 0.0f};
+            } else if (ocs == OutputColorSpace::AdobeRGB) {
+              gmu.lum_w = simd_float4{0.2973449f, 0.6273636f, 0.0752915f, 0.0f};
+            } else if (ocs == OutputColorSpace::Rec2020) {
+              gmu.lum_w = simd_float4{0.2627002f, 0.6779981f, 0.0593017f, 0.0f};
+            } else {
+              gmu.lum_w = simd_float4{0.2126729f, 0.7151522f, 0.0721750f, 0.0f};
+            }
+            [enc setBuffer:target_out offset:0 atIndex:0];
+            [enc setBuffer:buf_hdr_linear_f4_ offset:0 atIndex:1];
+            [enc setBuffer:buf_hdr_gainmap_u8_ offset:0 atIndex:2];
+            [enc setBytes:&gmu length:sizeof(gmu) atIndex:3];
+            dispatch_2d(enc, pso_hdr_gainmap_f4_, out_w, out_h);
+            stats.dispatch_count += 1;
+          }
         }
       }
       [enc endEncoding];

@@ -3,12 +3,14 @@
 #include "core/lut_loader.h"
 #include "core/raw_loader.h"
 #include "core/types.h"
+#include "metal/gpu_uniforms.h"
 #include "metal/shader_fuser.h"
 #include "silicon/ane_engine.h"
 #include "silicon/neural_denoise_sr.h"
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -21,14 +23,6 @@ namespace bt {
 std::string resolve_metallib_path(const std::string& explicit_hint = "");
 
 #ifdef __OBJC__
-// Stage 2.5 ashift+lens warp params (shared with the Metal kernel struct
-// AShiftLensUniforms; also drives the AI mask preview/sensor geometry).
-struct AShiftLensUniformsGPU {
-  uint32_t src_w, src_h, dst_w, dst_h;
-  float h_row0[4], h_row1[4], h_row2[4];
-  float k1, k2, tca_r, tca_b, vig_corr, par, lens_sharpness, _pad1;
-};
-
 class MetalEngine {
  public:
   MetalEngine();
@@ -174,7 +168,7 @@ class MetalEngine {
                                 uint32_t sensor_src_h = 0,
                                 uint32_t flip_mode = 1,
                                 const CropParams& crop = CropParams{},
-                                const AShiftLensUniformsGPU* geo_alu = nullptr,
+                                const AShiftLensUniforms* geo_alu = nullptr,
                                 bool geo_has_warp = false);
   // Rebuilds the camera -> Rec2020 matrix for the WB the render will actually
   // apply. On a DNG with two calibrations an overridden white balance must move
@@ -188,10 +182,20 @@ class MetalEngine {
                                 bool include_colorin,
                                 bool has_exp_mask,
                                 bool has_cb_mask,
+                                bool pack_16bit,
                                 uint32_t out_mode_bit,
                                 uint32_t& out_stage_bits,
                                 uint32_t& out_mask_bits,
                                 FusedPointwiseUniforms& u) const;
+  void fill_colorin_stage(FusedPointwiseUniforms& u) const;
+  void fill_exposure_stage(const ExposureParams& ep, bool has_mask, FusedPointwiseUniforms& u) const;
+  void fill_toneequal_stage(const ToneEqualParams& te, FusedPointwiseUniforms& u) const;
+  void fill_channelmixer_stage(const ChannelMixerRGBParams& cm, FusedPointwiseUniforms& u) const;
+  void fill_colorequal_stage(const ColorEqualParams& ce, FusedPointwiseUniforms& u) const;
+  void fill_colorbalancergb_stage(const ColorBalanceRGBParams& cb, bool has_mask, FusedPointwiseUniforms& u) const;
+  uint32_t fill_creative_tail_stages(const PipeState& state, bool allow_tonemappers, FusedPointwiseUniforms& u) const;
+  void fill_grain_dither_stage(const PipeState& state, bool pack_16bit, FusedPointwiseUniforms& u) const;
+  void fill_colorout_stage(const PipeState& state, uint32_t out_mode_bit, FusedPointwiseUniforms& u) const;
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
@@ -232,9 +236,13 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_ai_mask_preview_sample_ = nil;
   // Photo-domain AI preview snapshot (pre-grade sensor frame, one per render).
   id<MTLBuffer> buf_ai_preview_f4_ = nil;
+  id<MTLBuffer> buf_ai_preview_bgra_ = nil;
   uint32_t ai_preview_w_ = 0, ai_preview_h_ = 0;
+  uint32_t ai_preview_bgra_w_ = 0, ai_preview_bgra_h_ = 0;
   bool ai_preview_valid_ = false;
+  bool ai_preview_bgra_valid_ = false;
   uint64_t ai_preview_geo_key_ = 0;  // Stage 2.5 ashift/lens/crop/flip geometry guard
+  uint64_t ai_preview_bgra_key_ = 0;
   float ai_preview_exposure_ = 1.0f;
   id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_sensor_refine_ = nil;
@@ -302,6 +310,43 @@ class MetalEngine {
   id<MTLBuffer> buf_te_q4_a_ = nil;
   id<MTLBuffer> buf_te_q4_b_ = nil;
   id<MTLTexture> tex_te_q4_ = nil;
+
+  // Pooled mask shape/vertex MTLBuffers + scratch host vectors (zero alloc across scrub!)
+  struct MaskBufferPool {
+    std::vector<id<MTLBuffer>> shape_bufs;
+    std::vector<id<MTLBuffer>> vert_bufs;
+    std::vector<MaskShapeF32> scratch_shapes;
+    std::vector<float> scratch_verts;
+    size_t cursor = 0;
+  };
+  MaskBufferPool mask_pool_;
+
+  // Memoized CAT16 / AgX / Sigmoid / ColorOut uniform matrices across scrub frames
+  struct MatrixMemo {
+    bool agx_valid = false;
+    bool agx_disable_primaries = false;
+    int32_t agx_base_primaries = 0;
+    float agx_key[14] = {};
+    float agx_inset[9] = {};
+    float agx_outset[9] = {};
+
+    bool sig_valid = false;
+    float sig_key[3] = {};
+    float sig_inset[9] = {};
+    float sig_outset[9] = {};
+
+    bool chmix_valid = false;
+    int32_t chmix_adapt = 0;
+    float chmix_xy[2] = {};
+    float chmix_in[9] = {};
+    float chmix_out[9] = {};
+
+    bool colorout_valid = false;
+    int32_t colorout_key = -1;
+    float colorout_ox[9] = {};
+    float colorout_ix[9] = {};
+  };
+  mutable MatrixMemo matrix_memo_;
 
   // DAG node-level dirty tracking
   bool demosaic_cache_valid_ = false;

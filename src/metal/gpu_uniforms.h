@@ -1,0 +1,821 @@
+#pragma once
+
+// =============================================================================
+// Blazingtable v0.9.4 — Single Host/Device Metal Uniform Layout Header
+//
+// Included by both host Objective-C++ (`metal_engine.*`, `shader_fuser.*`)
+// and all Metal 3.2 compute shaders (`*.metal`). Using `simd_float4` /
+// `simd_uint4` on host and `float4` / `uint4` on device guarantees identical
+// 16-byte alignment, and the host-side `static_assert` locks below make
+// host/device uniform drift a compile-time error.
+// =============================================================================
+
+#ifdef __METAL_VERSION__
+#include <metal_stdlib>
+using namespace metal;
+#define BT_UINT   uint
+#define BT_INT    int
+#define BT_UCHAR  uchar
+#define BT_FLOAT4 float4
+#define BT_UINT4  uint4
+#else
+#include <cstddef>
+#include <cstdint>
+#include <simd/simd.h>
+#define BT_UINT   uint32_t
+#define BT_INT    int32_t
+#define BT_UCHAR  uint8_t
+#define BT_FLOAT4 simd_float4
+#define BT_UINT4  simd_uint4
+namespace bt {
+#endif
+
+// -----------------------------------------------------------------------------
+// Stage bitmask for fused pointwise execution (canonical pipeline order)
+// -----------------------------------------------------------------------------
+enum FusedStageBits : BT_UINT {
+  STAGE_COLORIN          = 1u << 0,
+  STAGE_EXPOSURE         = 1u << 1,
+  STAGE_TONEEQUAL        = 1u << 2,
+  STAGE_CHANNELMIXER     = 1u << 3,
+  STAGE_PRIMARIES        = 1u << 4,
+  STAGE_RGBLEVELS        = 1u << 5,
+  STAGE_COLOREQUAL       = 1u << 6,
+  STAGE_COLORBALANCERGB  = 1u << 7,
+  STAGE_COLORHARMONIZER  = 1u << 8,
+  STAGE_NEGADOCTOR       = 1u << 9,
+  STAGE_MONOCHROME       = 1u << 10,
+  STAGE_COLORCONTRAST    = 1u << 11,
+  STAGE_SPLITTONING      = 1u << 12,
+  STAGE_GRADUATEDND      = 1u << 13,
+  STAGE_VIGNETTE         = 1u << 14,
+  STAGE_SIGMOID          = 1u << 15,
+  STAGE_AGX              = 1u << 16,
+  STAGE_FILMICRGB        = 1u << 17,
+  STAGE_SPEKTRAFILM      = 1u << 18,
+  STAGE_GRAIN_DITHER     = 1u << 19,
+  STAGE_COLOROUT_PACK16  = 1u << 20,
+  STAGE_COLOROUT_PACK8   = 1u << 21,
+  STAGE_COLOROUT_BLIT    = 1u << 22,
+};
+
+// -----------------------------------------------------------------------------
+// Demosaic, Geometry, Masking & Spatial Uniforms
+// -----------------------------------------------------------------------------
+struct RawPrepFP32Uniforms {
+  BT_UINT raw_width;
+  BT_UINT raw_height;
+  BT_UINT crop_left;
+  BT_UINT crop_top;
+  BT_UINT out_width;
+  BT_UINT out_height;
+  BT_UINT cfa_pattern;
+  BT_UINT hl_enabled;
+  BT_FLOAT4 black;
+  BT_FLOAT4 wb_mul;
+  float white;
+  float hl_clip;
+  float rcd_inv_scale;
+  float _pad;
+};
+
+struct XTransPrepUniforms {
+  BT_UINT raw_width;
+  BT_UINT raw_height;
+  BT_UINT crop_left;
+  BT_UINT crop_top;
+  BT_UINT out_width;
+  BT_UINT out_height;
+  BT_UINT hl_enabled;
+  BT_UINT _pad0;
+  BT_FLOAT4 black;       // per channel: x=R, y=G, z=B
+  BT_FLOAT4 wb_mul;      // per channel: x=R, y=G, z=B
+  float white;
+  float hl_clip;
+  float rcd_inv_scale;   // unused here, kept for shared uniform parity
+  float _pad1;
+  BT_UCHAR xtrans[36];   // 6x6 CFA tags: 0=R, 1=G, 2=B
+  BT_UCHAR _pad2[12];
+};
+
+struct FlipCropUniforms {
+  BT_UINT src_w;
+  BT_UINT src_h;
+  BT_UINT dst_w;
+  BT_UINT dst_h;
+  BT_UINT flip_mode;     // 0=none, 3=180, 5=90CCW(EXIF 8), 6=90CW(EXIF 6)
+  BT_UINT aa_mode;       // 0=bilinear, 1=Lanczos-2 anti-aliased prefilter
+  float cx;              // normalized crop [0..1] in upright space
+  float cy;
+  float cw;
+  float ch;
+};
+
+struct MaskShapeF32 {
+  BT_UINT kind;          // 0=Circle, 1=Ellipse, 2=Gradient, 3=Brush, 4=Path
+  BT_UINT pt_offset;
+  BT_UINT pt_count;
+  BT_UINT state;         // bit2=INVERSE, bit3=UNION, bit4=INTERSECT, bit5=DIFF
+  float cx;
+  float cy;
+  float rx;
+  float ry;
+  float rotation;
+  float feather;
+  float opacity;
+  float _pad;
+};
+
+struct MaskEvalUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT mask_mode;     // bit1=drawn, bit2=parametric, bit3=raster
+  BT_UINT mask_combine;  // bit0=invert_output, bit1=inclusive(OR)
+  BT_UINT shape_count;
+  BT_UINT blendif;       // bitmask of active parametric channels
+  BT_UINT raster_w;
+  BT_UINT raster_h;
+  BT_UINT raster_invert;
+  BT_UINT flip_mode;
+  float opacity;         // 0..1
+  float crop_cx;
+  float crop_cy;
+  float crop_cw;
+  float crop_ch;
+  float feather_radius;  // blendop v14 feathering_radius (px, guided)
+  float blur_radius;     // blendop v14 blur_radius (px, plain)
+  float _align_pad[3];   // explicit 12B pad so blendif_params sits at byte 80
+  BT_FLOAT4 blendif_params[16];  // [min, low, high, max] per channel
+  float blendif_boost[16];
+};
+
+struct MaskBlurUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_INT radius;         // px, clamped by host
+  BT_UINT dir;           // 0=horizontal, 1=vertical
+  BT_UINT guided;        // 1=guided by guide image (feathering_radius)
+  float inv_sigma_s;
+  float inv_sigma_r;
+  float _pad;
+};
+
+struct CombineAiDrawnMaskUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT combine_op;    // 0=union, 1=intersection, 2=difference, 3=exclusion
+  BT_UINT invert_out;    // 1=invert result before opacity
+  float opacity;
+  float _pad0;
+  float _pad1;
+  float _pad2;
+};
+
+struct SpatialF32Uniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT param0;
+  BT_UINT param1;
+  float f0;
+  float f1;
+  float f2;
+  float f3;
+};
+
+struct ToneEqUniforms {
+  BT_UINT full_w;
+  BT_UINT full_h;
+  BT_UINT map_w;
+  BT_UINT map_h;
+  float exposure_boost;
+  float sigma_range;
+  float _pad0;
+  float _pad1;
+};
+
+// -----------------------------------------------------------------------------
+// Standalone Pointwise & ColorOut Uniforms
+// -----------------------------------------------------------------------------
+struct ExposureInstUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT has_mask;
+  BT_UINT blend_mode;    // 3=normal, 9=multiply, 19=luminance
+  float black;
+  float scale;           // exp2(ev)
+  float opacity;
+  float _pad;
+};
+
+struct ColorInUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT has_tc;
+  BT_UINT _pad0;
+  BT_FLOAT4 row0;
+  BT_FLOAT4 row1;
+  BT_FLOAT4 row2;
+  BT_UINT4 hsm_dims;
+  BT_UINT4 look_dims;
+  float flare_k;
+  float flare_s;
+  float flare_a;
+  float _pad2;
+};
+
+struct Mat3Uniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT has_mask;
+  BT_UINT clip_neg;
+  BT_FLOAT4 row0;
+  BT_FLOAT4 row1;
+  BT_FLOAT4 row2;
+  float gamut;
+  float opacity;
+  float _pad0;
+  float _pad1;
+};
+
+struct ColorEqualUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT has_mask;
+  float opacity;
+  float threshold;
+  float smoothing_hue;
+  float hue_shift_rad;
+  float _pad0;
+  float sat[8];
+  float hue[8];          // radians
+  float bright[8];
+};
+
+struct ColorBalanceRGBUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT has_mask;
+  BT_UINT blend_mode;
+  float opacity;
+  float shadows_Y, shadows_C, shadows_H;
+  float midtones_Y, midtones_C, midtones_H;
+  float highlights_Y, highlights_C, highlights_H;
+  float global_Y, global_C, global_H;
+  float shadows_weight;
+  float white_fulcrum;
+  float highlights_weight;
+  float chroma_shadows, chroma_midtones, chroma_highlights, chroma_global;
+  float sat_shadows, sat_midtones, sat_highlights, sat_global;
+  float brill_shadows, brill_midtones, brill_highlights, brill_global;
+  float mask_grey_fulcrum;
+  float vibrance;
+  float grey_fulcrum;
+  float contrast;
+  float hue_angle_rad;
+  BT_UINT sat_formula;   // 0=linear Rec2020, 1=Oklab (default)
+  BT_UINT _pad0;
+  BT_UINT _pad1;
+};
+
+struct AgXUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  float look_lift;
+  float look_slope;
+  float look_brightness;
+  float look_saturation;
+  float look_hue_mix;
+  float black_ev;
+  float white_ev;
+  float pivot_x;
+  float pivot_y;
+  float contrast;
+  float toe_power;
+  float shoulder_power;
+  float gamma;
+  float target_black;
+  float target_white;
+  float chroma_gain;
+  float _pad1;
+  float _pad2;
+  BT_FLOAT4 inset_row0;
+  BT_FLOAT4 inset_row1;
+  BT_FLOAT4 inset_row2;
+  BT_FLOAT4 outset_row0;
+  BT_FLOAT4 outset_row1;
+  BT_FLOAT4 outset_row2;
+};
+
+struct SigmoidUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT color_processing;  // 0=per_channel, 1=rgb_ratio
+  float contrast;
+  float skew;
+  float white_target;
+  float black_target;
+  float hue_preservation;
+  BT_FLOAT4 inset_row0;
+  BT_FLOAT4 inset_row1;
+  BT_FLOAT4 inset_row2;
+  BT_FLOAT4 outset_row0;
+  BT_FLOAT4 outset_row1;
+  BT_FLOAT4 outset_row2;
+};
+
+struct FilmicUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  float grey_source;
+  float black_ev;
+  float white_ev;
+  float contrast;
+  float saturation;
+  float output_power;
+};
+
+struct ToneEqApplyF32Uniforms {
+  BT_UINT width;
+  BT_UINT height;
+  float ev[9];
+  float exposure_boost;
+  BT_UINT has_mask;
+  float opacity;
+  float _pad0;
+  float _pad1;
+};
+
+struct ColorOutUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT transfer_mode; // 0=sRGB/P3, 1=AdobeRGB, 2=Rec2020, 3=linear, 4=EDR, 5=PQ
+  BT_UINT flags;         // bit0=clipping_zebras, bits8..15=edr_headroom_q4
+  BT_FLOAT4 row0;
+  BT_FLOAT4 row1;
+  BT_FLOAT4 row2;
+  BT_FLOAT4 ox0;
+  BT_FLOAT4 ox1;
+  BT_FLOAT4 ox2;
+  BT_FLOAT4 ix0;
+  BT_FLOAT4 ix1;
+  BT_FLOAT4 ix2;
+};
+
+struct HdrGainMapUniforms {
+  BT_UINT out_w;
+  BT_UINT out_h;
+  BT_UINT hdr_w;
+  BT_UINT hdr_h;
+  BT_UINT transfer_mode;
+  float max_ev;
+  float offset_k;
+  float knee;
+  BT_FLOAT4 row0;
+  BT_FLOAT4 row1;
+  BT_FLOAT4 row2;
+  BT_FLOAT4 lum_w;
+};
+
+// -----------------------------------------------------------------------------
+// AI Mask Bridge Uniforms
+// -----------------------------------------------------------------------------
+struct AiPreviewUniforms {
+  BT_UINT src_w;
+  BT_UINT src_h;
+  BT_UINT dst_w;
+  BT_UINT dst_h;
+  float exposure;
+  float _pad0;
+  float _pad1;
+  float _pad2;
+};
+
+struct AiMaskPreviewSampleUniforms {
+  BT_UINT dst_w;
+  BT_UINT dst_h;
+  BT_UINT src_w;
+  BT_UINT src_h;
+  BT_UINT flip_mode;
+  BT_UINT _pad0;
+  BT_UINT _pad1;
+  BT_UINT _pad2;
+  BT_FLOAT4 crop;
+  BT_FLOAT4 row0;
+  BT_FLOAT4 row1;
+  BT_FLOAT4 row2;
+  float exposure;
+  float _pad3;
+  float _pad4;
+  float _pad5;
+  BT_UINT has_geo_warp;
+  BT_UINT _pad6;
+  BT_UINT _pad7;
+  BT_UINT _pad8;
+  BT_FLOAT4 geo_row0;
+  BT_FLOAT4 geo_row1;
+  BT_FLOAT4 geo_row2;
+  float par;
+  float k1;
+  float k2;
+  float _pad9;
+};
+
+struct AiMaskRefineUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT raw_mask_w;
+  BT_UINT raw_mask_h;
+  BT_UINT invert;
+  BT_UINT has_box;
+  BT_UINT has_fg_seed;
+  BT_UINT _pad0;
+  float feather;
+  float opacity;
+  float _align_pad[2];   // explicit 8B pad so box sits at byte 48
+  BT_FLOAT4 box;
+  BT_FLOAT4 fg_color;
+  BT_FLOAT4 bg_color;
+};
+
+struct AiMaskSensorRefineUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT src_w;
+  BT_UINT src_h;
+  BT_UINT raw_mask_w;
+  BT_UINT raw_mask_h;
+  BT_UINT flip_mode;
+  BT_UINT invert;
+  BT_UINT has_box;
+  BT_UINT has_fg_seed;
+  float feather;
+  float _pad0;
+  BT_FLOAT4 crop;
+  BT_FLOAT4 box;
+  BT_FLOAT4 fg_color;
+  BT_FLOAT4 bg_color;
+  BT_UINT has_geo_warp;
+  BT_UINT _pad1;
+  BT_UINT _pad1a;
+  BT_UINT _pad1b;
+  BT_FLOAT4 geo_row0;
+  BT_FLOAT4 geo_row1;
+  BT_FLOAT4 geo_row2;
+  float par;
+  float k1;
+  float k2;
+  float _pad2;
+};
+
+// -----------------------------------------------------------------------------
+// Modern Spatial/Geo/LUT IOP Uniforms
+// -----------------------------------------------------------------------------
+struct HotPixelsUniforms {
+  BT_UINT raw_width;
+  BT_UINT raw_height;
+  float threshold;
+  float strength;
+};
+
+struct CaCorrectRgbUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  float radius;
+  float strength;
+};
+
+struct AShiftLensUniforms {
+  BT_UINT src_w;
+  BT_UINT src_h;
+  BT_UINT dst_w;
+  BT_UINT dst_h;
+  BT_FLOAT4 h_row0;
+  BT_FLOAT4 h_row1;
+  BT_FLOAT4 h_row2;
+  float k1;
+  float k2;
+  float tca_r;
+  float tca_b;
+  float vig_corr;
+  float par;
+  float lens_sharpness;
+  float _pad1;
+};
+
+struct LensSharpUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  float strength;
+  float _pad0;
+};
+
+struct HazeUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  float strength;
+  float distance;
+  BT_FLOAT4 airlight;
+};
+
+struct Lut3DUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT colorspace;    // 0=sRGB, 1=AdobeRGB, 2=Rec2020
+  BT_UINT has_mask;
+  float opacity;
+  float _pad0;
+  float _pad1;
+  float _pad2;
+  BT_FLOAT4 dom_min;
+  BT_FLOAT4 dom_max;
+};
+
+struct LocalContrastUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT mode;          // 0=contrastntexture, 1=bilat, 2=sharpen, 3=highpass, 4=lowpass, 5=soften
+  BT_UINT radius;
+  float f0;
+  float f1;
+  float f2;
+  float f3;
+};
+
+struct BlurCensorUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT mode;          // 0=gaussian/lens, 1=motion, 2=censorize
+  BT_UINT radius;
+  float angle_rad;
+  float pixelate;
+  BT_UINT has_mask;
+  float opacity;
+};
+
+struct GrainDitherUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT grain_en;
+  BT_UINT dither_en;
+  float grain_strength;
+  float grain_scale;
+  float midtones_bias;
+  float dither_amp;
+};
+
+struct BordersUniforms {
+  BT_UINT src_w;
+  BT_UINT src_h;
+  BT_UINT dst_w;
+  BT_UINT dst_h;
+  BT_UINT off_x;
+  BT_UINT off_y;
+  BT_UINT _pad0;
+  BT_UINT _pad1;
+  BT_FLOAT4 fill_color;
+};
+
+// -----------------------------------------------------------------------------
+// Fused Pointwise Graph Uniforms (Precompiled Function-Constant Pipeline)
+// -----------------------------------------------------------------------------
+struct FusedPointwiseUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT flags;
+  BT_UINT mask_flags;
+
+  BT_UINT transfer_mode;
+  BT_UINT sig_color_proc;
+  BT_UINT exp_blend_mode;
+  BT_UINT cb_blend_mode;
+
+  float te_ev[9];
+  float te_exposure_boost;
+  float _pad_te[2];
+
+  float exp_black;
+  float exp_scale;
+  float exp_opacity;
+  float _pad_exp;
+
+  BT_FLOAT4 cam_r0;
+  BT_FLOAT4 cam_r1;
+  BT_FLOAT4 cam_r2;
+
+  BT_FLOAT4 cm_r0;
+  BT_FLOAT4 cm_r1;
+  BT_FLOAT4 cm_r2;
+  float chmix_clip;
+  float chmix_opacity;
+  float _pad_cm[2];
+
+  BT_FLOAT4 pr_r0;
+  BT_FLOAT4 pr_r1;
+  BT_FLOAT4 pr_r2;
+  BT_FLOAT4 primaries_tint;
+
+  BT_FLOAT4 lv_black;
+  BT_FLOAT4 lv_gamma;
+  BT_FLOAT4 lv_white;
+
+  float ce_threshold;
+  float ce_smoothing;
+  float ce_hue_shift;
+  float ce_opacity;
+  float ce_sat[8];
+  float ce_hue[8];
+  float ce_bright[8];
+
+  float cb_shadows_Y, cb_shadows_C, cb_shadows_H, cb_shadows_weight;
+  float cb_midtones_Y, cb_midtones_C, cb_midtones_H, cb_mask_grey;
+  float cb_highlights_Y, cb_highlights_C, cb_highlights_H, cb_highlights_weight;
+  float cb_global_Y, cb_global_C, cb_global_H, cb_opacity;
+  float cb_chroma_sh, cb_chroma_mi, cb_chroma_hi, cb_chroma_gl;
+  float cb_sat_sh, cb_sat_mi, cb_sat_hi, cb_sat_gl;
+  float cb_brill_sh, cb_brill_mi, cb_brill_hi, cb_brill_gl;
+  float cb_vibrance, cb_grey_fulcrum, cb_contrast, cb_hue_rad;
+
+  float harm_anchor_rad, harm_pull, harm_neutral_prot, mono_highlights;
+  float mono_a, mono_b, cc_a_steep, cc_b_steep;
+  float split_sh_h, split_sh_s, split_hi_h, split_hi_s;
+  float split_balance, neg_dmax, neg_black, neg_gamma;
+  BT_FLOAT4 neg_dmin;
+  BT_FLOAT4 neg_wb;
+
+  float gnd_density, gnd_hardness, gnd_rot_rad, gnd_offset;
+  float vig_scale, vig_falloff, vig_brightness, vig_sat;
+  float vig_cx, vig_cy, vig_ratio, _pad_v;
+
+  float agx_lift, agx_slope, agx_brightness, agx_sat;
+  float agx_black_ev, agx_white_ev, agx_pivot_x, agx_pivot_y;
+  float agx_contrast, agx_toe_p, agx_sh_p, agx_gamma;
+  float agx_target_black, agx_target_white, agx_hue_mix, agx_chroma_gain;
+  BT_FLOAT4 agx_in0, agx_in1, agx_in2;
+  BT_FLOAT4 agx_out0, agx_out1, agx_out2;
+
+  float sig_contrast, sig_skew, sig_white, sig_black;
+  float sig_hue_pres, _pad_sig0, _pad_sig1, _pad_sig2;
+  BT_FLOAT4 sig_in0, sig_in1, sig_in2;
+  BT_FLOAT4 sig_out0, sig_out1, sig_out2;
+
+  float filmic_grey, filmic_black_ev, filmic_white_ev, filmic_contrast;
+  float filmic_sat, filmic_out_pow, spektra_contrast, spektra_sat;
+
+  BT_FLOAT4 out_r0, out_r1, out_r2;
+  BT_FLOAT4 out_ox0, out_ox1, out_ox2;
+  BT_FLOAT4 out_ix0, out_ix1, out_ix2;
+
+  BT_UINT cb_sat_formula, _pad_cb0, _pad_cb1, _pad_cb2;
+  BT_UINT4 dng_hsm_dims;
+  BT_UINT4 dng_look_dims;
+  BT_UINT dng_has_tc;
+  float dng_flare_k;
+  float dng_flare_s;
+  float dng_flare_a;
+
+  BT_UINT grain_en, dither_en;
+  float grain_strength, grain_scale, midtones_bias, dither_amp;
+  float _pad_gd0, _pad_gd1;
+};
+
+#ifndef __METAL_VERSION__
+
+// -----------------------------------------------------------------------------
+// Compile-Time Host/Device Layout Locks (Zero Implicit Alignment Drift)
+// -----------------------------------------------------------------------------
+static_assert(offsetof(RawPrepFP32Uniforms, black) == 32 &&
+              offsetof(RawPrepFP32Uniforms, wb_mul) == 48 &&
+              sizeof(RawPrepFP32Uniforms) == 80,
+              "RawPrepFP32Uniforms layout mismatch");
+
+static_assert(offsetof(XTransPrepUniforms, black) == 32 &&
+              offsetof(XTransPrepUniforms, wb_mul) == 48 &&
+              offsetof(XTransPrepUniforms, xtrans) == 80 &&
+              sizeof(XTransPrepUniforms) == 128,
+              "XTransPrepUniforms layout mismatch");
+
+static_assert(sizeof(FlipCropUniforms) == 40, "FlipCropUniforms size mismatch");
+static_assert(sizeof(MaskShapeF32) == 48, "MaskShapeF32 size mismatch");
+
+static_assert(offsetof(MaskEvalUniforms, blendif_params) == 80 &&
+              offsetof(MaskEvalUniforms, blendif_boost) == 336 &&
+              sizeof(MaskEvalUniforms) == 400,
+              "MaskEvalUniforms layout mismatch");
+
+static_assert(sizeof(MaskBlurUniforms) == 32, "MaskBlurUniforms size mismatch");
+static_assert(sizeof(CombineAiDrawnMaskUniforms) == 32, "CombineAiDrawnMaskUniforms size mismatch");
+static_assert(sizeof(SpatialF32Uniforms) == 32, "SpatialF32Uniforms size mismatch");
+static_assert(sizeof(ToneEqUniforms) == 32, "ToneEqUniforms size mismatch");
+static_assert(sizeof(ExposureInstUniforms) == 32, "ExposureInstUniforms size mismatch");
+
+static_assert(offsetof(ColorInUniforms, row0) == 16 &&
+              offsetof(ColorInUniforms, hsm_dims) == 64 &&
+              offsetof(ColorInUniforms, look_dims) == 80 &&
+              sizeof(ColorInUniforms) == 112,
+              "ColorInUniforms layout mismatch");
+
+static_assert(offsetof(Mat3Uniforms, row0) == 16 &&
+              sizeof(Mat3Uniforms) == 80,
+              "Mat3Uniforms layout mismatch");
+
+static_assert(offsetof(ColorEqualUniforms, sat) == 32 &&
+              sizeof(ColorEqualUniforms) == 128,
+              "ColorEqualUniforms layout mismatch");
+
+static_assert(sizeof(ColorBalanceRGBUniforms) == 160, "ColorBalanceRGBUniforms size mismatch");
+
+static_assert(offsetof(AgXUniforms, inset_row0) == 80 &&
+              offsetof(AgXUniforms, outset_row0) == 128 &&
+              sizeof(AgXUniforms) == 176,
+              "AgXUniforms layout mismatch");
+
+static_assert(offsetof(SigmoidUniforms, inset_row0) == 32 &&
+              offsetof(SigmoidUniforms, outset_row0) == 80 &&
+              sizeof(SigmoidUniforms) == 128,
+              "SigmoidUniforms layout mismatch");
+
+static_assert(sizeof(FilmicUniforms) == 32, "FilmicUniforms size mismatch");
+static_assert(sizeof(ToneEqApplyF32Uniforms) == 64, "ToneEqApplyF32Uniforms size mismatch");
+
+static_assert(offsetof(ColorOutUniforms, row0) == 16 &&
+              offsetof(ColorOutUniforms, ox0) == 64 &&
+              offsetof(ColorOutUniforms, ix0) == 112 &&
+              sizeof(ColorOutUniforms) == 160,
+              "ColorOutUniforms layout mismatch");
+
+static_assert(offsetof(HdrGainMapUniforms, row0) == 32 &&
+              sizeof(HdrGainMapUniforms) == 96,
+              "HdrGainMapUniforms layout mismatch");
+
+static_assert(sizeof(AiPreviewUniforms) == 32, "AiPreviewUniforms size mismatch");
+
+static_assert(offsetof(AiMaskPreviewSampleUniforms, crop) == 32 &&
+              offsetof(AiMaskPreviewSampleUniforms, row0) == 48 &&
+              offsetof(AiMaskPreviewSampleUniforms, row1) == 64 &&
+              offsetof(AiMaskPreviewSampleUniforms, row2) == 80 &&
+              offsetof(AiMaskPreviewSampleUniforms, geo_row0) == 128 &&
+              offsetof(AiMaskPreviewSampleUniforms, par) == 176 &&
+              sizeof(AiMaskPreviewSampleUniforms) == 192,
+              "AiMaskPreviewSampleUniforms layout mismatch");
+
+static_assert(offsetof(AiMaskRefineUniforms, box) == 48 &&
+              offsetof(AiMaskRefineUniforms, fg_color) == 64 &&
+              offsetof(AiMaskRefineUniforms, bg_color) == 80 &&
+              sizeof(AiMaskRefineUniforms) == 96,
+              "AiMaskRefineUniforms layout mismatch");
+
+static_assert(offsetof(AiMaskSensorRefineUniforms, crop) == 48 &&
+              offsetof(AiMaskSensorRefineUniforms, box) == 64 &&
+              offsetof(AiMaskSensorRefineUniforms, fg_color) == 80 &&
+              offsetof(AiMaskSensorRefineUniforms, bg_color) == 96 &&
+              offsetof(AiMaskSensorRefineUniforms, geo_row0) == 128 &&
+              offsetof(AiMaskSensorRefineUniforms, geo_row1) == 144 &&
+              offsetof(AiMaskSensorRefineUniforms, geo_row2) == 160 &&
+              offsetof(AiMaskSensorRefineUniforms, par) == 176 &&
+              sizeof(AiMaskSensorRefineUniforms) == 192,
+              "AiMaskSensorRefineUniforms layout mismatch");
+
+static_assert(sizeof(HotPixelsUniforms) == 16, "HotPixelsUniforms size mismatch");
+static_assert(sizeof(CaCorrectRgbUniforms) == 16, "CaCorrectRgbUniforms size mismatch");
+
+static_assert(offsetof(AShiftLensUniforms, h_row0) == 16 &&
+              sizeof(AShiftLensUniforms) == 96,
+              "AShiftLensUniforms layout mismatch");
+
+static_assert(sizeof(LensSharpUniforms) == 16, "LensSharpUniforms size mismatch");
+static_assert(offsetof(HazeUniforms, airlight) == 16 && sizeof(HazeUniforms) == 32, "HazeUniforms layout mismatch");
+static_assert(offsetof(Lut3DUniforms, dom_min) == 32 && sizeof(Lut3DUniforms) == 64, "Lut3DUniforms layout mismatch");
+static_assert(sizeof(LocalContrastUniforms) == 32, "LocalContrastUniforms size mismatch");
+static_assert(sizeof(BlurCensorUniforms) == 32, "BlurCensorUniforms size mismatch");
+static_assert(sizeof(GrainDitherUniforms) == 32, "GrainDitherUniforms size mismatch");
+static_assert(offsetof(BordersUniforms, fill_color) == 32 && sizeof(BordersUniforms) == 48, "BordersUniforms layout mismatch");
+
+static_assert(offsetof(FusedPointwiseUniforms, cam_r0) == 96 &&
+              offsetof(FusedPointwiseUniforms, cm_r0) == 144 &&
+              offsetof(FusedPointwiseUniforms, pr_r0) == 208 &&
+              offsetof(FusedPointwiseUniforms, lv_black) == 272 &&
+              offsetof(FusedPointwiseUniforms, ce_threshold) == 320 &&
+              offsetof(FusedPointwiseUniforms, cb_shadows_Y) == 432 &&
+              offsetof(FusedPointwiseUniforms, neg_dmin) == 624 &&
+              offsetof(FusedPointwiseUniforms, gnd_density) == 656 &&
+              offsetof(FusedPointwiseUniforms, agx_lift) == 704 &&
+              offsetof(FusedPointwiseUniforms, agx_in0) == 768 &&
+              offsetof(FusedPointwiseUniforms, sig_contrast) == 864 &&
+              offsetof(FusedPointwiseUniforms, sig_in0) == 896 &&
+              offsetof(FusedPointwiseUniforms, filmic_grey) == 992 &&
+              offsetof(FusedPointwiseUniforms, out_r0) == 1024 &&
+              offsetof(FusedPointwiseUniforms, cb_sat_formula) == 1168 &&
+              offsetof(FusedPointwiseUniforms, dng_hsm_dims) == 1184 &&
+              offsetof(FusedPointwiseUniforms, dng_has_tc) == 1216 &&
+              offsetof(FusedPointwiseUniforms, grain_en) == 1232 &&
+              sizeof(FusedPointwiseUniforms) == 1264,
+              "FusedPointwiseUniforms layout mismatch");
+
+}  // namespace bt
+#endif
+
+#undef BT_UINT
+#undef BT_INT
+#undef BT_UCHAR
+#undef BT_FLOAT4
+#undef BT_UINT4

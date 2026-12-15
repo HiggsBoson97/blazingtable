@@ -1,41 +1,13 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "gpu_uniforms.h"
 
 // =============================================================================
-// Blazingtable v0.9.0 — Native Apple Silicon AI Mask Bridge & Guided Refine
+// Blazingtable v0.9.4 — Native Apple Silicon AI Mask Bridge & Guided Refine
 //   1. Fast Scene-Linear -> BGRA8 CoreML SAM 3.1 / BiRefNet v2 Preview Sampler
 //   2. Full-Res FP32 Edge-Aware Guided AI Mask Refinement (Upright & Sensor)
 //
 // Zero non-neural fallback kernels remain here;
 // all neural denoise & SR run via native CoreML (Ansel, SCUNet, RealPLKSR).
 // =============================================================================
-
-struct AiPreviewUniforms {
-  uint src_w;
-  uint src_h;
-  uint dst_w;
-  uint dst_h;
-  float exposure;
-  float _pad0;
-  float _pad1;
-  float _pad2;
-};
-
-struct AiMaskRefineUniforms {
-  uint width;
-  uint height;
-  uint raw_mask_w;
-  uint raw_mask_h;
-  uint invert;
-  uint has_box;
-  uint has_fg_seed;
-  uint _pad0;
-  float feather;
-  float opacity;
-  float4 box;       // x0, y0, x1, y1 normalized (only used for mode == "box")
-  float4 fg_color;  // unused (SAM 3.1 handles point prompts natively)
-  float4 bg_color;  // unused
-};
 
 static inline float3 rec2020_to_srgb_approx(float3 rgb) {
   float r =  1.6604910f * rgb.r - 0.5876411f * rgb.g - 0.0728499f * rgb.b;
@@ -50,38 +22,6 @@ static inline float3 rec2020_to_srgb_approx(float3 rgb) {
 // =============================================================================
 // 1. FAST SCENE-LINEAR FP32 -> BGRA8 PREVIEW FOR COREML SAM 3.1 + BIREFNET V2
 // =============================================================================
-struct AiMaskPreviewSampleUniforms {
-  uint dst_w;
-  uint dst_h;
-  uint src_w;
-  uint src_h;
-  uint flip_mode;
-  uint _pad0;
-  uint _pad1;
-  uint _pad2;
-  float4 crop;   // upright crop box (x0, y0, x1, y1), identity when disabled
-  float4 row0;
-  float4 row1;
-  float4 row2;
-  float exposure;
-  float _pad3;
-  float _pad4;
-  float _pad5;
-  // Stage 2.5 ashift+lens warp (filled from the SAME AShiftLensUniforms the render
-  // pipeline dispatches ashift_lens_warp_f4 with, via build_ashift_lens_uniforms).
-  // has_geo_warp == 0 reproduces the pre-v0.9.3 un-warped sampling bit-exactly.
-  uint has_geo_warp;
-  uint _pad6;
-  uint _pad7;
-  uint _pad8;
-  float4 geo_row0;
-  float4 geo_row1;
-  float4 geo_row2;
-  float par;
-  float k1;
-  float k2;
-  float _pad9;
-};
 
 kernel void ai_mask_preview_sample_f4(device const float4* src [[buffer(0)]],
                                       device float4* dst [[buffer(1)]],
@@ -239,42 +179,6 @@ kernel void ai_mask_guided_refine_f4(device const float4* img [[buffer(0)]],
                                          u.box, u.fg_color, u.bg_color, u.invert);
   mask_out[idx] = clamp(val * u.opacity, 0.0f, 1.0f);
 }
-
-struct AiMaskSensorRefineUniforms {
-  uint width;          // sensor-space output width  (rawprepare_width)
-  uint height;         // sensor-space output height (rawprepare_height)
-  uint src_w;          // guide image width  (sensor frame the engine rendered)
-  uint src_h;          // guide image height
-  uint raw_mask_w;
-  uint raw_mask_h;
-  uint flip_mode;
-  uint invert;
-  uint has_box;
-  uint has_fg_seed;
-  float feather;
-  float _pad0;
-  float4 crop;      // upright crop box (x0, y0, x1, y1)
-  float4 box;
-  float4 fg_color;
-  float4 bg_color;
-  // Stage 2.5 inverse geometry (only filled when has_geo_warp != 0): geo_row0..2
-  // hold the INVERSE of the ashift homography H (host-computed), par/k1/k2 match
-  // the forward AShiftLensUniforms so the canonical sensor matte tracks the same
-  // warp the render (and the AI preview) applied. Identity warp = legacy path.
-  uint has_geo_warp;
-  uint _pad1;
-  // Explicit pads so Metal matches the C++ AiMaskSensorRefineUniformsGPU
-  // field-for-field (zero implicit padding): geo_row0 sits at byte 128 in both.
-  uint _pad1a;
-  uint _pad1b;
-  float4 geo_row0;
-  float4 geo_row1;
-  float4 geo_row2;
-    float par;
-    float k1;
-    float k2;
-    float _pad2;
-};
 
 // Inverse of the Stage 2.5 forward map (out_uv -> unwarped crop uv): given an
 // UNWARPED crop-region uv, recover the warped out_uv whose ashift_lens_warp_f4
