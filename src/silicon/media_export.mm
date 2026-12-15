@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <arm_neon.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <sys/uio.h>
@@ -12,6 +13,7 @@
 #include <zlib.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -485,50 +487,371 @@ static std::vector<uint8_t> build_exif_tiff_blob(const ExportMetadata* meta,
   return out;
 }
 
-static bool write_all_fd(int fd, const uint8_t* p, size_t len) {
-  size_t off = 0;
-  while (off < len) {
-    const ssize_t n = ::write(fd, p + off, len - off);
+static bool write_all_iov(int fd, struct iovec* iov, int count) {
+  int idx = 0;
+  while (idx < count) {
+    const int batch = std::min(count - idx, 64);
+    const ssize_t n = ::writev(fd, iov + idx, batch);
     if (n < 0) {
       if (errno == EINTR) continue;
       return false;
     }
-    off += size_t(n);
+    size_t rem = size_t(n);
+    while (idx < count && rem > 0) {
+      if (rem >= iov[idx].iov_len) {
+        rem -= iov[idx].iov_len;
+        ++idx;
+      } else {
+        iov[idx].iov_base = static_cast<uint8_t*>(iov[idx].iov_base) + rem;
+        iov[idx].iov_len -= rem;
+        rem = 0;
+      }
+    }
   }
   return true;
 }
 
-static bool write_png_chunk_fp(FILE* fp, const char tag[4],
-                               const uint8_t* p0, size_t n0,
-                               const uint8_t* p1 = nullptr, size_t n1 = 0,
-                               const uint8_t* p2 = nullptr, size_t n2 = 0) {
-  const uint64_t total_len = uint64_t(n0) + n1 + n2;
-  if (total_len > 0x7FFFFFFFULL) return false;
-  uint8_t hdr[8];
-  put_be32_ptr(hdr, uint32_t(total_len));
-  std::memcpy(hdr + 4, tag, 4);
-  if (std::fwrite(hdr, 1, 8, fp) != 8) return false;
-  uLong crc = crc32(0L, Z_NULL, 0);
-  crc = crc32(crc, hdr + 4, 4);
-  if (n0 > 0) {
-    if (std::fwrite(p0, 1, n0, fp) != n0) return false;
-    crc = crc32(crc, p0, uInt(n0));
+static inline void neon_pack_sub_row16(const uint16_t* sp, uint8_t* dp, uint32_t width) {
+  dp[0] = 1;  // PNG Sub filter
+  uint8_t* dst = dp + 1;
+  uint8x8_t pr = vdup_n_u8(0), pg = vdup_n_u8(0), pb = vdup_n_u8(0);
+  uint32_t x = 0;
+  for (; x + 8 <= width; x += 8) {
+    const uint16x8x4_t px = vld4q_u16(sp + size_t(x) * 4u);
+    const uint8x16_t r_cur = vrev16q_u8(vreinterpretq_u8_u16(px.val[0]));
+    const uint8x16_t g_cur = vrev16q_u8(vreinterpretq_u8_u16(px.val[1]));
+    const uint8x16_t b_cur = vrev16q_u8(vreinterpretq_u8_u16(px.val[2]));
+    const uint8x16_t r_prv = vextq_u8(vcombine_u8(pr, pr), r_cur, 14);
+    const uint8x16_t g_prv = vextq_u8(vcombine_u8(pg, pg), g_cur, 14);
+    const uint8x16_t b_prv = vextq_u8(vcombine_u8(pb, pb), b_cur, 14);
+    uint16x8x3_t sub;
+    sub.val[0] = vreinterpretq_u16_u8(vsubq_u8(r_cur, r_prv));
+    sub.val[1] = vreinterpretq_u16_u8(vsubq_u8(g_cur, g_prv));
+    sub.val[2] = vreinterpretq_u16_u8(vsubq_u8(b_cur, b_prv));
+    vst3q_u16(reinterpret_cast<uint16_t*>(dst + size_t(x) * 6u), sub);
+    pr = vget_high_u8(r_cur);
+    pg = vget_high_u8(g_cur);
+    pb = vget_high_u8(b_cur);
   }
-  if (n1 > 0) {
-    if (std::fwrite(p1, 1, n1, fp) != n1) return false;
-    crc = crc32(crc, p1, uInt(n1));
+  uint8_t pr_hi = vget_lane_u8(pr, 6), pr_lo = vget_lane_u8(pr, 7);
+  uint8_t pg_hi = vget_lane_u8(pg, 6), pg_lo = vget_lane_u8(pg, 7);
+  uint8_t pb_hi = vget_lane_u8(pb, 6), pb_lo = vget_lane_u8(pb, 7);
+  for (; x < width; ++x) {
+    const uint16_t* p = sp + size_t(x) * 4u;
+    const uint8_t r_hi = uint8_t(p[0] >> 8), r_lo = uint8_t(p[0]);
+    const uint8_t g_hi = uint8_t(p[1] >> 8), g_lo = uint8_t(p[1]);
+    const uint8_t b_hi = uint8_t(p[2] >> 8), b_lo = uint8_t(p[2]);
+    uint8_t* d = dst + size_t(x) * 6u;
+    d[0] = uint8_t(r_hi - pr_hi); pr_hi = r_hi;
+    d[1] = uint8_t(r_lo - pr_lo); pr_lo = r_lo;
+    d[2] = uint8_t(g_hi - pg_hi); pg_hi = g_hi;
+    d[3] = uint8_t(g_lo - pg_lo); pg_lo = g_lo;
+    d[4] = uint8_t(b_hi - pb_hi); pb_hi = b_hi;
+    d[5] = uint8_t(b_lo - pb_lo); pb_lo = b_lo;
   }
-  if (n2 > 0) {
-    if (std::fwrite(p2, 1, n2, fp) != n2) return false;
-    crc = crc32(crc, p2, uInt(n2));
-  }
-  uint8_t crc_be[4];
-  put_be32_ptr(crc_be, uint32_t(crc));
-  return std::fwrite(crc_be, 1, 4, fp) == 4;
 }
 
-// Direct single-pass parallel zlib PNG8 / PNG16 encoder (Sub row filter +
-// GCD-parallel raw deflate + single atomic disk write with iCCP + eXIf).
+static inline void neon_pack_sub_row8(const uint8_t* sp, uint8_t* dp, uint32_t width) {
+  dp[0] = 1;  // PNG Sub filter
+  uint8_t* dst = dp + 1;
+  uint8_t pr = 0, pg = 0, pb = 0;
+  uint32_t x = 0;
+  for (; x + 16 <= width; x += 16) {
+    const uint8x16x4_t px = vld4q_u8(sp + size_t(x) * 4u);
+    const uint8x16_t r_cur = px.val[0];
+    const uint8x16_t g_cur = px.val[1];
+    const uint8x16_t b_cur = px.val[2];
+    const uint8x16_t r_prv = vextq_u8(vdupq_n_u8(pr), r_cur, 15);
+    const uint8x16_t g_prv = vextq_u8(vdupq_n_u8(pg), g_cur, 15);
+    const uint8x16_t b_prv = vextq_u8(vdupq_n_u8(pb), b_cur, 15);
+    uint8x16x3_t sub;
+    sub.val[0] = vsubq_u8(r_cur, r_prv);
+    sub.val[1] = vsubq_u8(g_cur, g_prv);
+    sub.val[2] = vsubq_u8(b_cur, b_prv);
+    vst3q_u8(dst + size_t(x) * 3u, sub);
+    pr = vgetq_lane_u8(r_cur, 15);
+    pg = vgetq_lane_u8(g_cur, 15);
+    pb = vgetq_lane_u8(b_cur, 15);
+  }
+  for (; x < width; ++x) {
+    const uint8_t* p = sp + size_t(x) * 4u;
+    uint8_t* d = dst + size_t(x) * 3u;
+    d[0] = uint8_t(p[0] - pr); pr = p[0];
+    d[1] = uint8_t(p[1] - pg); pg = p[1];
+    d[2] = uint8_t(p[2] - pb); pb = p[2];
+  }
+}
+
+static inline uint32_t huff_bitrev16(uint32_t v, int len) {
+  uint32_t r = 0;
+  for (int i = 0; i < len; ++i) {
+    r = (r << 1) | (v & 1u);
+    v >>= 1;
+  }
+  return r;
+}
+
+static void build_huffman_lengths(const uint32_t* freqs, int n_syms, int max_bits, uint8_t* out_lens) {
+  std::memset(out_lens, 0, size_t(n_syms));
+  struct Sym { uint32_t f; uint16_t s; };
+  std::vector<Sym> syms;
+  syms.reserve(size_t(n_syms));
+  for (int i = 0; i < n_syms; ++i) {
+    if (freqs[i] > 0) syms.push_back({freqs[i], uint16_t(i)});
+  }
+  if (syms.empty()) {
+    out_lens[0] = 1;
+    return;
+  }
+  if (syms.size() == 1) {
+    out_lens[syms[0].s] = 1;
+    return;
+  }
+  std::sort(syms.begin(), syms.end(), [](const Sym& a, const Sym& b) {
+    return a.f > b.f || (a.f == b.f && a.s < b.s);
+  });
+
+  const int m = int(syms.size());
+  struct Node { uint64_t f; int left; int right; int sym; };
+  std::vector<Node> nodes;
+  nodes.reserve(size_t(2 * m));
+  for (int i = m - 1; i >= 0; --i) {
+    nodes.push_back({syms[size_t(i)].f, -1, -1, syms[size_t(i)].s});
+  }
+  int q1 = 0, q2 = m;
+  auto pop_min = [&]() -> int {
+    if (q1 < m && (q2 >= int(nodes.size()) || nodes[size_t(q1)].f <= nodes[size_t(q2)].f)) return q1++;
+    return q2++;
+  };
+  while ((m - q1) + (int(nodes.size()) - q2) > 1) {
+    const int a = pop_min();
+    const int b = pop_min();
+    nodes.push_back({nodes[size_t(a)].f + nodes[size_t(b)].f, a, b, -1});
+  }
+  std::vector<uint8_t> depth(nodes.size(), 0);
+  for (int i = int(nodes.size()) - 1; i >= m; --i) {
+    const uint8_t d = depth[size_t(i)];
+    if (nodes[size_t(i)].left >= 0) depth[size_t(nodes[size_t(i)].left)] = d + 1;
+    if (nodes[size_t(i)].right >= 0) depth[size_t(nodes[size_t(i)].right)] = d + 1;
+  }
+  uint8_t max_d = 0;
+  for (int i = 0; i < m; ++i) {
+    out_lens[nodes[size_t(i)].sym] = depth[size_t(i)];
+    if (depth[size_t(i)] > max_d) max_d = depth[size_t(i)];
+  }
+  if (max_d > max_bits) {
+    uint32_t kraft = 0;
+    const uint32_t target = 1u << max_bits;
+    for (int i = 0; i < m; ++i) {
+      const int s = syms[size_t(i)].s;
+      if (out_lens[s] > max_bits) out_lens[s] = uint8_t(max_bits);
+      kraft += 1u << (max_bits - out_lens[s]);
+    }
+    while (kraft > target) {
+      for (int i = m - 1; i >= 0 && kraft > target; --i) {
+        const int s = syms[size_t(i)].s;
+        if (out_lens[s] < max_bits) {
+          kraft -= (1u << (max_bits - out_lens[s])) >> 1;
+          out_lens[s]++;
+        }
+      }
+    }
+    while (kraft < target) {
+      bool changed = false;
+      for (int i = 0; i < m; ++i) {
+        const int s = syms[size_t(i)].s;
+        const uint32_t add = 1u << (max_bits - out_lens[s]);
+        if (out_lens[s] > 1 && kraft + add <= target) {
+          kraft += add;
+          out_lens[s]--;
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) break;
+    }
+  }
+}
+
+static void build_canonical_codes(const uint8_t* lens, int n_syms, int max_bits, uint16_t* out_codes_rev) {
+  uint16_t bl_count[16] = {};
+  for (int i = 0; i < n_syms; ++i) bl_count[lens[i]]++;
+  bl_count[0] = 0;
+  uint16_t next_code[16] = {};
+  uint16_t code = 0;
+  for (int b = 1; b <= max_bits; ++b) {
+    code = uint16_t((code + bl_count[b - 1]) << 1);
+    next_code[b] = code;
+  }
+  for (int i = 0; i < n_syms; ++i) {
+    const int l = lens[i];
+    out_codes_rev[i] = (l > 0) ? uint16_t(huff_bitrev16(next_code[l]++, l)) : 0;
+  }
+}
+
+struct PngBitWriter {
+  uint8_t* dst;
+  size_t pos = 0;
+  uint64_t buf = 0;
+  int bits = 0;
+
+  inline void put(uint32_t val, int n) {
+    buf |= (uint64_t(val) << bits);
+    bits += n;
+    if (bits >= 32) {
+      std::memcpy(dst + pos, &buf, 4);
+      pos += 4;
+      buf >>= 32;
+      bits -= 32;
+    }
+  }
+  inline void flush_byte() {
+    while (bits >= 8) {
+      dst[pos++] = uint8_t(buf & 0xFFu);
+      buf >>= 8;
+      bits -= 8;
+    }
+    if (bits > 0) {
+      dst[pos++] = uint8_t(buf & 0xFFu);
+      buf = 0;
+      bits = 0;
+    }
+  }
+};
+
+// Pure RFC 1951 dynamic-Huffman literal-only DEFLATE block encoder.
+// When `!is_final_slice`, appends a 0-length stored block (BFINAL=0, BTYPE=00 + 00 00 FF FF)
+// so independent GCD slices are strictly byte-aligned and concatenate into one valid zlib stream.
+static size_t fast_huffman_deflate(const uint8_t* src, size_t len, uint8_t* dst, bool is_final_slice) {
+  PngBitWriter bw{dst, 0, 0, 0};
+  constexpr size_t kBlockSize = 65536u;
+  size_t off = 0;
+  while (off < len || (len == 0 && off == 0)) {
+    const size_t blk_len = std::min(kBlockSize, len - off);
+    const bool is_last_blk = is_final_slice && (off + blk_len == len);
+    const uint8_t* blk = src + off;
+
+    uint32_t f0[256] = {}, f1[256] = {}, f2[256] = {}, f3[256] = {};
+    size_t i = 0;
+    for (; i + 4 <= blk_len; i += 4) {
+      f0[blk[i + 0]]++;
+      f1[blk[i + 1]]++;
+      f2[blk[i + 2]]++;
+      f3[blk[i + 3]]++;
+    }
+    uint32_t freqs[257];
+    for (int s = 0; s < 256; ++s) freqs[s] = f0[s] + f1[s] + f2[s] + f3[s];
+    for (; i < blk_len; ++i) freqs[blk[i]]++;
+    freqs[256] = 1;  // EOB
+
+    uint8_t ll_lens[257];
+    build_huffman_lengths(freqs, 257, 15, ll_lens);
+    uint16_t ll_codes[257];
+    build_canonical_codes(ll_lens, 257, 15, ll_codes);
+
+    uint8_t all_lens[258];
+    std::memcpy(all_lens, ll_lens, 257);
+    all_lens[257] = 0;
+    uint8_t cl_syms[258];
+    uint8_t cl_extra[258];
+    uint8_t cl_ebits[258];
+    int n_cl = 0;
+    uint32_t cl_freqs[19] = {};
+    for (int k = 0; k < 258;) {
+      const uint8_t v = all_lens[k];
+      int run = 1;
+      while (k + run < 258 && all_lens[k + run] == v) run++;
+      if (v == 0) {
+        while (run > 0) {
+          if (run >= 11) {
+            const int take = std::min(run, 138);
+            cl_syms[n_cl] = 18; cl_extra[n_cl] = uint8_t(take - 11); cl_ebits[n_cl] = 7; n_cl++;
+            cl_freqs[18]++;
+            run -= take; k += take;
+          } else if (run >= 3) {
+            const int take = std::min(run, 10);
+            cl_syms[n_cl] = 17; cl_extra[n_cl] = uint8_t(take - 3); cl_ebits[n_cl] = 3; n_cl++;
+            cl_freqs[17]++;
+            run -= take; k += take;
+          } else {
+            cl_syms[n_cl] = 0; cl_ebits[n_cl] = 0; n_cl++;
+            cl_freqs[0]++;
+            run--; k++;
+          }
+        }
+      } else {
+        cl_syms[n_cl] = v; cl_ebits[n_cl] = 0; n_cl++;
+        cl_freqs[v]++;
+        run--; k++;
+        while (run >= 3) {
+          const int take = std::min(run, 6);
+          cl_syms[n_cl] = 16; cl_extra[n_cl] = uint8_t(take - 3); cl_ebits[n_cl] = 2; n_cl++;
+          cl_freqs[16]++;
+          run -= take; k += take;
+        }
+        while (run > 0) {
+          cl_syms[n_cl] = v; cl_ebits[n_cl] = 0; n_cl++;
+          cl_freqs[v]++;
+          run--; k++;
+        }
+      }
+    }
+
+    uint8_t cl_lens[19];
+    build_huffman_lengths(cl_freqs, 19, 7, cl_lens);
+    uint16_t cl_codes[19];
+    build_canonical_codes(cl_lens, 19, 7, cl_codes);
+
+    static constexpr uint8_t kClOrder[19] = {
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    int hclen = 19;
+    while (hclen > 4 && cl_lens[kClOrder[hclen - 1]] == 0) hclen--;
+
+    bw.put(is_last_blk ? 1u : 0u, 1);
+    bw.put(2u, 2);  // BTYPE = 10 (dynamic Huffman)
+    bw.put(0u, 5);  // HLIT - 257 = 0
+    bw.put(0u, 5);  // HDIST - 1 = 0
+    bw.put(uint32_t(hclen - 4), 4);
+    for (int j = 0; j < hclen; ++j) bw.put(cl_lens[kClOrder[j]], 3);
+    for (int j = 0; j < n_cl; ++j) {
+      const int sym = cl_syms[j];
+      bw.put(cl_codes[sym], cl_lens[sym]);
+      if (cl_ebits[j]) bw.put(cl_extra[j], cl_ebits[j]);
+    }
+
+    uint32_t sym_lut[256];
+    for (int s = 0; s < 256; ++s) {
+      sym_lut[s] = uint32_t(ll_codes[s]) | (uint32_t(ll_lens[s]) << 16);
+    }
+    for (size_t p = 0; p < blk_len; ++p) {
+      const uint32_t ce = sym_lut[blk[p]];
+      bw.put(ce & 0xFFFFu, int(ce >> 16));
+    }
+    bw.put(ll_codes[256], ll_lens[256]);
+    off += blk_len;
+    if (len == 0) break;
+  }
+  if (!is_final_slice) {
+    bw.put(0u, 3);
+    bw.flush_byte();
+    bw.dst[bw.pos++] = 0x00;
+    bw.dst[bw.pos++] = 0x00;
+    bw.dst[bw.pos++] = 0xFF;
+    bw.dst[bw.pos++] = 0xFF;
+  } else {
+    bw.flush_byte();
+  }
+  return bw.pos;
+}
+
+static size_t fill_png_chunk_hdr(uint8_t hdr[8], const char tag[4], uint32_t payload_len) {
+  put_be32_ptr(hdr, payload_len);
+  std::memcpy(hdr + 4, tag, 4);
+  return 8u;
+}
+
+// Direct single-pass parallel PNG8 / PNG16 encoder (NEON Sub row filter + work-stealing
+// RFC 1951 Huffman deflate + parallel CRC32 + atomic writev with iCCP + eXIf).
 static bool write_png_direct_fast(const std::string& out_path,
                                   bool is16,
                                   const void* pixels,
@@ -552,147 +875,104 @@ static bool write_png_direct_fast(const std::string& out_path,
   const size_t row_payload = size_t(width) * bpp;
   const size_t row_stride = 1u + row_payload;
   const uint64_t total_raw = uint64_t(height) * uint64_t(row_stride);
-  const uint32_t slices = (total_raw >= 512ULL * 1024ULL)
-      ? std::min<uint32_t>(height, std::clamp<uint32_t>(uint32_t(total_raw / (512ULL * 1024ULL)), 8u, 32u))
+  const uint32_t chunks = (total_raw >= 256ULL * 1024ULL)
+      ? std::min<uint32_t>(height, std::clamp<uint32_t>(uint32_t(total_raw / (1024ULL * 1024ULL)), 16u, 48u))
       : 1u;
 
-  struct SliceOut {
-    std::vector<uint8_t> comp;
+  struct ChunkOut {
+    std::unique_ptr<uint8_t[]> comp;
+    size_t comp_len = 0;
     uLong adler = 1;
+    uLong crc_prefix = 0;
     size_t raw_len = 0;
+    uint8_t idat_hdr[8] = {};
+    uint8_t idat_crc[4] = {};
     bool ok = false;
   };
-  std::vector<SliceOut> res(slices);
-  SliceOut* res_ptr = res.data();
+  std::vector<ChunkOut> res(chunks);
+  ChunkOut* res_ptr = res.data();
 
-  auto encode_slice = [&](size_t si) {
-    const uint32_t y0 = uint32_t((uint64_t(si) * height) / slices);
-    const uint32_t y1 = uint32_t((uint64_t(si + 1) * height) / slices);
+  auto process_chunk = [&](size_t si, std::vector<uint8_t>& raw_scratch) {
+    const uint32_t y0 = uint32_t((uint64_t(si) * height) / chunks);
+    const uint32_t y1 = uint32_t((uint64_t(si + 1) * height) / chunks);
     const uint32_t nh = y1 - y0;
     const size_t raw_len = size_t(nh) * row_stride;
-    std::unique_ptr<uint8_t[]> raw(new uint8_t[raw_len]);
+    if (raw_scratch.size() < raw_len) raw_scratch.resize(raw_len);
+    uint8_t* raw = raw_scratch.data();
 
     if (is16) {
       const uint16_t* base16 = static_cast<const uint16_t*>(pixels);
       for (uint32_t ry = 0; ry < nh; ++ry) {
-        const uint16_t* sp = base16 + size_t(y0 + ry) * width * 4u;
-        uint8_t* dp = raw.get() + size_t(ry) * row_stride;
-        dp[0] = 1;  // PNG Sub filter
-        uint8_t* dst = dp + 1;
-        uint8_t pr_hi = 0, pr_lo = 0, pg_hi = 0, pg_lo = 0, pb_hi = 0, pb_lo = 0;
-        for (uint32_t x = 0; x < width; ++x) {
-          const uint16_t r = sp[0], g = sp[1], b = sp[2];
-          sp += 4;
-          const uint8_t r_hi = uint8_t(r >> 8), r_lo = uint8_t(r);
-          const uint8_t g_hi = uint8_t(g >> 8), g_lo = uint8_t(g);
-          const uint8_t b_hi = uint8_t(b >> 8), b_lo = uint8_t(b);
-          dst[0] = uint8_t(r_hi - pr_hi); pr_hi = r_hi;
-          dst[1] = uint8_t(r_lo - pr_lo); pr_lo = r_lo;
-          dst[2] = uint8_t(g_hi - pg_hi); pg_hi = g_hi;
-          dst[3] = uint8_t(g_lo - pg_lo); pg_lo = g_lo;
-          dst[4] = uint8_t(b_hi - pb_hi); pb_hi = b_hi;
-          dst[5] = uint8_t(b_lo - pb_lo); pb_lo = b_lo;
-          dst += 6;
-        }
+        neon_pack_sub_row16(base16 + size_t(y0 + ry) * width * 4u,
+                            raw + size_t(ry) * row_stride, width);
       }
     } else {
       const uint8_t* base8 = static_cast<const uint8_t*>(pixels);
       for (uint32_t ry = 0; ry < nh; ++ry) {
-        const uint8_t* sp = base8 + size_t(y0 + ry) * width * 4u;
-        uint8_t* dp = raw.get() + size_t(ry) * row_stride;
-        dp[0] = 1;  // PNG Sub filter
-        uint8_t* dst = dp + 1;
-        uint8_t pr = 0, pg = 0, pb = 0;
-        for (uint32_t x = 0; x < width; ++x) {
-          const uint8_t r = sp[0], g = sp[1], b = sp[2];
-          sp += 4;
-          dst[0] = uint8_t(r - pr); pr = r;
-          dst[1] = uint8_t(g - pg); pg = g;
-          dst[2] = uint8_t(b - pb); pb = b;
-          dst += 3;
-        }
+        neon_pack_sub_row8(base8 + size_t(y0 + ry) * width * 4u,
+                           raw + size_t(ry) * row_stride, width);
       }
     }
 
-    SliceOut& so = res_ptr[si];
-    so.raw_len = raw_len;
+    ChunkOut& co = res_ptr[si];
+    co.raw_len = raw_len;
     uLong ad = adler32(0L, Z_NULL, 0);
     for (size_t off = 0; off < raw_len;) {
-      const size_t chunk = std::min<size_t>(raw_len - off, 1u << 30);
-      ad = adler32_z(ad, raw.get() + off, chunk);
-      off += chunk;
+      const size_t take = std::min<size_t>(raw_len - off, 1u << 30);
+      ad = adler32_z(ad, raw + off, take);
+      off += take;
     }
-    so.adler = ad;
+    co.adler = ad;
 
-    z_stream zs{};
-    if (deflateInit2(&zs, /*level=*/1, Z_DEFLATED, -15, 9, Z_DEFAULT_STRATEGY) != Z_OK) return;
-    const bool is_last = (si + 1 == slices);
-    const size_t init_cap = size_t(deflateBound(&zs, uLong(std::min<size_t>(raw_len, 1u << 30)))) + 256u;
-    so.comp.resize(init_cap);
-    size_t in_off = 0;
-    size_t out_off = 0;
-    bool ok = true;
-    while (true) {
-      const size_t rem_in = raw_len - in_off;
-      const uInt take = uInt(std::min<size_t>(rem_in, 1u << 29));
-      const bool final_piece = (in_off + take == raw_len);
-      const int flush = final_piece ? (is_last ? Z_FINISH : Z_FULL_FLUSH) : Z_NO_FLUSH;
-      zs.next_in = raw.get() + in_off;
-      zs.avail_in = take;
-      while (true) {
-        if (out_off == so.comp.size()) {
-          so.comp.resize(so.comp.size() + std::max<size_t>(65536u, so.comp.size() / 4u));
-        }
-        zs.next_out = so.comp.data() + out_off;
-        zs.avail_out = uInt(std::min<size_t>(so.comp.size() - out_off, 1u << 29));
-        const uInt prev_out = zs.avail_out;
-        const int rc = deflate(&zs, flush);
-        out_off += size_t(prev_out - zs.avail_out);
-        if (rc == Z_STREAM_ERROR) { ok = false; break; }
-        if (rc == Z_BUF_ERROR && zs.avail_out > 0) {
-          if (zs.avail_in == 0) break;
-          ok = false;
-          break;
-        }
-        if (zs.avail_in == 0 && zs.avail_out > 0) {
-          if (flush == Z_FINISH && rc != Z_STREAM_END) continue;
-          break;
-        }
-      }
-      in_off += take;
-      if (!ok || in_off == raw_len) break;
+    const size_t max_comp = raw_len + (raw_len / 65536u + 2u) * 384u + 64u;
+    co.comp.reset(new uint8_t[max_comp]);
+    co.comp_len = fast_huffman_deflate(raw, raw_len, co.comp.get(), si + 1 == chunks);
+
+    uLong crc = crc32(0L, reinterpret_cast<const Bytef*>("IDAT"), 4);
+    if (si == 0) {
+      const uint8_t zhdr[2] = {0x78, 0x01};
+      crc = crc32(crc, zhdr, 2);
     }
-    deflateEnd(&zs);
-    if (ok) {
-      so.comp.resize(out_off);
-      so.ok = true;
+    for (size_t off = 0; off < co.comp_len;) {
+      const size_t take = std::min<size_t>(co.comp_len - off, 1u << 30);
+      crc = crc32_z(crc, co.comp.get() + off, take);
+      off += take;
     }
+    co.crc_prefix = crc;
+    co.ok = true;
   };
 
-  if (slices == 1) {
-    encode_slice(0);
+  if (chunks == 1) {
+    std::vector<uint8_t> raw_scratch;
+    process_chunk(0, raw_scratch);
   } else {
-    dispatch_apply(slices, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t si) {
-      encode_slice(si);
+    const uint32_t workers = std::min<uint32_t>(chunks, 10u);
+    std::atomic<uint32_t> next_c{0};
+    std::atomic<uint32_t>* next_p = &next_c;
+    dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t) {
+      std::vector<uint8_t> raw_scratch;
+      while (true) {
+        const uint32_t si = next_p->fetch_add(1, std::memory_order_relaxed);
+        if (si >= chunks) break;
+        process_chunk(si, raw_scratch);
+      }
     });
   }
 
-  for (const auto& s : res) {
-    if (!s.ok) {
-      err = "zlib PNG deflate failed";
+  for (const auto& c : res) {
+    if (!c.ok) {
+      err = "PNG parallel deflate failed";
       return false;
     }
   }
 
   const std::vector<uint8_t> exif_blob = build_exif_tiff_blob(metadata, width, height, cs);
   const std::string tmp = out_path + ".bt.tmp";
-  FILE* fp = std::fopen(tmp.c_str(), "wb");
-  if (!fp) {
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) {
     err = "Cannot open temporary PNG output: " + tmp;
     return false;
   }
-  std::unique_ptr<char[]> io_buf(new char[256u * 1024u]);
-  std::setvbuf(fp, io_buf.get(), _IOFBF, 256u * 1024u);
 
   static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
   uint8_t ihdr[13];
@@ -703,32 +983,77 @@ static bool write_png_direct_fast(const std::string& out_path,
   ihdr[10] = 0;  // deflate
   ihdr[11] = 0;  // adaptive filtering
   ihdr[12] = 0;  // non-interlaced
+  uint8_t ihdr_hdr[8], ihdr_crc[4];
+  fill_png_chunk_hdr(ihdr_hdr, "IHDR", 13);
+  put_be32_ptr(ihdr_crc, uint32_t(crc32(crc32(0L, ihdr_hdr + 4, 4), ihdr, 13)));
 
-  bool ok = std::fwrite(kSig, 1, 8, fp) == 8 &&
-            write_png_chunk_fp(fp, "IHDR", ihdr, 13) &&
-            std::fwrite(icc->png_iccp_chunk.data(), 1, icc->png_iccp_chunk.size(), fp) == icc->png_iccp_chunk.size();
-
-  if (ok && !exif_blob.empty()) {
-    ok = write_png_chunk_fp(fp, "eXIf", exif_blob.data(), exif_blob.size());
+  uint8_t exif_hdr[8], exif_crc[4];
+  if (!exif_blob.empty()) {
+    if (exif_blob.size() > 0x7FFFFFFFULL) {
+      ::close(fd);
+      std::remove(tmp.c_str());
+      err = "EXIF blob exceeds PNG chunk limit";
+      return false;
+    }
+    fill_png_chunk_hdr(exif_hdr, "eXIf", uint32_t(exif_blob.size()));
+    uLong ecrc = crc32(0L, exif_hdr + 4, 4);
+    ecrc = crc32_z(ecrc, exif_blob.data(), exif_blob.size());
+    put_be32_ptr(exif_crc, uint32_t(ecrc));
   }
+
+  static const uint8_t kZlibHdr[2] = {0x78, 0x01};
+  static const uint8_t kIendChunk[12] = {0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
 
   uLong total_adler = adler32(0L, Z_NULL, 0);
-  for (uint32_t si = 0; ok && si < slices; ++si) {
+  for (uint32_t si = 0; si < chunks; ++si) {
     total_adler = adler32_combine(total_adler, res[si].adler, z_off_t(res[si].raw_len));
-    const uint8_t zhdr[2] = {0x78, 0x01};
-    uint8_t adler_be[4];
-    put_be32_ptr(adler_be, uint32_t(total_adler));
-    const uint8_t* p0 = (si == 0) ? zhdr : res[si].comp.data();
-    const size_t n0 = (si == 0) ? 2u : res[si].comp.size();
-    const uint8_t* p1 = (si == 0) ? res[si].comp.data() : ((si + 1 == slices) ? adler_be : nullptr);
-    const size_t n1 = (si == 0) ? res[si].comp.size() : ((si + 1 == slices) ? 4u : 0u);
-    const uint8_t* p2 = (si == 0 && slices == 1) ? adler_be : nullptr;
-    const size_t n2 = (si == 0 && slices == 1) ? 4u : 0u;
-    ok = write_png_chunk_fp(fp, "IDAT", p0, n0, p1, n1, p2, n2);
   }
-  if (ok) ok = write_png_chunk_fp(fp, "IEND", nullptr, 0);
+  uint8_t adler_be[4];
+  put_be32_ptr(adler_be, uint32_t(total_adler));
 
-  if (std::fclose(fp) != 0 || !ok) {
+  std::vector<struct iovec> iov;
+  iov.reserve(12u + size_t(chunks) * 5u);
+  auto push_iov = [&](const void* ptr, size_t len) {
+    if (len > 0) iov.push_back({const_cast<void*>(ptr), len});
+  };
+  push_iov(kSig, 8);
+  push_iov(ihdr_hdr, 8);
+  push_iov(ihdr, 13);
+  push_iov(ihdr_crc, 4);
+  push_iov(icc->png_iccp_chunk.data(), icc->png_iccp_chunk.size());
+  if (!exif_blob.empty()) {
+    push_iov(exif_hdr, 8);
+    push_iov(exif_blob.data(), exif_blob.size());
+    push_iov(exif_crc, 4);
+  }
+
+  for (uint32_t si = 0; si < chunks; ++si) {
+    ChunkOut& co = res[si];
+    const size_t n_zhdr = (si == 0) ? 2u : 0u;
+    const size_t n_adl = (si + 1 == chunks) ? 4u : 0u;
+    const uint64_t payload_len = uint64_t(n_zhdr) + co.comp_len + n_adl;
+    if (payload_len > 0x7FFFFFFFULL) {
+      ::close(fd);
+      std::remove(tmp.c_str());
+      err = "PNG IDAT chunk exceeds limit";
+      return false;
+    }
+    fill_png_chunk_hdr(co.idat_hdr, "IDAT", uint32_t(payload_len));
+    uLong crc = co.crc_prefix;
+    if (n_adl > 0) crc = crc32(crc, adler_be, 4);
+    put_be32_ptr(co.idat_crc, uint32_t(crc));
+
+    push_iov(co.idat_hdr, 8);
+    if (n_zhdr) push_iov(kZlibHdr, 2);
+    push_iov(co.comp.get(), co.comp_len);
+    if (n_adl) push_iov(adler_be, 4);
+    push_iov(co.idat_crc, 4);
+  }
+  push_iov(kIendChunk, sizeof(kIendChunk));
+
+  const bool write_ok = write_all_iov(fd, iov.data(), int(iov.size()));
+  const int close_rc = ::close(fd);
+  if (close_rc != 0 || !write_ok) {
     std::remove(tmp.c_str());
     err = "Failed writing PNG output: " + out_path;
     return false;
@@ -800,8 +1125,11 @@ static bool write_jpeg_turbo_fast(const std::string& out_path,
     return false;
   }
 
-  bool ok = write_all_fd(fd, head.data(), head.size()) &&
-            write_all_fd(fd, jpegBuf + 2, size_t(jpegSize - 2));
+  struct iovec ji[2] = {
+      {head.data(), head.size()},
+      {jpegBuf + 2, size_t(jpegSize - 2)},
+  };
+  bool ok = write_all_iov(fd, ji, 2);
   const int close_rc = ::close(fd);
   tjFree(jpegBuf);
   if (close_rc != 0 || !ok) {

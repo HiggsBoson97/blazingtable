@@ -71,6 +71,11 @@ class Sam31MaskEngine {
   // Clears cached per-frame ImageEncoder / BiRefNet features.
   void clear_frame_cache();
 
+  // Best-effort prewarm of process-wide CoreML models needed for `specs` (strictly MLComputeUnitsCPUAndGPU).
+  // Skips loading TextEncoder + BPE vocab when all prompts for `specs` hit the verified disk cache.
+  // Does not throw or surface errors (normal execution validates and emits [MODEL_NOT_INSTALLED]).
+  static void prewarm_for_specs(const Sam31ModelPaths& paths, const std::vector<AiMaskSpec>& specs);
+
   // Computes a float [0..1] matte from an upright 8-bit RGB/RGBA/BGRA image and outputs
   // the mask in exact sensor orientation (`out_sensor_w x out_sensor_h`) for EXIF 1/3/6/8.
   //   - `channels`: 3 (RGB) or 4 (RGBA if !is_bgra, BGRA if is_bgra).
@@ -111,6 +116,23 @@ class Sam31MaskEngine {
 #endif
 
  private:
+#ifdef __OBJC__
+  bool compute_mask_internal(id<MTLDevice> mtl_device,
+                             const uint8_t* upright_pixels,
+                             uint32_t upright_w,
+                             uint32_t upright_h,
+                             uint32_t channels,
+                             bool is_bgra,
+                             uint32_t exif_orientation,
+                             uint32_t out_sensor_w,
+                             uint32_t out_sensor_h,
+                             const AiMaskSpec& spec,
+                             id<MTLBuffer> __strong* out_mask_buf,
+                             Sam31MaskResult& out,
+                             std::string& err,
+                             uint64_t frame_key,
+                             bool keep_upright_mask);
+#endif
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

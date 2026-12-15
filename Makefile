@@ -36,6 +36,7 @@ PY_SUITES := \
 	bench/test_v091_stress_fixes.py \
 	bench/test_v092_qa_polish.py \
 	tests/test_v094_mask_validation_and_perf.py \
+	tests/test_v095_silicon_leap.py \
 	tests/test_p6_independent_blazingtable.py
 
 .PHONY: all build install install-app install-skill forbidden-libs privacy no-legacy-fallbacks audit test bench-smoke package clean

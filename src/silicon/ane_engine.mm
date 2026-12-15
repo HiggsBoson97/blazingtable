@@ -157,6 +157,12 @@ void AneEngine::clear_mask_cache() {
   if (sam31_) sam31_->clear_frame_cache();
 }
 
+void AneEngine::prewarm_for_specs(const std::vector<AiMaskSpec>& specs) {
+  if (specs.empty()) return;
+  const std::string models_root = ModelManager::default_models_dir();
+  Sam31MaskEngine::prewarm_for_specs(Sam31ModelPaths::from_models_root(models_root), specs);
+}
+
 bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
                                     uint32_t width,
                                     uint32_t height,

@@ -41,6 +41,8 @@ struct EngineParamMeta {
   // (which omits carried fields when asked to) and the verbatim `.btgrade`
   // writer sharing one catalog.
   bool native_only = false;
+  double default_value = 0.0;
+  bool has_default = false;
 };
 
 struct EngineOpMeta {

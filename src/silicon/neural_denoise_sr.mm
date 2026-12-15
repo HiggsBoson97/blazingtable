@@ -7,12 +7,14 @@
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
 
+#include <arm_neon.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -268,7 +270,7 @@ static MLComputeUnits parse_compute_units(const std::string& cu) {
   return MLComputeUnitsCPUAndGPU;
 }
 
-// Fast O(N) separable (2*rad+1)x(2*rad+1) box filter with clamped borders.
+// Fast O(N) separable (2*rad+1)x(2*rad+1) box filter with clamped borders (GCD parallelized).
 static void box_blur_2d_f32(const float* src,
                             float* dst,
                             uint32_t w,
@@ -277,39 +279,60 @@ static void box_blur_2d_f32(const float* src,
   if (!src || !dst || w == 0u || h == 0u || rad <= 0) return;
   const int iw = int(w);
   const int ih = int(h);
-  // Horizontal pass -> dst using sliding window sum.
-  for (int y = 0; y < ih; ++y) {
-    const float* srow = src + size_t(y) * w;
-    float* drow = dst + size_t(y) * w;
-    double sum = 0.0;
-    for (int dx = 0; dx <= rad; ++dx) {
-      sum += double(srow[std::min(iw - 1, dx)]);
-    }
-    // Left padding repeats edge pixel 0 (`rad` times).
-    sum += double(rad) * double(srow[0]);
-    const float inv_span = 1.0f / float(2 * rad + 1);
-    for (int x = 0; x < iw; ++x) {
-      drow[x] = float(sum) * inv_span;
-      const int x_add = std::min(iw - 1, x + rad + 1);
-      const int x_sub = std::max(0, x - rad);
-      sum += double(srow[x_add]) - double(srow[x_sub]);
-    }
-  }
-  // Vertical pass in-place on dst using a single 1D column buffer.
-  std::vector<float> col(h, 0.0f);
   const float inv_span = 1.0f / float(2 * rad + 1);
-  for (int x = 0; x < iw; ++x) {
-    for (int y = 0; y < ih; ++y) col[size_t(y)] = dst[size_t(y) * w + size_t(x)];
-    double sum = double(rad) * double(col[0]);
+
+  // Horizontal pass -> dst using sliding window sum.
+  parallel_for_size(h, 64u, [&](size_t y0, size_t y1) {
+    for (size_t y = y0; y < y1; ++y) {
+      const float* srow = src + y * w;
+      float* drow = dst + y * w;
+      double sum = double(rad) * double(srow[0]);
+      for (int dx = 0; dx <= rad; ++dx) {
+        sum += double(srow[std::min(iw - 1, dx)]);
+      }
+      for (int x = 0; x < iw; ++x) {
+        drow[x] = float(sum) * inv_span;
+        const int x_add = std::min(iw - 1, x + rad + 1);
+        const int x_sub = std::max(0, x - rad);
+        sum += double(srow[x_add]) - double(srow[x_sub]);
+      }
+    }
+  });
+
+  // Vertical pass in-place on dst using 64-column L1 strips (zero full-frame copy).
+  constexpr uint32_t kStripW = 64u;
+  const uint32_t n_strips = (w + kStripW - 1u) / kStripW;
+  auto vert_strip = [&](uint32_t s_idx, std::vector<float>& strip) {
+    const uint32_t x0 = s_idx * kStripW;
+    const uint32_t cw = std::min(kStripW, w - x0);
+    strip.resize(size_t(h) * cw);
+    for (uint32_t y = 0; y < h; ++y) {
+      std::memcpy(strip.data() + size_t(y) * cw, dst + size_t(y) * w + x0, size_t(cw) * sizeof(float));
+    }
+    double col_sum[kStripW];
+    for (uint32_t k = 0; k < cw; ++k) col_sum[k] = double(rad) * double(strip[k]);
     for (int dy = 0; dy <= rad; ++dy) {
-      sum += double(col[size_t(std::min(ih - 1, dy))]);
+      const float* srow = strip.data() + size_t(std::min(ih - 1, dy)) * cw;
+      for (uint32_t k = 0; k < cw; ++k) col_sum[k] += double(srow[k]);
     }
     for (int y = 0; y < ih; ++y) {
-      dst[size_t(y) * w + size_t(x)] = float(sum) * inv_span;
+      float* drow = dst + size_t(y) * w + x0;
+      for (uint32_t k = 0; k < cw; ++k) drow[k] = float(col_sum[k]) * inv_span;
       const int y_add = std::min(ih - 1, y + rad + 1);
       const int y_sub = std::max(0, y - rad);
-      sum += double(col[size_t(y_add)]) - double(col[size_t(y_sub)]);
+      const float* arow = strip.data() + size_t(y_add) * cw;
+      const float* rrow = strip.data() + size_t(y_sub) * cw;
+      for (uint32_t k = 0; k < cw; ++k) col_sum[k] += double(arow[k]) - double(rrow[k]);
     }
+  };
+  if (size_t(w) * h >= 262144u && n_strips >= 4u) {
+    dispatch_apply(n_strips, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t s_idx) {
+      std::vector<float> strip;
+      vert_strip(uint32_t(s_idx), strip);
+    });
+  } else {
+    std::vector<float> strip;
+    for (uint32_t s = 0; s < n_strips; ++s) vert_strip(s, strip);
   }
 }
 
@@ -319,78 +342,90 @@ static void phase_box_blur_2d_f32(const float* src,
                                   uint32_t w,
                                   uint32_t h,
                                   const RawImageInfo& raw_info,
-                                  int phase_rad) {
+                                  int phase_rad,
+                                  float* tmp_scratch = nullptr) {
   if (!src || !dst || w == 0u || h == 0u || phase_rad <= 0) return;
   const int iw = int(w);
   const int ih = int(h);
   if (raw_info.is_xtrans) {
     const int rad = phase_rad * 2;
-    for (int y = 0; y < ih; ++y) {
-      for (int x = 0; x < iw; ++x) {
-        const int c0 = cfa_color_at(raw_info, uint32_t(x), uint32_t(y));
-        double sum = 0.0;
-        int cnt = 0;
-        const int y0 = std::max(0, y - rad), y1 = std::min(ih - 1, y + rad);
-        const int x0 = std::max(0, x - rad), x1 = std::min(iw - 1, x + rad);
-        for (int yy = y0; yy <= y1; ++yy) {
-          const float* srow = src + size_t(yy) * w;
-          for (int xx = x0; xx <= x1; ++xx) {
-            if (cfa_color_at(raw_info, uint32_t(xx), uint32_t(yy)) == c0) {
-              sum += double(srow[xx]);
-              ++cnt;
+    parallel_for_size(h, 64u, [&](size_t y0_s, size_t y1_s) {
+      for (int y = int(y0_s); y < int(y1_s); ++y) {
+        for (int x = 0; x < iw; ++x) {
+          const int c0 = cfa_color_at(raw_info, uint32_t(x), uint32_t(y));
+          double sum = 0.0;
+          int cnt = 0;
+          const int y0 = std::max(0, y - rad), y1 = std::min(ih - 1, y + rad);
+          const int x0 = std::max(0, x - rad), x1 = std::min(iw - 1, x + rad);
+          for (int yy = y0; yy <= y1; ++yy) {
+            const float* srow = src + size_t(yy) * w;
+            for (int xx = x0; xx <= x1; ++xx) {
+              if (cfa_color_at(raw_info, uint32_t(xx), uint32_t(yy)) == c0) {
+                sum += double(srow[xx]);
+                ++cnt;
+              }
             }
           }
+          dst[size_t(y) * w + size_t(x)] = float(sum / double(std::max(cnt, 1)));
         }
-        dst[size_t(y) * w + size_t(x)] = float(sum / double(std::max(cnt, 1)));
       }
-    }
+    });
     return;
   }
 
   // Bayer 2x2: each (px, py) phase forms an independent grid with stride 2.
-  std::vector<float> tmp(size_t(w) * h, 0.0f);
-  for (int y = 0; y < ih; ++y) {
-    const float* srow = src + size_t(y) * w;
-    float* trow = tmp.data() + size_t(y) * w;
-    for (int px = 0; px < 2; ++px) {
-      if (px >= iw) continue;
-      const int nx = (iw - 1 - px) / 2 + 1;
-      const int r = std::min(phase_rad, std::max(0, nx - 1));
-      double sum = 0.0;
-      int cnt = 0;
-      for (int k = 0; k <= r; ++k) {
-        sum += double(srow[px + k * 2]);
-        ++cnt;
-      }
-      for (int k = 0; k < nx; ++k) {
-        trow[px + k * 2] = float(sum / double(std::max(cnt, 1)));
-        const int k_add = k + r + 1;
-        const int k_rem = k - r;
-        if (k_add < nx) { sum += double(srow[px + k_add * 2]); ++cnt; }
-        if (k_rem >= 0) { sum -= double(srow[px + k_rem * 2]); --cnt; }
+  std::unique_ptr<float[]> owned_tmp;
+  float* tmp_ptr = tmp_scratch;
+  if (!tmp_ptr) {
+    owned_tmp.reset(new float[size_t(w) * h]);
+    tmp_ptr = owned_tmp.get();
+  }
+  parallel_for_size(h, 64u, [&](size_t y0_s, size_t y1_s) {
+    for (int y = int(y0_s); y < int(y1_s); ++y) {
+      const float* srow = src + size_t(y) * w;
+      float* trow = tmp_ptr + size_t(y) * w;
+      for (int px = 0; px < 2; ++px) {
+        if (px >= iw) continue;
+        const int nx = (iw - 1 - px) / 2 + 1;
+        const int r = std::min(phase_rad, std::max(0, nx - 1));
+        double sum = 0.0;
+        int cnt = 0;
+        for (int k = 0; k <= r; ++k) {
+          sum += double(srow[px + k * 2]);
+          ++cnt;
+        }
+        for (int k = 0; k < nx; ++k) {
+          trow[px + k * 2] = float(sum / double(std::max(cnt, 1)));
+          const int k_add = k + r + 1;
+          const int k_rem = k - r;
+          if (k_add < nx) { sum += double(srow[px + k_add * 2]); ++cnt; }
+          if (k_rem >= 0) { sum -= double(srow[px + k_rem * 2]); --cnt; }
+        }
       }
     }
-  }
-  for (int x = 0; x < iw; ++x) {
-    for (int py = 0; py < 2; ++py) {
-      if (py >= ih) continue;
-      const int ny = (ih - 1 - py) / 2 + 1;
-      const int r = std::min(phase_rad, std::max(0, ny - 1));
-      double sum = 0.0;
-      int cnt = 0;
-      for (int k = 0; k <= r; ++k) {
-        sum += double(tmp[size_t(py + k * 2) * w + size_t(x)]);
-        ++cnt;
-      }
-      for (int k = 0; k < ny; ++k) {
-        dst[size_t(py + k * 2) * w + size_t(x)] = float(sum / double(std::max(cnt, 1)));
-        const int k_add = k + r + 1;
-        const int k_rem = k - r;
-        if (k_add < ny) { sum += double(tmp[size_t(py + k_add * 2) * w + size_t(x)]); ++cnt; }
-        if (k_rem >= 0) { sum -= double(tmp[size_t(py + k_rem * 2) * w + size_t(x)]); --cnt; }
+  });
+  parallel_for_size(w, 64u, [&](size_t x0_s, size_t x1_s) {
+    for (int x = int(x0_s); x < int(x1_s); ++x) {
+      for (int py = 0; py < 2; ++py) {
+        if (py >= ih) continue;
+        const int ny = (ih - 1 - py) / 2 + 1;
+        const int r = std::min(phase_rad, std::max(0, ny - 1));
+        double sum = 0.0;
+        int cnt = 0;
+        for (int k = 0; k <= r; ++k) {
+          sum += double(tmp_ptr[size_t(py + k * 2) * w + size_t(x)]);
+          ++cnt;
+        }
+        for (int k = 0; k < ny; ++k) {
+          dst[size_t(py + k * 2) * w + size_t(x)] = float(sum / double(std::max(cnt, 1)));
+          const int k_add = k + r + 1;
+          const int k_rem = k - r;
+          if (k_add < ny) { sum += double(tmp_ptr[size_t(py + k_add * 2) * w + size_t(x)]); ++cnt; }
+          if (k_rem >= 0) { sum -= double(tmp_ptr[size_t(py + k_rem * 2) * w + size_t(x)]); --cnt; }
+        }
       }
     }
-  }
+  });
 }
 
 static void binomial_3x3_strided_f32(const float* src,
@@ -398,20 +433,24 @@ static void binomial_3x3_strided_f32(const float* src,
                                      uint32_t w,
                                      uint32_t h,
                                      uint32_t step) {
-  for (uint32_t sy = 0; sy < h; ++sy) {
-    const uint32_t sy_u = (sy >= step) ? (sy - step) : sy;
-    const uint32_t sy_d = (sy + step < h) ? (sy + step) : sy;
-    const float* ru = src + size_t(sy_u) * w;
-    const float* rc = src + size_t(sy) * w;
-    const float* rd = src + size_t(sy_d) * w;
-    float* out = dst + size_t(sy) * w;
-    for (uint32_t sx = 0; sx < w; ++sx) {
-      const uint32_t sx_l = (sx >= step) ? (sx - step) : sx;
-      const uint32_t sx_r = (sx + step < w) ? (sx + step) : sx;
-      out[sx] = (4.0f * rc[sx] + 2.0f * (rc[sx_l] + rc[sx_r] + ru[sx] + rd[sx]) +
-                 (ru[sx_l] + ru[sx_r] + rd[sx_l] + rd[sx_r])) * (1.0f / 16.0f);
+  parallel_for_size(h, 64u, [&](size_t y0_s, size_t y1_s) {
+    for (uint32_t sy = uint32_t(y0_s); sy < uint32_t(y1_s); ++sy) {
+      const uint32_t sy_u = (sy >= step) ? (sy - step) : sy;
+      const uint32_t sy_d = (sy + step < h) ? (sy + step) : sy;
+      const float* ru = src + size_t(sy_u) * w;
+      const float* rc = src + size_t(sy) * w;
+      const float* rd = src + size_t(sy_d) * w;
+      float* out = dst + size_t(sy) * w;
+      // Keep scalar FP tree identical to v0.9.4 under -ffast-math while scaling across cores.
+      #pragma clang loop vectorize(disable)
+      for (uint32_t sx = 0; sx < w; ++sx) {
+        const uint32_t sx_l = (sx >= step) ? (sx - step) : sx;
+        const uint32_t sx_r = (sx + step < w) ? (sx + step) : sx;
+        out[sx] = (4.0f * rc[sx] + 2.0f * (rc[sx_l] + rc[sx_r] + ru[sx] + rd[sx]) +
+                   (ru[sx_l] + ru[sx_r] + rd[sx_l] + rd[sx_r])) * (1.0f / 16.0f);
+      }
     }
-  }
+  });
 }
 
 // Estimates scale-invariant Poisson+Gaussian raw noise parameter `k_noise` where
@@ -562,29 +601,34 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
                                         float pedestal,
                                         const BayerG2Align& g2_align) {
   const size_t total_px = size_t(raw_w) * raw_h;
-  std::vector<float> orig_buf(total_px);
-  for (uint32_t sy = 0; sy < raw_h; ++sy) {
-    const uint8_t yp = cfa.y_phase[sy];
-    const size_t row_off = size_t(sy) * raw_w;
-    for (uint32_t sx = 0; sx < raw_w; ++sx) {
-      const size_t gi = row_off + sx;
-      const uint8_t xp = cfa.x_phase[sx];
-      const float bk = cfa.black[yp][xp];
-      float orig_norm = (float(raw_in[gi]) - bk) * cfa.inv_range[yp][xp];
-      if (g2_align.active && yp == g2_align.g2_yp && xp == g2_align.g2_xp) {
-        orig_norm = g2_align.alpha * orig_norm + g2_align.beta;
-      }
-      orig_buf[gi] = orig_norm;
-      if (wsum[gi] > 1e-6f) {
-        acc[gi] = (acc[gi] / wsum[gi]) - pedestal;
-      } else {
-        acc[gi] = orig_norm;
+  std::unique_ptr<float[]> orig_buf(new float[total_px]);
+  std::unique_ptr<float[]> scratch_a(new float[total_px]);
+  float* orig_ptr = orig_buf.get();
+  float* acc_ptr = acc.data();
+  float* wsum_ptr = wsum.data();
+
+  parallel_for_size(raw_h, 64u, [&](size_t y0, size_t y1) {
+    for (uint32_t sy = uint32_t(y0); sy < uint32_t(y1); ++sy) {
+      const uint8_t yp = cfa.y_phase[sy];
+      const size_t row_off = size_t(sy) * raw_w;
+      const uint16_t* rrow = raw_in + row_off;
+      for (uint32_t sx = 0; sx < raw_w; ++sx) {
+        const size_t gi = row_off + sx;
+        const uint8_t xp = cfa.x_phase[sx];
+        const float bk = cfa.black[yp][xp];
+        float orig_norm = (float(rrow[sx]) - bk) * cfa.inv_range[yp][xp];
+        if (g2_align.active && yp == g2_align.g2_yp && xp == g2_align.g2_xp) {
+          orig_norm = g2_align.alpha * orig_norm + g2_align.beta;
+        }
+        orig_ptr[gi] = orig_norm;
+        const float w = wsum_ptr[gi];
+        acc_ptr[gi] = (w > 1e-6f) ? ((acc_ptr[gi] / w) - pedestal) : orig_norm;
       }
     }
-  }
+  });
   // Same-CFA-phase spatial guide in `wsum` (5x5 same-phase taps = 9x9 Bayer footprint)
   // prevents bright R from shifting dark B into the wrong tone band in warm lighting.
-  phase_box_blur_2d_f32(acc.data(), wsum.data(), raw_w, raw_h, raw_info, 2);
+  phase_box_blur_2d_f32(acc_ptr, wsum_ptr, raw_w, raw_h, raw_info, 2, scratch_a.get());
 
   constexpr uint32_t kCell = 64u;
   constexpr int kBands = 8;
@@ -599,9 +643,6 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
   double global_sum[kBands][4] = {};
   double global_cnt[kBands][4] = {};
 
-  auto phase_of = [&](uint32_t sx, uint32_t sy) -> int {
-    return int(cfa.phase4[cfa.y_phase[sy]][cfa.x_phase[sx]]);
-  };
   auto band_of = [&](float v) -> int {
     for (int b = 0; b < kBands - 1; ++b) {
       if (v < kBandEdges[b]) return b;
@@ -628,6 +669,21 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
     }
   };
 
+  // Precompute x cell interpolation LUT once for both DC passes.
+  std::vector<uint32_t> x0_lut(raw_w), x1_lut(raw_w);
+  std::vector<float> tx_lut(raw_w);
+  for (uint32_t sx = 0; sx < raw_w; ++sx) {
+    const float fx_g = (float(sx) + 0.5f) / float(kCell) - 0.5f;
+    const int64_t gx0 = int64_t(std::floor(fx_g));
+    tx_lut[sx] = std::clamp(fx_g - float(gx0), 0.0f, 1.0f);
+    x0_lut[sx] = clamp_coord(gx0, gw);
+    x1_lut[sx] = clamp_coord(gx0 + 1, gw);
+  }
+  const uint32_t* x0_p = x0_lut.data();
+  const uint32_t* x1_p = x1_lut.data();
+  const float* tx_p = tx_lut.data();
+  std::vector<float> bias_grid(gsz * kStride, 0.0f);
+
   const float hl_start = 1.0f - pedestal - 0.05f;
   const uint32_t nb_step = uint32_t(cfa_period);
   auto run_dc_pass = [&](bool flat_only, double prior_count, float win_sig_mult) {
@@ -636,37 +692,73 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
     std::memset(global_sum, 0, sizeof(global_sum));
     std::memset(global_cnt, 0, sizeof(global_cnt));
 
-    const float* span_src = flat_only ? acc.data() : wsum.data();
-    for (uint32_t sy = 0; sy < raw_h; ++sy) {
-      const uint32_t gy = std::min(gh - 1u, sy / kCell);
-      const uint32_t sy_u = (sy >= nb_step) ? (sy - nb_step) : sy;
-      const uint32_t sy_d = (sy + nb_step < raw_h) ? (sy + nb_step) : sy;
-      for (uint32_t sx = 0; sx < raw_w; ++sx) {
-        const size_t gi = size_t(sy) * raw_w + sx;
-        const float orig_norm = orig_buf[gi];
-        if (orig_norm >= hl_start) continue;
-        const float den_raw = acc[gi], guide_v = wsum[gi];
-        if (den_raw >= hl_start || guide_v >= hl_start) continue;
+    const float* span_src = flat_only ? acc_ptr : wsum_ptr;
+    struct LocalGlobal {
+      double sum[kBands][4] = {};
+      double cnt[kBands][4] = {};
+    };
+    std::vector<LocalGlobal> per_gy(gh);
+    LocalGlobal* per_gy_p = per_gy.data();
+    double* csum_p = cell_sum.data();
+    double* ccnt_p = cell_cnt.data();
+    const float noise_eff = std::max(noise_k, 1e-4f);
 
-        const uint32_t sx_l = (sx >= nb_step) ? (sx - nb_step) : sx;
-        const uint32_t sx_r = (sx + nb_step < raw_w) ? (sx + nb_step) : sx;
-        const float s0 = span_src[gi];
-        const float d_l = span_src[size_t(sy) * raw_w + sx_l], d_r = span_src[size_t(sy) * raw_w + sx_r];
-        const float d_u = span_src[size_t(sy_u) * raw_w + sx], d_d = span_src[size_t(sy_d) * raw_w + sx];
-        const float d_span = std::max({s0, d_l, d_r, d_u, d_d}) - std::min({s0, d_l, d_r, d_u, d_d});
-        const float local_tol = (flat_only ? 0.012f : 0.025f) + (flat_only ? 0.14f : 0.20f) * std::max(guide_v, 0.0f);
-        if (d_span <= local_tol) {
-          const int ph = phase_of(sx, sy), bd = band_of(guide_v);
-          const uint32_t gx = std::min(gw - 1u, sx / kCell);
-          const size_t ci = (size_t(gy) * gw + gx) * kStride + size_t(bd) * 4u + size_t(ph);
-          float d_val = den_raw - orig_norm;
-          if (win_sig_mult > 0.0f) {
-            const float lim = win_sig_mult * std::max(noise_k, 1e-4f) * std::sqrt(std::max(guide_v, 0.0f) + 0.005f);
-            d_val = std::clamp(d_val, -lim, lim);
+    auto accum_gy = [&](uint32_t gy) {
+      const uint32_t sy0 = gy * kCell;
+      const uint32_t sy1 = std::min(raw_h, sy0 + kCell);
+      auto& lg = per_gy_p[gy];
+      for (uint32_t sy = sy0; sy < sy1; ++sy) {
+        const uint32_t sy_u = (sy >= nb_step) ? (sy - nb_step) : sy;
+        const uint32_t sy_d = (sy + nb_step < raw_h) ? (sy + nb_step) : sy;
+        const uint8_t yp = cfa.y_phase[sy];
+        const size_t row_off = size_t(sy) * raw_w;
+        const float* span_row = span_src + row_off;
+        const float* span_u = span_src + size_t(sy_u) * raw_w;
+        const float* span_d = span_src + size_t(sy_d) * raw_w;
+        for (uint32_t sx = 0; sx < raw_w; ++sx) {
+          const size_t gi = row_off + sx;
+          const float orig_norm = orig_ptr[gi];
+          if (orig_norm >= hl_start) continue;
+          const float den_raw = acc_ptr[gi], guide_v = wsum_ptr[gi];
+          if (den_raw >= hl_start || guide_v >= hl_start) continue;
+
+          const uint32_t sx_l = (sx >= nb_step) ? (sx - nb_step) : sx;
+          const uint32_t sx_r = (sx + nb_step < raw_w) ? (sx + nb_step) : sx;
+          const float s0 = span_row[sx];
+          const float d_l = span_row[sx_l], d_r = span_row[sx_r];
+          const float d_u = span_u[sx], d_d = span_d[sx];
+          const float d_span = std::max({s0, d_l, d_r, d_u, d_d}) - std::min({s0, d_l, d_r, d_u, d_d});
+          const float local_tol = (flat_only ? 0.012f : 0.025f) + (flat_only ? 0.14f : 0.20f) * std::max(guide_v, 0.0f);
+          if (d_span <= local_tol) {
+            const int ph = int(cfa.phase4[yp][cfa.x_phase[sx]]), bd = band_of(guide_v);
+            const uint32_t gx = std::min(gw - 1u, sx / kCell);
+            const size_t ci = (size_t(gy) * gw + gx) * kStride + size_t(bd) * 4u + size_t(ph);
+            float d_val = den_raw - orig_norm;
+            if (win_sig_mult > 0.0f) {
+              const float lim = win_sig_mult * noise_eff * std::sqrt(std::max(guide_v, 0.0f) + 0.005f);
+              d_val = std::clamp(d_val, -lim, lim);
+            }
+            const double d = double(d_val);
+            csum_p[ci] += d;
+            ccnt_p[ci] += 1.0;
+            lg.sum[bd][ph] += d;
+            lg.cnt[bd][ph] += 1.0;
           }
-          const double d = double(d_val);
-          cell_sum[ci] += d; cell_cnt[ci] += 1.0;
-          global_sum[bd][ph] += d; global_cnt[bd][ph] += 1.0;
+        }
+      }
+    };
+    if (total_px >= 262144u && gh >= 4u) {
+      dispatch_apply(gh, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t gy) {
+        accum_gy(uint32_t(gy));
+      });
+    } else {
+      for (uint32_t gy = 0; gy < gh; ++gy) accum_gy(gy);
+    }
+    for (uint32_t gy = 0; gy < gh; ++gy) {
+      for (int bd = 0; bd < kBands; ++bd) {
+        for (int ph = 0; ph < 4; ++ph) {
+          global_sum[bd][ph] += per_gy[gy].sum[bd][ph];
+          global_cnt[bd][ph] += per_gy[gy].cnt[bd][ph];
         }
       }
     }
@@ -689,7 +781,6 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
       }
     }
 
-    std::vector<float> bias_grid(gsz * kStride, 0.0f);
     for (uint32_t gy = 0; gy < gh; ++gy) {
       for (uint32_t gx = 0; gx < gw; ++gx) {
         const size_t dst_cell = (size_t(gy) * gw + gx) * kStride;
@@ -714,35 +805,38 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
       }
     }
 
-    auto interp_cell_bias = [&](uint32_t cx, uint32_t cy, int bd0, int bd1, float bt, int ph) -> float {
+    const float* bg_p = bias_grid.data();
+    auto interp_cell_bias = [bg_p, gw](uint32_t cx, uint32_t cy, int bd0, int bd1, float bt, int ph) -> float {
       const size_t base = (size_t(cy) * gw + cx) * kStride + size_t(ph);
-      const float v0 = bias_grid[base + size_t(bd0) * 4u];
-      return v0 + (bias_grid[base + size_t(bd1) * 4u] - v0) * bt;
+      const float v0 = bg_p[base + size_t(bd0) * 4u];
+      return v0 + (bg_p[base + size_t(bd1) * 4u] - v0) * bt;
     };
 
-    for (uint32_t sy = 0; sy < raw_h; ++sy) {
-      const float fy_g = (float(sy) + 0.5f) / float(kCell) - 0.5f;
-      const int64_t gy0 = int64_t(std::floor(fy_g));
-      const float ty_f = std::clamp(fy_g - float(gy0), 0.0f, 1.0f);
-      const uint32_t y0 = clamp_coord(gy0, gh), y1 = clamp_coord(gy0 + 1, gh);
-      for (uint32_t sx = 0; sx < raw_w; ++sx) {
-        const size_t gi = size_t(sy) * raw_w + sx;
-        const int ph = phase_of(sx, sy);
-        int bd0, bd1;
-        float bt;
-        band_interp(wsum[gi], bd0, bd1, bt);
-        const float fx_g = (float(sx) + 0.5f) / float(kCell) - 0.5f;
-        const int64_t gx0 = int64_t(std::floor(fx_g));
-        const float tx_f = std::clamp(fx_g - float(gx0), 0.0f, 1.0f);
-        const uint32_t x0 = clamp_coord(gx0, gw), x1 = clamp_coord(gx0 + 1, gw);
-        const float b00 = interp_cell_bias(x0, y0, bd0, bd1, bt, ph);
-        const float b10 = interp_cell_bias(x1, y0, bd0, bd1, bt, ph);
-        const float b01 = interp_cell_bias(x0, y1, bd0, bd1, bt, ph);
-        const float b11 = interp_cell_bias(x1, y1, bd0, bd1, bt, ph);
-        acc[gi] -= (b00 * (1.0f - tx_f) + b10 * tx_f) * (1.0f - ty_f) +
-                   (b01 * (1.0f - tx_f) + b11 * tx_f) * ty_f;
+    parallel_for_size(raw_h, 64u, [&](size_t y0_s, size_t y1_s) {
+      for (uint32_t sy = uint32_t(y0_s); sy < uint32_t(y1_s); ++sy) {
+        const float fy_g = (float(sy) + 0.5f) / float(kCell) - 0.5f;
+        const int64_t gy0 = int64_t(std::floor(fy_g));
+        const float ty_f = std::clamp(fy_g - float(gy0), 0.0f, 1.0f);
+        const uint32_t y0 = clamp_coord(gy0, gh), y1 = clamp_coord(gy0 + 1, gh);
+        const uint8_t yp = cfa.y_phase[sy];
+        const size_t row_off = size_t(sy) * raw_w;
+        for (uint32_t sx = 0; sx < raw_w; ++sx) {
+          const size_t gi = row_off + sx;
+          const int ph = int(cfa.phase4[yp][cfa.x_phase[sx]]);
+          int bd0, bd1;
+          float bt;
+          band_interp(wsum_ptr[gi], bd0, bd1, bt);
+          const uint32_t x0 = x0_p[sx], x1 = x1_p[sx];
+          const float tx_f = tx_p[sx];
+          const float b00 = interp_cell_bias(x0, y0, bd0, bd1, bt, ph);
+          const float b10 = interp_cell_bias(x1, y0, bd0, bd1, bt, ph);
+          const float b01 = interp_cell_bias(x0, y1, bd0, bd1, bt, ph);
+          const float b11 = interp_cell_bias(x1, y1, bd0, bd1, bt, ph);
+          acc_ptr[gi] -= (b00 * (1.0f - tx_f) + b10 * tx_f) * (1.0f - ty_f) +
+                         (b01 * (1.0f - tx_f) + b11 * tx_f) * ty_f;
+        }
       }
-    }
+    });
   };
 
   // Pass 1: anchor Ansel's initial per-phase DC bias on flat regions before detail analysis.
@@ -750,8 +844,8 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
 
   // 3x3 same-CFA-phase binomial [1,2,1]x[1,2,1]/16 smoothing of raw input
   // (7.1x uncorrelated noise variance reduction; used directly on X-Trans and for per-band noise).
-  std::vector<float> orig_smooth(total_px);
-  binomial_3x3_strided_f32(orig_buf.data(), orig_smooth.data(), raw_w, raw_h, nb_step);
+  float* orig_smooth_ptr = scratch_a.get();
+  binomial_3x3_strided_f32(orig_ptr, orig_smooth_ptr, raw_w, raw_h, nb_step);
 
   // Empirical per-tone-band noise std measured directly from |orig - orig_smooth|.
   std::vector<float> band_res[kBands];
@@ -759,10 +853,10 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
   for (uint32_t sy = 0; sy < raw_h; sy += est_step) {
     for (uint32_t sx = 0; sx < raw_w; sx += est_step) {
       const size_t gi = size_t(sy) * raw_w + sx;
-      const float g = wsum[gi];
+      const float g = wsum_ptr[gi];
       if (g < -0.02f || g >= hl_start) continue;
       const int bd = band_of(g);
-      if (band_res[bd].size() < 8192u) band_res[bd].push_back(std::fabs(orig_buf[gi] - orig_smooth[gi]));
+      if (band_res[bd].size() < 8192u) band_res[bd].push_back(std::fabs(orig_ptr[gi] - orig_smooth_ptr[gi]));
     }
   }
   const float k_eff = std::max(noise_k, 1e-4f);
@@ -786,142 +880,172 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
   };
 
   if (!raw_info.is_xtrans) {
-    // Opponent luma-detail recovery on Bayer mosaic:
-    // Interpolate full-res Green (luminance proxy) on both original and unbiased denoised,
-    // smooth `g_orig` with a tight 3x3 binomial (1-sensor-px footprint -> preserves 2400px
-    // cheek/beard gradients while cutting noise variance 7x), and transfer only luminance
-    // structure proportionally across R/G/B so chroma noise stays wiped out.
-    std::vector<float> g_orig(total_px), g_den(total_px), g_guide(total_px);
-    for (uint32_t sy = 0; sy < raw_h; ++sy) {
-      const uint8_t yp = cfa.y_phase[sy];
-      const uint32_t sy_u = (sy > 0u) ? (sy - 1u) : sy, sy_d = (sy + 1u < raw_h) ? (sy + 1u) : sy;
-      for (uint32_t sx = 0; sx < raw_w; ++sx) {
-        const size_t gi = size_t(sy) * raw_w + sx;
-        if (cfa.color[yp][cfa.x_phase[sx]] == 1u) {
-          g_orig[gi] = orig_buf[gi];
-          g_den[gi] = acc[gi];
-        } else {
-          const uint32_t sx_l = (sx > 0u) ? (sx - 1u) : sx, sx_r = (sx + 1u < raw_w) ? (sx + 1u) : sx;
-          g_orig[gi] = 0.25f * (orig_buf[size_t(sy) * raw_w + sx_l] + orig_buf[size_t(sy) * raw_w + sx_r] +
-                                orig_buf[size_t(sy_u) * raw_w + sx] + orig_buf[size_t(sy_d) * raw_w + sx]);
-          g_den[gi] = 0.25f * (acc[size_t(sy) * raw_w + sx_l] + acc[size_t(sy) * raw_w + sx_r] +
-                               acc[size_t(sy_u) * raw_w + sx] + acc[size_t(sy_d) * raw_w + sx]);
+    // Opponent luma-detail recovery on Bayer mosaic.
+    // Reuse `scratch_a` (orig_smooth is unused in Bayer path) as `g_smooth`!
+    std::unique_ptr<float[]> g_orig_b(new float[total_px]);
+    std::unique_ptr<float[]> g_den_b(new float[total_px]);
+    std::unique_ptr<float[]> g_guide_b(new float[total_px]);
+    std::unique_ptr<float[]> g_lpf_b(new float[total_px]);
+    std::unique_ptr<float[]> struct_b(new float[total_px]);
+    float* g_orig = g_orig_b.get();
+    float* g_den = g_den_b.get();
+    float* g_guide = g_guide_b.get();
+    float* g_smooth = orig_smooth_ptr;
+    float* g_lpf = g_lpf_b.get();
+    float* struct_map = struct_b.get();
+
+    parallel_for_size(raw_h, 64u, [&](size_t y0_s, size_t y1_s) {
+      // Preserve v0.9.4 (right+up)+(left+down) FP pairing under -ffast-math for 0-LSB golden parity.
+      #pragma clang fp reassociate(off)
+      for (uint32_t sy = uint32_t(y0_s); sy < uint32_t(y1_s); ++sy) {
+        const uint8_t yp = cfa.y_phase[sy];
+        const uint32_t sy_u = (sy > 0u) ? (sy - 1u) : sy, sy_d = (sy + 1u < raw_h) ? (sy + 1u) : sy;
+        const size_t row_off = size_t(sy) * raw_w;
+        const size_t u_off = size_t(sy_u) * raw_w;
+        const size_t d_off = size_t(sy_d) * raw_w;
+        for (uint32_t sx = 0; sx < raw_w; ++sx) {
+          const size_t gi = row_off + sx;
+          if (cfa.color[yp][cfa.x_phase[sx]] == 1u) {
+            g_orig[gi] = orig_ptr[gi];
+            g_den[gi] = acc_ptr[gi];
+          } else {
+            const uint32_t sx_l = (sx > 0u) ? (sx - 1u) : sx, sx_r = (sx + 1u < raw_w) ? (sx + 1u) : sx;
+            g_orig[gi] = 0.25f * ((orig_ptr[row_off + sx_r] + orig_ptr[u_off + sx]) +
+                                  (orig_ptr[row_off + sx_l] + orig_ptr[d_off + sx]));
+            g_den[gi] = 0.25f * ((acc_ptr[row_off + sx_r] + acc_ptr[u_off + sx]) +
+                                 (acc_ptr[row_off + sx_l] + acc_ptr[d_off + sx]));
+          }
         }
       }
-    }
-    box_blur_2d_f32(g_den.data(), g_guide.data(), raw_w, raw_h, 3);
+    });
+    box_blur_2d_f32(g_den, g_guide, raw_w, raw_h, 3);
+    binomial_3x3_strided_f32(g_orig, g_smooth, raw_w, raw_h, 1u);
+    box_blur_2d_f32(g_orig, g_lpf, raw_w, raw_h, 3);
 
-    std::vector<float> g_smooth(total_px), g_lpf(total_px), struct_map(total_px, 0.0f);
-    binomial_3x3_strided_f32(g_orig.data(), g_smooth.data(), raw_w, raw_h, 1u);
-    box_blur_2d_f32(g_orig.data(), g_lpf.data(), raw_w, raw_h, 3);
-
-    for (uint32_t sy = 0; sy < raw_h; ++sy) {
-      const uint32_t sy_u = (sy > 3u) ? (sy - 4u) : 0u, sy_d = (sy + 4u < raw_h) ? (sy + 4u) : (raw_h - 1u);
-      const uint32_t sy_u8 = (sy > 7u) ? (sy - 8u) : sy_u, sy_d8 = (sy + 8u < raw_h) ? (sy + 8u) : sy_d;
-      for (uint32_t sx = 0; sx < raw_w; ++sx) {
-        const size_t gi = size_t(sy) * raw_w + sx;
-        const uint32_t sx_l = (sx > 3u) ? (sx - 4u) : 0u, sx_r = (sx + 4u < raw_w) ? (sx + 4u) : (raw_w - 1u);
-        const uint32_t sx_l8 = (sx > 7u) ? (sx - 8u) : sx_l, sx_r8 = (sx + 8u < raw_w) ? (sx + 8u) : sx_r;
-        const float gx = std::fabs(g_lpf[size_t(sy) * raw_w + sx_r] - g_lpf[size_t(sy) * raw_w + sx_l]);
-        const float gy = std::fabs(g_lpf[size_t(sy_d) * raw_w + sx] - g_lpf[size_t(sy_u) * raw_w + sx]);
-        const float gxw = std::fabs(g_lpf[size_t(sy) * raw_w + sx_r8] - g_lpf[size_t(sy) * raw_w + sx_l8]);
-        const float gyw = std::fabs(g_lpf[size_t(sy_d8) * raw_w + sx] - g_lpf[size_t(sy_u8) * raw_w + sx]);
-        struct_map[gi] = 0.70f * std::max(gx, gy) + 0.70f * std::max(gxw, gyw) + 0.60f * std::fabs(g_lpf[gi] - g_guide[gi]);
+    parallel_for_size(raw_h, 64u, [&](size_t y0_s, size_t y1_s) {
+      for (uint32_t sy = uint32_t(y0_s); sy < uint32_t(y1_s); ++sy) {
+        const uint32_t sy_u = (sy > 3u) ? (sy - 4u) : 0u, sy_d = (sy + 4u < raw_h) ? (sy + 4u) : (raw_h - 1u);
+        const uint32_t sy_u8 = (sy > 7u) ? (sy - 8u) : sy_u, sy_d8 = (sy + 8u < raw_h) ? (sy + 8u) : sy_d;
+        const size_t row_off = size_t(sy) * raw_w;
+        const float* r_c = g_lpf + row_off;
+        const float* r_u = g_lpf + size_t(sy_u) * raw_w;
+        const float* r_d = g_lpf + size_t(sy_d) * raw_w;
+        const float* r_u8 = g_lpf + size_t(sy_u8) * raw_w;
+        const float* r_d8 = g_lpf + size_t(sy_d8) * raw_w;
+        for (uint32_t sx = 0; sx < raw_w; ++sx) {
+          const size_t gi = row_off + sx;
+          const uint32_t sx_l = (sx > 3u) ? (sx - 4u) : 0u, sx_r = (sx + 4u < raw_w) ? (sx + 4u) : (raw_w - 1u);
+          const uint32_t sx_l8 = (sx > 7u) ? (sx - 8u) : sx_l, sx_r8 = (sx + 8u < raw_w) ? (sx + 8u) : sx_r;
+          const float gx = std::fabs(r_c[sx_r] - r_c[sx_l]);
+          const float gy = std::fabs(r_d[sx] - r_u[sx]);
+          const float gxw = std::fabs(r_c[sx_r8] - r_c[sx_l8]);
+          const float gyw = std::fabs(r_d8[sx] - r_u8[sx]);
+          struct_map[gi] = 0.70f * std::max(gx, gy) + 0.70f * std::max(gxw, gyw) + 0.60f * std::fabs(r_c[sx] - g_guide[gi]);
+        }
       }
-    }
+    });
 
     const float keep_scale = std::clamp(0.96f - 0.04f * eff_str, 0.88f, 0.96f);
-    for (size_t gi = 0; gi < total_px; ++gi) {
-      const float gg = g_guide[gi], sigma_true_px = sigma_at(gg), s_val = struct_map[gi];
-      const float detail_gate = smoothstep_f(0.50f * sigma_true_px, 1.08f * sigma_true_px, s_val);
-      const float edge_gate = smoothstep_f(1.40f * sigma_true_px, 3.00f * sigma_true_px, s_val);
-      const float raw_hp = g_smooth[gi] - g_lpf[gi];
-      const float orig_hp = g_orig[gi] - g_lpf[gi];
-      const float den_hp = g_den[gi] - g_guide[gi];
-      float target_hp = raw_hp;
-      // Preserve crisp high-SNR features Ansel already retained (|den_hp| > |raw_hp|)
-      // instead of pulling them backward to 3x3 binomial blur, while leaving noisy regions unchanged.
-      if (den_hp * raw_hp > 0.0f && std::fabs(den_hp) > std::fabs(raw_hp) && orig_hp * den_hp > 0.0f) {
-        const float crisp_gate = smoothstep_f(2.20f * sigma_true_px, 3.80f * sigma_true_px, std::fabs(raw_hp));
-        if (crisp_gate > 0.0f) {
-          const float clamped_den_hp = std::copysign(std::min(std::fabs(den_hp), std::fabs(orig_hp)), den_hp);
-          target_hp = raw_hp + crisp_gate * (clamped_den_hp - raw_hp);
+    parallel_for_size(total_px, 262144u, [&](size_t i0, size_t i1) {
+      const float ks = keep_scale;
+      for (size_t gi = i0; gi < i1; ++gi) {
+        const float gg = g_guide[gi], sigma_true_px = sigma_at(gg), s_val = struct_map[gi];
+        const float detail_gate = smoothstep_f(0.50f * sigma_true_px, 1.08f * sigma_true_px, s_val);
+        const float edge_gate = smoothstep_f(1.40f * sigma_true_px, 3.00f * sigma_true_px, s_val);
+        const float raw_hp = g_smooth[gi] - g_lpf[gi];
+        const float orig_hp = g_orig[gi] - g_lpf[gi];
+        const float den_hp = g_den[gi] - gg;
+        float target_hp = raw_hp;
+        if (den_hp * raw_hp > 0.0f && std::fabs(den_hp) > std::fabs(raw_hp) && orig_hp * den_hp > 0.0f) {
+          const float crisp_gate = smoothstep_f(2.20f * sigma_true_px, 3.80f * sigma_true_px, std::fabs(raw_hp));
+          if (crisp_gate > 0.0f) {
+            const float clamped_den_hp = std::copysign(std::min(std::fabs(den_hp), std::fabs(orig_hp)), den_hp);
+            target_hp = raw_hp + crisp_gate * (clamped_den_hp - raw_hp);
+          }
+        }
+        const float luma_delta = detail_gate * ks * ((g_lpf[gi] - gg) + (target_hp - den_hp)) +
+                                 edge_gate * 0.15f * (g_orig[gi] - g_smooth[gi]);
+        const float ch_scale = (gg > 2e-4f) ? std::clamp(std::max(0.0f, wsum_ptr[gi]) / gg, 0.25f, 3.0f) : 1.0f;
+        acc_ptr[gi] += luma_delta * ch_scale * smoothstep_f(0.001f, 0.005f, gg);
+      }
+    });
+  } else {
+    std::unique_ptr<float[]> struct_raw_b(new float[total_px]);
+    std::unique_ptr<float[]> struct_map_b(new float[total_px]);
+    float* struct_raw = struct_raw_b.get();
+    float* struct_map = struct_map_b.get();
+    const uint32_t nb2 = nb_step * 2u;
+    parallel_for_size(raw_h, 64u, [&](size_t y0_s, size_t y1_s) {
+      for (uint32_t sy = uint32_t(y0_s); sy < uint32_t(y1_s); ++sy) {
+        const uint32_t sy_u = (sy >= nb_step) ? (sy - nb_step) : sy;
+        const uint32_t sy_d = (sy + nb_step < raw_h) ? (sy + nb_step) : sy;
+        const uint32_t sy_u2 = (sy >= nb2) ? (sy - nb2) : sy_u;
+        const uint32_t sy_d2 = (sy + nb2 < raw_h) ? (sy + nb2) : sy_d;
+        const size_t row_off = size_t(sy) * raw_w;
+        for (uint32_t sx = 0; sx < raw_w; ++sx) {
+          const size_t gi = row_off + sx;
+          const uint32_t sx_l = (sx >= nb_step) ? (sx - nb_step) : sx;
+          const uint32_t sx_r = (sx + nb_step < raw_w) ? (sx + nb_step) : sx;
+          const uint32_t sx_l2 = (sx >= nb2) ? (sx - nb2) : sx_l;
+          const uint32_t sx_r2 = (sx + nb2 < raw_w) ? (sx + nb2) : sx_r;
+          const float gx = std::fabs(orig_smooth_ptr[row_off + sx_r] - orig_smooth_ptr[row_off + sx_l]);
+          const float gy = std::fabs(orig_smooth_ptr[size_t(sy_d) * raw_w + sx] - orig_smooth_ptr[size_t(sy_u) * raw_w + sx]);
+          const float gxw = std::fabs(orig_smooth_ptr[row_off + sx_r2] - orig_smooth_ptr[row_off + sx_l2]);
+          const float gyw = std::fabs(orig_smooth_ptr[size_t(sy_d2) * raw_w + sx] - orig_smooth_ptr[size_t(sy_u2) * raw_w + sx]);
+          const float coh_diff = std::fabs(orig_smooth_ptr[gi] - acc_ptr[gi]);
+          struct_raw[gi] = 0.45f * std::max(gx, gy) + 0.45f * std::max(gxw, gyw) + 0.85f * coh_diff;
         }
       }
-      const float luma_delta = detail_gate * keep_scale * ((g_lpf[gi] - g_guide[gi]) + (target_hp - den_hp)) +
-                               edge_gate * 0.15f * (g_orig[gi] - g_smooth[gi]);
-      const float ch_scale = (gg > 2e-4f) ? std::clamp(std::max(0.0f, wsum[gi]) / gg, 0.25f, 3.0f) : 1.0f;
-      acc[gi] += luma_delta * ch_scale * smoothstep_f(0.001f, 0.005f, gg);
-    }
-  } else {
-    std::vector<float> struct_raw(total_px, 0.0f);
-    const uint32_t nb2 = nb_step * 2u;
-    for (uint32_t sy = 0; sy < raw_h; ++sy) {
-      const uint32_t sy_u = (sy >= nb_step) ? (sy - nb_step) : sy;
-      const uint32_t sy_d = (sy + nb_step < raw_h) ? (sy + nb_step) : sy;
-      const uint32_t sy_u2 = (sy >= nb2) ? (sy - nb2) : sy_u;
-      const uint32_t sy_d2 = (sy + nb2 < raw_h) ? (sy + nb2) : sy_d;
-      for (uint32_t sx = 0; sx < raw_w; ++sx) {
-        const size_t gi = size_t(sy) * raw_w + sx;
-        const uint32_t sx_l = (sx >= nb_step) ? (sx - nb_step) : sx;
-        const uint32_t sx_r = (sx + nb_step < raw_w) ? (sx + nb_step) : sx;
-        const uint32_t sx_l2 = (sx >= nb2) ? (sx - nb2) : sx_l;
-        const uint32_t sx_r2 = (sx + nb2 < raw_w) ? (sx + nb2) : sx_r;
-        const float gx = std::fabs(orig_smooth[size_t(sy) * raw_w + sx_r] - orig_smooth[size_t(sy) * raw_w + sx_l]);
-        const float gy = std::fabs(orig_smooth[size_t(sy_d) * raw_w + sx] - orig_smooth[size_t(sy_u) * raw_w + sx]);
-        const float gxw = std::fabs(orig_smooth[size_t(sy) * raw_w + sx_r2] - orig_smooth[size_t(sy) * raw_w + sx_l2]);
-        const float gyw = std::fabs(orig_smooth[size_t(sy_d2) * raw_w + sx] - orig_smooth[size_t(sy_u2) * raw_w + sx]);
-        const float coh_diff = std::fabs(orig_smooth[gi] - acc[gi]);
-        struct_raw[gi] = 0.45f * std::max(gx, gy) + 0.45f * std::max(gxw, gyw) + 0.85f * coh_diff;
-      }
-    }
-    std::vector<float> struct_map(total_px, 0.0f);
-    box_blur_2d_f32(struct_raw.data(), struct_map.data(), raw_w, raw_h, 1);
+    });
+    box_blur_2d_f32(struct_raw, struct_map, raw_w, raw_h, 1);
 
     const float keep_scale = std::clamp(1.0f - 0.06f * eff_str, 0.88f, 1.0f);
-    for (uint32_t sy = 0; sy < raw_h; ++sy) {
-      for (uint32_t sx = 0; sx < raw_w; ++sx) {
-        const size_t gi = size_t(sy) * raw_w + sx;
-        const float den_unbiased = acc[gi];
-        const float sigma_true_px = sigma_at(wsum[gi]);
+    parallel_for_size(total_px, 262144u, [&](size_t i0, size_t i1) {
+      const float ks = keep_scale;
+      for (size_t gi = i0; gi < i1; ++gi) {
+        const float den_unbiased = acc_ptr[gi];
+        const float sigma_true_px = sigma_at(wsum_ptr[gi]);
         const float s_val = struct_map[gi];
         const float detail_gate = smoothstep_f(0.28f * sigma_true_px, 0.72f * sigma_true_px, s_val);
         const float edge_gate = smoothstep_f(1.40f * sigma_true_px, 3.20f * sigma_true_px, s_val);
-        acc[gi] = den_unbiased
-            + detail_gate * keep_scale * (orig_smooth[gi] - den_unbiased)
-            + edge_gate * 0.35f * (orig_buf[gi] - orig_smooth[gi]);
+        acc_ptr[gi] = den_unbiased
+            + detail_gate * ks * (orig_smooth_ptr[gi] - den_unbiased)
+            + edge_gate * 0.35f * (orig_ptr[gi] - orig_smooth_ptr[gi]);
       }
-    }
+    });
   }
 
   // Refresh phase guide after detail recovery, then run Pass 2 zero-DC calibration
   // to eliminate any warm-shadow R/B drift introduced by directional detail transfer.
-  phase_box_blur_2d_f32(acc.data(), wsum.data(), raw_w, raw_h, raw_info, 2);
+  phase_box_blur_2d_f32(acc_ptr, wsum_ptr, raw_w, raw_h, raw_info, 2, scratch_a.get());
   run_dc_pass(false, 8.0, 4.0f);
 
-  for (uint32_t sy = 0; sy < raw_h; ++sy) {
-    const uint8_t yp = cfa.y_phase[sy];
-    const size_t row_off = size_t(sy) * raw_w;
-    for (uint32_t sx = 0; sx < raw_w; ++sx) {
-      const size_t gi = row_off + sx;
-      const uint8_t xp = cfa.x_phase[sx];
-      const float bk = cfa.black[yp][xp];
-      const float range = std::max(1.0f, cfa.white - bk);
-      float orig_norm = orig_buf[gi];
-      float den_norm = acc[gi];
-      const float hl_fade = (orig_norm > hl_start)
-          ? std::clamp(1.0f - (orig_norm - hl_start) * 10.0f, 0.0f, 1.0f)
-          : 1.0f;
-      if (g2_align.active && yp == g2_align.g2_yp && xp == g2_align.g2_xp) {
-        const float inv_a = 1.0f / std::max(g2_align.alpha, 0.25f);
-        orig_norm = (orig_norm - g2_align.beta) * inv_a;
-        den_norm = (den_norm - g2_align.beta) * inv_a;
+  parallel_for_size(raw_h, 64u, [&](size_t y0_s, size_t y1_s) {
+    for (uint32_t sy = uint32_t(y0_s); sy < uint32_t(y1_s); ++sy) {
+      const uint8_t yp = cfa.y_phase[sy];
+      const size_t row_off = size_t(sy) * raw_w;
+      uint16_t* out_row = raw_out + row_off;
+      for (uint32_t sx = 0; sx < raw_w; ++sx) {
+        const size_t gi = row_off + sx;
+        const uint8_t xp = cfa.x_phase[sx];
+        const float bk = cfa.black[yp][xp];
+        const float range = std::max(1.0f, cfa.white - bk);
+        float orig_norm = orig_ptr[gi];
+        float den_norm = acc_ptr[gi];
+        const float hl_fade = (orig_norm > hl_start)
+            ? std::clamp(1.0f - (orig_norm - hl_start) * 10.0f, 0.0f, 1.0f)
+            : 1.0f;
+        if (g2_align.active && yp == g2_align.g2_yp && xp == g2_align.g2_xp) {
+          const float inv_a = 1.0f / std::max(g2_align.alpha, 0.25f);
+          orig_norm = (orig_norm - g2_align.beta) * inv_a;
+          den_norm = (den_norm - g2_align.beta) * inv_a;
+        }
+        const float final_norm = orig_norm + (den_norm - orig_norm) * blend * hl_fade;
+        const float out_val = final_norm * range + bk;
+        out_row[sx] = uint16_t(std::clamp(out_val, 0.0f, 65535.0f) + 0.5f);
       }
-      const float final_norm = orig_norm + (den_norm - orig_norm) * blend * hl_fade;
-      const float out_val = final_norm * range + bk;
-      raw_out[gi] = uint16_t(std::clamp(out_val, 0.0f, 65535.0f) + 0.5f);
     }
-  }
+  });
 }
 
 struct TiledCoremlConfig {
@@ -945,7 +1069,146 @@ using TilePackFn = std::function<bool(uint32_t tx,
                                       int64_t in_s3,
                                       std::string& err)>;
 
-// Shared tiled CoreML inference & raised-cosine overlap-add driver used by Ansel, SCUNet, and RealPLKSR.
+static inline bool is_finite_bits(float v) {
+  uint32_t b;
+  std::memcpy(&b, &v, sizeof(b));
+  return (b & 0x7F800000u) != 0x7F800000u;
+}
+
+static bool accumulate_tiled_output(const ArrayView4D& outView,
+                                    const TiledCoremlConfig& cfg,
+                                    uint32_t tx,
+                                    uint32_t ty,
+                                    uint32_t in_core,
+                                    uint32_t out_core,
+                                    uint32_t out_halo,
+                                    uint32_t sr_w,
+                                    uint32_t sr_h,
+                                    const std::array<std::vector<float>, 4>& win_lut,
+                                    float* acc_ptr,
+                                    float* wsum_ptr,
+                                    std::string& err) {
+  const uint32_t otx = tx * cfg.scale;
+  const uint32_t oty = ty * cfg.scale;
+  const float* wy_lut = win_lut[((ty == 0u) ? 1 : 0) | ((ty + in_core >= cfg.in_h) ? 2 : 0)].data();
+  const float* wx_lut = win_lut[((tx == 0u) ? 1 : 0) | ((tx + in_core >= cfg.in_w) ? 2 : 0)].data();
+  const uint32_t y_lim = std::min(out_core, sr_h - oty);
+  const uint32_t x_lim = std::min(out_core, sr_w - otx);
+  const uint32x4_t inf_mask = vdupq_n_u32(0x7F800000u);
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const float32x4_t vone = vdupq_n_f32(1.0f);
+
+  if (outView.s3 == 1 && !outView.is_f16 && cfg.out_channels == 1u) {
+    const float* base = reinterpret_cast<const float*>(outView.bytes);
+    for (uint32_t y = 0; y < y_lim; ++y) {
+      const float wy = wy_lut[y];
+      const float32x4_t vwy = vdupq_n_f32(wy);
+      const float* src = base + int64_t(y + out_halo) * outView.s2 + out_halo;
+      const size_t row_gi = size_t(oty + y) * sr_w + otx;
+      float* a_row = acc_ptr + row_gi;
+      float* w_row = wsum_ptr + row_gi;
+      uint32_t x = 0;
+      for (; x + 4u <= x_lim; x += 4u) {
+        const float32x4_t pv = vld1q_f32(src + x);
+        const uint32x4_t bad = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(pv), inf_mask), inf_mask);
+        if (vmaxvq_u32(bad) != 0u) {
+          err = "Non-finite output from " + cfg.model_label + " CoreML model";
+          return false;
+        }
+        const float32x4_t clamped = vminq_f32(vmaxq_f32(pv, vzero), vone);
+        const float32x4_t w = vmulq_f32(vwy, vld1q_f32(wx_lut + x));
+        vst1q_f32(a_row + x, vfmaq_f32(vld1q_f32(a_row + x), clamped, w));
+        vst1q_f32(w_row + x, vaddq_f32(vld1q_f32(w_row + x), w));
+      }
+      for (; x < x_lim; ++x) {
+        const float pv = src[x];
+        if (!is_finite_bits(pv)) {
+          err = "Non-finite output from " + cfg.model_label + " CoreML model";
+          return false;
+        }
+        const float w = wy * wx_lut[x];
+        a_row[x] += std::clamp(pv, 0.0f, 1.0f) * w;
+        w_row[x] += w;
+      }
+    }
+    return true;
+  }
+
+  if (outView.s3 == 1 && !outView.is_f16 && cfg.out_channels == 3u) {
+    const float* base = reinterpret_cast<const float*>(outView.bytes);
+    const float* base0 = base + 0 * outView.s1;
+    const float* base1 = base + 1 * outView.s1;
+    const float* base2 = base + 2 * outView.s1;
+    for (uint32_t y = 0; y < y_lim; ++y) {
+      const float wy = wy_lut[y];
+      const float32x4_t vwy = vdupq_n_f32(wy);
+      const int64_t srow = int64_t(y + out_halo) * outView.s2 + out_halo;
+      const float* r0 = base0 + srow;
+      const float* r1 = base1 + srow;
+      const float* r2 = base2 + srow;
+      const size_t row_gi = size_t(oty + y) * sr_w + otx;
+      float* a_row = acc_ptr + row_gi * 3u;
+      float* w_row = wsum_ptr + row_gi;
+      uint32_t x = 0;
+      for (; x + 4u <= x_lim; x += 4u) {
+        const float32x4_t p0 = vld1q_f32(r0 + x);
+        const float32x4_t p1 = vld1q_f32(r1 + x);
+        const float32x4_t p2 = vld1q_f32(r2 + x);
+        const uint32x4_t bad0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(p0), inf_mask), inf_mask);
+        const uint32x4_t bad1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(p1), inf_mask), inf_mask);
+        const uint32x4_t bad2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(p2), inf_mask), inf_mask);
+        if (vmaxvq_u32(vorrq_u32(bad0, vorrq_u32(bad1, bad2))) != 0u) {
+          err = "Non-finite output from " + cfg.model_label + " CoreML model";
+          return false;
+        }
+        const float32x4_t w = vmulq_f32(vwy, vld1q_f32(wx_lut + x));
+        float32x4x3_t cur = vld3q_f32(a_row + x * 3u);
+        cur.val[0] = vfmaq_f32(cur.val[0], vminq_f32(vmaxq_f32(p0, vzero), vone), w);
+        cur.val[1] = vfmaq_f32(cur.val[1], vminq_f32(vmaxq_f32(p1, vzero), vone), w);
+        cur.val[2] = vfmaq_f32(cur.val[2], vminq_f32(vmaxq_f32(p2, vzero), vone), w);
+        vst3q_f32(a_row + x * 3u, cur);
+        vst1q_f32(w_row + x, vaddq_f32(vld1q_f32(w_row + x), w));
+      }
+      for (; x < x_lim; ++x) {
+        const float c0 = r0[x], c1 = r1[x], c2 = r2[x];
+        if (!is_finite_bits(c0) || !is_finite_bits(c1) || !is_finite_bits(c2)) {
+          err = "Non-finite output from " + cfg.model_label + " CoreML model";
+          return false;
+        }
+        const float w = wy * wx_lut[x];
+        a_row[x * 3u + 0] += std::clamp(c0, 0.0f, 1.0f) * w;
+        a_row[x * 3u + 1] += std::clamp(c1, 0.0f, 1.0f) * w;
+        a_row[x * 3u + 2] += std::clamp(c2, 0.0f, 1.0f) * w;
+        w_row[x] += w;
+      }
+    }
+    return true;
+  }
+
+  for (uint32_t y = 0; y < y_lim; ++y) {
+    const uint32_t gy = oty + y;
+    const float wy = wy_lut[y];
+    const size_t row_gi = size_t(gy) * sr_w + otx;
+    for (uint32_t x = 0; x < x_lim; ++x) {
+      const float w = wy * wx_lut[x];
+      const size_t gi = row_gi + x;
+      for (uint32_t c = 0; c < cfg.out_channels; ++c) {
+        const float pv = outView.at(c, y + out_halo, x + out_halo);
+        if (!is_finite_bits(pv)) {
+          err = "Non-finite output from " + cfg.model_label + " CoreML model";
+          return false;
+        }
+        acc_ptr[gi * cfg.out_channels + c] += std::clamp(pv, 0.0f, 1.0f) * w;
+      }
+      wsum_ptr[gi] += w;
+    }
+  }
+  return true;
+}
+
+// Shared pipelined tiled CoreML inference & raised-cosine overlap-add driver used by Ansel, SCUNet, and RealPLKSR.
+// Uses bounded pre-allocated tile slots (3 slots, max 2 in-flight CoreML predictions) overlapping CPU pack,
+// CoreML prediction, and strict row-major (ty, tx) deterministic overlap-add.
 static bool run_tiled_coreml_inference(MLModel* model,
                                        const TiledCoremlConfig& cfg,
                                        const TilePackFn& pack_fn,
@@ -959,18 +1222,14 @@ static bool run_tiled_coreml_inference(MLModel* model,
   const uint32_t sr_w = cfg.in_w * cfg.scale;
   const uint32_t sr_h = cfg.in_h * cfg.scale;
 
-  NSError* nserr = nil;
-  MLMultiArray* inArr = [[MLMultiArray alloc] initWithShape:@[@1, @(cfg.in_channels), @(cfg.in_tile), @(cfg.in_tile)]
-                                                   dataType:MLMultiArrayDataTypeFloat32
-                                                      error:&nserr];
-  if (!inArr) {
-    err = "Failed to allocate CoreML MLMultiArray for " + cfg.model_label;
-    return false;
+  struct TileCoord { uint32_t tx; uint32_t ty; };
+  std::vector<TileCoord> tiles;
+  tiles.reserve(size_t((cfg.in_h + in_step - 1u) / in_step) * ((cfg.in_w + in_step - 1u) / in_step));
+  for (uint32_t ty = 0; ty < cfg.in_h; ty += in_step) {
+    for (uint32_t tx = 0; tx < cfg.in_w; tx += in_step) {
+      tiles.push_back({tx, ty});
+    }
   }
-  float* inPtr = static_cast<float*>(inArr.dataPointer);
-  const int64_t in_s1 = inArr.strides[1].longLongValue;
-  const int64_t in_s2 = inArr.strides[2].longLongValue;
-  const int64_t in_s3 = inArr.strides[3].longLongValue;
 
   // Precompute the 4 possible 1D raised-cosine window tables for (first, last) edge flags.
   std::array<std::vector<float>, 4> win_lut;
@@ -986,59 +1245,156 @@ static bool run_tiled_coreml_inference(MLModel* model,
   const size_t sr_px = size_t(sr_w) * sr_h;
   acc.assign(sr_px * cfg.out_channels, 0.0f);
   wsum.assign(sr_px, 0.0f);
+  if (tiles.empty()) return true;
 
-  for (uint32_t ty = 0; ty < cfg.in_h; ty += in_step) {
-    for (uint32_t tx = 0; tx < cfg.in_w; tx += in_step) {
-      if (!pack_fn(tx, ty, inPtr, in_s1, in_s2, in_s3, err)) return false;
+  constexpr size_t kMaxSlots = 3u;
+  const size_t n_slots = std::min<size_t>(kMaxSlots, tiles.size());
+  struct TileSlot {
+    MLMultiArray* __strong inArr = nil;
+    id<MLFeatureProvider> __strong inp = nil;
+    float* inPtr = nullptr;
+    int64_t in_s1 = 0, in_s2 = 0, in_s3 = 0;
+    dispatch_semaphore_t done_sem = nil;
+    id<MLFeatureProvider> __strong pred = nil;
+    std::string pred_err;
+    bool in_flight = false;
+  };
+  std::array<TileSlot, kMaxSlots> slots;
+  NSError* nserr = nil;
+  for (size_t s = 0; s < n_slots; ++s) {
+    slots[s].inArr = [[MLMultiArray alloc] initWithShape:@[@1, @(cfg.in_channels), @(cfg.in_tile), @(cfg.in_tile)]
+                                                dataType:MLMultiArrayDataTypeFloat32
+                                                   error:&nserr];
+    if (!slots[s].inArr) {
+      err = "Failed to allocate CoreML MLMultiArray for " + cfg.model_label;
+      return false;
+    }
+    slots[s].inp = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{cfg.in_feature : slots[s].inArr}
+                                                                     error:&nserr];
+    if (!slots[s].inp) {
+      err = "Failed creating MLDictionaryFeatureProvider for " + cfg.model_label;
+      return false;
+    }
+    slots[s].inPtr = static_cast<float*>(slots[s].inArr.dataPointer);
+    slots[s].in_s1 = slots[s].inArr.strides[1].longLongValue;
+    slots[s].in_s2 = slots[s].inArr.strides[2].longLongValue;
+    slots[s].in_s3 = slots[s].inArr.strides[3].longLongValue;
+    slots[s].done_sem = dispatch_semaphore_create(0);
+  }
 
-      id<MLFeatureProvider> inp =
-          [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{cfg.in_feature : inArr}
-                                                            error:&nserr];
-      if (!inp) {
-        err = "Failed creating MLDictionaryFeatureProvider for " + cfg.model_label;
+  auto consume_pred = [&](id<MLFeatureProvider> pred, const TileCoord& tc) -> bool {
+    MLMultiArray* outArr = [pred featureValueForName:cfg.out_feature].multiArrayValue;
+    if (!outArr) {
+      err = "Missing '" + std::string(cfg.out_feature.UTF8String) + "' tensor from " + cfg.model_label;
+      return false;
+    }
+    const ArrayView4D outView = make_array_view(outArr, err);
+    if (!outView.valid) return false;
+    return accumulate_tiled_output(outView, cfg, tc.tx, tc.ty, in_core, out_core, out_halo,
+                                   sr_w, sr_h, win_lut, acc.data(), wsum.data(), err);
+  };
+
+  if (tiles.size() == 1u) {
+    if (!pack_fn(tiles[0].tx, tiles[0].ty, slots[0].inPtr, slots[0].in_s1, slots[0].in_s2, slots[0].in_s3, err)) {
+      return false;
+    }
+    id<MLFeatureProvider> pred = [model predictionFromFeatures:slots[0].inp error:&nserr];
+    if (!pred) {
+      err = "CoreML inference failed for " + cfg.model_label + ": " +
+            (nserr ? std::string(nserr.localizedDescription.UTF8String) : "unknown error");
+      return false;
+    }
+    return consume_pred(pred, tiles[0]);
+  }
+
+  auto submit_slot = [&](size_t s) {
+    TileSlot* sl = &slots[s];
+    sl->pred = nil;
+    sl->pred_err.clear();
+    sl->in_flight = true;
+    dispatch_semaphore_t sem = sl->done_sem;
+    const std::string label = cfg.model_label;
+    [model predictionFromFeatures:sl->inp completionHandler:^(id<MLFeatureProvider> _Nullable out, NSError* _Nullable cerr) {
+      if (!out) {
+        sl->pred_err = "CoreML inference failed for " + label + ": " +
+                       (cerr ? std::string(cerr.localizedDescription.UTF8String) : "unknown error");
+      } else {
+        sl->pred = out;
+      }
+      dispatch_semaphore_signal(sem);
+    }];
+  };
+
+  auto drain_inflight = [&]() {
+    for (size_t s = 0; s < n_slots; ++s) {
+      if (slots[s].in_flight) {
+        dispatch_semaphore_wait(slots[s].done_sem, DISPATCH_TIME_FOREVER);
+        slots[s].in_flight = false;
+        slots[s].pred = nil;
+      }
+    }
+  };
+
+  // Prime pipeline: submit tile 0, submit tile 1, pack tile 2 while CoreML runs 0 & 1.
+  if (!pack_fn(tiles[0].tx, tiles[0].ty, slots[0].inPtr, slots[0].in_s1, slots[0].in_s2, slots[0].in_s3, err)) {
+    return false;
+  }
+  submit_slot(0);
+  if (!pack_fn(tiles[1].tx, tiles[1].ty, slots[1].inPtr, slots[1].in_s1, slots[1].in_s2, slots[1].in_s3, err)) {
+    drain_inflight();
+    return false;
+  }
+  submit_slot(1);
+
+  bool slot2_packed = false;
+  if (tiles.size() > 2u) {
+    if (!pack_fn(tiles[2].tx, tiles[2].ty, slots[2].inPtr, slots[2].in_s1, slots[2].in_s2, slots[2].in_s3, err)) {
+      drain_inflight();
+      return false;
+    }
+    slot2_packed = true;
+  }
+
+  for (size_t i = 0; i < tiles.size(); ++i) {
+    const size_t s = i % n_slots;
+    dispatch_semaphore_wait(slots[s].done_sem, DISPATCH_TIME_FOREVER);
+    slots[s].in_flight = false;
+    id<MLFeatureProvider> pred = slots[s].pred;
+    slots[s].pred = nil;
+    std::string perr = std::move(slots[s].pred_err);
+    slots[s].pred_err.clear();
+
+    if (!pred) {
+      err = perr;
+      drain_inflight();
+      return false;
+    }
+
+    @autoreleasepool {
+      if (!consume_pred(pred, tiles[i])) {
+        drain_inflight();
         return false;
       }
-      id<MLFeatureProvider> pred = [model predictionFromFeatures:inp error:&nserr];
-      if (!pred) {
-        err = "CoreML inference failed for " + cfg.model_label + ": " +
-              (nserr ? std::string(nserr.localizedDescription.UTF8String) : "unknown error");
-        return false;
-      }
-      MLMultiArray* outArr = [pred featureValueForName:cfg.out_feature].multiArrayValue;
-      if (!outArr) {
-        err = "Missing '" + std::string(cfg.out_feature.UTF8String) + "' tensor from " + cfg.model_label;
-        return false;
-      }
-      const ArrayView4D outView = make_array_view(outArr, err);
-      if (!outView.valid) return false;
+      pred = nil;
+    }
 
-      const uint32_t otx = tx * cfg.scale;
-      const uint32_t oty = ty * cfg.scale;
-      const float* wy_lut = win_lut[((ty == 0u) ? 1 : 0) | ((ty + in_core >= cfg.in_h) ? 2 : 0)].data();
-      const float* wx_lut = win_lut[((tx == 0u) ? 1 : 0) | ((tx + in_core >= cfg.in_w) ? 2 : 0)].data();
-      const uint32_t y_lim = std::min(out_core, sr_h - oty);
-      const uint32_t x_lim = std::min(out_core, sr_w - otx);
+    // Consume and release `pred` before submitting `i+2` while `i+1` remains in flight on CoreML.
+    if (i + 2u < tiles.size()) {
+      const size_t s_next = (i + 2u) % n_slots;
+      if (i == 0u ? slot2_packed : true) {
+        submit_slot(s_next);
+      }
+    }
 
-      for (uint32_t y = 0; y < y_lim; ++y) {
-        const uint32_t gy = oty + y;
-        const float wy = wy_lut[y];
-        const size_t row_gi = size_t(gy) * sr_w + otx;
-        for (uint32_t x = 0; x < x_lim; ++x) {
-          const float w = wy * wx_lut[x];
-          const size_t gi = row_gi + x;
-          for (uint32_t c = 0; c < cfg.out_channels; ++c) {
-            const float pv = outView.at(c, y + out_halo, x + out_halo);
-            if (!std::isfinite(pv)) {
-              err = "Non-finite output from " + cfg.model_label + " CoreML model";
-              return false;
-            }
-            acc[gi * cfg.out_channels + c] += std::clamp(pv, 0.0f, 1.0f) * w;
-          }
-          wsum[gi] += w;
-        }
+    // Pre-pack tile i+3 into the newly freed slot `s` while CoreML runs i+1 & i+2.
+    if (i + 3u < tiles.size()) {
+      if (!pack_fn(tiles[i + 3u].tx, tiles[i + 3u].ty, slots[s].inPtr, slots[s].in_s1, slots[s].in_s2, slots[s].in_s3, err)) {
+        drain_inflight();
+        return false;
       }
     }
   }
+
   return true;
 }
 
@@ -1055,28 +1411,52 @@ static bool pack_rgb_srgb_tile(const float* rgba_in,
                                int64_t in_s2,
                                int64_t in_s3,
                                std::string& err) {
-  std::vector<uint32_t> sx_lut(tile);
+  uint32_t sx_stack[512];
+  std::vector<uint32_t> sx_heap;
+  uint32_t* sx_lut = sx_stack;
+  if (tile > 512u) {
+    sx_heap.resize(tile);
+    sx_lut = sx_heap.data();
+  }
   for (uint32_t x = 0; x < tile; ++x) {
     sx_lut[x] = clamp_coord(int64_t(tx) + int64_t(x) - int64_t(halo), width);
   }
   float* ch0 = inPtr + 0 * in_s1;
   float* ch1 = inPtr + 1 * in_s1;
   float* ch2 = inPtr + 2 * in_s1;
+  const bool unit_s3 = (in_s3 == 1);
   for (uint32_t y = 0; y < tile; ++y) {
     const uint32_t sy = clamp_coord(int64_t(ty) + int64_t(y) - int64_t(halo), height);
     const float* srow = rgba_in + size_t(sy) * width * 4u;
     const int64_t row_off = int64_t(y) * in_s2;
-    for (uint32_t x = 0; x < tile; ++x) {
-      const size_t si = size_t(sx_lut[x]) * 4u;
-      const float r = srow[si + 0], g = srow[si + 1], b = srow[si + 2];
-      if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
-        err = std::string("Non-finite input pixel passed to ") + err_task;
-        return false;
+    if (unit_s3) {
+      float* d0 = ch0 + row_off;
+      float* d1 = ch1 + row_off;
+      float* d2 = ch2 + row_off;
+      for (uint32_t x = 0; x < tile; ++x) {
+        const size_t si = size_t(sx_lut[x]) * 4u;
+        const float r = srow[si + 0], g = srow[si + 1], b = srow[si + 2];
+        if (!is_finite_bits(r) || !is_finite_bits(g) || !is_finite_bits(b)) {
+          err = std::string("Non-finite input pixel passed to ") + err_task;
+          return false;
+        }
+        d0[x] = srgb_oetf(r);
+        d1[x] = srgb_oetf(g);
+        d2[x] = srgb_oetf(b);
       }
-      const int64_t off = row_off + int64_t(x) * in_s3;
-      ch0[off] = srgb_oetf(r);
-      ch1[off] = srgb_oetf(g);
-      ch2[off] = srgb_oetf(b);
+    } else {
+      for (uint32_t x = 0; x < tile; ++x) {
+        const size_t si = size_t(sx_lut[x]) * 4u;
+        const float r = srow[si + 0], g = srow[si + 1], b = srow[si + 2];
+        if (!is_finite_bits(r) || !is_finite_bits(g) || !is_finite_bits(b)) {
+          err = std::string("Non-finite input pixel passed to ") + err_task;
+          return false;
+        }
+        const int64_t off = row_off + int64_t(x) * in_s3;
+        ch0[off] = srgb_oetf(r);
+        ch1[off] = srgb_oetf(g);
+        ch2[off] = srgb_oetf(b);
+      }
     }
   }
   return true;
@@ -1091,13 +1471,20 @@ struct NeuralDenoiseSrEngine::Impl {
     MLModel* __strong model = nil;
   };
 
-  std::mutex mu;
-  std::unordered_map<std::string, CachedModel> cache;
+  struct SharedModelStore {
+    std::mutex mu;
+    std::unordered_map<std::string, CachedModel> cache;
+  };
 
-  MLModel* get_or_load_model(const std::string& model_id,
-                             const std::string& task,
-                             const std::string& dir_override,
-                             std::string& err) {
+  static SharedModelStore& shared_store() {
+    static SharedModelStore s;
+    return s;
+  }
+
+  static MLModel* get_or_load_model(const std::string& model_id,
+                                    const std::string& task,
+                                    const std::string& dir_override,
+                                    std::string& err) {
     ModelBundlePaths bundle;
     if (!ModelManager::resolve_model_bundle(model_id, task, bundle, err, dir_override)) {
       return nil;
@@ -1106,9 +1493,10 @@ struct NeuralDenoiseSrEngine::Impl {
     const std::string key = model_id + "|" + bundle.primary_path;
 
     CoreMlProcessLock coreml_lock;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(key);
-    if (it != cache.end() && it->second.model != nil && it->second.compute_units == cu) {
+    auto& st = shared_store();
+    std::lock_guard<std::mutex> lock(st.mu);
+    auto it = st.cache.find(key);
+    if (it != st.cache.end() && it->second.model != nil && it->second.compute_units == cu) {
       return it->second.model;
     }
 
@@ -1127,7 +1515,7 @@ struct NeuralDenoiseSrEngine::Impl {
       cm.path = bundle.primary_path;
       cm.compute_units = cu;
       cm.model = loaded;
-      cache[key] = cm;
+      st.cache[key] = cm;
       return loaded;
     }
   }
@@ -1137,8 +1525,16 @@ NeuralDenoiseSrEngine::NeuralDenoiseSrEngine() : impl_(std::make_unique<Impl>())
 NeuralDenoiseSrEngine::~NeuralDenoiseSrEngine() = default;
 
 void NeuralDenoiseSrEngine::clear_cache() {
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  impl_->cache.clear();
+  auto& st = Impl::shared_store();
+  std::lock_guard<std::mutex> lock(st.mu);
+  st.cache.clear();
+}
+
+void NeuralDenoiseSrEngine::prewarm_model(const std::string& model_id,
+                                          const std::string& task,
+                                          const std::string& models_dir_override) {
+  std::string ignored_err;
+  Impl::get_or_load_model(model_id, task, models_dir_override, ignored_err);
 }
 
 bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
@@ -1198,8 +1594,82 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
     // distribution (which caused asymmetric dark-shadow rectification and color cast).
     constexpr float kPedestal = 0.05f;
 
+    float eff_scale[6][6] = {};
+    float eff_bias[6][6] = {};
+    for (int yp = 0; yp < cfa.period; ++yp) {
+      for (int xp = 0; xp < cfa.period; ++xp) {
+        const float bk = cfa.black[yp][xp];
+        const float ir = cfa.inv_range[yp][xp];
+        if (g2_align.active && yp == g2_align.g2_yp && xp == g2_align.g2_xp) {
+          eff_scale[yp][xp] = ir * g2_align.alpha;
+          eff_bias[yp][xp] = g2_align.beta - bk * ir * g2_align.alpha;
+        } else {
+          eff_scale[yp][xp] = ir;
+          eff_bias[yp][xp] = -bk * ir;
+        }
+      }
+    }
+
     auto pack_ansel = [&](uint32_t tx, uint32_t ty, float* inPtr,
                           int64_t in_s1, int64_t in_s2, int64_t in_s3, std::string&) -> bool {
+      float* ch0 = inPtr + 0 * in_s1;
+      float* ch1 = inPtr + 1 * in_s1;
+      float* ch2 = inPtr + 2 * in_s1;
+      float* ch3 = inPtr + 3 * in_s1;
+      float* ch4 = inPtr + 4 * in_s1;
+
+      const bool x_contig = (!raw_info.is_xtrans && in_s3 == 1 &&
+                             tx >= kHalo && uint64_t(tx - kHalo) + kTile <= raw_w);
+      if (x_contig) {
+        const uint32_t sx0 = tx - kHalo;
+        const uint8_t xp0 = cfa.x_phase[sx0];
+        const uint8_t xp1 = xp0 ^ 1u;
+        const float32x4_t vzero = vdupq_n_f32(0.0f);
+        const float32x4_t vone = vdupq_n_f32(1.0f);
+        const float32x4_t vped = vdupq_n_f32(kPedestal);
+        const float32x4_t vgain = vdupq_n_f32(sigma_gain_sq);
+        const float32x4_t vfloor = vdupq_n_f32(sigma_floor_sq);
+
+        for (uint32_t y = 0; y < kTile; ++y) {
+          const uint32_t sy = cfa_clamp_coord(int64_t(ty) + int64_t(y) - int64_t(kHalo), raw_h, cfa.period);
+          const uint8_t yp = cfa.y_phase[sy];
+          const uint16_t* srow = raw_in + size_t(sy) * raw_w + sx0;
+          const int64_t row_off = int64_t(y) * in_s2;
+          float* d0 = ch0 + row_off;
+          float* d1 = ch1 + row_off;
+          float* d2 = ch2 + row_off;
+          float* d3 = ch3 + row_off;
+          float* d4 = ch4 + row_off;
+
+          const float sc0 = eff_scale[yp][xp0], sc1 = eff_scale[yp][xp1];
+          const float bs0 = eff_bias[yp][xp0], bs1 = eff_bias[yp][xp1];
+          const uint8_t c0 = cfa.color[yp][xp0], c1 = cfa.color[yp][xp1];
+          const float32x4_t vsc = {sc0, sc1, sc0, sc1};
+          const float32x4_t vbs = {bs0, bs1, bs0, bs1};
+          const float32x4_t vc1 = {c0 == 0u ? 1.0f : 0.0f, c1 == 0u ? 1.0f : 0.0f,
+                                   c0 == 0u ? 1.0f : 0.0f, c1 == 0u ? 1.0f : 0.0f};
+          const float32x4_t vc2 = {c0 == 1u ? 1.0f : 0.0f, c1 == 1u ? 1.0f : 0.0f,
+                                   c0 == 1u ? 1.0f : 0.0f, c1 == 1u ? 1.0f : 0.0f};
+          const float32x4_t vc3 = {c0 == 2u ? 1.0f : 0.0f, c1 == 2u ? 1.0f : 0.0f,
+                                   c0 == 2u ? 1.0f : 0.0f, c1 == 2u ? 1.0f : 0.0f};
+
+          for (uint32_t x = 0; x < kTile; x += 4u) {
+            const uint16x4_t u16 = vld1_u16(srow + x);
+            const float32x4_t fv = vcvtq_f32_u32(vmovl_u16(u16));
+            const float32x4_t orig = vfmaq_f32(vbs, fv, vsc);
+            const float32x4_t norm_sig = vminq_f32(vmaxq_f32(orig, vzero), vone);
+            const float32x4_t norm_in = vminq_f32(vmaxq_f32(vaddq_f32(orig, vped), vzero), vone);
+            const float32x4_t noise = vsqrtq_f32(vfmaq_f32(vfloor, norm_sig, vgain));
+            vst1q_f32(d0 + x, norm_in);
+            vst1q_f32(d1 + x, vc1);
+            vst1q_f32(d2 + x, vc2);
+            vst1q_f32(d3 + x, vc3);
+            vst1q_f32(d4 + x, noise);
+          }
+        }
+        return true;
+      }
+
       uint32_t sx_lut[kTile];
       uint8_t xp_lut[kTile];
       for (uint32_t x = 0; x < kTile; ++x) {
@@ -1207,11 +1677,6 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
         sx_lut[x] = sx;
         xp_lut[x] = cfa.x_phase[sx];
       }
-      float* ch0 = inPtr + 0 * in_s1;
-      float* ch1 = inPtr + 1 * in_s1;
-      float* ch2 = inPtr + 2 * in_s1;
-      float* ch3 = inPtr + 3 * in_s1;
-      float* ch4 = inPtr + 4 * in_s1;
       for (uint32_t y = 0; y < kTile; ++y) {
         const uint32_t sy = cfa_clamp_coord(int64_t(ty) + int64_t(y) - int64_t(kHalo), raw_h, cfa.period);
         const uint8_t yp = cfa.y_phase[sy];
@@ -1220,11 +1685,7 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
         for (uint32_t x = 0; x < kTile; ++x) {
           const uint32_t sx = sx_lut[x];
           const uint8_t xp = xp_lut[x];
-          const float bk = cfa.black[yp][xp];
-          float orig_norm = (float(srow[sx]) - bk) * cfa.inv_range[yp][xp];
-          if (g2_align.active && yp == g2_align.g2_yp && xp == g2_align.g2_xp) {
-            orig_norm = g2_align.alpha * orig_norm + g2_align.beta;
-          }
+          const float orig_norm = float(srow[sx]) * eff_scale[yp][xp] + eff_bias[yp][xp];
           const float norm_sig = std::clamp(orig_norm, 0.0f, 1.0f);
           const float norm_in = std::clamp(orig_norm + kPedestal, 0.0f, 1.0f);
           const uint8_t col = cfa.color[yp][xp];

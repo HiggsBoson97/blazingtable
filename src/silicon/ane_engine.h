@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
@@ -60,6 +61,8 @@ class AneEngine {
                            uint64_t frame_key = 0);
 
   void clear_mask_cache();
+
+  static void prewarm_for_specs(const std::vector<AiMaskSpec>& specs);
 
  private:
   id<MTLDevice> device_;

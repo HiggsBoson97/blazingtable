@@ -27,9 +27,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -158,8 +160,76 @@ static void expected_export_geometry(const bt::LoadedRaw& raw, const bt::PipeSta
 struct DecodedItem {
   size_t job_i = 0;
   bt::LoadedRaw raw;
+  size_t dec_bytes = 0;
   bool ok = false;
 };
+
+namespace {
+
+class ByteBudget {
+ public:
+  explicit ByteBudget(size_t max_bytes) : max_bytes_(std::max<size_t>(max_bytes, 1)) {}
+
+  // Reserves `bytes`, blocking while `used_ + bytes > max_bytes_` unless
+  // `used_ == 0` so any single oversized image still makes forward progress.
+  size_t acquire(size_t bytes) {
+    const size_t req = std::max<size_t>(bytes, 1);
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return used_ == 0 || (used_ + req <= max_bytes_); });
+    used_ += req;
+    return req;
+  }
+
+  void adjust(size_t reserved, size_t actual) {
+    std::lock_guard<std::mutex> lk(mu_);
+    used_ = (used_ >= reserved) ? (used_ - reserved) : 0;
+    used_ += actual;
+    cv_.notify_all();
+  }
+
+  void release(size_t bytes) {
+    if (bytes == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    used_ = (used_ >= bytes) ? (used_ - bytes) : 0;
+    cv_.notify_all();
+  }
+
+ private:
+  size_t max_bytes_;
+  size_t used_ = 0;
+  std::mutex mu_;
+  std::condition_variable cv_;
+};
+
+static size_t estimate_raw_budget_bytes(const std::string& path) {
+  std::error_code ec;
+  const auto fsz = std::filesystem::file_size(path, ec);
+  if (ec || fsz == 0) return 48ULL * 1024ULL * 1024ULL;
+  // Compressed/uncompressed RAW unpacks ~1.5-2.5x file size in u16; clamp sensibly.
+  return std::clamp<size_t>(size_t(fsz) * 2ULL, 16ULL * 1024ULL * 1024ULL, 192ULL * 1024ULL * 1024ULL);
+}
+
+static bt::OutputColorSpace resolve_effective_ocs(const bt::PipeState& st) {
+  return (st.colorout.display_p3 && st.colorout.color_space == bt::OutputColorSpace::SRGB)
+             ? bt::OutputColorSpace::DisplayP3
+             : st.colorout.color_space;
+}
+
+static bt::ExportMetadata make_batch_export_meta(const bt::RawImageInfo& info) {
+  bt::ExportMetadata meta;
+  meta.make = info.make;
+  meta.model = info.model;
+  meta.lens = info.lens_name;
+  meta.iso = info.iso;
+  meta.aperture = info.aperture;
+  meta.shutter = info.shutter;
+  meta.orientation = 1;
+  meta.timestamp = info.capture_datetime;
+  meta.software = std::string("Blazingtable ") + BLAZINGTABLE_VERSION;
+  return meta;
+}
+
+}  // namespace
 
 namespace bt {
 namespace cli {
@@ -179,6 +249,7 @@ void batch_usage(FILE* out) {
       "  --width N, --height N         Max output bounding box (0 = full res)\n"
       "  --vp WxH                      Same, in one token\n"
       "  --quality N                   JPEG/HEIC quality 1..100 (default 90)\n"
+      "  --bpp 8|16                    PNG/TIFF bit depth (default: 16)\n"
       "  --no-grade-autoload           Ignore <input>.btgrade sidecars\n"
       "  --json                        Emit the machine-readable report\n"
       "  --version, --help\n"
@@ -198,6 +269,7 @@ int run_batch(int argc, char** argv) {
     int parallel_workers = 1;
     uint32_t vp_w = 0, vp_h = 0;
     int quality = 90;
+    int bpp = 16;
     bool autoload = true;
     bool json_out = false;
     bool ane_wf4 = false;
@@ -222,6 +294,15 @@ int run_batch(int argc, char** argv) {
       if (a == "--height") { vp_h = uint32_t(std::max(0, std::atoi(next("--height")))); continue; }
       if (a == "--vp") { std::sscanf(next("--vp"), "%ux%u", &vp_w, &vp_h); continue; }
       if (a == "--quality") { quality = std::clamp(std::atoi(next("--quality")), 1, 100); continue; }
+      if (a == "--bpp") {
+        const int b = std::atoi(next("--bpp"));
+        if (b != 8 && b != 16) {
+          std::fprintf(stderr, "blazingtable batch: --bpp must be 8 or 16\n");
+          return kExitUsage;
+        }
+        bpp = b;
+        continue;
+      }
       if (a == "--no-grade-autoload") { autoload = false; continue; }
       if (a == "--json") { json_out = true; continue; }
       if (a == "--ane-wf4") { ane_wf4 = true; continue; }
@@ -261,7 +342,7 @@ int run_batch(int argc, char** argv) {
     StdoutJsonGuard json_guard(json_out);
 
     const bool do_export = (ext != "none");
-    const bt::ExportFormat fmt = do_export ? bt::detect_export_format("x." + ext) : bt::ExportFormat::JPEG_HW;
+    const bt::ExportFormat fmt = do_export ? bt::detect_export_format("x." + ext, bpp) : bt::ExportFormat::JPEG_HW;
     const bool is16 = (fmt == bt::ExportFormat::PNG16 || fmt == bt::ExportFormat::TIFF16);
 
     std::vector<Job> jobs(files.size());
@@ -300,7 +381,7 @@ int run_batch(int argc, char** argv) {
     }
 
     std::vector<JobMetric> metrics(jobs.size());
-    bool any_model_missing = false;
+    std::atomic<bool> any_model_missing{false};
     const double t_all0 = now_ms();
     const std::string metallib = bt::resolve_metallib_path();
 
@@ -339,9 +420,15 @@ int run_batch(int argc, char** argv) {
           m.pipe_ms = st.wall_ms;
           m.dispatches = st.dispatch_count;
           if (do_export) {
+            const bt::OutputColorSpace effective_ocs = resolve_effective_ocs(parsed_states[i]);
+            const bt::ExportMetadata meta = make_batch_export_meta(eng.raw_info());
             if (!bt::export_image_media_engine(jobs[i].out_path, fmt, eng.output_pixels(),
                                                eng.output_width(), eng.output_height(),
-                                               false, float(quality) / 100.0f, m.export_ms, jerr)) {
+                                               effective_ocs, float(quality) / 100.0f,
+                                               m.export_ms, jerr,
+                                               parsed_states[i].colorout.icc_file,
+                                               parsed_states[i].colorout.intent,
+                                               &meta)) {
               std::fprintf(stderr, "error[EXPORT_FAILED] %s: %s\n", jobs[i].out_path.c_str(), jerr.c_str());
               m.total_ms = now_ms() - t0;
               continue;
@@ -353,18 +440,17 @@ int run_batch(int argc, char** argv) {
       }
     } else {
       // ======================================================================
-      // TRUE 3-STAGE 4-ENGINE ASYNC RING-BUFFERED PIPELINE (v5 Silicon-Limit!)
-      //   Stage 1: N CPU GCD RAW decoders -> 8-slot Shared RAW ring
-      //   Stage 2: 2 alternating lean MetalEngine async queues (zero GPU gaps!)
-      //   Stage 3: N Media Engine concurrent ImageIO hardware exporters
+      // BYTE-BOUNDED 3-STAGE ASYNC RING-BUFFERED PIPELINE
+      //   Stage 1: N CPU GCD RAW decoders -> byte-bounded Shared RAW queue
+      //   Stage 2: 2 alternating lean MetalEngine async queues (zero GPU gaps)
+      //   Stage 3: N Media Engine / RFC1951 concurrent hardware exporters
       // ======================================================================
       constexpr int kGpuLanes = 2;
       constexpr int kOutRing = 8;
-      constexpr int kMaxDecoded = 8;
+      constexpr int kMaxDecodedSlots = 6;
+      constexpr size_t kMaxDecBytes = 384ULL * 1024ULL * 1024ULL;
+      constexpr size_t kMaxOutBytes = 512ULL * 1024ULL * 1024ULL;
 
-      // Share ONE MTLCommandQueue across the 2 alternating lean GPU lanes:
-      // Metal executes command buffers strictly FIFO on one queue -> ZERO L2 cache thrashing
-      // AND ZERO inter-frame GPU idle bubble because CB[i+1] is pre-encoded before CB[i] finishes!
       id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
       id<MTLCommandQueue> shared_q = [dev newCommandQueue];
       bt::MetalEngine gpu_engines[kGpuLanes];
@@ -372,26 +458,27 @@ int run_batch(int argc, char** argv) {
         std::string err;
         if (!gpu_engines[g].init_shared(dev, shared_q, metallib, err)) {
           std::fprintf(stderr, "GPU lane %d init failed: %s\n", g, err.c_str());
-          return 2;
+          return kExitBackendUnavailable;
         }
       }
 
-      // Allocate zero-copy Shared output ring slots. Slots start small and grow
-      // per image to the exact export byte size, so >26 MP RAWs cannot overrun
-      // a 24 MP-sized ring buffer.
-      const size_t min_out_bytes = (is16 ? 8ULL : 4ULL) * 1024ULL * 1024ULL;
-      std::vector<id<MTLBuffer>> out_ring(kOutRing);
+      const size_t n_jobs = jobs.size();
+      const int n_out_slots = std::max(1, std::min<int>(kOutRing, int(n_jobs)));
+      // Lazy zero-copy Shared output ring slots (sized on demand to exact export
+      // bytes and capped by `out_budget` + idle eviction).
+      std::vector<id<MTLBuffer>> out_ring(n_out_slots, nil);
       std::deque<int> free_out_slots;
-      for (int s = 0; s < kOutRing; ++s) {
-        out_ring[s] = [dev newBufferWithLength:min_out_bytes options:MTLResourceStorageModeShared];
+      for (int s = 0; s < n_out_slots; ++s) {
         free_out_slots.push_back(s);
       }
 
+      ByteBudget dec_budget(kMaxDecBytes);
+      ByteBudget out_budget(kMaxOutBytes);
       std::mutex dec_mtx, out_mtx;
       std::deque<DecodedItem> dec_q;
-      dispatch_semaphore_t sem_dec_space = dispatch_semaphore_create(kMaxDecoded);
+      dispatch_semaphore_t sem_dec_space = dispatch_semaphore_create(kMaxDecodedSlots);
       dispatch_semaphore_t sem_dec_ready = dispatch_semaphore_create(0);
-      dispatch_semaphore_t sem_out_avail = dispatch_semaphore_create(kOutRing);
+      dispatch_semaphore_t sem_out_avail = dispatch_semaphore_create(n_out_slots);
       dispatch_semaphore_t sem_gpu_lane[kGpuLanes] = {
           dispatch_semaphore_create(1), dispatch_semaphore_create(1)};
       dispatch_group_t export_group = dispatch_group_create();
@@ -399,15 +486,19 @@ int run_batch(int argc, char** argv) {
       dispatch_queue_t exp_queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
       std::atomic<size_t> next_dec{0};
-      const size_t n_jobs = jobs.size();
       const auto* jobs_ptr = jobs.data();
+      const auto* states_ptr = parsed_states.data();
       auto* met_ptr = metrics.data();
       auto* dec_mtx_p = &dec_mtx;
       auto* dec_q_p = &dec_q;
       auto* next_dec_p = &next_dec;
+      auto* dec_budget_p = &dec_budget;
+      auto* out_budget_p = &out_budget;
+      auto* missing_flag_p = &any_model_missing;
+      const float req_quality = float(quality) / 100.0f;
 
-      // Launch Stage 1: concurrent CPU RAW decode pool
-      const int n_dec = std::clamp(parallel_workers, 2, 8);
+      // Launch Stage 1: concurrent byte-bounded CPU RAW decode pool
+      const int n_dec = std::max(1, std::min<int>(std::clamp(parallel_workers, 2, 6), int(n_jobs)));
       dispatch_group_t dec_group = dispatch_group_create();
       for (int t = 0; t < n_dec; ++t) {
         dispatch_group_async(dec_group, dec_queue, ^{
@@ -415,6 +506,8 @@ int run_batch(int argc, char** argv) {
             size_t i = next_dec_p->fetch_add(1);
             if (i >= n_jobs) break;
             dispatch_semaphore_wait(sem_dec_space, DISPATCH_TIME_FOREVER);
+            const size_t est_dec = estimate_raw_budget_bytes(jobs_ptr[i].raw_path);
+            const size_t res_dec = dec_budget_p->acquire(est_dec);
             @autoreleasepool {
               DecodedItem item;
               item.job_i = i;
@@ -422,6 +515,14 @@ int run_batch(int argc, char** argv) {
               item.ok = bt::load_raw_zero_copy(dev, jobs_ptr[i].raw_path, item.raw, derr);
               if (!item.ok) {
                 std::fprintf(stderr, "job %d: load failed: %s\n", jobs_ptr[i].idx, derr.c_str());
+                dec_budget_p->adjust(res_dec, 0);
+                item.dec_bytes = 0;
+              } else {
+                const size_t actual_dec = item.raw.raw_buffer
+                                              ? size_t(item.raw.raw_buffer.length)
+                                              : size_t(item.raw.info.width) * item.raw.info.height * 2u;
+                dec_budget_p->adjust(res_dec, actual_dec);
+                item.dec_bytes = actual_dec;
               }
               {
                 std::lock_guard<std::mutex> lk(*dec_mtx_p);
@@ -447,17 +548,27 @@ int run_batch(int argc, char** argv) {
           dec_q.pop_front();
         }
         const size_t i = item.job_i;
+        const size_t item_dec_bytes = item.dec_bytes;
         auto& m = met_ptr[i];
         m.idx = jobs_ptr[i].idx;
         m.wf_idx = jobs_ptr[i].wf_idx;
         if (!item.ok) {
+          dec_budget.release(item_dec_bytes);
           dispatch_semaphore_signal(sem_dec_space);
           continue;
         }
         m.load_ms = item.raw.info.load_ms;
 
-        const int lane = int(done_sub & 1);
-        dispatch_semaphore_wait(sem_gpu_lane[lane], DISPATCH_TIME_FOREVER);
+        // Capture EXIF & ColorOut before moving `item.raw` into `gpu_engines[lane]`.
+        const bt::ExportMetadata item_meta = make_batch_export_meta(item.raw.info);
+        const bt::OutputColorSpace item_ocs = resolve_effective_ocs(states_ptr[i]);
+        const std::string item_icc = states_ptr[i].colorout.icc_file;
+        const int32_t item_intent = states_ptr[i].colorout.intent;
+
+        uint32_t est_w = 0, est_h = 0;
+        expected_export_geometry(item.raw, states_ptr[i], vp_w, vp_h, est_w, est_h);
+        const size_t need_out_bytes = std::max<size_t>(1u, size_t(est_w) * est_h * (is16 ? 8u : 4u));
+
         dispatch_semaphore_wait(sem_out_avail, DISPATCH_TIME_FOREVER);
         int out_slot = 0;
         {
@@ -466,28 +577,51 @@ int run_batch(int argc, char** argv) {
           free_out_slots.pop_front();
         }
 
-        uint32_t est_w = 0, est_h = 0;
-        expected_export_geometry(item.raw, parsed_states[i], vp_w, vp_h, est_w, est_h);
-        const size_t need_out_bytes = size_t(est_w) * est_h * (is16 ? 8u : 4u);
-        if (out_ring_p[out_slot].length < need_out_bytes) {
-          out_ring_p[out_slot] = [dev newBufferWithLength:need_out_bytes options:MTLResourceStorageModeShared];
+        const size_t res_out_bytes = out_budget.acquire(need_out_bytes);
+        {
+          std::lock_guard<std::mutex> lk(out_mtx);
+          id<MTLBuffer> cur = out_ring_p[out_slot];
+          const bool need_grow = (!cur || cur.length < need_out_bytes);
+          const bool need_shrink = (cur && cur.length > std::max<size_t>(need_out_bytes * 2ULL, 64ULL * 1024ULL * 1024ULL));
+          if (need_grow || need_shrink) {
+            out_ring_p[out_slot] = nil;
+          }
+          // Evict idle slots if resident pool exceeds kMaxOutBytes to prevent mixed-size memory creep.
+          size_t total_resident = need_out_bytes;
+          for (int s = 0; s < n_out_slots; ++s) {
+            if (s != out_slot && out_ring_p[s]) total_resident += out_ring_p[s].length;
+          }
+          if (total_resident > kMaxOutBytes) {
+            for (int idle_s : free_out_slots) {
+              if (out_ring_p[idle_s] && total_resident > kMaxOutBytes) {
+                total_resident -= out_ring_p[idle_s].length;
+                out_ring_p[idle_s] = nil;
+              }
+            }
+          }
+          if (out_ring_p[out_slot] == nil) {
+            out_ring_p[out_slot] = [dev newBufferWithLength:need_out_bytes options:MTLResourceStorageModeShared];
+          }
         }
-        // A nil ring slot (out of Unified Memory) would make the engine fall back to
-        // its internal buffer and we would export from a nil pointer -- fail loudly
-        // and non-zero instead of writing a corrupt image.
+
         if (out_ring_p[out_slot] == nil) {
           std::fprintf(stderr, "job %d: cannot allocate %zu-byte output ring slot\n",
                        jobs_ptr[i].idx, need_out_bytes);
           met_ptr[i].total_ms = met_ptr[i].load_ms;
-          dispatch_semaphore_signal(sem_gpu_lane[lane]);
-          dispatch_semaphore_signal(sem_dec_space);
+          out_budget.release(res_out_bytes);
           {
             std::lock_guard<std::mutex> lk(out_mtx);
             free_out_slots.push_back(out_slot);
           }
           dispatch_semaphore_signal(sem_out_avail);
+          dec_budget.release(item_dec_bytes);
+          dispatch_semaphore_signal(sem_dec_space);
           continue;
         }
+
+        const int lane = int(done_sub & 1);
+        dispatch_semaphore_wait(sem_gpu_lane[lane], DISPATCH_TIME_FOREVER);
+
         gpu_engines[lane].set_preloaded_raw(std::move(item.raw));
         id<MTLBuffer> target_buf = out_ring_p[out_slot];
         dispatch_semaphore_t lane_sem = sem_gpu_lane[lane];
@@ -495,19 +629,21 @@ int run_batch(int argc, char** argv) {
         std::string gerr;
         dispatch_group_enter(export_group);
         bool sub_ok = gpu_engines[lane].submit_async(
-            parsed_states[i], vp_w, vp_h, is16, target_buf,
+            states_ptr[i], vp_w, vp_h, is16, target_buf,
             ^(const bt::PipeStats& st) {
-              // GPU done! Immediately release GPU lane & decode slot so next RAW runs with ZERO gap!
+              // GPU done! Immediately release GPU lane & decode budget/slot so next RAW runs with ZERO gap!
               met_ptr[i].gpu_ms = st.gpu_ms;
               met_ptr[i].pipe_ms = st.wall_ms;
               met_ptr[i].dispatches = st.dispatch_count;
               dispatch_semaphore_signal(lane_sem);
+              dec_budget_p->release(item_dec_bytes);
               dispatch_semaphore_signal(sem_dec_space);
 
               const bool gpu_failed = (st.nan_count == UINT32_MAX && st.inf_count == UINT32_MAX);
               if (gpu_failed) {
                 std::fprintf(stderr, "job %d: GPU render failed\n", jobs_ptr[i].idx);
                 met_ptr[i].total_ms = met_ptr[i].load_ms + met_ptr[i].pipe_ms;
+                out_budget_p->release(res_out_bytes);
                 {
                   std::lock_guard<std::mutex> lk(*out_mtx_p);
                   free_slots_p->push_back(out_slot);
@@ -523,7 +659,7 @@ int run_batch(int argc, char** argv) {
                     std::string eerr;
                     const bool exported = bt::export_image_media_engine(
                         jobs_ptr[i].out_path, fmt, target_buf.contents, ow, oh,
-                        false, 0.90f, ems, eerr);
+                        item_ocs, req_quality, ems, eerr, item_icc, item_intent, &item_meta);
                     if (!exported) {
                       std::fprintf(stderr, "job %d: export failed (%s): %s\n",
                                    jobs_ptr[i].idx, jobs_ptr[i].out_path.c_str(), eerr.c_str());
@@ -531,6 +667,7 @@ int run_batch(int argc, char** argv) {
                     met_ptr[i].export_ms = ems;
                     met_ptr[i].total_ms = met_ptr[i].load_ms + met_ptr[i].pipe_ms + ems;
                     met_ptr[i].ok = exported;
+                    out_budget_p->release(res_out_bytes);
                     {
                       std::lock_guard<std::mutex> lk(*out_mtx_p);
                       free_slots_p->push_back(out_slot);
@@ -542,6 +679,7 @@ int run_batch(int argc, char** argv) {
               } else {
                 met_ptr[i].total_ms = met_ptr[i].load_ms + met_ptr[i].pipe_ms;
                 met_ptr[i].ok = true;
+                out_budget_p->release(res_out_bytes);
                 {
                   std::lock_guard<std::mutex> lk(*out_mtx_p);
                   free_slots_p->push_back(out_slot);
@@ -554,14 +692,16 @@ int run_batch(int argc, char** argv) {
 
         if (!sub_ok) {
           if (gerr.find("[MODEL_NOT_INSTALLED]") != std::string::npos) {
-            any_model_missing = true;
+            missing_flag_p->store(true);
             std::fprintf(stderr, "error[MODEL_NOT_INSTALLED] job %d: %s\n", jobs_ptr[i].idx, gerr.c_str());
           } else {
             std::fprintf(stderr, "job %d: render submit failed: %s\n", jobs_ptr[i].idx, gerr.c_str());
           }
           met_ptr[i].total_ms = met_ptr[i].load_ms;
           dispatch_semaphore_signal(lane_sem);
+          dec_budget.release(item_dec_bytes);
           dispatch_semaphore_signal(sem_dec_space);
+          out_budget.release(res_out_bytes);
           {
             std::lock_guard<std::mutex> lk(out_mtx);
             free_out_slots.push_back(out_slot);

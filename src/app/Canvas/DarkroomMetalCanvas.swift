@@ -632,14 +632,7 @@ public struct DarkroomCanvasContainer: View {
                             .foregroundStyle(BTTheme.textPrimary)
                             .padding(.horizontal, BTSpace.md)
                             .padding(.vertical, 6)
-                            .background(
-                                Capsule()
-                                    .fill(BTTheme.chromeBase.opacity(0.92))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(BTTheme.hairlineStrong, lineWidth: 0.75)
-                            )
+                            .btCapsule(fill: BTTheme.chromeBase.opacity(0.92), stroke: BTTheme.hairlineStrong)
                             .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
                             .padding(.bottom, doc.cropModeActive ? 60 : BTSpace.lg)
                     }
@@ -710,7 +703,7 @@ public struct DarkroomCanvasContainer: View {
             }
 
             Button {
-                presentOpenPanel()
+                doc.openPanelDialog()
             } label: {
                 HStack(spacing: BTSpace.sm) {
                     Image(systemName: "folder.badge.plus")
@@ -730,14 +723,7 @@ public struct DarkroomCanvasContainer: View {
                 .foregroundStyle(BTTheme.textPrimary)
                 .padding(.horizontal, BTSpace.lg)
                 .padding(.vertical, BTSpace.sm)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.md)
-                        .fill(BTTheme.panelSurface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: BTRadius.md)
-                        .strokeBorder(BTTheme.hairlineStrong, lineWidth: 1)
-                )
+                .btCard(BTRadius.md, fill: BTTheme.panelSurface, stroke: BTTheme.hairlineStrong, lineWidth: 1)
             }
             .buttonStyle(.plain)
         }
@@ -767,17 +753,6 @@ public struct DarkroomCanvasContainer: View {
                 }
             }
             return true
-        }
-    }
-
-    private func presentOpenPanel() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.title = "Open RAW Photo or Folder"
-        if panel.runModal() == .OK, let url = panel.url {
-            doc.openURL(url)
         }
     }
 }
@@ -848,14 +823,7 @@ private struct SpeedEditHUD: View {
         }
         .padding(.horizontal, BTSpace.md)
         .padding(.vertical, 7)
-        .background(
-            Capsule()
-                .fill(BTTheme.chromeBase.opacity(0.94))
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(BTTheme.hairlineStrong, lineWidth: 1)
-        )
+                .btCapsule(fill: BTTheme.chromeBase.opacity(0.94), stroke: BTTheme.hairlineStrong, lineWidth: 1)
         .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
     }
 }
@@ -1118,14 +1086,7 @@ private struct CropStraightenOverlay: View {
                 }
                 .padding(.horizontal, BTSpace.md)
                 .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: BTRadius.lg)
-                        .fill(BTTheme.chromeBase.opacity(0.95))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: BTRadius.lg)
-                        .strokeBorder(BTTheme.hairlineStrong, lineWidth: 1)
-                )
+                .btCard(BTRadius.lg, fill: BTTheme.chromeBase.opacity(0.95), stroke: BTTheme.hairlineStrong, lineWidth: 1)
                 .shadow(color: .black.opacity(0.55), radius: 12, y: 4)
                 .padding(.bottom, BTSpace.md)
             }
@@ -1294,8 +1255,7 @@ private struct AiMaskPinsOverlay: View {
                 }
                 .padding(.horizontal, BTSpace.md)
                 .padding(.vertical, 5)
-                .background(Capsule().fill(BTTheme.chromeBase.opacity(0.92)))
-                .overlay(Capsule().strokeBorder(BTTheme.accentCyan.opacity(0.4), lineWidth: 0.75))
+                .btCapsule(fill: BTTheme.chromeBase.opacity(0.92), stroke: BTTheme.accentCyan.opacity(0.4))
                 .padding(.top, BTSpace.md)
                 Spacer()
             }

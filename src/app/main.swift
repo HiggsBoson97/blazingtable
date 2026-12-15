@@ -202,14 +202,7 @@ private struct ChromeSearchPill: View {
             .foregroundStyle(isHovering ? BTTheme.textPrimary : BTTheme.textSecondary)
             .padding(.horizontal, 8)
             .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .fill(isHovering ? BTTheme.controlSurface : BTTheme.panelSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.md)
-                    .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-            )
+            .btCard(BTRadius.md, fill: isHovering ? BTTheme.controlSurface : BTTheme.panelSurface)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -253,14 +246,7 @@ struct PrototypeSwitcher: View {
             }
         }
         .padding(2)
-        .background(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .fill(BTTheme.panelSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: BTRadius.md)
-                .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-        )
+        .btCard(BTRadius.md, fill: BTTheme.panelSurface)
     }
 }
 
@@ -281,12 +267,7 @@ struct DarkroomToastBanner: View {
         }
         .padding(.horizontal, BTSpace.lg)
         .padding(.vertical, BTSpace.sm)
-        .background(
-            Capsule().fill(BTTheme.panelSurface.opacity(0.96))
-        )
-        .overlay(
-            Capsule().strokeBorder(BTTheme.hairline, lineWidth: 0.75)
-        )
+        .btCapsule(fill: BTTheme.panelSurface.opacity(0.96))
         .shadow(color: Color.black.opacity(0.35), radius: 12, y: 4)
     }
 }
@@ -398,7 +379,7 @@ struct GlobalCommandPaletteOverlay: View {
             Command(id: "masks", title: "Inspector · Masks",
                     subtitle: "AI subject/sky/skin and local exposure layers",
                     hint: "", icon: "circle.lefthalf.filled", badge: nil) { $0.activePrototype = .focus; $0.activeDevelopTab = "masks" },
-            Command(id: "all", title: "Inspector · All 46 IOPs",
+            Command(id: "all", title: "Inspector · All \(ModuleCatalog.all.count) IOPs",
                     subtitle: "Browse every native Metal operation in pipeline order",
                     hint: "", icon: "square.grid.2x2", badge: nil) { $0.activePrototype = .focus; $0.activeDevelopTab = "all" },
             Command(id: "action.split", title: "Toggle Split Compare",
@@ -501,7 +482,7 @@ struct GlobalCommandPaletteOverlay: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(BTTheme.textMuted)
-                    TextField("Search commands and all 46 modules…", text: $query)
+                    TextField("Search commands and all \(ModuleCatalog.all.count) modules…", text: $query)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(BTTheme.textPrimary)
@@ -600,14 +581,7 @@ struct GlobalCommandPaletteOverlay: View {
                 .frame(height: 28)
             }
             .frame(width: 540)
-            .background(
-                RoundedRectangle(cornerRadius: BTRadius.lg)
-                    .fill(BTTheme.panelSurface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: BTRadius.lg)
-                    .strokeBorder(BTTheme.hairlineStrong, lineWidth: 0.75)
-            )
+            .btCard(BTRadius.lg, fill: BTTheme.panelSurface, stroke: BTTheme.hairlineStrong)
             .shadow(color: Color.black.opacity(0.5), radius: 26, y: 10)
         }
         .onAppear { focused = true }
@@ -761,8 +735,7 @@ struct ExportProofSheet: View {
                 }
             }
             .padding(2)
-            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.panelSurface))
-            .overlay(RoundedRectangle(cornerRadius: BTRadius.md).strokeBorder(BTTheme.hairline, lineWidth: 0.75))
+            .btCard(BTRadius.md, fill: BTTheme.panelSurface)
 
             HStack(spacing: BTSpace.sm) {
                 DarkroomPillButton(
@@ -868,13 +841,10 @@ struct ExportProofSheet: View {
                         .padding(.horizontal, BTSpace.sm + 2)
                         .padding(.vertical, BTSpace.sm)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: BTRadius.md)
-                                .fill(hovering ? BTTheme.controlSurface : BTTheme.panelSurface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: BTRadius.md)
-                                .strokeBorder(hovering ? BTTheme.hairlineStrong : BTTheme.hairline, lineWidth: 0.75)
+                        .btCard(
+                            BTRadius.md,
+                            fill: hovering ? BTTheme.controlSurface : BTTheme.panelSurface,
+                            stroke: hovering ? BTTheme.hairlineStrong : BTTheme.hairline
                         )
                         .contentShape(Rectangle())
                     }

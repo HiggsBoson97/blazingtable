@@ -22,8 +22,8 @@ static inline uint cfa_col(uint x, uint y, uint pat) {
 static inline float sqf(float x) { return x * x; }
 
 // =============================================================================
-// 1. PURE FP32 SINGLE-PASS SRAM EXACT RCD DEMOSAIC (21.0 KB SRAM, ZERO FP16!)
-//    32x24 tile -> 16x8 core (128 threads = 4 M4 SIMD groups).
+// 1. PURE FP32 SINGLE-PASS SRAM EXACT RCD DEMOSAIC (4-array 16B/px, ZERO FP16!)
+//    16x16 core (256 threads = 8 M4 SIMD groups), 32x32 tile -> 16.0 KB SRAM (2x occupancy).
 //    Preserves full 24-bit FP32 mantissa from uint16 sensor to scene-linear float4!
 // =============================================================================
 kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buffer(0)]],
@@ -31,78 +31,100 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
                                               constant RawPrepFP32Uniforms& u [[buffer(2)]],
                                               uint2 tid [[thread_position_in_threadgroup]],
                                               uint2 tgid [[threadgroup_position_in_grid]]) {
-  constexpr int TW = 32;
-  constexpr int TH = 24;
-  constexpr int TN = TW * TH;  // 768
-  constexpr uint TGS = 128u;   // 16x8
+  constexpr int CW = 16;
+  constexpr int CH = 8;
+  constexpr int TW = CW + 16;   // 32
+  constexpr int TH = CH + 16;   // 24
+  constexpr int TN = TW * TH;   // 768
+  constexpr uint TGS = uint(CW * CH);  // 128
   threadgroup float cfa[TN];
   threadgroup float vh[TN];
-  threadgroup float rgb0[TN];
   threadgroup float rgb1[TN];
-  threadgroup float rgb2[TN];
-  threadgroup float tmpA[TN];
-  threadgroup float tmpB[TN];
+  threadgroup float tmp[TN];
 
-  const int core_x = int(tgid.x * 16);
-  const int core_y = int(tgid.y * 8);
+  const int core_x = int(tgid.x * uint(CW));
+  const int core_y = int(tgid.y * uint(CH));
   const int bx = core_x - 8;
   const int by = core_y - 8;
   const int W = int(u.out_width);
   const int H = int(u.out_height);
   const uint pat = u.cfa_pattern;
-  const uint ltid = tid.y * 16u + tid.x;
+  const uint rb_par = ((pat & 3u) >> 1u) & 1u;
+  const uint ltid = tid.y * uint(CW) + tid.x;
 
-  for (uint k = ltid; k < uint(TN); k += TGS) {
-    const int lx = int(k % uint(TW));
-    const int ly = int(k / uint(TW));
-    int gx = bx + lx;
-    int gy = by + ly;
-    if (gx < 0) gx = -gx;
-    else if (gx >= W) gx = 2 * (W - 1) - gx;
-    if (gy < 0) gy = -gy;
-    else if (gy >= H) gy = 2 * (H - 1) - gy;
-    gx = clamp(gx, 0, W - 1);
-    gy = clamp(gy, 0, H - 1);
-
-    const uint sx = uint(gx) + u.crop_left;
-    const uint sy = uint(gy) + u.crop_top;
-    const float raw_val = float(raw_in[sy * u.raw_width + sx]);
-    const uint q = ((uint(gy) & 1u) << 1) | (uint(gx) & 1u);
+  if (bx >= 0 && bx + TW <= W && by >= 0 && by + TH <= H) {
+    const int lx = int(ltid & 31u);
+    const int ly0 = int(ltid >> 5);
+    const uint sx = uint(bx + lx) + u.crop_left;
+    const uint sy0 = uint(by + ly0) + u.crop_top;
+    const uint q = ((uint(by + ly0) & 1u) << 1) | (uint(bx + lx) & 1u);
     const float bl = u.black[q];
-    float v = (raw_val - bl) / max(u.white - bl, 1.0f);
-    const uint ch = cfa_col(uint(gx), uint(gy), pat);
+    const float inv_rng = 1.0f / max(u.white - bl, 1.0f);
+    const uint ch = cfa_col(uint(bx + lx), uint(by + ly0), pat);
     const float wb = (ch == 0u) ? u.wb_mul.x : ((ch == 2u) ? u.wb_mul.z : u.wb_mul.y);
-    v *= wb;
-    if (u.hl_enabled) v = min(v, u.hl_clip);
-    const float val = max(v, 0.0f) * u.rcd_inv_scale;
+    const float scale = inv_rng * wb;
+    const bool is_g = (ch == 1u);
+    for (uint i = 0u; i < 6u; ++i) {
+      const uint k = ltid + i * 128u;
+      float v = (float(raw_in[(sy0 + i * 4u) * u.raw_width + sx]) - bl) * scale;
+      if (u.hl_enabled) v = min(v, u.hl_clip);
+      const float val = max(v, 0.0f) * u.rcd_inv_scale;
+      cfa[k] = val;
+      rgb1[k] = is_g ? val : 0.0f;
+      vh[k] = 0.5f;
+    }
+  } else {
+    for (uint k = ltid; k < uint(TN); k += TGS) {
+      const int lx = int(k % uint(TW));
+      const int ly = int(k / uint(TW));
+      int gx = bx + lx;
+      int gy = by + ly;
+      if (gx < 0) gx = -gx;
+      else if (gx >= W) gx = 2 * (W - 1) - gx;
+      if (gy < 0) gy = -gy;
+      else if (gy >= H) gy = 2 * (H - 1) - gy;
+      gx = clamp(gx, 0, W - 1);
+      gy = clamp(gy, 0, H - 1);
 
-    cfa[k] = val;
-    rgb0[k] = (ch == 0u) ? val : 0.0f;
-    rgb1[k] = (ch == 1u) ? val : 0.0f;
-    rgb2[k] = (ch == 2u) ? val : 0.0f;
-    vh[k] = 0.5f;
-    tmpA[k] = 0.0f;
-    tmpB[k] = 0.0f;
+      const uint sx = uint(gx) + u.crop_left;
+      const uint sy = uint(gy) + u.crop_top;
+      const float raw_val = float(raw_in[sy * u.raw_width + sx]);
+      const uint q = ((uint(gy) & 1u) << 1) | (uint(gx) & 1u);
+      const float bl = u.black[q];
+      float v = (raw_val - bl) / max(u.white - bl, 1.0f);
+      const uint ch = cfa_col(uint(gx), uint(gy), pat);
+      const float wb = (ch == 0u) ? u.wb_mul.x : ((ch == 2u) ? u.wb_mul.z : u.wb_mul.y);
+      v *= wb;
+      if (u.hl_enabled) v = min(v, u.hl_clip);
+      const float val = max(v, 0.0f) * u.rcd_inv_scale;
+
+      cfa[k] = val;
+      rgb1[k] = (ch == 1u) ? val : 0.0f;
+      vh[k] = 0.5f;
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 1: Exact RCD LPF on [1..30, 1..22]
-  for (uint k = ltid; k < 30u * 22u; k += TGS) {
-    const int lx = int(k % 30u) + 1;
-    const int ly = int(k / 30u) + 1;
+  // Step 1: Exact RCD LPF on [1..TW-2, 1..TH-2] -> tmp[]
+  constexpr uint kLpfW = uint(TW - 2);
+  constexpr uint kLpfN = kLpfW * uint(TH - 2);
+  for (uint k = ltid; k < kLpfN; k += TGS) {
+    const int lx = int(k % kLpfW) + 1;
+    const int ly = int(k / kLpfW) + 1;
     const int o = ly * TW + lx;
-    tmpA[o] = cfa[o]
-            + 0.5f * (cfa[o - TW] + cfa[o + TW] + cfa[o - 1] + cfa[o + 1])
-            + 0.25f * (cfa[o - TW - 1] + cfa[o - TW + 1] + cfa[o + TW - 1] + cfa[o + TW + 1]);
+    tmp[o] = cfa[o]
+           + 0.5f * (cfa[o - TW] + cfa[o + TW] + cfa[o - 1] + cfa[o + 1])
+           + 0.25f * (cfa[o - TW - 1] + cfa[o - TW + 1] + cfa[o + TW - 1] + cfa[o + TW + 1]);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 2: Exact RCD VH_dir on [4..27, 4..19]
+  // Step 2: Exact RCD VH_dir on [4..TW-5, 4..TH-5] -> vh[] (independent of Step 1!)
   constexpr float eps = 1e-5f;
   constexpr float epssq = 1e-10f;
-  for (uint k = ltid; k < 24u * 16u; k += TGS) {
-    const int lx = int(k % 24u) + 4;
-    const int ly = int(k / 24u) + 4;
+  constexpr uint kDirW = uint(TW - 8);
+  constexpr uint kDirN = kDirW * uint(TH - 8);
+  for (uint k = ltid; k < kDirN; k += TGS) {
+    const int lx = int(k % kDirW) + 4;
+    const int ly = int(k / kDirW) + 4;
     const int o = ly * TW + lx;
     auto vd = [&](int p) -> float {
       return sqf(cfa[p - 3 * TW] - cfa[p - TW] - cfa[p + TW] + cfa[p + 3 * TW]
@@ -118,92 +140,112 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 3: Exact RCD Green at R/B on [4..27, 4..19]
-  for (uint k = ltid; k < 24u * 16u; k += TGS) {
-    const int lx = int(k % 24u) + 4;
-    const int ly = int(k / 24u) + 4;
-    const uint ch = cfa_col(uint(lx), uint(ly), pat);
-    if (ch == 1u) continue;
+  // Step 3: Exact RCD Green at R/B sites ONLY on [4..TW-5, 4..TH-5] -> rgb1[]
+  constexpr uint kRbW3 = kDirW / 2u;
+  constexpr uint kRbN3 = kRbW3 * uint(TH - 8);
+  for (uint k = ltid; k < kRbN3; k += TGS) {
+    const int ly = int(k / kRbW3) + 4;
+    const int lx = 4 + int(k % kRbW3) * 2 + int((uint(ly) ^ rb_par) & 1u);
     const int o = ly * TW + lx;
     const int w2 = 2 * TW, w3 = 3 * TW, w4 = 4 * TW;
     const float vhc = vh[o];
     const float vhn = 0.25f * (vh[o - TW - 1] + vh[o - TW + 1] + vh[o + TW - 1] + vh[o + TW + 1]);
     const float vhd = (fabs(0.5f - vhc) < fabs(0.5f - vhn)) ? vhn : vhc;
-    const float lfpi = tmpA[o];
+    const float lfpi = tmp[o];
     const float cfai = cfa[o];
     const float N_Grad = eps + fabs(cfa[o - TW] - cfa[o + TW]) + fabs(cfai - cfa[o - w2]) + fabs(cfa[o - TW] - cfa[o - w3]) + fabs(cfa[o - w2] - cfa[o - w4]);
     const float S_Grad = eps + fabs(cfa[o + TW] - cfa[o - TW]) + fabs(cfai - cfa[o + w2]) + fabs(cfa[o + TW] - cfa[o + w3]) + fabs(cfa[o + w2] - cfa[o + w4]);
     const float W_Grad = eps + fabs(cfa[o - 1] - cfa[o + 1]) + fabs(cfai - cfa[o - 2]) + fabs(cfa[o - 1] - cfa[o - 3]) + fabs(cfa[o - 2] - cfa[o - 4]);
     const float E_Grad = eps + fabs(cfa[o + 1] - cfa[o - 1]) + fabs(cfai - cfa[o + 2]) + fabs(cfa[o + 1] - cfa[o + 3]) + fabs(cfa[o + 2] - cfa[o + 4]);
-    const float N_Est = cfa[o - TW] * (lfpi + lfpi) / (eps + lfpi + tmpA[o - w2]);
-    const float S_Est = cfa[o + TW] * (lfpi + lfpi) / (eps + lfpi + tmpA[o + w2]);
-    const float W_Est = cfa[o - 1]  * (lfpi + lfpi) / (eps + lfpi + tmpA[o - 2]);
-    const float E_Est = cfa[o + 1]  * (lfpi + lfpi) / (eps + lfpi + tmpA[o + 2]);
+    const float N_Est = cfa[o - TW] * (lfpi + lfpi) / (eps + lfpi + tmp[o - w2]);
+    const float S_Est = cfa[o + TW] * (lfpi + lfpi) / (eps + lfpi + tmp[o + w2]);
+    const float W_Est = cfa[o - 1]  * (lfpi + lfpi) / (eps + lfpi + tmp[o - 2]);
+    const float E_Est = cfa[o + 1]  * (lfpi + lfpi) / (eps + lfpi + tmp[o + 2]);
     const float V_Est = (S_Grad * N_Est + N_Grad * S_Est) / (N_Grad + S_Grad);
     const float H_Est = (W_Grad * E_Est + E_Grad * W_Est) / (E_Grad + W_Grad);
     rgb1[o] = max(0.0f, mix(V_Est, H_Est, clamp(vhd, 0.0f, 1.0f)));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.0: Exact RCD odd-column P/Q diagonal high-pass diff on [3..28, 3..20]
-  for (uint k = ltid; k < 13u * 18u; k += TGS) {
-    const int lx = 3 + int((k % 13u) * 2u);
-    const int ly = 3 + int(k / 13u);
+  // Step 4.0: Exact RCD odd-column P/Q diagonal high-pass diff on [3..TW-4, 3..TH-4]
+  // Pack P_diff into odd column tmp[o] and Q_diff into even column tmp[o - 1].
+  constexpr uint kPqCols = uint(TW - 6) / 2u;  // 13 for TW=32
+  constexpr uint kPqRows = uint(TH - 6);       // 26 for TH=32
+  constexpr uint kPqN = kPqCols * kPqRows;
+  for (uint k = ltid; k < kPqN; k += TGS) {
+    const int lx = 3 + int((k % kPqCols) * 2u);
+    const int ly = 3 + int(k / kPqCols);
     const int o = ly * TW + lx;
     const int w2 = 2 * TW, w3 = 3 * TW;
-    tmpA[o] = sqf((cfa[o - w3 - 3] - cfa[o - TW - 1] - cfa[o + TW + 1] + cfa[o + w3 + 3])
-                  - 3.0f * (cfa[o - w2 - 2] + cfa[o + w2 + 2]) + 6.0f * cfa[o]);
-    tmpB[o] = sqf((cfa[o - w3 + 3] - cfa[o - TW + 1] - cfa[o + TW - 1] + cfa[o + w3 - 3])
-                  - 3.0f * (cfa[o - w2 + 2] + cfa[o + w2 - 2]) + 6.0f * cfa[o]);
+    tmp[o] = sqf((cfa[o - w3 - 3] - cfa[o - TW - 1] - cfa[o + TW + 1] + cfa[o + w3 + 3])
+                 - 3.0f * (cfa[o - w2 - 2] + cfa[o + w2 + 2]) + 6.0f * cfa[o]);
+    tmp[o - 1] = sqf((cfa[o - w3 + 3] - cfa[o - TW + 1] - cfa[o + TW - 1] + cfa[o + w3 - 3])
+                     - 3.0f * (cfa[o - w2 + 2] + cfa[o + w2 - 2]) + 6.0f * cfa[o]);
+  }
+  if (ltid < kPqRows) {
+    const int ly = 3 + int(ltid);
+    tmp[ly * TW + (TW - 4)] = 0.0f;  // match original tmpB[TW - 3] == 0.0f
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.1: Exact RCD odd-column PQ_dir on [4..27, 4..19] stored into cfa[]
-  for (uint k = ltid; k < 24u * 16u; k += TGS) {
-    const int lx = int(k % 24u) + 4;
-    const int ly = int(k / 24u) + 4;
-    const uint ch = cfa_col(uint(lx), uint(ly), pat);
-    if (ch == 1u) continue;
-    const int o = ly * TW + lx;
-    const int o_c = ly * TW + (lx | 1);
-    const int o_u0 = (ly - 1) * TW + (((lx - 1) & ~1) | 1);
-    const int o_u1 = o_u0 + 2;
-    const int o_d0 = (ly + 1) * TW + (((lx - 1) & ~1) | 1);
-    const int o_d1 = o_d0 + 2;
-    const float P_Stat = max(epssq, tmpA[o_u0] + tmpA[o_c] + tmpA[o_d1]);
-    const float Q_Stat = max(epssq, tmpB[o_u1] + tmpB[o_c] + tmpB[o_d0]);
-    cfa[o] = P_Stat / (P_Stat + Q_Stat);
+  // Step 4.1: Exact RCD PQ_dir at R/B sites on [4..TW-5, 4..TH-5] -> tmp[ly * TW + (lx ^ 1)]
+  constexpr uint kMaxPqPerThr = (kRbN3 + TGS - 1u) / TGS;
+  float pq_val[kMaxPqPerThr];
+  int pq_dst[kMaxPqPerThr];
+  for (uint p = 0u; p < kMaxPqPerThr; ++p) {
+    const uint k = ltid + p * TGS;
+    if (k < kRbN3) {
+      const int ly = int(k / kRbW3) + 4;
+      const int lx = 4 + int(k % kRbW3) * 2 + int((uint(ly) ^ rb_par) & 1u);
+      const int o_c = ly * TW + (lx | 1);
+      const int o_u0 = (ly - 1) * TW + (((lx - 1) & ~1) | 1);
+      const int o_u1 = o_u0 + 2;
+      const int o_d0 = (ly + 1) * TW + (((lx - 1) & ~1) | 1);
+      const int o_d1 = o_d0 + 2;
+      const float P_Stat = max(epssq, tmp[o_u0] + tmp[o_c] + tmp[o_d1]);
+      const float Q_Stat = max(epssq, tmp[o_u1 - 1] + tmp[o_c - 1] + tmp[o_d0 - 1]);
+      pq_val[p] = P_Stat / (P_Stat + Q_Stat);
+      pq_dst[p] = ly * TW + (lx ^ 1);
+    } else {
+      pq_dst[p] = -1;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint p = 0u; p < kMaxPqPerThr; ++p) {
+    if (pq_dst[p] >= 0) tmp[pq_dst[p]] = pq_val[p];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.2: Opposite R/B at B/R sites on [5..26, 5..18] (exact RCD gradients + pqn sharpening!)
-  for (uint k = ltid; k < 22u * 14u; k += TGS) {
-    const int lx = int(k % 22u) + 5;
-    const int ly = int(k / 22u) + 5;
-    const uint ch = cfa_col(uint(lx), uint(ly), pat);
-    if (ch == 1u) continue;
+  // Step 4.2: Opposite R/B at B/R sites on [5..TW-6, 5..TH-6] -> tmp[o] (R/B slots!)
+  constexpr uint kRbW42 = uint(TW - 10) / 2u;
+  constexpr uint kRbN42 = kRbW42 * uint(TH - 10);
+  for (uint k = ltid; k < kRbN42; k += TGS) {
+    const int ly = int(k / kRbW42) + 5;
+    const int lx = 5 + int(k % kRbW42) * 2 + int((uint(ly) ^ rb_par ^ 1u) & 1u);
     const int o = ly * TW + lx;
     const int w2 = 2 * TW, w3 = 3 * TW;
-    const float pqc = cfa[o];
-    const float pqn = 0.25f * (cfa[o - TW - 1] + cfa[o - TW + 1] + cfa[o + TW - 1] + cfa[o + TW + 1]);
+    const float pqc = tmp[ly * TW + (lx ^ 1)];
+    const float pqn = 0.25f * (tmp[(ly - 1) * TW + ((lx - 1) ^ 1)]
+                             + tmp[(ly - 1) * TW + ((lx + 1) ^ 1)]
+                             + tmp[(ly + 1) * TW + ((lx - 1) ^ 1)]
+                             + tmp[(ly + 1) * TW + ((lx + 1) ^ 1)]);
     const float pqd = (fabs(0.5f - pqc) < fabs(0.5f - pqn)) ? pqn : pqc;
     const float g = rgb1[o];
-    threadgroup float* rgbc = (ch == 0u) ? rgb2 : rgb0;
-    const float NW = rgbc[o - TW - 1] - rgb1[o - TW - 1];
-    const float SE = rgbc[o + TW + 1] - rgb1[o + TW + 1];
-    const float NE = rgbc[o - TW + 1] - rgb1[o - TW + 1];
-    const float SW = rgbc[o + TW - 1] - rgb1[o + TW - 1];
-    const float NW_G = eps + fabs(rgbc[o - TW - 1] - rgbc[o + TW + 1]) + fabs(rgbc[o - TW - 1] - rgbc[o - w3 - 3]) + fabs(g - rgb1[o - w2 - 2]);
-    const float SE_G = eps + fabs(rgbc[o - TW - 1] - rgbc[o + TW + 1]) + fabs(rgbc[o + TW + 1] - rgbc[o + w3 + 3]) + fabs(g - rgb1[o + w2 + 2]);
-    const float NE_G = eps + fabs(rgbc[o - TW + 1] - rgbc[o + TW - 1]) + fabs(rgbc[o - TW + 1] - rgbc[o - w3 + 3]) + fabs(g - rgb1[o - w2 + 2]);
-    const float SW_G = eps + fabs(rgbc[o - TW + 1] - rgbc[o + TW - 1]) + fabs(rgbc[o + TW - 1] - rgbc[o + w3 - 3]) + fabs(g - rgb1[o + w2 - 2]);
+    const float NW = cfa[o - TW - 1] - rgb1[o - TW - 1];
+    const float SE = cfa[o + TW + 1] - rgb1[o + TW + 1];
+    const float NE = cfa[o - TW + 1] - rgb1[o - TW + 1];
+    const float SW = cfa[o + TW - 1] - rgb1[o + TW - 1];
+    const float NW_G = eps + fabs(cfa[o - TW - 1] - cfa[o + TW + 1]) + fabs(cfa[o - TW - 1] - cfa[o - w3 - 3]) + fabs(g - rgb1[o - w2 - 2]);
+    const float SE_G = eps + fabs(cfa[o - TW - 1] - cfa[o + TW + 1]) + fabs(cfa[o + TW + 1] - cfa[o + w3 + 3]) + fabs(g - rgb1[o + w2 + 2]);
+    const float NE_G = eps + fabs(cfa[o - TW + 1] - cfa[o + TW - 1]) + fabs(cfa[o - TW + 1] - cfa[o - w3 + 3]) + fabs(g - rgb1[o - w2 + 2]);
+    const float SW_G = eps + fabs(cfa[o - TW + 1] - cfa[o + TW - 1]) + fabs(cfa[o + TW - 1] - cfa[o + w3 - 3]) + fabs(g - rgb1[o + w2 - 2]);
     const float P_Est = (SE_G * NW + NW_G * SE) / (NW_G + SE_G);
     const float Q_Est = (SW_G * NE + NE_G * SW) / (NE_G + SW_G);
-    rgbc[o] = max(0.0f, g + mix(P_Est, Q_Est, clamp(pqd, 0.0f, 1.0f)));
+    tmp[o] = max(0.0f, g + mix(P_Est, Q_Est, clamp(pqd, 0.0f, 1.0f)));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4.3 + Writeout: Core 16x8 -> pure FP32 float4!
+  // Step 4.3 + Writeout: Core CWxCH -> pure FP32 float4!
   const int gx = core_x + int(tid.x);
   const int gy = core_y + int(tid.y);
   if (gx >= W || gy >= H) return;
@@ -212,8 +254,14 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
   const int o = ly * TW + lx;
   const uint ch = cfa_col(uint(lx), uint(ly), pat);
   const float inv_s = 1.0f / max(u.rcd_inv_scale, 1e-6f);
-  float r = rgb0[o], g = rgb1[o], b = rgb2[o];
-  if (ch == 1u) {
+  float r, g = rgb1[o], b;
+  if (ch == 0u) {
+    r = cfa[o];
+    b = tmp[o];
+  } else if (ch == 2u) {
+    r = tmp[o];
+    b = cfa[o];
+  } else {
     const float vhc = vh[o];
     const float vhn = 0.25f * (vh[o - TW - 1] + vh[o - TW + 1] + vh[o + TW - 1] + vh[o + TW + 1]);
     const float vhd = (fabs(0.5f - vhc) < fabs(0.5f - vhn)) ? vhn : vhc;
@@ -224,19 +272,20 @@ kernel void rawprepare_rcd_singlepass_sram_f4(device const ushort* raw_in [[buff
     const float E1 = eps + fabs(g - rgb1[o + 2]);
     const float gm_n = rgb1[o - TW], gm_s = rgb1[o + TW];
     const float gm_w = rgb1[o - 1], gm_e = rgb1[o + 1];
-    auto interp_c = [&](threadgroup const float* rc) -> float {
-      const float SNabs = fabs(rc[o - TW] - rc[o + TW]);
-      const float EWabs = fabs(rc[o - 1] - rc[o + 1]);
-      const float NG = N1 + SNabs + fabs(rc[o - TW] - rc[o - w3]);
-      const float SG = S1 + SNabs + fabs(rc[o + TW] - rc[o + w3]);
-      const float WG = W1 + EWabs + fabs(rc[o - 1] - rc[o - 3]);
-      const float EG = E1 + EWabs + fabs(rc[o + 1] - rc[o + 3]);
-      const float VE = (NG * (rc[o + TW] - gm_s) + SG * (rc[o - TW] - gm_n)) / (NG + SG);
-      const float HE = (EG * (rc[o - 1] - gm_w) + WG * (rc[o + 1] - gm_e)) / (WG + EG);
+    const bool h_is_r = (cfa_col(uint(lx + 1), uint(ly), pat) == 0u);
+    auto interp_c = [&](threadgroup const float* hc, threadgroup const float* vc) -> float {
+      const float SNabs = fabs(vc[o - TW] - vc[o + TW]);
+      const float EWabs = fabs(hc[o - 1] - hc[o + 1]);
+      const float NG = N1 + SNabs + fabs(vc[o - TW] - vc[o - w3]);
+      const float SG = S1 + SNabs + fabs(vc[o + TW] - vc[o + w3]);
+      const float WG = W1 + EWabs + fabs(hc[o - 1] - hc[o - 3]);
+      const float EG = E1 + EWabs + fabs(hc[o + 1] - hc[o + 3]);
+      const float VE = (NG * (vc[o + TW] - gm_s) + SG * (vc[o - TW] - gm_n)) / (NG + SG);
+      const float HE = (EG * (hc[o - 1] - gm_w) + WG * (hc[o + 1] - gm_e)) / (WG + EG);
       return g + mix(VE, HE, clamp(vhd, 0.0f, 1.0f));
     };
-    r = interp_c(rgb0);
-    b = interp_c(rgb2);
+    r = h_is_r ? interp_c(cfa, tmp) : interp_c(tmp, cfa);
+    b = h_is_r ? interp_c(tmp, cfa) : interp_c(cfa, tmp);
   }
   rgb_out[uint(gy) * u.out_width + uint(gx)] =
       float4(max(0.0f, r * inv_s), max(0.0f, g * inv_s), max(0.0f, b * inv_s), 1.0f);
@@ -261,11 +310,50 @@ static inline float lanczos2_wt(float t) {
   return (sin(px) / px) * (sin(0.5f * px) / (0.5f * px));
 }
 
+kernel void flip_transpose_tiled_f4(device const float4* src [[buffer(0)]],
+                                     device float4* dst [[buffer(1)]],
+                                     constant FlipCropUniforms& u [[buffer(2)]],
+                                     uint2 tid [[thread_position_in_threadgroup]],
+                                     uint2 tgid [[threadgroup_position_in_grid]]) {
+  threadgroup float4 tile[16][17];
+  const int tx0 = int(tgid.x * 16u);
+  const int ty0 = int(tgid.y * 16u);
+  if (u.flip_mode == 5u) {
+    const int sx = int(u.src_w) - 1 - ty0 - 15 + int(tid.x);
+    const int sy = tx0 + int(tid.y);
+    tile[tid.y][tid.x] = (sx >= 0 && sx < int(u.src_w) && sy >= 0 && sy < int(u.src_h))
+        ? src[uint(sy) * u.src_w + uint(sx)] : float4(0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint gx = uint(tx0) + tid.x;
+    const uint gy = uint(ty0) + tid.y;
+    if (gx < u.dst_w && gy < u.dst_h) {
+      dst[gy * u.dst_w + gx] = tile[tid.x][15u - tid.y];
+    }
+  } else {
+    const int sx = ty0 + int(tid.x);
+    const int sy = int(u.src_h) - 1 - tx0 - 15 + int(tid.y);
+    tile[tid.y][tid.x] = (sx >= 0 && sx < int(u.src_w) && sy >= 0 && sy < int(u.src_h))
+        ? src[uint(sy) * u.src_w + uint(sx)] : float4(0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint gx = uint(tx0) + tid.x;
+    const uint gy = uint(ty0) + tid.y;
+    if (gx < u.dst_w && gy < u.dst_h) {
+      dst[gy * u.dst_w + gx] = tile[15u - tid.x][tid.y];
+    }
+  }
+}
+
 kernel void flip_crop_scale_f4(device const float4* src [[buffer(0)]],
                                device float4* dst [[buffer(1)]],
                                constant FlipCropUniforms& u [[buffer(2)]],
                                uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.dst_w || gid.y >= u.dst_h) return;
+  if (u.flip_mode == 0u && u.aa_mode == 0u &&
+      u.src_w == u.dst_w && u.src_h == u.dst_h &&
+      u.cx == 0.0f && u.cy == 0.0f && u.cw == 1.0f && u.ch == 1.0f) {
+    dst[gid.y * u.dst_w + gid.x] = src[gid.y * u.src_w + gid.x];
+    return;
+  }
   float2 out_uv = (float2(gid) + 0.5f) / float2(float(u.dst_w), float(u.dst_h));
   // Map output UV through crop box [cx..cw, cy..ch] in upright space
   float2 up_uv = float2(mix(u.cx, u.cw, out_uv.x), mix(u.cy, u.ch, out_uv.y));
@@ -784,46 +872,55 @@ kernel void denoise_dual_sram_f4(device const float4* src [[buffer(0)]],
                                  uint2 tid [[thread_position_in_threadgroup]],
                                  uint2 tgid [[threadgroup_position_in_grid]],
                                  uint2 gid [[thread_position_in_grid]]) {
-  threadgroup float4 tA[24 * 24];
-  threadgroup float4 tB[24 * 24];
+  // 3-plane SOA tile (13.5 KB SRAM -> 2x threadgroup occupancy on Apple M4 32 KB TG memory!)
+  threadgroup float tAr[576], tAg[576], tAb[576];
+  threadgroup float tBr[576], tBg[576], tBb[576];
   const int W = int(u.width), H = int(u.height);
   const int bx = int(tgid.x * 16) - 4, by = int(tgid.y * 16) - 4;
   const uint ltid = tid.y * 16u + tid.x;
-  const float inv_s = 1.0f / max(u.f0, 1e-5f);
+  constexpr float kLog2E = 1.4426950408889634f;
+  const float inv_s_l2 = kLog2E / max(u.f0, 1e-5f);
   for (uint k = ltid; k < 576u; k += 256u) {
     int gx = clamp(bx + int(k % 24u), 0, W - 1);
     int gy = clamp(by + int(k / 24u), 0, H - 1);
-    tA[k] = src[uint(gy) * u.width + uint(gx)];
+    float3 p = src[uint(gy) * u.width + uint(gx)].rgb;
+    tAr[k] = p.r; tAg[k] = p.g; tAb[k] = p.b;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  auto step = [&](threadgroup const float4* inT, int lx, int ly, int st, float thr) -> float4 {
-    float3 c = inT[ly * 24 + lx].rgb;
+  auto step = [&](threadgroup const float* rT, threadgroup const float* gT, threadgroup const float* bT,
+                  int lx, int ly, int st, float thr) -> float3 {
+    const int cidx = ly * 24 + lx;
+    const float3 c = float3(rT[cidx], gT[cidx], bT[cidx]);
     constexpr float kw[3] = {0.25f, 0.5f, 0.25f};
-    float3 acc = float3(0.0f);
-    float ws = 0.0f;
+    float3 acc = c * 0.25f;
+    float ws = 0.25f;
     for (int dy = -1; dy <= 1; ++dy) {
-      int ny = clamp(ly + dy * st, 0, 23);
+      const int row = (ly + dy * st) * 24 + lx;
+      const float wy = kw[dy + 1];
       for (int dx = -1; dx <= 1; ++dx) {
-        int nx = clamp(lx + dx * st, 0, 23);
-        float3 p = inT[ny * 24 + nx].rgb;
-        float3 d = p - c;
-        float w = kw[dy + 1] * kw[dx + 1] * exp(-dot(d, d) * inv_s);
+        if (dx == 0 && dy == 0) continue;
+        const int ni = row + dx * st;
+        const float3 p = float3(rT[ni], gT[ni], bT[ni]);
+        const float3 d = p - c;
+        const float w = wy * kw[dx + 1] * exp2(-dot(d, d) * inv_s_l2);
         acc += p * w;
         ws += w;
       }
     }
-    float3 base = acc / max(ws, 1e-6f);
-    float3 det = c - base;
-    float3 shrunk = sign(det) * max(fabs(det) - float3(thr), 0.0f);
-    return float4(base + shrunk, 1.0f);
+    const float3 base = acc / max(ws, 1e-6f);
+    const float3 det = c - base;
+    const float3 shrunk = sign(det) * max(fabs(det) - float3(thr), 0.0f);
+    return base + shrunk;
   };
   for (uint k = ltid; k < 400u; k += 256u) {
-    int lx = int(k % 20u) + 2, ly = int(k / 20u) + 2;
-    tB[ly * 24 + lx] = step(tA, lx, ly, 1, u.f1);
+    const int lx = int(k % 20u) + 2, ly = int(k / 20u) + 2;
+    const float3 o1 = step(tAr, tAg, tAb, lx, ly, 1, u.f1);
+    const int di = ly * 24 + lx;
+    tBr[di] = o1.r; tBg[di] = o1.g; tBb[di] = o1.b;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (gid.x >= u.width || gid.y >= u.height) return;
-  dst[gid.y * u.width + gid.x] = step(tB, int(tid.x) + 4, int(tid.y) + 4, 2, u.f2);
+  dst[gid.y * u.width + gid.x] = float4(step(tBr, tBg, tBb, int(tid.x) + 4, int(tid.y) + 4, 2, u.f2), 1.0f);
 }
 
 // `mask_buf` (buffer 3) is the generic blendop v14 mask weight produced by

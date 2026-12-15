@@ -183,6 +183,15 @@ std::string join_list(const std::vector<const char*>& v) {
   return s;
 }
 
+std::string join_q(const std::vector<std::string>& v) {
+  std::string s;
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (i) s += ",";
+    s += q(v[i]);
+  }
+  return s;
+}
+
 // Streaming SHA-256 over a file: 64 KiB chunks through CC_SHA256_Init/Update/
 // Final, so hashing a 60+ MP RAW never allocates the whole file (peak RSS stays
 // flat regardless of source size). Returns the hex digest in `out_hash`.
@@ -587,6 +596,8 @@ struct StudioKernel::Impl {
   bool resolve_ref(DocState& d, const std::string& ref, const std::string& branch_fallback,
                    std::string& out_commit, std::string& out_graph_hash, RpcError& code, std::string& err);
   bool parse_output_spec(NSDictionary* spec_json, OutputSpec& out, std::string& err);
+  bool render_texture(const std::string& doc_id, const std::string& ref_or_commit, void* mtl_texture,
+                      const ViewOptions& view, bool original, PipeStats& out_stats, std::string& err);
   bool render_commit(DocState& d, const std::string& commit, const GradeGraph& graph,
                      const OutputSpec& spec, const std::string& out_path, const ViewOptions* view,
                      RenderResult& out, RpcError& code, std::string& err,
@@ -1399,12 +1410,8 @@ std::string StudioKernel::Impl::commit_outcome_json(DocState& d, const CommitOut
      << ",\"prev_commit\":" << q(co.prev_commit)
      << ",\"actor\":{\"kind\":" << q(co.actor.kind) << ",\"id\":" << q(co.actor.id)
      << ",\"model\":" << q(co.actor.model) << "}"
-     << ",\"changed_ops\":[";
-  for (size_t i = 0; i < co.changed.size(); ++i) {
-    if (i) os << ",";
-    os << q(co.changed[i]);
-  }
-  os << "],\"ledger_seq\":" << co.ledger_seq
+     << ",\"changed_ops\":[" << join_q(co.changed)
+     << "],\"ledger_seq\":" << co.ledger_seq
      << ",\"ledger_entry_hash\":" << q(co.ledger_entry_hash)
      << ",\"op_count\":" << co.op_count << "}";
   return os.str();
@@ -1904,12 +1911,7 @@ std::string StudioKernel::Impl::doc_json(DocState& d) {
      << ",\"is_rgb_input\":" << (d.info.is_rgb_input ? "true" : "false")
      << ",\"head_branch\":" << q(head_branch)
      << ",\"head_commit\":" << q(head_commit)
-     << ",\"branches\":[";
-  for (size_t i = 0; i < branches.size(); ++i) {
-    if (i) os << ",";
-    os << q(branches[i]);
-  }
-  os << "]}";
+     << ",\"branches\":[" << join_q(branches) << "]}";
   return os.str();
 }
 
@@ -1924,12 +1926,7 @@ std::string StudioKernel::Impl::error_json(RpcError code, const std::string& mes
   std::ostringstream os;
   os << "{\"jsonrpc\":\"2.0\",\"id\":" << (id_json.empty() ? "null" : id_json)
      << ",\"error\":{\"code\":" << rpc_error_json_code(code) << ",\"message\":" << q(message)
-     << ",\"data\":{\"type\":" << q(rpc_error_name(code)) << ",\"hints\":[";
-  for (size_t i = 0; i < effective.size(); ++i) {
-    if (i) os << ",";
-    os << q(effective[i]);
-  }
-  os << "]}}}";
+     << ",\"data\":{\"type\":" << q(rpc_error_name(code)) << ",\"hints\":[" << join_q(effective) << "]}}}";
   return os.str();
 }
 
@@ -1938,36 +1935,48 @@ std::string StudioKernel::Impl::error_json(RpcError code, const std::string& mes
 // ---------------------------------------------------------------------------
 namespace {
 
+struct MethodSpecEntry {
+  const char* name;
+  std::vector<const char*> fields;
+  const char* desc;
+  const char* required;
+};
+
+const std::vector<MethodSpecEntry>& method_registry() {
+  static const std::vector<MethodSpecEntry> kRegistry = {
+      {"studio.describe", {"doc"}, "Lists every Studio Kernel method, its accepted fields and the GPU/store identity.", ""},
+      {"studio.status", {"doc"}, "Reports version, GPU, store, decode_count and every open document.", ""},
+      {"doc.open", {"doc", "path", "branch"}, "Attaches a RAW/RGB source to a document and decodes it once into the shared zero-copy cache.", "\"path\""},
+      {"doc.close", {"doc"}, "Releases the document and its unreferenced decoded source.", ""},
+      {"doc.get", {"doc", "branch", "commit"}, "Returns the graph, actor and provenance of a branch head or commit.", ""},
+      {"doc.log", {"doc", "branch", "limit"}, "Lists the undo/redo/branch reflog entries for a branch, newest first.", ""},
+      {"doc.diff", {"doc", "from", "to"}, "Reports the changed operations and graph hashes between two commits.", "\"from\",\"to\""},
+      {"doc.inspect", {"doc", "branch", "commit", "output"}, "Returns source EXIF, the committed graph and quantitative render telemetry (p01-p99 luma, clip %, sharpness, noise, NaN/Inf audit) without writing a file.", ""},
+      {"branch.create", {"doc", "name", "from"}, "Creates a named branch pointer from a commit (no pixel work, no re-decode).", "\"name\""},
+      {"branch.list", {"doc"}, "Lists every branch with its head commit and which one is checked out.", ""},
+      {"branch.checkout", {"doc", "name"}, "Moves HEAD to an existing branch.", "\"name\""},
+      {"branch.delete", {"doc", "name"}, "Removes a branch ref (refuses to delete the checked out branch).", "\"name\""},
+      {"grade.apply", {"doc", "branch", "expect_head", "ops", "actor", "message", "timestamp", "prompt", "request_id"}, "Commits a declarative ops list with expect_head compare-and-swap and AI Edit Ledger provenance.", "\"ops\",\"expect_head\""},
+      {"grade.patch", {"doc", "branch", "expect_head", "patches", "actor", "message", "timestamp", "prompt", "request_id"}, "Applies an ordered add_instance/remove/enable/disable/set patch list in one expect_head compare-and-swap commit with AI Edit Ledger provenance.", "\"patches\",\"expect_head\""},
+      {"grade.validate", {"doc", "branch", "commit", "ops"}, "Checks a graph lowers to the Metal pipeline and whether .btgrade represents it losslessly.", ""},
+      {"grade.undo", {"doc", "branch"}, "Steps the branch head back one reflog entry.", ""},
+      {"grade.redo", {"doc", "branch"}, "Steps the branch head forward one reflog entry.", ""},
+      {"grade.import", {"doc", "path", "branch", "actor", "message", "timestamp"}, "Imports a .btgrade sidecar or declarative JSON edit spec as a commit on the branch.", "\"path\""},
+      {"grade.export", {"doc", "branch", "commit", "path", "allow_lossy"}, "Exports a commit to a native .btgrade document, refusing Studio-only constructs unless allow_lossy is set.", ""},
+      {"batch.apply", {"path", "paths", "out_dir", "ops", "output", "actor", "message", "timestamp", "prompt", "request_id"}, "Applies one ops list to many sources, rendering each to out_dir with transient documents; never writes into the source RAW directory.", "\"paths\",\"ops\""},
+      {"shoot.cull", {"path", "limit"}, "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON.", "\"path\""},
+      {"render", {"doc", "branch", "commit", "output", "out_path", "view", "cache_only", "include_metrics"}, "Renders a commit and returns render_key, pixels_sha256, file_sha256 and the audit counters.", ""},
+      {"render.compare", {"doc", "a", "b", "output"}, "Renders two commits with identical output specs and reports whether pixels are bit-identical.", "\"a\",\"b\""},
+      {"ledger.list", {"doc", "limit"}, "Returns the hash-chained ledger entries for the document.", ""},
+      {"ledger.verify", {"doc"}, "Recomputes the ledger hash chain and reports tampering.", ""},
+  };
+  return kRegistry;
+}
+
 std::vector<const char*> method_fields(const std::string& m) {
-  if (m == "studio.describe" || m == "studio.status") return {"doc"};
-  if (m == "doc.open") return {"doc", "path", "branch"};
-  if (m == "doc.close") return {"doc"};
-  if (m == "doc.get") return {"doc", "branch", "commit"};
-  if (m == "doc.log") return {"doc", "branch", "limit"};
-  if (m == "doc.diff") return {"doc", "from", "to"};
-  if (m == "doc.inspect") return {"doc", "branch", "commit", "output"};
-  if (m == "branch.create") return {"doc", "name", "from"};
-  if (m == "branch.list") return {"doc"};
-  if (m == "branch.checkout") return {"doc", "name"};
-  if (m == "branch.delete") return {"doc", "name"};
-  if (m == "grade.apply")
-    return {"doc", "branch", "expect_head", "ops", "actor", "message", "timestamp", "prompt", "request_id"};
-  if (m == "grade.patch")
-    return {"doc", "branch", "expect_head", "patches", "actor", "message", "timestamp", "prompt",
-            "request_id"};
-  if (m == "batch.apply")
-    return {"path", "paths", "out_dir", "ops", "output", "actor", "message", "timestamp", "prompt",
-            "request_id"};
-  if (m == "shoot.cull") return {"path", "limit"};
-  if (m == "grade.validate") return {"doc", "branch", "commit", "ops"};
-  if (m == "grade.undo" || m == "grade.redo") return {"doc", "branch"};
-  if (m == "render")
-    return {"doc", "branch", "commit", "output", "out_path", "view", "cache_only", "include_metrics"};
-  if (m == "render.compare") return {"doc", "a", "b", "output"};
-  if (m == "ledger.list") return {"doc", "limit"};
-  if (m == "ledger.verify") return {"doc"};
-  if (m == "grade.import") return {"doc", "path", "branch", "actor", "message", "timestamp"};
-  if (m == "grade.export") return {"doc", "branch", "commit", "path", "allow_lossy"};
+  for (const auto& entry : method_registry()) {
+    if (m == entry.name) return entry.fields;
+  }
   return {};
 }
 
@@ -2011,11 +2020,10 @@ std::string field_json_type(const std::string& accepts) {
 }  // namespace
 
 std::vector<std::string> StudioKernel::Impl::methods() const {
-  return {"studio.describe", "studio.status",  "doc.open",       "doc.close",      "doc.get",
-          "doc.log",        "doc.diff",       "doc.inspect",    "branch.create",  "branch.list",
-          "branch.checkout", "branch.delete",  "grade.apply",    "grade.patch",    "grade.validate",
-          "grade.undo",     "grade.redo",     "grade.import",   "grade.export",   "batch.apply",
-          "shoot.cull",     "render",         "render.compare", "ledger.list",    "ledger.verify"};
+  std::vector<std::string> out;
+  out.reserve(method_registry().size());
+  for (const auto& entry : method_registry()) out.emplace_back(entry.name);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -2147,6 +2155,50 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
                 {"document ids are single store-relative tokens, never paths"});
   }
 
+  auto need_branch_arg = [&](DocState& d, std::string& branch, std::string& err) -> bool {
+    if (!jv_str(p, "branch", branch) || branch.empty()) return d.store->head_branch(branch, err);
+    return true;
+  };
+  auto parse_branch_name = [&](const std::string& verb, std::string& name, std::string& err_resp) -> bool {
+    if (!jv_str(p, "name", name) || name.empty()) {
+      err_resp = fail(RpcError::InvalidParam, "INVALID_PARAM: " + verb + " needs a 'name'",
+                      verb == "branch.create"
+                          ? std::vector<std::string>{"branch names are [A-Za-z0-9._:-]{1,128} and may not contain '/', '..', or control characters"}
+                          : std::vector<std::string>{});
+      return false;
+    }
+    if (!valid_branch_name(name)) {
+      err_resp = fail(RpcError::InvalidParam,
+                      "INVALID_PARAM: illegal branch name '" + name +
+                          "' (expected [A-Za-z0-9._:-]{1,128}, no '..')");
+      return false;
+    }
+    return true;
+  };
+  auto has_branch = [&](DocState& d, const std::string& name, RpcError& code, std::string& err) -> bool {
+    std::vector<std::string> branches;
+    if (!d.store->list_branches(branches, err)) { code = RpcError::StoreFailure; return false; }
+    return std::find(branches.begin(), branches.end(), name) != branches.end();
+  };
+  auto load_ref_graph = [&](DocState& d, const std::string& ref, std::string& commit, std::string& ghash,
+                            GradeGraph& g, RpcError& code, std::string& err) -> bool {
+    if (!resolve_ref(d, ref, std::string(), commit, ghash, code, err)) return false;
+    if (!d.store->graph_of_commit(commit, g, ghash, err)) { code = RpcError::CommitNotFound; return false; }
+    return true;
+  };
+  auto ref_param = [&]() {
+    std::string ref;
+    if (!jv_str(p, "commit", ref)) jv_str(p, "branch", ref);
+    return ref;
+  };
+  const bool needs_open_doc = (canon != "studio.describe" && canon != "studio.status" &&
+                               canon != "doc.open" && canon != "doc.close" &&
+                               canon != "shoot.cull" && canon != "batch.apply");
+  RpcError code = RpcError::Ok;
+  std::string err;
+  DocState* d = needs_open_doc ? doc(doc_id, code, err) : nullptr;
+  if (needs_open_doc && !d) return fail(code, err);
+
   if (canon == "studio.describe") {
     std::ostringstream os;
     os << "{\"kernel\":\"blazingtable\",\"version\":" << q(kKernelVersion)
@@ -2212,16 +2264,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- doc.get -----------------------------------------------------------
   if (canon == "doc.get") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
-    std::string ref;
-    if (!jv_str(p, "commit", ref)) jv_str(p, "branch", ref);
     std::string commit, ghash;
-    if (!resolve_ref(*d, ref, std::string(), commit, ghash, code, err)) return fail(code, err);
     GradeGraph g;
-    if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
+    if (!load_ref_graph(*d, ref_param(), commit, ghash, g, code, err)) return fail(code, err);
     GradeCommit meta;
     if (!d->store->get_commit(commit, meta, err)) return fail(RpcError::CommitNotFound, err);
     std::ostringstream os;
@@ -2231,12 +2276,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"model\":" << q(meta.actor.model) << "}"
        << ",\"message\":" << q(meta.message)
        << ",\"timestamp\":" << q(meta.timestamp_utc)
-       << ",\"parents\":[";
-    for (size_t i = 0; i < meta.parents.size(); ++i) {
-      if (i) os << ",";
-      os << q(meta.parents[i]);
-    }
-    os << "],\"source_hash\":" << q(d->source_hash)
+       << ",\"parents\":[" << join_q(meta.parents)
+       << "],\"source_hash\":" << q(d->source_hash)
        << ",\"cfa_ptr\":" << q(d->cfa_ptr)
        << ",\"decode_count\":" << decode_count << "}";
     return ok_json(os.str());
@@ -2244,14 +2285,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- doc.log -----------------------------------------------------------
   if (canon == "doc.log") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::string branch;
-    if (!jv_str(p, "branch", branch) || branch.empty()) {
-      if (!d->store->head_branch(branch, err)) return fail(RpcError::StoreFailure, err);
-    }
+    if (!need_branch_arg(*d, branch, err)) return fail(RpcError::StoreFailure, err);
     double limit = 100;
     jv_num(p, "limit", limit);
     std::vector<ReflogEntry> log;
@@ -2273,10 +2308,6 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- doc.diff ----------------------------------------------------------
   if (canon == "doc.diff") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::string from, to;
     if (!jv_str(p, "from", from) || from.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: doc.diff needs 'from'",
@@ -2287,31 +2318,20 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
                   {"use a commit hash or a branch name"});
     }
     std::string ca, cb, gha, ghb;
-    if (!resolve_ref(*d, from, std::string(), ca, gha, code, err)) return fail(code, err);
-    if (!resolve_ref(*d, to, std::string(), cb, ghb, code, err)) return fail(code, err);
     GradeGraph ga, gb;
-    if (!d->store->graph_of_commit(ca, ga, gha, err)) return fail(RpcError::CommitNotFound, err);
-    if (!d->store->graph_of_commit(cb, gb, ghb, err)) return fail(RpcError::CommitNotFound, err);
+    if (!load_ref_graph(*d, from, ca, gha, ga, code, err)) return fail(code, err);
+    if (!load_ref_graph(*d, to, cb, ghb, gb, code, err)) return fail(code, err);
     const auto changed = changed_ops(ga, gb);
     std::ostringstream os;
     os << "{\"from\":" << q(ca) << ",\"to\":" << q(cb)
        << ",\"from_graph\":" << q(gha) << ",\"to_graph\":" << q(ghb)
        << ",\"identical\":" << (gha == ghb ? "true" : "false")
-       << ",\"changed_ops\":[";
-    for (size_t i = 0; i < changed.size(); ++i) {
-      if (i) os << ",";
-      os << q(changed[i]);
-    }
-    os << "]}";
+       << ",\"changed_ops\":[" << join_q(changed) << "]}";
     return ok_json(os.str());
   }
 
   // ---- branch.create / list / checkout / delete --------------------------
   if (canon == "branch.list") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::vector<std::string> branches;
     if (!d->store->list_branches(branches, err)) return fail(RpcError::StoreFailure, err);
     std::string head;
@@ -2331,20 +2351,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   if (canon == "branch.create") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
-    std::string name;
-    if (!jv_str(p, "name", name) || name.empty()) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: branch.create needs a 'name'",
-                  {"branch names are [A-Za-z0-9._:-]{1,128} and may not contain '/', '..', or control characters"});
-    }
-    if (!valid_branch_name(name)) {
-      return fail(RpcError::InvalidParam,
-                  "INVALID_PARAM: illegal branch name '" + name +
-                      "' (expected [A-Za-z0-9._:-]{1,128}, no '..')");
-    }
+    std::string name, err_resp;
+    if (!parse_branch_name("branch.create", name, err_resp)) return err_resp;
     std::string from;
     jv_str(p, "from", from);
     std::string commit, ghash;
@@ -2358,27 +2366,12 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   if (canon == "branch.checkout") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
-    std::string name;
-    if (!jv_str(p, "name", name) || name.empty()) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: branch.checkout needs a 'name'");
-    }
-    if (!valid_branch_name(name)) {
-      return fail(RpcError::InvalidParam,
-                  "INVALID_PARAM: illegal branch name '" + name +
-                      "' (expected [A-Za-z0-9._:-]{1,128}, no '..')");
-    }
+    std::string name, err_resp;
+    if (!parse_branch_name("branch.checkout", name, err_resp)) return err_resp;
     // branch_head() reports an empty head for a name that simply does not exist,
     // so existence must be checked explicitly before checkout.
-    std::vector<std::string> branches;
-    if (!d->store->list_branches(branches, err)) return fail(RpcError::StoreFailure, err);
-    bool exists = false;
-    for (const auto& b : branches) {
-      if (b == name) { exists = true; break; }
-    }
+    const bool exists = has_branch(*d, name, code, err);
+    if (code != RpcError::Ok) return fail(code, err);
     if (!exists) {
       return fail(RpcError::BranchNotFound, "BRANCH_NOT_FOUND: no branch '" + name + "'",
                   {"call branch.list to see the existing branches"});
@@ -2392,19 +2385,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   if (canon == "branch.delete") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
-    std::string name;
-    if (!jv_str(p, "name", name) || name.empty()) {
-      return fail(RpcError::InvalidParam, "INVALID_PARAM: branch.delete needs a 'name'");
-    }
-    if (!valid_branch_name(name)) {
-      return fail(RpcError::InvalidParam,
-                  "INVALID_PARAM: illegal branch name '" + name +
-                      "' (expected [A-Za-z0-9._:-]{1,128}, no '..')");
-    }
+    std::string name, err_resp;
+    if (!parse_branch_name("branch.delete", name, err_resp)) return err_resp;
     std::string head;
     if (!d->store->branch_head(name, head, err)) {
       return fail(RpcError::BranchNotFound, "BRANCH_NOT_FOUND: no branch '" + name + "'");
@@ -2421,14 +2403,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- grade.apply / grade.patch (CAS + AI Edit Ledger provenance) -------
   if (canon == "grade.apply" || canon == "grade.patch") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::string branch;
-    if (!jv_str(p, "branch", branch) || branch.empty()) {
-      if (!d->store->head_branch(branch, err)) return fail(RpcError::StoreFailure, err);
-    }
+    if (!need_branch_arg(*d, branch, err)) return fail(RpcError::StoreFailure, err);
     std::string expect_head;
     if (!jv_str(p, "expect_head", expect_head)) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: " + method + " requires 'expect_head'",
@@ -2488,10 +2464,6 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- doc.inspect (EXIF + graph + optical telemetry) ---------------------
   if (canon == "doc.inspect") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::string ref;
     // `ref_requested` distinguishes "inspect the document's own active branch"
     // from "inspect this exact ref". Only the former may legitimately be unborn:
@@ -2805,26 +2777,15 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- grade.validate ----------------------------------------------------
   if (canon == "grade.validate") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     GradeGraph g;
     std::string commit, ghash;
-    std::string ref;
-    if (!jv_str(p, "commit", ref)) jv_str(p, "branch", ref);
-    NSArray* ops = jv_array(p, "ops");
-    if (ops) {
-      if (!resolve_ref(*d, ref, std::string(), commit, ghash, code, err)) return fail(code, err);
-      if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
+    if (!load_ref_graph(*d, ref_param(), commit, ghash, g, code, err)) return fail(code, err);
+    if (NSArray* ops = jv_array(p, "ops")) {
       GradeGraph next;
       if (!graph_from_ops(ops, g, next, err)) {
         return fail(rpc_error_from_prefix(err), err);
       }
       g = next;
-    } else {
-      if (!resolve_ref(*d, ref, std::string(), commit, ghash, code, err)) return fail(code, err);
-      if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
     }
 
     // `valid` means the graph is a well-formed grade with zero validation
@@ -2860,32 +2821,18 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"operable\":" << (lowers ? "true" : "false")
        << ",\"lowers_to_pipeline\":" << (lowers ? "true" : "false")
        << ",\"lowering_error\":" << q(lowers ? std::string() : lower_err)
-       << ",\"errors\":[";
-    for (size_t i = 0; i < errors.size(); ++i) {
-      if (i) os << ",";
-      os << q(errors[i]);
-    }
-    os << "],\"grade_lossless\":" << (constructs.empty() ? "true" : "false")
-       << ",\"unrepresentable_constructs\":[";
-    for (size_t i = 0; i < constructs.size(); ++i) {
-      if (i) os << ",";
-      os << q(constructs[i]);
-    }
-    os << "],\"op_count\":" << g.nodes.size()
+       << ",\"errors\":[" << join_q(errors)
+       << "],\"grade_lossless\":" << (constructs.empty() ? "true" : "false")
+       << ",\"unrepresentable_constructs\":[" << join_q(constructs)
+       << "],\"op_count\":" << g.nodes.size()
        << ",\"graph_hash\":" << q(ghash) << "}";
     return ok_json(os.str());
   }
 
   // ---- grade.undo / grade.redo ------------------------------------------
   if (canon == "grade.undo" || canon == "grade.redo") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::string branch;
-    if (!jv_str(p, "branch", branch) || branch.empty()) {
-      if (!d->store->head_branch(branch, err)) return fail(RpcError::StoreFailure, err);
-    }
+    if (!need_branch_arg(*d, branch, err)) return fail(RpcError::StoreFailure, err);
     std::string out_commit;
     const bool undo = (canon == "grade.undo");
     if (!(undo ? d->store->undo(branch, out_commit, err) : d->store->redo(branch, out_commit, err))) {
@@ -2900,16 +2847,10 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- render ------------------------------------------------------------
   if (canon == "render") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
-    std::string ref;
-    if (!jv_str(p, "commit", ref)) jv_str(p, "branch", ref);
+    const std::string ref = ref_param();
     std::string commit, ghash;
-    if (!resolve_ref(*d, ref, std::string(), commit, ghash, code, err)) return fail(code, err);
     GradeGraph g;
-    if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
+    if (!load_ref_graph(*d, ref, commit, ghash, g, code, err)) return fail(code, err);
 
     OutputSpec spec;
     std::string spec_err;
@@ -2983,29 +2924,15 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       os << ",\"warnings\":[{\"code\":\"OP_UNSUPPORTED\",\"message\":"
          << q("these grade nodes have no native engine operation and render as "
               "pass-through")
-         << ",\"ops\":[";
-      for (size_t i = 0; i < not_executed.size(); ++i) {
-        if (i) os << ",";
-        os << q(not_executed[i]);
-      }
-      os << "]}]";  // close "ops", the warning object, then the warnings array
+         << ",\"ops\":[" << join_q(not_executed) << "]}]";
     }
-    os << ",\"not_executed_ops\":[";
-    for (size_t i = 0; i < not_executed.size(); ++i) {
-      if (i) os << ",";
-      os << q(not_executed[i]);
-    }
-    os << "]";
-    os << ",\"audit\":{\"nan_count\":" << rr.nan_count << ",\"inf_count\":" << rr.inf_count << "}}";
+    os << ",\"not_executed_ops\":[" << join_q(not_executed)
+       << "],\"audit\":{\"nan_count\":" << rr.nan_count << ",\"inf_count\":" << rr.inf_count << "}}";
     return ok_json(os.str());
   }
 
   // ---- render.compare ----------------------------------------------------
   if (canon == "render.compare") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::string a, b;
     if (!jv_str(p, "a", a) || a.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: render.compare needs 'a'");
@@ -3022,12 +2949,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
     auto render_ref = [&](const std::string& ref, RenderResult& rr, std::string& e) -> bool {
       std::string c, gh;
-      if (!resolve_ref(*d, ref, std::string(), c, gh, code, e)) return false;
       GradeGraph g;
-      if (!d->store->graph_of_commit(c, g, gh, e)) {
-        code = RpcError::CommitNotFound;
-        return false;
-      }
+      if (!load_ref_graph(*d, ref, c, gh, g, code, e)) return false;
       return render_commit(*d, c, g, spec, std::string(), nullptr, rr, code, e);
     };
     RenderResult ra, rb;
@@ -3050,10 +2973,6 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- ledger.list / ledger.verify ---------------------------------------
   if (canon == "ledger.list") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     double limit = 200;
     jv_num(p, "limit", limit);
     std::vector<LedgerEntry> entries;
@@ -3072,12 +2991,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
          << ",\"actor\":{\"kind\":" << q(it->actor_kind) << ",\"id\":" << q(it->actor_id)
          << ",\"model\":" << q(it->actor_model) << "}"
          << ",\"message\":" << q(it->message)
-         << ",\"changed_ops\":[";
-      for (size_t i = 0; i < it->changed_ops.size(); ++i) {
-        if (i) os << ",";
-        os << q(it->changed_ops[i]);
-      }
-      os << "],\"render_key\":" << q(it->render_key)
+         << ",\"changed_ops\":[" << join_q(it->changed_ops)
+         << "],\"render_key\":" << q(it->render_key)
          << ",\"timestamp\":" << q(it->timestamp_utc)
          << ",\"prompt\":" << (it->has_prompt ? q(it->prompt) : std::string("null")) << "}";
     }
@@ -3086,10 +3001,6 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   if (canon == "ledger.verify") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::vector<LedgerEntry> entries;
     size_t bad_seq = 0;
     const bool verified = d->ledger->verify_chain(entries, bad_seq, err);
@@ -3112,10 +3023,6 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
 
   // ---- grade.import (.btgrade or declarative JSON -> one CAS commit) ------
   if (canon == "grade.import") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
     std::string path;
     if (!jv_str(p, "path", path) || path.empty()) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.import needs a 'path'",
@@ -3131,101 +3038,42 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     if (!import_btgrade_to_graph(path, imported, warnings, ierr)) {
       return fail(RpcError::InvalidParam, "INVALID_PARAM: grade import failed: " + ierr);
     }
-    fill_source(*d, imported);
-    imported = normalize_graph(std::move(imported));
-
-    std::string ghash, gerr;
-    if (!graph_hash(imported, ghash, gerr)) return fail(RpcError::InvalidParam, gerr);
-    if (!d->store->put_graph(imported, ghash, err)) return fail(RpcError::StoreFailure, err);
-
     std::string branch;
-    if (!jv_str(p, "branch", branch) || branch.empty()) {
-      if (!d->store->head_branch(branch, err)) return fail(RpcError::StoreFailure, err);
-    }
+    if (!need_branch_arg(*d, branch, err)) return fail(RpcError::StoreFailure, err);
     // Importing onto a new branch name creates it from the current HEAD, so an
     // agent can land an external grade beside the existing one.
-    std::vector<std::string> existing;
-    d->store->list_branches(existing, err);
-    bool branch_exists = false;
-    for (const auto& b : existing) {
-      if (b == branch) { branch_exists = true; break; }
-    }
-    if (!branch_exists) {
-      std::string head_commit;
-      std::string herr0;
+    const bool exists = has_branch(*d, branch, code, err);
+    if (code != RpcError::Ok) return fail(code, err);
+    if (!exists) {
+      std::string head_commit, herr0;
       d->store->head_commit(head_commit, herr0);
       if (!head_commit.empty() && !d->store->create_branch(branch, head_commit, herr0)) {
         return fail(RpcError::StoreFailure, herr0);
       }
     }
-    ActorInfo actor_defaults;
-    actor_defaults.kind = "system";
-    actor_defaults.id = "grade.import";
-    ActorInfo actor;
-    {
-      std::string aerr;
-      if (!parse_actor_info(p, actor_defaults, actor, aerr)) {
-        return fail(RpcError::InvalidParam, aerr);
-      }
+    ActorInfo default_actor;
+    default_actor.kind = "system";
+    default_actor.id = "grade.import";
+    Impl::CommitOutcome co;
+    if (!commit_graph(*d, branch, std::string(), GradeGraph(), std::move(imported), p, default_actor,
+                      "grade.import", co, code, err)) {
+      return fail(code, err,
+                  err.find("ledger append failed") != std::string::npos
+                      ? std::vector<std::string>{"the commit is present in the store; re-run ledger.verify and re-append the audit entry"}
+                      : std::vector<std::string>{});
     }
-    GradeCommit commit;
-    commit.graph_hash = ghash;
-    std::string cur;
-    std::string herr;
-    d->store->branch_head(branch, cur, herr);
-    if (!cur.empty()) commit.parents = {cur};
-    commit.actor = actor;
-    jv_str(p, "message", commit.message);
-    if (commit.message.empty()) commit.message = "grade.import";
-    if (!jv_str(p, "timestamp", commit.timestamp_utc) || commit.timestamp_utc.empty()) {
-      commit.timestamp_utc = utc_now_iso8601();
-    }
-    std::string new_commit;
-    StoreError scode = StoreError::Ok;
-    if (!d->store->commit_branch_code(branch, cur, commit, new_commit, scode, err)) {
-      return fail(scode == StoreError::RevisionConflict ? RpcError::RevisionConflict : RpcError::StoreFailure, err);
-    }
-    LedgerEntry entry;
-    entry.commit_hash = new_commit;
-    entry.parent_commit_hash = cur;
-    entry.branch = branch;
-    entry.actor_kind = actor.kind;
-    entry.actor_id = actor.id;
-    entry.actor_model = actor.model;
-    entry.message = commit.message;
-    entry.timestamp_utc = commit.timestamp_utc;
-    entry.changed_ops = changed_ops(GradeGraph(), imported);
-    LedgerEntry written;
-    std::string lerr2;
-    // The commit already landed in the store, so a ledger failure must be
-    // surfaced loudly (structured, non-ok) rather than silently dropping the
-    // audit record: an agent that only checks ok/error must see it.
-    if (!d->ledger->append(entry, written, lerr2)) {
-      return fail(RpcError::StoreFailure,
-                  "STORE_FAILURE: grade.import committed " + new_commit +
-                      " on branch " + branch + " but the ledger append failed: " + lerr2,
-                  {"the commit is present in the store; re-run ledger.verify and re-append the audit entry"});
-    }
-
     std::ostringstream os;
     os << "{\"doc\":" << q(d->doc_id) << ",\"branch\":" << q(branch)
-       << ",\"commit\":" << q(new_commit) << ",\"graph_hash\":" << q(ghash)
-       << ",\"op_count\":" << imported.nodes.size() << ",\"warnings\":" << warnings_json(warnings) << "}";
+       << ",\"commit\":" << q(co.commit) << ",\"graph_hash\":" << q(co.graph_hash)
+       << ",\"op_count\":" << co.op_count << ",\"warnings\":" << warnings_json(warnings) << "}";
     return ok_json(os.str());
   }
 
   // ---- grade.export (commit -> native .btgrade document) -----------------
   if (canon == "grade.export") {
-    RpcError code = RpcError::Ok;
-    std::string err;
-    DocState* d = doc(doc_id, code, err);
-    if (!d) return fail(code, err);
-    std::string ref;
-    if (!jv_str(p, "commit", ref)) jv_str(p, "branch", ref);
     std::string commit, ghash;
-    if (!resolve_ref(*d, ref, std::string(), commit, ghash, code, err)) return fail(code, err);
     GradeGraph g;
-    if (!d->store->graph_of_commit(commit, g, ghash, err)) return fail(RpcError::CommitNotFound, err);
+    if (!load_ref_graph(*d, ref_param(), commit, ghash, g, code, err)) return fail(code, err);
 
     bool allow_lossy = false;
     jv_bool(p, "allow_lossy", allow_lossy);
@@ -3238,17 +3086,16 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       if (bcode == BoundaryError::UnsupportedConstruct) {
         // Refuse instead of silently dropping constructs `.btgrade` cannot
         // express; the caller either narrows the grade or opts into allow_lossy.
+        std::vector<std::string> ops;
+        ops.reserve(warnings.size());
+        for (const auto& w : warnings) ops.push_back(w.operation);
         std::ostringstream os;
         os << "{\"jsonrpc\":\"2.0\",\"id\":" << id
            << ",\"error\":{\"code\":" << rpc_error_json_code(RpcError::GradeUnsupportedConstruct)
            << ",\"message\":" << q(xerr)
            << ",\"data\":{\"type\":" << q(rpc_error_name(RpcError::GradeUnsupportedConstruct))
-           << ",\"lossy_constructs\":[";
-        for (size_t i = 0; i < warnings.size(); ++i) {
-          if (i) os << ",";
-          os << q(warnings[i].operation);
-        }
-        os << "],\"hints\":[" << q(rpc_error_hint(RpcError::GradeUnsupportedConstruct)
+           << ",\"lossy_constructs\":[" << join_q(ops)
+           << "],\"hints\":[" << q(rpc_error_hint(RpcError::GradeUnsupportedConstruct)
                                    + std::string(" or pass allow_lossy:true to drop them"))
            << "]}}}";
         return os.str();
@@ -3384,25 +3231,27 @@ std::string StudioKernel::dispatch_method(const std::string& method, const std::
   return impl_->call_method(method, params, id_json);
 }
 
-bool StudioKernel::render_to_texture(const std::string& doc_id, const std::string& ref_or_commit,
-                                    void* mtl_texture, const ViewOptions& view, PipeStats& out_stats,
-                                    std::string& err) {
-  if (!impl_ || !impl_->device || !mtl_texture) {
+bool StudioKernel::Impl::render_texture(const std::string& doc_id, const std::string& ref_or_commit,
+                                          void* mtl_texture, const ViewOptions& view, bool original,
+                                          PipeStats& out_stats, std::string& err) {
+  if (!device || !mtl_texture) {
     err = "RENDER_FAILED: kernel not initialized or no drawable texture";
     return false;
   }
-  std::lock_guard<std::mutex> lk(impl_->mu);
+  std::lock_guard<std::mutex> lk(mu);
   RpcError code = RpcError::Ok;
-  Impl::DocState* d = impl_->doc(doc_id, code, err);
+  DocState* d = doc(doc_id, code, err);
   if (!d) return false;
   std::string commit, ghash;
-  if (!impl_->resolve_ref(*d, ref_or_commit, std::string(), commit, ghash, code, err)) return false;
+  if (!resolve_ref(*d, original ? std::string() : ref_or_commit, std::string(), commit, ghash, code, err)) {
+    return false;
+  }
   GradeGraph g;
   if (!d->store->graph_of_commit(commit, g, ghash, err)) return false;
-  if (!impl_->attach_source(*d, code, err)) return false;
+  if (!attach_source(*d, code, err)) return false;
 
-  GradeGraph graded = g;
-  impl_->fill_source(*d, graded);
+  GradeGraph graded = original ? neutral_base_graph(*d, g) : std::move(g);
+  if (!original) fill_source(*d, graded);
 
   bt::PipeState state;
   std::string lerr;
@@ -3412,46 +3261,20 @@ bool StudioKernel::render_to_texture(const std::string& doc_id, const std::strin
   }
   apply_view_options(view, state);
   id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
-  impl_->last_rendered_doc = d->doc_id;
+  last_rendered_doc = d->doc_id;
   return d->engine->render_to_drawable(state, tex, out_stats, err);
+}
+
+bool StudioKernel::render_to_texture(const std::string& doc_id, const std::string& ref_or_commit,
+                                    void* mtl_texture, const ViewOptions& view, PipeStats& out_stats,
+                                    std::string& err) {
+  return impl_ && impl_->render_texture(doc_id, ref_or_commit, mtl_texture, view, false, out_stats, err);
 }
 
 bool StudioKernel::render_original_to_texture(const std::string& doc_id, void* mtl_texture,
                                              const ViewOptions& view, PipeStats& out_stats,
                                              std::string& err) {
-  if (!impl_ || !impl_->device || !mtl_texture) {
-    err = "RENDER_FAILED: kernel not initialized or no drawable texture";
-    return false;
-  }
-  std::lock_guard<std::mutex> lk(impl_->mu);
-  RpcError code = RpcError::Ok;
-  Impl::DocState* d = impl_->doc(doc_id, code, err);
-  if (!d) return false;
-  // The baseline is always derived from the checked-out branch head, so a
-  // hold-to-compare / split wipe can never show a different geometry than the
-  // graded view it is being compared against.
-  std::string commit, ghash;
-  if (!impl_->resolve_ref(*d, std::string(), std::string(), commit, ghash, code, err)) return false;
-  GradeGraph head;
-  if (!d->store->graph_of_commit(commit, head, ghash, err)) return false;
-  if (!impl_->attach_source(*d, code, err)) return false;
-
-  // Camera-normal baseline: keep the shot geometry (an explicit flip node if the
-  // photographer rotated the frame; otherwise the default AUTO flip applies the
-  // EXIF orientation), replace the grade with a neutral 0 EV exposure + AgX.
-  GradeGraph neutral = impl_->neutral_base_graph(*d, head);
-
-  bt::PipeState state;
-  std::string lerr;
-  if (!lower_graph_to_pipestate(neutral, fs::path(d->raw_path).parent_path().string(), d->info, state,
-                               lerr)) {
-    err = lerr;
-    return false;
-  }
-  apply_view_options(view, state);
-  id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
-  impl_->last_rendered_doc = d->doc_id;
-  return d->engine->render_to_drawable(state, tex, out_stats, err);
+  return impl_ && impl_->render_texture(doc_id, std::string(), mtl_texture, view, true, out_stats, err);
 }
 
 bool StudioKernel::copy_scopes_histogram(uint32_t out_hist1024[1024]) {
@@ -3495,51 +3318,18 @@ std::string StudioKernel::methods_json() const { return studio_methods_json(); }
 // implementation. This is the ONLY agent surface; there is no second protocol,
 // no tool namespace and no hand-maintained schema.
 std::string studio_methods_json() {
-  struct MethodDesc {
-    const char* name;
-    const char* desc;
-    const char* required;
-  };
-  static const MethodDesc kMethods[] = {
-      {"studio.describe", "Lists every Studio Kernel method, its accepted fields and the GPU/store identity.", ""},
-      {"studio.status", "Reports version, GPU, store, decode_count and every open document.", ""},
-      {"doc.open", "Attaches a RAW/RGB source to a document and decodes it once into the shared zero-copy cache.", "\"path\""},
-      {"doc.close", "Releases the document and its unreferenced decoded source.", ""},
-      {"doc.get", "Returns the graph, actor and provenance of a branch head or commit.", ""},
-      {"doc.log", "Lists the undo/redo/branch reflog entries for a branch, newest first.", ""},
-      {"doc.diff", "Reports the changed operations and graph hashes between two commits.", "\"from\",\"to\""},
-      {"doc.inspect", "Returns source EXIF, the committed graph and quantitative render telemetry (p01-p99 luma, clip %, sharpness, noise, NaN/Inf audit) without writing a file.", ""},
-      {"branch.create", "Creates a named branch pointer from a commit (no pixel work, no re-decode).", "\"name\""},
-      {"branch.list", "Lists every branch with its head commit and which one is checked out.", ""},
-      {"branch.checkout", "Moves HEAD to an existing branch.", "\"name\""},
-      {"branch.delete", "Removes a branch ref (refuses to delete the checked out branch).", "\"name\""},
-      {"grade.apply", "Commits a declarative ops list with expect_head compare-and-swap and AI Edit Ledger provenance.", "\"ops\",\"expect_head\""},
-      {"grade.patch", "Applies an ordered add_instance/remove/enable/disable/set patch list in one expect_head compare-and-swap commit with AI Edit Ledger provenance.", "\"patches\",\"expect_head\""},
-      {"grade.validate", "Checks a graph lowers to the Metal pipeline and whether .btgrade represents it losslessly.", ""},
-      {"grade.undo", "Steps the branch head back one reflog entry.", ""},
-      {"grade.redo", "Steps the branch head forward one reflog entry.", ""},
-      {"grade.import", "Imports a .btgrade sidecar or declarative JSON edit spec as a commit on the branch.", "\"path\""},
-      {"grade.export", "Exports a commit to a native .btgrade document, refusing Studio-only constructs unless allow_lossy is set.", ""},
-      {"batch.apply", "Applies one ops list to many sources, rendering each to out_dir with transient documents; never writes into the source RAW directory.", "\"paths\",\"ops\""},
-      {"shoot.cull", "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON.", "\"path\""},
-      {"render", "Renders a commit and returns render_key, pixels_sha256, file_sha256 and the audit counters.", ""},
-      {"render.compare", "Renders two commits with identical output specs and reports whether pixels are bit-identical.", "\"a\",\"b\""},
-      {"ledger.list", "Returns the hash-chained ledger entries for the document.", ""},
-      {"ledger.verify", "Recomputes the ledger hash chain and reports tampering.", ""},
-  };
   std::ostringstream os;
   os << "[";
   bool first = true;
-  for (const auto& m : kMethods) {
+  for (const auto& m : method_registry()) {
     if (!first) os << ",";
     first = false;
     os << "{\"method\":" << q(m.name) << ",\"description\":" << q(m.desc)
        << ",\"fields\":{";
-    const auto fs = method_fields(m.name);
-    for (size_t i = 0; i < fs.size(); ++i) {
+    for (size_t i = 0; i < m.fields.size(); ++i) {
       if (i) os << ",";
-      os << q(fs[i]) << ":{\"type\":" << q(field_json_type(arg_type_name(m.name, fs[i])))
-         << ",\"accepts\":" << q(arg_type_name(m.name, fs[i])) << "}";
+      os << q(m.fields[i]) << ":{\"type\":" << q(field_json_type(arg_type_name(m.name, m.fields[i])))
+         << ",\"accepts\":" << q(arg_type_name(m.name, m.fields[i])) << "}";
     }
     os << "},\"required\":[" << m.required << "]}";
   }
