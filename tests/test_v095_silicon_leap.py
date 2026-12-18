@@ -3,8 +3,8 @@
 Blazingtable v0.9.5 — Silicon Zero-Copy Leap & Single-Source Catalog Suite
 
 Tests:
-  1. Version 0.9.5 consistency across `blazingtable version`, `agent --describe`,
-     and `skills/blazingtable/SKILL.md`.
+  1. Version parity across CMakeLists.txt, `blazingtable version`, `agent --describe`,
+     `skills/blazingtable/SKILL.md` and `README.md`.
   2. Runtime C ABI `bt_get_op_catalog_json()` parity across all 48 ops, params,
      defaults, ranges, kinds, enums, and mask/multi-instance flags against
      `blazingtable schema ops` and `blazingtable agent --describe`, plus Swift
@@ -14,7 +14,7 @@ Tests:
      0-LSB pixel parity vs 16-bit TIFF reference, and atomic write hygiene.
   4. Pipelined CoreML tiled inference (`Ansel` + `SAM 3.1`) determinism,
      zero NaN/Inf, and loud `[MODEL_NOT_INSTALLED]` (exit 4, zero output)
-     when `BLAZINGTABLE_MODELS_DIR` has no weights.
+     when `BLAZINGTABLE_MODELS` has no weights.
   5. Byte-bounded streaming `batch` (`--parallel 2`): honors `--bpp 16`,
      `--quality` (70 vs 96), ICC + EXIF embedding, mixed resolutions, and
      cleanly reports corrupt/undecodable inputs alongside valid DNGs without
@@ -125,18 +125,24 @@ class TestV095SiliconLeap(unittest.TestCase):
     # ------------------------------------------------------------------
     # 1. Version 0.9.5 consistency
     # ------------------------------------------------------------------
-    def test_01_version_095(self):
+    def test_01_version_parity(self):
+        version = btio.project_version()
+        self.assertTrue(version, "CMakeLists.txt project(VERSION ...) unreadable")
+
         rc, out, err, _ = btio.run([btio.CLI, "version"])
         self.assertEqual(rc, 0, err)
-        self.assertIn("0.9.5", out)
+        self.assertIn(version, out)
 
         rc, out, err, _ = btio.run([btio.CLI, "agent", "--describe"])
         self.assertEqual(rc, 0, err)
         desc = json.loads(out)
-        self.assertIn("0.9.5", str(desc.get("engine_version") or desc.get("version") or out))
+        self.assertIn(version, str(desc.get("engine_version") or desc.get("version") or out))
 
         skill_md = (ROOT / "skills" / "blazingtable" / "SKILL.md").read_text()
-        self.assertRegex(skill_md, r"(?m)^version:\s*0\.9\.5\s*$")
+        self.assertRegex(skill_md, r"(?m)^version:\s*" + re.escape(version) + r"\s*$")
+
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("`" + version + "`", readme)
 
     # ------------------------------------------------------------------
     # 2. Runtime C ABI bt_get_op_catalog_json() + Swift hydration parity

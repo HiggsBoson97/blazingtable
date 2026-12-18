@@ -42,6 +42,21 @@ RENDER_FLAGS = {
     "--import", "--print-schema",
 }
 
+# The one source of truth for the engine version: the CMake project() literal.
+# Tests compare the binary, version.h, README and the agent skill against it
+# instead of pinning a release number that every bump would break.
+PROJECT_VERSION_RE = re.compile(r"project\s*\(\s*blazingtable\s+VERSION\s+([0-9][0-9A-Za-z.\-]*)")
+
+
+def project_version(cmake_path=None):
+    """CMake `project(blazingtable VERSION x.y.z)` literal ("" when unreadable)."""
+    path = Path(cmake_path) if cmake_path else ROOT / "CMakeLists.txt"
+    try:
+        m = PROJECT_VERSION_RE.search(path.read_text())
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
 
 def cli_argv(cmd):
     """Normalise a command list so `cmd[0]` is a valid `blazingtable` invocation."""

@@ -3,7 +3,7 @@
 
 Zero hardcoded local paths (fixture RAW directories resolve via CASTELVETRO_DIR /
 BT_V093_FIXTURE_DIR / $HOME auto-discovery and are skipped gracefully when absent):
-  - Item 5: engine version bumped to 0.9.3 across binary, CMake, version.h, README, skill
+  - Item 5: version parity across binary, CMake, version.h, README and the agent skill
   - Item 2: dedicated render --help / render -h / help render subcommand usage
   - Item 3: render --validate + --log-json combined flag parsing (all orderings,
     invalid/missing-file cases, combined pre-Metal grade validation)
@@ -213,17 +213,18 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="bt_v093_test_"))
     t0 = time.time()
     try:
-        # ---------- Item 5: version 0.9.3 ----------
-        r = run([binary, "version"])
-        check("V5_binary_version_093", r.returncode == 0 and "0.9.3" in r.stdout, r.stdout.strip())
+        # ---------- Item 5: single-source version parity (no hardcoded release literal) ----------
         cmake = (REPO_ROOT / "CMakeLists.txt").read_text()
-        check("V5_cmake_version_093", "VERSION 0.9.3" in cmake)
+        cmake_version = btio.project_version()
+        check("V5_cmake_version", bool(cmake_version) and f"VERSION {cmake_version}" in cmake, cmake_version)
+        r = run([binary, "version"])
+        check("V5_binary_version_parity", r.returncode == 0 and f" {cmake_version} " in r.stdout, r.stdout.strip())
         vh = (REPO_ROOT / "src" / "core" / "version.h").read_text()
-        check("V5_version_h_093", '"0.9.3"' in vh)
+        check("V5_version_h_parity", f'"{cmake_version}"' in vh)
         readme = (REPO_ROOT / "README.md").read_text()
-        check("V5_readme_version_093", "`0.9.3`" in readme)
+        check("V5_readme_version_parity", f"`{cmake_version}`" in readme)
         skill = (REPO_ROOT / "skills" / "blazingtable" / "SKILL.md").read_text()
-        check("V5_skill_version_093", "version: 0.9.3" in skill)
+        check("V5_skill_version_parity", f"version: {cmake_version}" in skill)
 
         # ---------- Item 2: render --help ----------
         r = run([binary, "render", "--help"])
