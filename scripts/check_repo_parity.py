@@ -117,7 +117,7 @@ def check_binary_privacy(failures: list):
 
 def check_no_fast_math(failures: list):
     cmake = cmake_source()
-    flags = re.findall(r"(?:^|\s)(-ffast-math|-Ofast)(?=\s|$)", cmake, re.M)
+    flags = re.findall(r'''(?:^|[\s"'(-])(-ffast-math|-Ofast)(?=[\s"';)]|$)''', cmake, re.M)
     fail_collect(failures, not flags, "cmake_no_global_fast_math", f"found {flags}")
     fail_collect(failures, "-fno-fast-math" in cmake, "cmake_pins_no_fast_math",
                  "COMMON_FLAGS no longer pins -fno-fast-math")

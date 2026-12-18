@@ -62,7 +62,7 @@ third-party editor's sidecars, catalogs, config, or code.
 ```bash
 make build         # CMake (JOBS = ncpu - 1): core lib, blazingtable, Blazingtable.app
 make audit         # forbidden-libs + privacy + no-legacy-fallbacks + repo parity
-make check-fast    # CI-safe: build + audit + edit_contract + non-AI suites + bench-smoke
+make check-fast    # CI-safe: build + audit + C++ proofs + non-AI suites + bench-smoke
 make test          # check-fast + every CoreML AI suite (full local gate)
 make install       # binary + metallib + converter script into ~/.local (PREFIX=... overrides)
 make install-app   # /Applications/Blazingtable.app (APP_DIR=... overrides)

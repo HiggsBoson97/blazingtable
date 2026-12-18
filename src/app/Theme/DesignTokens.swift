@@ -1394,7 +1394,8 @@ struct SchemaEVBands: View {
                     GeometryReader { geo in
                         let value = bands.indices.contains(index) ? bands[index] : 0.0
                         let frac = max(-1.0, min(1.0, value / maxEV))
-                        let barHeight = abs(frac) * (geo.size.height * 0.5 - 3)
+                        let halfHeight: CGFloat = geo.size.height * 0.5 - 3.0
+                        let barHeight: CGFloat = CGFloat(abs(frac)) * halfHeight
 
                         ZStack {
                             RoundedRectangle(cornerRadius: 2)

@@ -126,7 +126,7 @@ blazingtable schema masks             # mask + blend JSON
 blazingtable docs --skill             # agent skill brief generated from the live catalog
 ```
 
-The op catalog is the single source of truth: `bench/edit_contract.py` fails the build if a
+The op catalog is the single source of truth: `bench/edit_contract.py` fails `make test` if a
 documented op or parameter drifts from the engine, or if an engine op is undocumented.
 
 ---
