@@ -429,11 +429,11 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
       }
       if (ns_bool(req, @"hdr_gainmap", false)) {
         st.colorout.hdr_gainmap = true;
-        st.colorout.hdr_headroom_ev = float(ns_int(req, @"hdr_headroom", 2));
+        st.colorout.hdr_headroom_ev = ns_float(req, @"hdr_headroom", 2.0f);
       }
       if (ns_bool(req, @"hdr_pq", false)) {
         st.colorout.hdr_pq = true;
-        st.colorout.hdr_headroom_ev = float(ns_int(req, @"hdr_headroom", 2));
+        st.colorout.hdr_headroom_ev = ns_float(req, @"hdr_headroom", 2.0f);
       }
       if (ns_bool(req, @"auto_lens", false)) st.lens.auto_lens = true;
       if (ns_bool(req, @"export_masks", false)) {

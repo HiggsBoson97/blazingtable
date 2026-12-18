@@ -364,7 +364,7 @@ std::string get_btgrade_schema() {
   os << "    \"version\": {\"const\": 1},\n";
   os << "    \"source\": {\"type\": \"object\", \"properties\": {\"sha256\": {\"type\": \"string\"},"
         " \"path_hint\": {\"type\": \"string\"}, \"backend\": {\"type\": \"string\","
-        " \"enum\": [\"libraw\", \"cira\", \"imageio-rgb\"]},"
+        " \"enum\": [\"libraw\", \"ciraw\", \"imageio-rgb\"]},"
         " \"kind\": {\"type\": \"string\", \"enum\": [\"raw\", \"rgb\"]},"
         " \"width\": {\"type\": \"integer\"}, \"height\": {\"type\": \"integer\"},"
         " \"camera_make\": {\"type\": \"string\"}, \"camera_model\": {\"type\": \"string\"},"
