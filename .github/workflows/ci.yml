@@ -1,0 +1,29 @@
+name: CI (Apple Silicon macOS)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-check:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install native dependencies
+        run: brew install cmake ninja jpeg-turbo
+
+      - name: Build
+        run: make build NATIVE=OFF
+
+      - name: Fast contract gate
+        run: make check-fast NATIVE=OFF

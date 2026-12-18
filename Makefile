@@ -16,30 +16,41 @@ STACK := bench/stacks/torture_multi_tier.json
 FORBIDDEN := gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord|libraw|MetalFX
 LEGACY_FALLBACKS := apple_vision_accurate_ane|metalfx_spatial_hw|metal4_bayer_vst_fp32|metal4_opponent_dwt_fp32|sam21_encoder|nind_rgb|MetalFX
 
-PY_SUITES := \
-	tests/test_p5_track1b.py \
-	tests/test_p5_fieldtest_fixes.py \
-	tests/test_p5b_residual_fixes.py \
-	bench/test_p1_engine_correctness.py \
+# Two tiers: `check-fast` runs on every PR with no CoreML weights installed;
+# `test` adds the AI suites below, which need the canonical models
+# (`blazingtable models install`) and render <= 2 images concurrently.
+PY_SUITES_FAST := \
+	tests/test_p15_hardening.py \
+	bench/test_arw6_parity.py \
 	bench/test_p1b_rendering_parity.py \
 	bench/test_p2_studio_kernel.py \
 	bench/test_p3_ui_overhaul.py \
-	bench/test_v030.py \
 	bench/test_v050.py \
+	tests/test_p5_track1b.py \
+	tests/test_v094_mask_validation_and_perf.py
+
+PY_SUITES_AI := \
+	bench/edit_contract.py \
+	bench/test_p1_engine_correctness.py \
+	bench/test_v030.py \
 	bench/test_v060.py \
 	bench/test_v070.py \
 	bench/test_v071_visual_invariants.py \
 	bench/test_skin_color_truth.py \
-	bench/test_arw6_parity.py \
 	bench/test_warmg_masks.py \
 	bench/test_v090_ai_and_arw.py \
 	bench/test_v091_stress_fixes.py \
 	bench/test_v092_qa_polish.py \
-	tests/test_v094_mask_validation_and_perf.py \
-	tests/test_v095_silicon_leap.py \
-	tests/test_p6_independent_blazingtable.py
+	tests/test_p15_batch_ai_upscale.py \
+	tests/test_p5_fieldtest_fixes.py \
+	tests/test_p5b_residual_fixes.py \
+	tests/test_p6_independent_blazingtable.py \
+	tests/test_v093_field_polish.py \
+	tests/test_v095_silicon_leap.py
 
-.PHONY: all build install install-app install-skill forbidden-libs privacy no-legacy-fallbacks audit test bench-smoke package clean
+PY_SUITES := $(PY_SUITES_FAST) $(PY_SUITES_AI)
+
+.PHONY: all build install install-app install-skill forbidden-libs privacy no-legacy-fallbacks parity audit check-fast test bench-smoke package clean
 
 all: build
 
@@ -91,9 +102,15 @@ no-legacy-fallbacks:
 	if [ -n "$$hits" ]; then echo "FAIL src/ contains deleted legacy fallback symbols:"; echo "$$hits"; exit 1; fi; \
 	echo "PASS src/: 0 legacy fallback symbols"
 
-audit: forbidden-libs privacy no-legacy-fallbacks
+# Docs/contract/repo-structure parity: AGENTS.md size + folder index, markdown links,
+# version agreement, test wiring, no -ffast-math, no workstation paths in the binaries.
+parity:
+	@python3 scripts/check_repo_parity.py
 
-test: audit
+audit: forbidden-libs privacy no-legacy-fallbacks parity
+
+# CI-safe gate (no CoreML weights): build + audit + C++ Studio proofs + fast suites.
+check-fast: build audit
 	$(BT) version
 	$(BT) help > /dev/null
 	$(BT) schema all > /dev/null
@@ -105,8 +122,12 @@ test: audit
 	rm -rf /tmp/bt_capi_store && $(BUILD)/test_studio_capi /tmp/bt_capi_store /tmp/bt_capi_probe.dng
 	rm -rf /tmp/bt_draw_store && $(BUILD)/test_studio_drawable /tmp/bt_draw_store /tmp/bt_capi_probe.dng
 	rm -rf /tmp/bt_capi_store /tmp/bt_draw_store /tmp/bt_capi_probe.dng
-	for s in $(PY_SUITES); do echo "== $$s"; python3 "$$s" || exit 1; done
+	for s in $(PY_SUITES_FAST); do echo "== $$s"; python3 "$$s" || exit 1; done
 	$(MAKE) bench-smoke
+
+# Full local gate: check-fast plus every CoreML AI suite.
+test: check-fast
+	for s in $(PY_SUITES_AI); do echo "== $$s"; python3 "$$s" || exit 1; done
 
 # Real benchmark path on a generated DNG + a native .btgrade written by the CLI.
 bench-smoke:

@@ -137,7 +137,7 @@ the same range-gated base and no fulcrum gate.
 {
   "format": "blazingtable-grade",
   "version": 1,
-  "source": {"sha256": "...", "path_hint": "...", "backend": "libraw|imageio",
+  "source": {"sha256": "...", "path_hint": "...", "backend": "libraw|ciraw|imageio-rgb",
              "kind": "raw|rgb", "width": 0, "height": 0,
              "camera_make": "...", "camera_model": "...", "cam_to_rec2020": []},
   "graph_hash": "...",
@@ -201,6 +201,7 @@ can be fed straight back to `render --edit-json`, `render --validate`,
 | `INVALID_AI_MASK_ARG` | malformed CLI `--ai-mask` coordinates, out-of-range/non-finite values, inverted box, or bare mode (exit `3`) |
 | `INVALID_RASTER_MASK_REF` | unknown key in `mask.raster` (e.g. misplaced `path`/`space`) or missing/disabled `rasterfile` producer op (exit `3`) |
 | `RASTER_PATH_EMPTY` | `rasterfile` has neither `path` nor `file` |
+| `GPU_PROCESS_FAILED` | `.cube` LUT rejected: non-finite (`NaN`/`Inf`/overflow) colour entry, malformed or non-finite `DOMAIN_MIN`/`DOMAIN_MAX`, wrong `LUT_3D_SIZE`, or truncated entries (exit `1`, zero outputs) |
 | `UPSCALE_HIGH_ISO_NO_DENOISE` | runtime warning (`stderr` + JSON `warnings[]`) when `--ai-upscale 4` runs on `ISO >= 1600` RAW without active denoise |
 | `OPTICS_PROFILE_UNAVAILABLE` | runtime warning (`stderr` + JSON `warnings[]`) when `--auto-lens` runs on a RAW without embedded DNG/Sony SubIFD optics |
 | `MODEL_NOT_INSTALLED` | required CoreML weight missing (CLI exit `4`, RPC code `42205`; run `blazingtable models install`) |

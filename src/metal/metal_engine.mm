@@ -2028,9 +2028,12 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     }
 
     const bool has_borders = state.borders.enabled || state.enlargecanvas.enabled;
+    // A caller-supplied `custom_out_buf` (batch ring slot) is sized for the post-upscale
+    // geometry; the export path below re-checks it against the real output size, so the
+    // neural 2x/4x stage runs there exactly as it does for the engine-owned buffer.
     const bool has_upscale = state.ane.upscale.enabled &&
                              (state.ane.upscale.scale == 2u || state.ane.upscale.scale == 4u) &&
-                             drawable_tex == nil && custom_out_buf == nil;
+                             drawable_tex == nil;
     if (!has_borders && !has_upscale && !has_hdr_or_edr && drawable_tex == nil) {
       id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
       if (custom_out_buf) {

@@ -30,7 +30,7 @@ enum class RawBackend {
 
 const char* raw_backend_name(RawBackend b);
 // Same value, but the decode ladder's `None` (== total failure) is reported as
-// "failed", so JSON logs carry `libraw | cira | imageio-rgb | failed`.
+// "failed", so JSON logs carry `libraw | ciraw | imageio-rgb | failed`.
 const char* raw_backend_json_name(RawBackend b);
 const char* raw_decode_status_name(RawDecodeStatus s);
 

@@ -1,6 +1,7 @@
 // blazingtable models — manage CoreML model weights (list / verify / install).
 
 #include "cli/cli.h"
+#include "cli/stdout_guard.h"
 #include "silicon/model_manager.h"
 
 #include <cstdio>
@@ -127,9 +128,11 @@ int run_models_cli(int argc, char** argv) {
     }
   }
 
+  StdoutJsonGuard json_guard(json_out);
+
   if (sub == "list") {
     if (json_out) {
-      std::cout << bt::format_models_list_json(dir_override);
+      json_guard.write_json(bt::format_models_list_json(dir_override));
     } else {
       const ModelListReport rep = ModelManager::list_models(dir_override);
       std::printf("Models directory: %s\n", rep.models_dir.c_str());
@@ -149,7 +152,7 @@ int run_models_cli(int argc, char** argv) {
     }
     const ModelVerifyReport rep = ModelManager::verify_models(model_id, dir_override);
     if (json_out) {
-      std::cout << format_verify_json(rep);
+      json_guard.write_json(format_verify_json(rep));
     } else {
       std::printf("Models directory: %s\n", rep.models_dir.c_str());
       for (const auto& m : rep.models) {
@@ -171,14 +174,12 @@ int run_models_cli(int argc, char** argv) {
     const bool ok = ModelManager::install_models(model_id, dir_override, cache_dir, py_path, log_out, err);
     if (json_out) {
       const std::string resolved_dir = dir_override.empty() ? ModelManager::default_models_dir() : dir_override;
-      if (ok) {
-        std::cout << "{\"ok\":true,\"models_dir\":\"" << json_esc(resolved_dir)
-                  << "\",\"model\":\"" << json_esc(model_id) << "\"}\n";
-      } else {
-        std::cout << "{\"ok\":false,\"models_dir\":\"" << json_esc(resolved_dir)
-                  << "\",\"model\":\"" << json_esc(model_id)
-                  << "\",\"error\":\"" << json_esc(err) << "\"}\n";
-      }
+      std::string payload = "{\"ok\":";
+      payload += ok ? "true" : "false";
+      payload += ",\"models_dir\":\"" + json_esc(resolved_dir) + "\",\"model\":\"" + json_esc(model_id) + "\"";
+      if (!ok) payload += ",\"error\":\"" + json_esc(err) + "\"";
+      payload += "}\n";
+      json_guard.write_json(payload);
     } else {
       if (!log_out.empty()) std::cout << log_out;
       if (!ok) std::fprintf(stderr, "blazingtable models install failed: %s\n", err.c_str());

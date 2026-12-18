@@ -16,6 +16,7 @@
 // same engine, the same catalogs and the same `.btgrade` codec.
 
 #include "cli/cli.h"
+#include "cli/stdout_guard.h"
 
 #include "core/btgrade_codec.h"
 #include "core/module_catalog.h"
@@ -229,8 +230,12 @@ int run_cull(int argc, char** argv) {
     return kExitUsage;
   }
   double cull_ms = 0.0;
+  // cull's stdout is always the JSON report, so isolate fd 1 for the whole scan:
+  // CoreML / VectorKit diagnostics must never corrupt a machine-readable run.
+  StdoutJsonGuard json_guard(true);
   auto res = bt::cull_images(targets, cull_ms);
-  std::cout << bt::format_cull_json(res, cull_ms);
+  json_guard.write_json(bt::format_cull_json(res, cull_ms));
+  json_guard.restore();
   if (!json_out) std::fprintf(stderr, "culled %zu image(s) in %.1f ms\n", targets.size(), cull_ms);
   return kExitOk;
 }

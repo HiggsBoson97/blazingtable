@@ -168,7 +168,9 @@ def main() -> int:
     check(
         "M7_makefile_jobs_ncpu_minus_1",
         bool(m_def and int(m_def.group(1)) == expected_jobs and m_ovr and int(m_ovr.group(1)) == 2
-             and mk_text.count("$(BUILD_JOBS)") >= 2 and 'for s in $(PY_SUITES)' in mk_text),
+             and mk_text.count("$(BUILD_JOBS)") >= 2
+             and 'for s in $(PY_SUITES_FAST)' in mk_text
+             and 'for s in $(PY_SUITES_AI)' in mk_text),
         f"ncpu={ncpu} default_BUILD_JOBS=-j{m_def.group(1) if m_def else '?'} override=-j{m_ovr.group(1) if m_ovr else '?'}",
     )
 

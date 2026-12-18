@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 APP = BUILD / "Blazingtable.app/Contents/MacOS/Blazingtable"
 GEN = BUILD / "gen_torture_dng"
-SCRATCH = Path(os.environ.get("P3_EVIDENCE_DIR", Path.home() / "OpenBot/Shared/software-team/blazingtable/p3-ui-overhaul/evidence/stage2"))
+SCRATCH = Path(os.environ.get("P3_EVIDENCE_DIR", Path(tempfile.gettempdir()) / "blazingtable-p3-evidence"))
 FAILURES = []
 SKIPS = []
 
@@ -133,12 +133,12 @@ def main():
             else:
                 probe = td / "probe.mm"
                 probe.write_text(PROBE)
-                libdirs = ["pugixml", "jpeg-turbo", "libpng"]
+                turbojpeg_lib = Path("/opt/homebrew/opt/jpeg-turbo/lib")
                 cmd = ["clang++", "-std=c++17", "-fobjc-arc", "-I", ROOT / "src", probe,
                        BUILD / "libblazingtable_core.a", BUILD / "third_party/libraw/libblazingtable_libraw.a"]
-                for lib in libdirs:
-                    cmd += ["-L", f"/opt/homebrew/opt/{lib}/lib", f"-Wl,-rpath,/opt/homebrew/opt/{lib}/lib"]
-                cmd += ["-lpugixml", "-lturbojpeg", "-lz"]
+                if turbojpeg_lib.is_dir():
+                    cmd += ["-L", turbojpeg_lib, f"-Wl,-rpath,{turbojpeg_lib}"]
+                cmd += ["-lturbojpeg", "-lz"]
                 for framework in ("Foundation", "Metal", "MetalPerformanceShaders", "MetalKit", "CoreGraphics", "ImageIO", "CoreImage", "CoreVideo", "CoreML", "Vision", "Accelerate", "UniformTypeIdentifiers", "QuartzCore", "AppKit"):
                     cmd += ["-framework", framework]
                 cmd += ["-o", td / "probe"]

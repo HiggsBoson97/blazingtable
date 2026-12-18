@@ -86,11 +86,9 @@ struct JobMetric {
 //   3. crop             -> fractions clamped to [0.01, 1.0]
 //   4. viewport         -> aspect-fit scale, never > 1.0 unless `upscale`
 //   5. borders | enlargecanvas
+//   6. ai_upscale       -> RealPLKSR 2x/4x multiplies the export geometry
 //
 // Keep this in lock-step with metal_engine.mm: any change there must land here.
-// Note: the neural 2x/4x AI upscale stage is deliberately absent because the
-// engine only runs it when `custom_out_buf == nil`, which is never the case on
-// this path.
 // -----------------------------------------------------------------------------
 static uint32_t resolve_effective_flip_mode(const bt::FlipParams& fp, const bt::RawImageInfo& info) {
   // Mirrors the engine's resolve_effective_flip(): the grade's `flip` op overrides
@@ -152,6 +150,22 @@ static void expected_export_geometry(const bt::LoadedRaw& raw, const bt::PipeSta
     const uint32_t pt = uint32_t(std::lround(oh * std::max(0.0f, st.enlargecanvas.percent_top * 0.01f)));
     const uint32_t pb = uint32_t(std::lround(oh * std::max(0.0f, st.enlargecanvas.percent_bottom * 0.01f)));
     ow += pl + pr; oh += pt + pb;
+  }
+
+  // 6. neural ai_upscale: RealPLKSR 2x/4x doubles/quadruples the export geometry, and
+  //    with no border/canvas op it recomputes from the crop + viewport source size.
+  if (st.ane.upscale.enabled && (st.ane.upscale.scale == 2u || st.ane.upscale.scale == 4u)) {
+    const uint32_t scale = st.ane.upscale.scale;
+    uint32_t target_w = ow * scale, target_h = oh * scale;
+    if (!st.borders.enabled && !st.enlargecanvas.enabled && (vp_w > 0u || vp_h > 0u)) {
+      const double sx = (vp_w > 0u) ? (double(vp_w) / double(cropped_w)) : 1e9;
+      const double sy = (vp_h > 0u) ? (double(vp_h) / double(cropped_h)) : 1e9;
+      double base_s = std::min(sx, sy);
+      if (!st.upscale) base_s = std::min(base_s, 1.0);
+      target_w = std::max(1u, uint32_t(std::lround(double(cropped_w) * base_s * double(scale))));
+      target_h = std::max(1u, uint32_t(std::lround(double(cropped_h) * base_s * double(scale))));
+    }
+    ow = target_w; oh = target_h;
   }
 
   out_w = ow; out_h = oh;

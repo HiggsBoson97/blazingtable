@@ -2617,7 +2617,7 @@ std::string get_edit_spec_schema() {
       "properties": {
         "sha256": { "type": "string" },
         "path_hint": { "type": "string", "description": "File name only, never an absolute path" },
-        "backend": { "type": "string", "enum": ["libraw", "cira", "imageio-rgb"] }
+        "backend": { "type": "string", "enum": ["libraw", "ciraw", "imageio-rgb"] }
       }
     },
     "exif_orientation": { "type": "integer", "enum": [1, 3, 6, 8], "default": 1 },
