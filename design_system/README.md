@@ -16,7 +16,7 @@ Blazingtable's engine is finished: native Metal IOPs across the full reference s
 
 | # | Document | Contents |
 |---|---|---|
-| 1 | [`RESEARCH_REFERENCE_VS_COMPETITORS.md`](./RESEARCH_REFERENCE_VS_COMPETITORS.md) | 2025-2026 primary-source synthesis of reference's UX failures (Becker Wales, PIXLS.us, GitHub #15994/#19596, The Phoblographer, XDA, Andrew Raub), an 8-way competitor matrix (Lightroom, DxO PhotoLab 9/10, Affinity by Canva, AfterShot Pro 3 with its Jan 2021 currency caveat, Capture One, Photomator), and the 10-point pain-point → primitive matrix. |
+| 1 | [`RESEARCH_REFERENCE_VS_COMPETITORS.md`](./RESEARCH_DARKTABLE_VS_COMPETITORS.md) | 2025-2026 primary-source synthesis of reference's UX failures (Becker Wales, PIXLS.us, GitHub #15994/#19596, The Phoblographer, XDA, Andrew Raub), an 8-way competitor matrix (Lightroom, DxO PhotoLab 9/10, Affinity by Canva, AfterShot Pro 3 with its Jan 2021 currency caveat, Capture One, Photomator), and the 10-point pain-point → primitive matrix. |
 | 2 | [`CURRENT_APP_UI_AUDIT.md`](./CURRENT_APP_UI_AUDIT.md) | Forensic audit of the current app: proof that it is **not** reference's GTK UI but an 883-line single-file AppKit + `MTKView` prototype, the 13 verified defects with `file:line` citations, the systemic diagnosis, and the engine/bridge preconditions (all now met). |
 | 3 | [`DESIGN_SYSTEM.md`](./DESIGN_SYSTEM.md) | The Optical Darkroom system: measured palette and contrast tables, 4pt scale, typography, `OpticalSlider` ergonomics, 3-tier progressive disclosure to all 46 IOPs with 0% raw JSON, the `⌘K` synonym map, the canvas contract, the three prototypes, and KLM targets for six canonical tasks. |
 | 4 | This file | Orientation, invariants, and where each rule lives in code. |

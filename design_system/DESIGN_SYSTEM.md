@@ -2,7 +2,7 @@
 
 **Optical Darkroom** is Blazingtable's native macOS design language: calibrated achromatic surfaces borrowed from precision optical hardware and color-grading suites, engineered so **the photograph is the only chromatic object in the room**.
 
-Every rule below answers a documented failure — the reference pain points in [`RESEARCH_REFERENCE_VS_COMPETITORS.md`](./RESEARCH_REFERENCE_VS_COMPETITORS.md) and the 13 baseline defects in [`CURRENT_APP_UI_AUDIT.md`](./CURRENT_APP_UI_AUDIT.md). Tokens are implemented in `blazingtable/src/app/Theme/DesignTokens.swift` (`BTTheme`, `BTSpace`, `BTRadius`); the module catalogue in `src/app/Core/ModuleCatalog.swift`; the document model in `src/app/Core/PipeDocument.swift`; the canvas in `src/app/Canvas/DarkroomMetalCanvas.swift`.
+Every rule below answers a documented failure — the reference pain points in [`RESEARCH_REFERENCE_VS_COMPETITORS.md`](./RESEARCH_DARKTABLE_VS_COMPETITORS.md) and the 13 baseline defects in [`CURRENT_APP_UI_AUDIT.md`](./CURRENT_APP_UI_AUDIT.md). Tokens are implemented in `blazingtable/src/app/Theme/DesignTokens.swift` (`BTTheme`, `BTSpace`, `BTRadius`); the module catalogue in `src/app/Core/ModuleCatalog.swift`; the document model in `src/app/Core/PipeDocument.swift`; the canvas in `src/app/Canvas/DarkroomMetalCanvas.swift`.
 
 ---
 

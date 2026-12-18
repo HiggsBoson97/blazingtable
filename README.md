@@ -6,7 +6,7 @@ image engine built directly on Metal 4 FP32 compute, Apple Silicon CoreML / ANE 
 hardware Media Engine — with zero third-party editor code, zero cheap fallbacks, zero legacy UI toolkits,
 and zero ONNX Runtime.
 
-- **Engine version:** `0.9.5` (Silicon Zero-Copy Leap & Single-Source Hydration: Metal 4 roofline RCD 12 KB SRAM + SOA denoise + zero-SRAM `bilat` + spatial-cache buffer-handle swap + `metal_engine.mm` deduplication, 3-slot async pipelined CoreML `Ansel` RAW denoise + overlapped decode/prewarm + CRC32-verified SAM 3.1 text-embedding cache (`MLComputeUnitsCPUAndGPU`), ARM64 NEON + RFC 1951 fast-Huffman parallel PNG16/PNG8 export, byte-bounded 3-stage streaming `batch` honoring `--bpp 16`/quality/ICC/EXIF, and dynamic C ABI `bt_get_op_catalog_json()` Swift `ModuleCatalog` hydration)
+- **Engine version:** `0.9.6` (P0/P1 hardening: host TUs compile `-fno-fast-math` so IEEE-754 `std::isfinite()` guards execute and `.cube` LUT NaN/Inf entries are rejected, `batch --parallel >= 2` honors `ai_upscale` with scale-aware ring buffers, zero workstation paths in the shipped binaries, canonical `ciraw` backend enum, `StdoutJsonGuard` on `cull` and `models --json`, float `hdr_headroom` in the warm session, automated `scripts/check_repo_parity.py` gate in `make audit`, `.github/workflows/ci.yml` + `make check-fast`)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format
@@ -22,7 +22,8 @@ and zero ONNX Runtime.
 # Build from source (recommended for development)
 brew install cmake jpeg-turbo
 make build          # core lib + vendored LibRaw + blazingtable + Blazingtable.app + metallib (-j(ncpu-1), JOBS=N to override)
-make audit          # otool -L forbidden-library gate + privacy gate + zero legacy fallbacks
+make audit          # otool -L forbidden-library gate + privacy gate + zero legacy fallbacks + repo parity
+make check-fast     # CI-safe gate: build + audit + non-AI suites + bench smoke (no CoreML weights)
 make test           # C++ kernel tests, every Python suite, bench smoke
 blazingtable models install   # download, SHA256-verify & compile the 6 canonical CoreML models
 blazingtable models verify --json
@@ -163,7 +164,7 @@ through `render --edit-json`, `render --validate`, `render --dump-grade-json`, a
 | **Demosaic** | Single-dispatch threadgroup-SRAM exact RCD (Bayer) & 6×6 X-Trans, fused with raw-prepare/white-balance |
 | **Metal 4 pipeline** | 48-op catalog: `exposure`, multi-instance `colorbalancergb`, `agx`, `sigmoid`, `filmicrgb`, `toneequal`, `colorequal`, `colorharmonizer`, `primaries`, `lut3d`, `bilat`, `blurs`, `grain`, `vignette`, `graduatednd`, `splittoning`, `monochrome`, `negadoctor`, `spektrafilm`, `contrastntexture`, `hazeremoval`, `cacorrectrgb`, `hotpixels`, `ashift`, `lens`, `crop`, `flip`, `borders`, `enlargecanvas`, `dither`, `censorize`, and more (`blazingtable schema ops`) |
 | **Masks** | Parametric (`hz` strictly `[0.0, 1.0]` = `deg/360`), drawn (circle/ellipse/gradient/`brush` with `width`/`rx`/`radius` + default half-width `0.01`/closed-polygon `path`, `mask.space: "upright"|"sensor"` across EXIF 1/3/6/8), strict fail-loud `INVALID_MASK_*` validation before coercion, oriented `rasterfile` (`path` full path + `space: "sensor"|"upright"`), and 12-mode CoreML AI masking (`subject|background|sky|skin|hair|eyes|teeth|clothes|point|box|text|exemplar`) with `combine_ai_and_drawn_mask_f32` composition |
-| **Fusion** | Runtime MSL codegen collapses contiguous pointwise stages into one dispatch; DAG + dirty-region caching drives interactive scrubbing |
+| **Fusion** | Precompiled `MTLFunctionConstantValues` specialisation of one AIR shader-graph kernel per stage/mask bitmask (zero runtime MSL JIT); DAG + dirty-region caching drives interactive scrubbing |
 | **AI (Zero Fallbacks)** | Native CoreML (`~/.local/share/blazingtable/models/` via `blazingtable models install`): `SAM 3.1 + BiRefNet v2` (`coreml_sam31_birefnet_gpu`), `Ansel` Bayer+X-Trans RAW denoise (`coreml_ansel_raw_ane`), `SCUNet` RGB denoise (`coreml_scunet_rgb_gpu`), `RealPLKSR` 2×/4× print-safe SR (`coreml_realplksr_2x_gpu`/`4x`). Missing weights fail loudly with `[MODEL_NOT_INSTALLED]` (exit `4`) |
 | **Export** | Media Engine HEIC, NEON jpeg-turbo, ARM64 NEON + parallel RFC 1951 fast-Huffman 8/16-bit PNG, TIFF, ColorSync ICC embedding, EXIF/IPTC passthrough |
 | **Studio Kernel** | `grade_graph` (schema v3) + hash-chained `edit_ledger` + atomic content-addressed `studio_store`, shared by CLI, RPC and the SwiftUI app through one C ABI |
@@ -171,14 +172,17 @@ through `render --edit-json`, `render --validate`, `render --dump-grade-json`, a
 **Hard invariant:** `otool -L build/blazingtable` and
 `otool -L build/Blazingtable.app/Contents/MacOS/Blazingtable` must show **0** matches for
 `gtk gdk cairo pango glib X11 OpenGL OpenCL onnx lensfun gphoto flickcurl colord libraw MetalFX`. `make audit`
-enforces it (plus 0 legacy fallback symbols in `src/`) on every run; `tests/test_p6_independent_blazingtable.py` re-checks it from Python.
+enforces it (plus 0 legacy fallback symbols in `src/`, 0 workstation path strings in the shipped
+binaries, no `-ffast-math`, version/schema/link/test-wiring parity) on every run;
+`tests/test_p6_independent_blazingtable.py` re-checks it from Python.
 
 ---
 
 ## Verify it yourself
 
 ```bash
-make audit                     # forbidden-libs PASS + privacy PASS
+make audit                     # forbidden-libs + privacy + no-legacy-fallbacks + repo parity PASS
+make check-fast                # CI-safe gate (no CoreML weights needed)
 make test                      # C++ kernel tests + all Python suites + bench smoke
 blazingtable bench --frames 8 --json | python3 -m json.tool
 python3 tests/test_p6_independent_blazingtable.py
