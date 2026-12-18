@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.9.5 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.9.6 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,7 +13,11 @@ endif()
 # Native Apple Silicon M-series tuning (opt-in via -DBLAZINGTABLE_NATIVE_CPU=ON for local builds;
 # portable Apple Silicon arm64 default for distributable bottles / release tarballs)
 option(BLAZINGTABLE_NATIVE_CPU "Tune for host CPU (-mcpu=native)" OFF)
-set(COMMON_FLAGS -O3 -ffast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+# No -ffast-math: it rewrites std::isfinite()/isnan() guards to constants and relaxes
+# FP reassociation, which would silently delete NaN/Inf validation on the host side.
+# All heavy math runs in Metal 4 FP32 kernels, CoreML and Accelerate, so the host TUs
+# lose nothing. FP-sensitive TUs additionally pin -fno-fast-math below.
+set(COMMON_FLAGS -O3 -fno-fast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 if(BLAZINGTABLE_NATIVE_CPU)
   list(APPEND COMMON_FLAGS -mcpu=native)
 else()
@@ -34,7 +38,8 @@ endif()
 add_subdirectory(third_party/libraw)
 include_directories(BEFORE ${CMAKE_SOURCE_DIR}/third_party/libraw)
 
-# Locate individual keg prefixes (Homebrew builds sandboxed formulas cleanly with these)
+# Locate individual keg prefixes (Homebrew builds sandboxed formulas cleanly with these).
+# jpeg-turbo is keg-only, so its lib dir is not under HOMEBREW_PREFIX/lib: swiftc gets it explicitly.
 foreach(_pkg jpeg-turbo)
   execute_process(
     COMMAND brew --prefix ${_pkg}
@@ -47,6 +52,7 @@ foreach(_pkg jpeg-turbo)
   endif()
   if(_pkg_prefix AND EXISTS "${_pkg_prefix}/lib")
     link_directories("${_pkg_prefix}/lib")
+    set(JPEG_TURBO_KEG_LIB_FLAG "-L${_pkg_prefix}/lib")
   endif()
 endforeach()
 
@@ -137,10 +143,17 @@ add_library(blazingtable_core STATIC
   src/bridge/bt_capi.mm
 )
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
-# DNG color calibration, built-in camera profiles & LUT parser/bakers run once per frame on CPU
-# and rely on IEEE-754 NaN/Inf detection (`std::isfinite`, spline validation).
-# Disable -ffast-math on these TUs so -ffinite-math-only cannot strip guards.
-set_source_files_properties(src/core/dng_color.cpp src/core/camera_profiles.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
+# DNG color calibration, built-in camera profiles, the LUT parser and the Ansel/SCUNet/RealPLKSR
+# wrappers rely on IEEE-754 NaN/Inf detection (`std::isfinite`) and bit-deterministic FP
+# reassociation. COMMON_FLAGS already carries -fno-fast-math; these TUs pin it per file so a
+# future flag change cannot strip the guards again.
+set_source_files_properties(
+  src/core/dng_color.cpp
+  src/core/camera_profiles.cpp
+  src/core/lut_loader.cpp
+  src/silicon/neural_denoise_sr.mm
+  PROPERTIES COMPILE_OPTIONS "-fno-fast-math"
+)
 # PUBLIC: every target that links the core (CLIs, app, tests) must report the SAME
 # version, so the macro travels with the library.
 target_compile_definitions(blazingtable_core PUBLIC BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
@@ -250,7 +263,7 @@ add_custom_command(
     ${APP_SWIFT_SOURCES}
     ${CMAKE_BINARY_DIR}/libblazingtable_core.a
     ${CMAKE_BINARY_DIR}/third_party/libraw/libblazingtable_libraw.a
-    -L${HOMEBREW_PREFIX}/lib -lturbojpeg -lz -lc++
+    -L${HOMEBREW_PREFIX}/lib ${JPEG_TURBO_KEG_LIB_FLAG} -lturbojpeg -lz -lc++
     -framework Foundation -framework Metal -framework MetalPerformanceShaders
     -framework MetalKit -framework CoreGraphics -framework ImageIO
     -framework CoreImage -framework CoreVideo -framework CoreML
@@ -267,15 +280,13 @@ add_custom_command(
 )
 add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable)
 
-# Standard install layout (Homebrew & tarball ready)
+# Standard install layout (Homebrew & tarball ready): ONE binary in bin/, the app bundle,
+# the metallib and the model converter script in share/blazingtable.
 include(GNUInstallDirs)
 install(TARGETS blazingtable
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(PROGRAMS ${APP_BIN}
-  DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-install(FILES ${METAL_LIB}
+install(FILES ${METAL_LIB} tools/convert_v090_models.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/blazingtable
 )
 install(DIRECTORY ${APP_BUNDLE}

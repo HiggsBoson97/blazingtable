@@ -1,6 +1,7 @@
 #include "core/lut_loader.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -33,25 +34,38 @@ bool load_cube_lut3d(const std::string& path, CubeLut3D& out, std::string& err) 
         return false;
       }
       triplets.reserve(size_t(out.size) * out.size * out.size * 3);
-    } else if (tok == "DOMAIN_MIN") {
-      ss >> out.domain_min[0] >> out.domain_min[1] >> out.domain_min[2];
-    } else if (tok == "DOMAIN_MAX") {
-      ss >> out.domain_max[0] >> out.domain_max[1] >> out.domain_max[2];
+    } else if (tok == "DOMAIN_MIN" || tok == "DOMAIN_MAX") {
+      float domain[3] = {0.f, 0.f, 0.f};
+      if (!(ss >> domain[0] >> domain[1] >> domain[2]) ||
+          !std::isfinite(domain[0]) || !std::isfinite(domain[1]) || !std::isfinite(domain[2])) {
+        err = "Invalid or non-finite " + tok + " in .cube 3D LUT: " + path;
+        return false;
+      }
+      for (int i = 0; i < 3; ++i) {
+        (tok == "DOMAIN_MIN" ? out.domain_min : out.domain_max)[i] = domain[i];
+      }
     } else if (tok == "LUT_1D_SIZE") {
       err = "1D .cube LUTs are not supported in lut3d: " + path;
       return false;
     } else {
-      // Numeric RGB triplet
+      // Numeric RGB triplet. `std::stof` accepts "nan" and "inf", so a non-finite
+      // entry is rejected here instead of poisoning every pixel the LUT touches.
+      float r = 0.f, g = 0.f, b = 0.f;
+      bool is_triplet = false;
       try {
-        float r = std::stof(tok);
-        float g = 0.f, b = 0.f;
-        if (ss >> g >> b) {
-          triplets.push_back(r);
-          triplets.push_back(g);
-          triplets.push_back(b);
-        }
+        r = std::stof(tok);
+        is_triplet = bool(ss >> g >> b);
       } catch (...) {
         // Ignore unknown metadata keywords
+      }
+      if (is_triplet) {
+        if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+          err = "Non-finite entry in .cube 3D LUT: " + path;
+          return false;
+        }
+        triplets.push_back(r);
+        triplets.push_back(g);
+        triplets.push_back(b);
       }
     }
   }

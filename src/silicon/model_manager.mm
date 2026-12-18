@@ -357,9 +357,6 @@ static std::string find_converter_script() {
     candidates.push_back(cwd / "tools" / "convert_v090_models.py");
     candidates.push_back(cwd.parent_path() / "tools" / "convert_v090_models.py");
   }
-  // Source-relative fallback for dev/test builds.
-  candidates.push_back(fs::path(__FILE__).parent_path().parent_path().parent_path() / "tools" / "convert_v090_models.py");
-
   for (const auto& c : candidates) {
     if (fs::is_regular_file(c, ec)) {
       return fs::weakly_canonical(c, ec).string();
@@ -1011,7 +1008,8 @@ bool ModelManager::install_models(const std::string& model_filter,
       const std::string conv_script = find_converter_script();
       if (conv_script.empty()) {
         cleanup_staging();
-        err = "Cannot locate tools/convert_v090_models.py (set BLAZINGTABLE_CONVERTER_SCRIPT)";
+        err = "Cannot locate convert_v090_models.py (searched <prefix>/share/blazingtable and tools/; "
+              "set BLAZINGTABLE_CONVERTER_SCRIPT to override)";
         return false;
       }
 
