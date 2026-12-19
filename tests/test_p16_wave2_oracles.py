@@ -283,7 +283,9 @@ def test_strict_json_missing_models(tmp: Path) -> None:
                        timeout=120, env=env)
     doc = strict_json(out)
     check("agent_prewarm_missing_model_strict_json",
-          rc == 0 and isinstance(doc, dict) and doc.get("result", {}).get("ai_cache", {}).get("resident_models") == 0,
+          rc == 0 and isinstance(doc, dict)
+          and doc.get("error", {}).get("data", {}).get("type") == "MODEL_NOT_INSTALLED"
+          and "[MODEL_NOT_INSTALLED]" in doc.get("error", {}).get("message", ""),
           f"rc={rc} {out[:300]} err={err[-200:]}")
     rc, out, err = run([CLI, "agent", "--store", str(tmp / "nm_store"), "--rpc",
                         '{"jsonrpc":"2.0","id":2,"method":"ai.prewarm","params":{"models":["nope"]}}'],

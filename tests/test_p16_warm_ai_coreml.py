@@ -443,6 +443,74 @@ def test_oversized_single_model_evicts_on_lease_drop(tmp: Path) -> None:
         s.close()
 
 
+def test_exif_orientation_ai_mask_alignment(tmp: Path) -> None:
+    # Precompute the upright image once; every sensor raster is a permutation.
+    import math
+    import struct
+    from test_p16_wave2_oracles import write_tiff_rgb16
+
+    uw, uh = 640, 480
+    upright = []
+    for y in range(uh):
+        for x in range(uw):
+            dx, dy = (x - 0.27 * uw) / 77, (y - 0.30 * uh) / 77
+            r2 = dx * dx + dy * dy
+            if r2 <= 1:
+                z = math.sqrt(1 - r2)
+                light = max(0, -0.35 * dx - 0.45 * dy + 0.82 * z)
+                shine = math.exp(-((dx + 0.35) ** 2 + (dy + 0.4) ** 2) / 0.035)
+                upright.append(tuple(min(65535, int(base + scale * light + 14000 * shine))
+                                     for base, scale in ((22000, 38000), (8500, 26000), (4000, 16000))))
+            else:
+                gradient = int(1200 * x / uw + 800 * y / uh)
+                upright.append((5000 + gradient, 7000 + gradient, 9500 + gradient))
+
+    session = f"p16exif-{os.getpid()}"
+    masks = {}
+    try:
+        for orient in (1, 3, 6, 8):
+            sw, sh = (uw, uh) if orient in (1, 3) else (uh, uw)
+            def scene(sx, sy):
+                if orient == 1:
+                    x, y = sx, sy
+                elif orient == 3:
+                    x, y = uw - 1 - sx, uh - 1 - sy
+                elif orient == 6:
+                    x, y = uw - 1 - sy, sx
+                else:
+                    x, y = sy, uh - 1 - sx
+                return upright[y * uw + x]
+            src = write_tiff_rgb16(tmp / f"exif_ai_{orient}.tif", sw, sh, scene, orient)
+            out, mask = tmp / f"exif_ai_{orient}.png", tmp / f"exif_mask_{orient}.png"
+            rc, stdout, err = run([CLI, "render", src, out, "--width", str(uw),
+                                   "--out-ext", "png", "--bpp", "8", "--ai-mask", "subject",
+                                   "--ai-mask-out", mask, "--session", session, "--overwrite", "--log-json"])
+            ok = rc == 0 and out.is_file() and mask.is_file()
+            check(f"exif_ai_{orient}_renders", ok, f"rc={rc} {stdout[:200]} {err[-200:]}")
+            if not ok:
+                continue
+            ow, oh = struct.unpack(">II", out.read_bytes()[16:24])
+            mw, mh, ch, pixels = btio.png_pixels16(mask)
+            check(f"exif_ai_{orient}_dimensions", (ow, oh) == (uw, uh) and (mw, mh) == (uw, uh),
+                  f"rgb={ow}x{oh} mask={mw}x{mh}")
+            if (mw, mh) != (uw, uh):
+                continue
+            fg = {i for i in range(mw * mh) if pixels[i * ch] > 32767}
+            frac = len(fg) / (mw * mh)
+            cx = sum(i % mw for i in fg) / len(fg) / (mw - 1) if fg else 0
+            cy = sum(i // mw for i in fg) / len(fg) / (mh - 1) if fg else 0
+            masks[orient] = (fg, cx, cy)
+            iou = len(fg & masks[1][0]) / len(fg | masks[1][0]) if 1 in masks and fg | masks[1][0] else 0
+            detail = f"fg_frac={frac:.6f} centroid=({cx:.6f},{cy:.6f}) IoU={iou:.6f}"
+            check(f"exif_ai_{orient}_localized", 0.01 <= frac <= 0.50 and 0.08 <= cx <= 0.48 and 0.08 <= cy <= 0.52, detail)
+            if orient != 1:
+                base = masks.get(1)
+                check(f"exif_ai_{orient}_alignment", base is not None and iou >= 0.85
+                      and abs(cx - base[1]) < 0.04 and abs(cy - base[2]) < 0.04, detail)
+    finally:
+        run([CLI, "render", "--daemon-stop", "--session", session])
+
+
 def main() -> int:
     if not models_installed():
         print("[FAIL] CoreML models are not installed: run 'blazingtable models install'",
@@ -458,6 +526,7 @@ def main() -> int:
         test_idle_ttl_direct_acquire_without_status(tmp)
         test_oversized_single_model_evicts_on_lease_drop(tmp)
         test_batch_warm_ai(tmp)
+        test_exif_orientation_ai_mask_alignment(tmp)
     print(f"P16_WARM_AI_COREML pass={PASS} fail={FAIL}")
     return 1 if FAIL else 0
 
