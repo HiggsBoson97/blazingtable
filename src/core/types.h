@@ -1017,6 +1017,11 @@ struct PipeStats {
   bool fp32_pipeline = true;
   double ai_raw_denoise_ms = 0.0;
   double ai_mask_ms = 0.0;
+  // Warm-AI stage split of the last mask inference: SAM 3.1 image encoder,
+  // text/exemplar prompt + detector, BiRefNet v2 refiner (0 when unused).
+  double ai_mask_image_encoder_ms = 0.0;
+  double ai_mask_prompt_ms = 0.0;
+  double ai_mask_birefnet_ms = 0.0;
   double ai_rgb_denoise_ms = 0.0;
   double ai_upscale_ms = 0.0;
   float ai_preview_exposure = 1.0f;  // scene-linear lift applied to the shared ANE/Vision preview (1.0 == untouched)

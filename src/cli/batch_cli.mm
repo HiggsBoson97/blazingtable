@@ -19,6 +19,7 @@
 #include "core/module_catalog.h"
 #include "core/raw_loader.h"
 #include "metal/metal_engine.h"
+#include "silicon/ai_residency.h"
 #include "silicon/media_export.h"
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
@@ -265,6 +266,9 @@ void batch_usage(FILE* out) {
       "  --quality N                   JPEG/HEIC quality 1..100 (default 90)\n"
       "  --bpp 8|16                    PNG/TIFF bit depth (default: 16)\n"
       "  --no-grade-autoload           Ignore <input>.btgrade sidecars\n"
+      "  --ai-cache-mb N               Warm-AI CoreML residency budget in MiB (default 2048)\n"
+      "  --ai-idle-sec N               evict a resident CoreML model idle for N s (default 600)\n"
+      "  --budget-mb N                 force the decode/export ByteBudget cap in MiB (throttling test)\n"
       "  --json                        Emit the machine-readable report\n"
       "  --version, --help\n"
       "\n"
@@ -287,6 +291,9 @@ int run_batch(int argc, char** argv) {
     bool autoload = true;
     bool json_out = false;
     bool ane_wf4 = false;
+    long long ai_cache_mb = -1;      // < 0 = keep the Warm-AI default budget
+    long long ai_idle_sec = -1;      // < 0 = keep the Warm-AI default idle TTL
+    size_t budget_mb_override = 0;   // 0 = default 384/512 MiB ByteBudget caps
 
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
@@ -315,6 +322,19 @@ int run_batch(int argc, char** argv) {
           return kExitUsage;
         }
         bpp = b;
+        continue;
+      }
+      if (a == "--ai-cache-mb" || a == "--ai-idle-sec" || a == "--budget-mb") {
+        const char* v = next(a.c_str());
+        char* endp = nullptr;
+        const long long n = std::strtoll(v, &endp, 10);
+        if (!v || !*v || (endp && *endp) || n < 0) {
+          std::fprintf(stderr, "blazingtable batch: %s needs a non-negative integer\n", a.c_str());
+          return kExitUsage;
+        }
+        if (a == "--ai-cache-mb") ai_cache_mb = n;
+        else if (a == "--ai-idle-sec") ai_idle_sec = n;
+        else budget_mb_override = size_t(n);
         continue;
       }
       if (a == "--no-grade-autoload") { autoload = false; continue; }
@@ -394,6 +414,27 @@ int run_batch(int argc, char** argv) {
       std::filesystem::create_directories(out_dir, ec);
     }
 
+    // Warm-AI residency limits: one controller, shared with `render` / `agent`.
+    if (ai_cache_mb >= 0 || ai_idle_sec >= 0) {
+      const bt::AiResidency::Limits cur = bt::AiResidency::limits();
+      bt::AiResidency::set_limits(
+          ai_cache_mb >= 0 ? uint64_t(ai_cache_mb) : cur.budget_mb,
+          ai_idle_sec >= 0 ? uint64_t(ai_idle_sec) : cur.idle_sec);
+    }
+
+    // Prewarm every CoreML model this shoot needs exactly ONCE, overlapped with
+    // Metal init and the first RAW decode, so frames 1..N run warm.
+    bt::cli::AiPrewarmPlan prewarm_plan;
+    for (const auto& st : parsed_states) prewarm_plan.merge(bt::cli::plan_ai_prewarm(st));
+    dispatch_group_t prewarm_group = dispatch_group_create();
+    if (!prewarm_plan.empty()) {
+      bt::cli::AiPrewarmPlan plan_copy = prewarm_plan;
+      dispatch_group_async(prewarm_group,
+                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                             @autoreleasepool { bt::cli::run_ai_prewarm(plan_copy); }
+                           });
+    }
+
     std::vector<JobMetric> metrics(jobs.size());
     std::atomic<bool> any_model_missing{false};
     const double t_all0 = now_ms();
@@ -406,6 +447,7 @@ int run_batch(int argc, char** argv) {
         std::fprintf(stderr, "error[METAL_INIT_FAILED]: %s\n", err.c_str());
         return kExitBackendUnavailable;
       }
+      dispatch_group_wait(prewarm_group, DISPATCH_TIME_FOREVER);
       for (size_t i = 0; i < jobs.size(); ++i) {
         @autoreleasepool {
           const double t0 = now_ms();
@@ -462,8 +504,11 @@ int run_batch(int argc, char** argv) {
       constexpr int kGpuLanes = 2;
       constexpr int kOutRing = 8;
       constexpr int kMaxDecodedSlots = 6;
-      constexpr size_t kMaxDecBytes = 384ULL * 1024ULL * 1024ULL;
-      constexpr size_t kMaxOutBytes = 512ULL * 1024ULL * 1024ULL;
+      const size_t budget_override_bytes = budget_mb_override * 1024ull * 1024ull;
+      const size_t kMaxDecBytes =
+          budget_mb_override ? budget_override_bytes : 384ULL * 1024ULL * 1024ULL;
+      const size_t kMaxOutBytes =
+          budget_mb_override ? budget_override_bytes : 512ULL * 1024ULL * 1024ULL;
 
       id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
       id<MTLCommandQueue> shared_q = [dev newCommandQueue];
@@ -475,6 +520,7 @@ int run_batch(int argc, char** argv) {
           return kExitBackendUnavailable;
         }
       }
+      dispatch_group_wait(prewarm_group, DISPATCH_TIME_FOREVER);
 
       const size_t n_jobs = jobs.size();
       const int n_out_slots = std::max(1, std::min<int>(kOutRing, int(n_jobs)));
@@ -759,13 +805,14 @@ int run_batch(int argc, char** argv) {
         "  \"wall_total_ms\": %.1f, \"wall_total_s\": %.3f, \"amortized_ms_per_photo\": %.2f, \"photos_per_sec\": %.2f,\n"
         "  \"avg_load_ms\": %.2f, \"avg_gpu_ms\": %.2f, \"avg_pipe_ms\": %.2f, \"avg_export_ms\": %.2f,\n"
         "  \"peak_rss_mb\": %.1f,\n"
+        "  \"ai_cache\": %s,\n"
         "  \"workflows\": [\n",
         ok_cnt, jobs.size(), parallel_workers, ext.c_str(),
         wall_total_ms, wall_total_ms / 1000.0,
         ok_cnt ? wall_total_ms / ok_cnt : 0.0, photos_per_sec,
         ok_cnt ? sum_load / ok_cnt : 0.0, ok_cnt ? sum_gpu / ok_cnt : 0.0,
         ok_cnt ? sum_pipe / ok_cnt : 0.0, ok_cnt ? sum_exp / ok_cnt : 0.0,
-        peak_rss_mb());
+        peak_rss_mb(), bt::ai_cache_stats_json(true).c_str());
 
     for (int w = 0; w < 5; ++w) {
       double d = std::max(wf_cnt[w], 1);

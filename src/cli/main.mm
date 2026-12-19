@@ -22,6 +22,8 @@
 #include "core/module_catalog.h"
 #include "core/scene_intel.h"
 #include "silicon/ane_engine.h"
+#include "silicon/ai_residency.h"
+#include "silicon/neural_denoise_sr.h"
 #include "silicon/model_manager.h"
 
 #include <algorithm>
@@ -40,11 +42,6 @@
 
 namespace bt {
 namespace cli {
-
-double now_ms() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
 
 bool parse_bool_str(const std::string& s, bool def) {
   std::string l = s;
@@ -186,6 +183,8 @@ void print_render_usage(FILE* out) {
       "  --auto-lens                    Neural optics correction\n"
       "  --icc-type SRGB|DISPLAYP3|ADOBERGB|REC2020|LIN_REC2020 --icc-intent ...\n"
       "  --bpp 8|16 --quality F --out-ext jpg|png|tif\n"
+      "  --ai-cache-mb N                Warm-AI CoreML residency budget in MiB (default 2048, 0 = no budget)\n"
+      "  --ai-idle-sec N                evict a resident CoreML model idle for N s (default 600, 0 = never)\n"
       "  --overwrite --verbose/-d --no-grade-autoload --p3 --hdr-gainmap\n"
       "\n"
       "Combined validation: render <in> <grade> <out> --validate --log-json validates the\n"
@@ -366,6 +365,66 @@ std::string docs_agent_brief() {
 }
 
 }  // namespace
+
+void append_state_ai_mask_specs(const bt::PipeState& st, std::vector<bt::AiMaskSpec>& out) {
+  auto push_if = [&](const bt::AiMaskSpec& m) {
+    if (m.enabled) out.push_back(m);
+  };
+  if (st.ane.mask.enabled) {
+    out.push_back(st.ane.mask);
+  } else if (st.ane.enabled && st.ane.ai_subject_mask) {
+    bt::AiMaskSpec sub;
+    sub.enabled = true;
+    sub.mode = "subject";
+    out.push_back(std::move(sub));
+  }
+  if (st.exposure_instances.empty()) {
+    push_if(st.exposure.mask.ai);
+  } else {
+    for (const auto& ep : st.exposure_instances) push_if(ep.mask.ai);
+  }
+  if (st.colorbalancergb_instances.empty()) {
+    push_if(st.colorbalancergb.mask.ai);
+  } else {
+    for (const auto& cb : st.colorbalancergb_instances) push_if(cb.mask.ai);
+  }
+  if (st.toneequal_instances.empty()) {
+    push_if(st.toneequal.mask.ai);
+  } else {
+    for (const auto& te : st.toneequal_instances) push_if(te.mask.ai);
+  }
+  push_if(st.diffuse.mask.ai);
+  push_if(st.channelmixerrgb.mask.ai);
+  push_if(st.colorequal.mask.ai);
+  push_if(st.lut3d.mask.ai);
+}
+
+AiPrewarmPlan plan_ai_prewarm(const bt::PipeState& st) {
+  AiPrewarmPlan plan;
+  const auto& ane = st.ane;
+  plan.ansel = ane.raw_denoise.enabled && ane.raw_denoise.strength > 1e-6f &&
+               ane.raw_denoise.blend > 1e-6f;
+  plan.scunet = ane.rgb_denoise.enabled && ane.rgb_denoise.strength > 1e-6f;
+  if (ane.upscale.enabled) {
+    if (ane.upscale.scale == 2u) plan.sr_2x = true;
+    else if (ane.upscale.scale == 4u) plan.sr_4x = true;
+  }
+  append_state_ai_mask_specs(st, plan.masks);
+  return plan;
+}
+
+void run_ai_prewarm(const AiPrewarmPlan& plan) {
+  if (plan.empty()) return;
+  if (plan.ansel) (void)bt::NeuralDenoiseSrEngine::prewarm_model("ansel_raw_denoise", "ai_raw_denoise");
+  if (plan.scunet) (void)bt::NeuralDenoiseSrEngine::prewarm_model("scunet_rgb_denoise", "ai_denoise");
+  if (plan.sr_2x) {
+    (void)bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_2x", "ai_upscale");
+  }
+  if (plan.sr_4x) {
+    (void)bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_4x", "ai_upscale");
+  }
+  if (!plan.masks.empty()) (void)bt::AneEngine::prewarm_for_specs(plan.masks);
+}
 
 int run_docs(int argc, char** argv) {
   bool skill = false;

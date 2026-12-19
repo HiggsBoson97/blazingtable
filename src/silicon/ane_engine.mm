@@ -157,10 +157,10 @@ void AneEngine::clear_mask_cache() {
   if (sam31_) sam31_->clear_frame_cache();
 }
 
-void AneEngine::prewarm_for_specs(const std::vector<AiMaskSpec>& specs) {
-  if (specs.empty()) return;
+bool AneEngine::prewarm_for_specs(const std::vector<AiMaskSpec>& specs, std::string* err) {
+  if (specs.empty()) return true;
   const std::string models_root = ModelManager::default_models_dir();
-  Sam31MaskEngine::prewarm_for_specs(Sam31ModelPaths::from_models_root(models_root), specs);
+  return Sam31MaskEngine::prewarm_for_specs(Sam31ModelPaths::from_models_root(models_root), specs, err);
 }
 
 bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
@@ -174,7 +174,10 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
                                     std::string& out_backend,
                                     double& out_ms,
                                     std::string& err,
-                                    uint64_t frame_key) {
+                                    uint64_t frame_key,
+                                    double* out_image_encoder_ms,
+                                    double* out_prompt_ms,
+                                    double* out_birefnet_ms) {
   out_mask_buf = nil;
   out_w = 0;
   out_h = 0;
@@ -199,6 +202,9 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
   out_h = meta.sensor_h;
   out_backend = meta.backend;
   out_ms = meta.total_ms;
+  if (out_image_encoder_ms) *out_image_encoder_ms = meta.image_encoder_ms;
+  if (out_prompt_ms) *out_prompt_ms = meta.prompt_ms;
+  if (out_birefnet_ms) *out_birefnet_ms = meta.birefnet_ms;
   return out_mask_buf != nil;
 }
 

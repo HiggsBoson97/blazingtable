@@ -1,5 +1,6 @@
 #import "metal/metal_engine.h"
 #include "core/raster_mask_loader.h"
+#include "core/time_util.h"
 #include "silicon/coreml_guard.h"
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
@@ -45,11 +46,6 @@ std::string resolve_metallib_path(const std::string& explicit_hint) {
 }
 
 namespace {
-
-static double now_ms() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
 
 static double current_rss_mb() {
   mach_task_basic_info info;
@@ -924,8 +920,10 @@ bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf
   uint32_t mw = 0, mh = 0;
   std::string backend;
   double ane_ms = 0.0;
-  if (!ane_->compute_ai_mask_f32(pbytes, pw, ph, 1u, sam_spec, coarse_buf, mw, mh,
-                                 backend, ane_ms, ctx.err, frame_key) || !coarse_buf) {
+  double encoder_ms = 0.0, prompt_ms = 0.0, birefnet_ms = 0.0;
+    if (!ane_->compute_ai_mask_f32(pbytes, pw, ph, 1u, sam_spec, coarse_buf, mw, mh,
+                                 backend, ane_ms, ctx.err, frame_key, &encoder_ms, &prompt_ms,
+                                 &birefnet_ms) || !coarse_buf) {
     if (ctx.err.empty()) ctx.err = "AI mask CoreML inference failed";
     return false;
   }
@@ -985,6 +983,9 @@ bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf
                                    static_cast<const float*>(buf_mask_f32_.contents), w, h, ctx.err, ov_w, ov_h)) return false;
   }
   ctx.stats.used_ane = true; ctx.stats.ane_ms += ane_ms;
+  ctx.stats.ai_mask_image_encoder_ms += encoder_ms;
+  ctx.stats.ai_mask_prompt_ms += prompt_ms;
+  ctx.stats.ai_mask_birefnet_ms += birefnet_ms;
   ctx.stats.ai_mask_ms += (now_ms() - t0); ctx.stats.ai_mask_backend = backend;
   return true;
 }

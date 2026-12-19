@@ -2,8 +2,10 @@
 #import "core/btgrade_codec.h"
 #import "core/module_catalog.h"
 #import "core/scene_intel.h"
+#import "core/time_util.h"
 #import "core/version.h"
 #import "metal/metal_engine.h"
+#import "silicon/ai_residency.h"
 #import "silicon/media_export.h"
 
 #import <Foundation/Foundation.h>
@@ -25,11 +27,6 @@
 namespace fs = std::filesystem;
 
 namespace bt {
-
-static double now_ms_d() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
 
 static std::string sanitize_session(const std::string& s) {
   std::string out;
@@ -253,7 +250,7 @@ static bool ns_bool(NSDictionary* d, NSString* k, bool def = false) {
 
 std::string DaemonServer::handle_request(const std::string& line, bool& out_should_shutdown) {
   @autoreleasepool {
-    const double t0 = now_ms_d();
+    const double t0 = now_ms();
     NSData* data = [NSData dataWithBytes:line.data() length:line.size()];
     NSError* jerr = nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jerr];
@@ -310,7 +307,7 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         *state_ = std::move(next);
       }
       if (on_updated_) on_updated_();
-      const double wall_ms = now_ms_d() - t0;
+      const double wall_ms = now_ms() - t0;
       std::ostringstream os;
       os << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION
          << "\",\"live_pushed\":true,\"timing_ms\":{\"total\":" << wall_ms << "}}";
@@ -336,13 +333,13 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         if (input == *raw_path_ && engine_->has_raw()) {
           raw_cache_hit = true;
         } else {
-          const double tl0 = now_ms_d();
+          const double tl0 = now_ms();
           std::string err;
           if (!engine_->load_raw(input, err)) {
             return "{\"ok\":false,\"code\":\"RAW_LOAD_FAILED\",\"error\":\"" + json_escape(err) + "\"}";
           }
           *raw_path_ = input;
-          t_load = now_ms_d() - tl0;
+          t_load = now_ms() - tl0;
         }
       }
       if (!engine_->has_raw()) {
@@ -564,7 +561,7 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
 
       if (on_updated_ && live_sync) on_updated_();
 
-      const double wall_ms = now_ms_d() - t0;
+      const double wall_ms = now_ms() - t0;
       std::ostringstream os;
       os << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION << "\""
          << ",\"session_warm\":true,\"raw_cache_hit\":" << (raw_cache_hit ? "true" : "false")
@@ -582,7 +579,17 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
          << ",\"total\":" << wall_ms << "}"
          << ",\"dispatches\":" << stats.dispatch_count
          << ",\"fused_ops\":" << stats.fused_ops_count
-         << ",\"mask_passes\":" << stats.mask_passes << "}";
+         << ",\"mask_passes\":" << stats.mask_passes
+           // The warm session shares the ONE process-wide Warm-AI residency
+         // cache, so the caller can see model hits/loads/evictions per frame.
+         << ",\"ai\":{\"mask_ms\":" << stats.ai_mask_ms
+         << ",\"mask_image_encoder_ms\":" << stats.ai_mask_image_encoder_ms
+         << ",\"mask_prompt_ms\":" << stats.ai_mask_prompt_ms
+         << ",\"mask_birefnet_ms\":" << stats.ai_mask_birefnet_ms
+         << ",\"raw_denoise_ms\":" << stats.ai_raw_denoise_ms
+         << ",\"rgb_denoise_ms\":" << stats.ai_rgb_denoise_ms
+         << ",\"upscale_ms\":" << stats.ai_upscale_ms << "}"
+         << ",\"ai_cache\":" << ai_cache_stats_json(true) << "}";
       return os.str();
     }
 

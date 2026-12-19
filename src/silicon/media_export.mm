@@ -1,4 +1,5 @@
 #import "silicon/media_export.h"
+#include "core/time_util.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -26,11 +27,6 @@
 namespace bt {
 
 namespace {
-static double now_ms() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
-
 // EXIF wants "YYYY:MM:DD HH:MM:SS"; the kernel speaks ISO-8601. Convert when the
 // input is ISO-8601, otherwise pass the caller's string through untouched.
 static std::string exif_datetime_str(const std::string& ts) {

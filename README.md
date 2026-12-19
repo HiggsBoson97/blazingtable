@@ -95,12 +95,34 @@ echo '{"jsonrpc":"2.0","id":1,"method":"doc.open","params":{"doc":"a","path":"sh
 ```
 
 Methods (`blazingtable agent --describe` is the authority): `studio.describe`, `studio.status`,
+`ai.cache_status`, `ai.prewarm`, `ai.evict`,
 `doc.open|close|get|log|diff|inspect`, `branch.create|list|checkout|delete`, `grade.apply|patch|
 validate|undo|redo|import|export`, `batch.apply`, `shoot.cull`, `render`, `render.compare`,
 `ledger.list|verify`. Failures carry a typed `error.data.type` (`DOC_NOT_FOUND`, `BRANCH_NOT_FOUND`,
 `COMMIT_NOT_FOUND`, `REVISION_CONFLICT`, `INVALID_PARAM`, `GRADE_UNSUPPORTED_CONSTRUCT`,
 `MODEL_NOT_INSTALLED`, `DECODE_FAILED`, `EXPORT_FAILED`, `STORE_FAILURE`). `--max-cached-sources` / `--cache-mb` bound the
 decoded-source cache for long shoots; the kernel is the same one the GUI links.
+
+### Warm-AI shoot mode — one CoreML residency cache
+
+```bash
+blazingtable agent --store ./store --ai-cache-mb 2048 --ai-idle-sec 600 --serve
+blazingtable batch shots/*.dng ./out --parallel 2 --ai-cache-mb 2048 --json
+```
+
+Every CoreML bundle (`Ansel`, `SCUNet`, `RealPLKSR` 2x/4x, `SAM 3.1` ImageEncoder/TextEncoder/
+Detector, `BiRefNet v2`) is borrowed from ONE process-wide Warm-AI Residency Controller
+(`src/silicon/ai_residency.*`): a lease pins a model while its inference runs, and when the lease
+drops the model stays warm for the next photo until the Unified-Memory budget (`--ai-cache-mb`,
+default 2048 MiB) forces LRU eviction of the coldest idle model, the idle TTL (`--ai-idle-sec`,
+default 600 s) elapses, or `ai.evict` asks for it. `render`, `render --session`, `batch` and
+`agent` share that one controller, so `render --log-json`, `batch --json`, the `render` /
+`doc.inspect` RPC results and `ai.cache_status` all report the same `ai_cache` telemetry
+(`budget_mb`, `idle_sec`, `hits`, `misses`, `loads`, `load_ms_total`, `evictions_lru|idle|explicit`,
+`resident_models`, `resident_bytes`, per-model `load_ms`/`idle_ms`, `rss_mb`, `peak_rss_mb`).
+Warm and cold execution are bit-identical (`0 LSB` pixels, `IoU 1.0` masks), `SAM 3.1` /
+`BiRefNet v2` stay strictly on `MLComputeUnitsCPUAndGPU`, and missing weights still fail loudly
+with `[MODEL_NOT_INSTALLED]` (exit `4`).
 
 ### `batch` / `cull`
 
@@ -111,7 +133,9 @@ blazingtable cull shots/ --json
 
 `batch` runs a byte-bounded 3-stage streaming pipeline (N-thread decode, two alternating Metal queues,
 and N-thread async export honoring `--bpp`, `--quality`, ICC profile/intent, and EXIF metadata);
-each input uses its own `<input>.btgrade`. `cull` is strictly read-only (it never writes to the
+it prewarms the CoreML models the shoot needs once and keeps them warm across frames under
+`--ai-cache-mb` / `--ai-idle-sec`, and `--budget-mb N` overrides the decode/export ByteBudget cap
+for throttling proofs; each input uses its own `<input>.btgrade`. `cull` is strictly read-only (it never writes to the
 source tree): parallel ANE face/eye + focus + histogram scoring, ranked JSON output, and every file
 that cannot be decoded is reported with a typed `error` instead of aborting the run. The
 `shoot.cull` RPC method adds `read_only: true` to the same report.

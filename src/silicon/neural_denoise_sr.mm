@@ -1,5 +1,7 @@
 #import "silicon/neural_denoise_sr.h"
 
+#include "core/time_util.h"
+#include "silicon/ai_residency.h"
 #include "silicon/coreml_guard.h"
 #include "silicon/model_manager.h"
 
@@ -22,11 +24,6 @@
 namespace bt {
 
 namespace {
-
-static double now_ms() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
 
 static inline float smoothstep_f(float e0, float e1, float x) {
   float t = std::clamp((x - e0) / std::max(e1 - e0, 1e-6f), 0.0f, 1.0f);
@@ -263,11 +260,6 @@ static inline void catmull_rom_weights(float f, float w[4]) {
   w[1] = 1.0f - 2.5f * f2 + 1.5f * f3;
   w[2] = 0.5f * f + 2.0f * f2 - 1.5f * f3;
   w[3] = -0.5f * f2 + 0.5f * f3;
-}
-
-static MLComputeUnits parse_compute_units(const std::string& cu) {
-  if (cu == "ALL") return MLComputeUnitsAll;
-  return MLComputeUnitsCPUAndGPU;
 }
 
 // Fast O(N) separable (2*rad+1)x(2*rad+1) box filter with clamped borders (GCD parallelized).
@@ -1465,59 +1457,25 @@ static bool pack_rgb_srgb_tile(const float* rgba_in,
 }  // namespace
 
 struct NeuralDenoiseSrEngine::Impl {
-  struct CachedModel {
-    std::string path;
-    MLComputeUnits compute_units = MLComputeUnitsCPUAndGPU;
-    MLModel* __strong model = nil;
-  };
-
-  struct SharedModelStore {
-    std::mutex mu;
-    std::unordered_map<std::string, CachedModel> cache;
-  };
-
-  static SharedModelStore& shared_store() {
-    static SharedModelStore s;
-    return s;
-  }
-
-  static MLModel* get_or_load_model(const std::string& model_id,
-                                    const std::string& task,
-                                    const std::string& dir_override,
-                                    std::string& err) {
+  // Borrows the resident model for the duration of one inference call. The
+  // Warm-AI Residency Controller owns the `MLModel*` (Unified-Memory budget,
+  // LRU eviction, idle TTL, telemetry), so this engine keeps no cache state.
+  static bool acquire_model(const std::string& model_id,
+                            const std::string& task,
+                            const std::string& dir_override,
+                            AiModelLease& lease,
+                            std::string& err) {
+    lease.reset();
     ModelBundlePaths bundle;
     if (!ModelManager::resolve_model_bundle(model_id, task, bundle, err, dir_override)) {
-      return nil;
+      return false;
     }
-    const MLComputeUnits cu = parse_compute_units(bundle.compute_units);
-    const std::string key = model_id + "|" + bundle.primary_path;
-
-    CoreMlProcessLock coreml_lock;
-    auto& st = shared_store();
-    std::lock_guard<std::mutex> lock(st.mu);
-    auto it = st.cache.find(key);
-    if (it != st.cache.end() && it->second.model != nil && it->second.compute_units == cu) {
-      return it->second.model;
-    }
-
-    @autoreleasepool {
-      NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:bundle.primary_path.c_str()]];
-      MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
-      cfg.computeUnits = cu;
-      NSError* nserr = nil;
-      MLModel* loaded = [MLModel modelWithContentsOfURL:url configuration:cfg error:&nserr];
-      if (!loaded) {
-        err = "Failed to load CoreML model '" + model_id + "' at '" + bundle.primary_path + "': " +
-              (nserr ? std::string(nserr.localizedDescription.UTF8String) : "unknown CoreML error");
-        return nil;
-      }
-      CachedModel cm;
-      cm.path = bundle.primary_path;
-      cm.compute_units = cu;
-      cm.model = loaded;
-      st.cache[key] = cm;
-      return loaded;
-    }
+    AiModelSpec spec;
+    spec.model_id = model_id;
+    spec.task = task;
+    spec.path = bundle.primary_path;
+    spec.compute_units = bundle.compute_units;
+    return AiResidency::acquire(spec, lease, err);
   }
 };
 
@@ -1525,16 +1483,23 @@ NeuralDenoiseSrEngine::NeuralDenoiseSrEngine() : impl_(std::make_unique<Impl>())
 NeuralDenoiseSrEngine::~NeuralDenoiseSrEngine() = default;
 
 void NeuralDenoiseSrEngine::clear_cache() {
-  auto& st = Impl::shared_store();
-  std::lock_guard<std::mutex> lock(st.mu);
-  st.cache.clear();
+  (void)AiResidency::evict("ansel_raw_denoise");
+  (void)AiResidency::evict("scunet_rgb_denoise");
+  (void)AiResidency::evict("realplksr_2x");
+  (void)AiResidency::evict("realplksr_4x");
 }
 
-void NeuralDenoiseSrEngine::prewarm_model(const std::string& model_id,
+bool NeuralDenoiseSrEngine::prewarm_model(const std::string& model_id,
                                           const std::string& task,
-                                          const std::string& models_dir_override) {
-  std::string ignored_err;
-  Impl::get_or_load_model(model_id, task, models_dir_override, ignored_err);
+                                          const std::string& models_dir_override,
+                                          std::string* err) {
+  // Prewarm is a cold acquire whose lease drops immediately: the model stays
+  // resident (warm) and evictable until the budget/idle policy releases it.
+  std::string local_err;
+  AiModelLease lease;
+  const bool ok = Impl::acquire_model(model_id, task, models_dir_override, lease, local_err);
+  if (!ok && err) *err = local_err;
+  return ok;
 }
 
 bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
@@ -1567,8 +1532,11 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
   }
 
   CoreMlProcessLock coreml_lock;
-  MLModel* model = impl_->get_or_load_model("ansel_raw_denoise", "ai_raw_denoise", models_dir_override, err);
-  if (!model) return false;
+  AiModelLease model_lease;
+  if (!Impl::acquire_model("ansel_raw_denoise", "ai_raw_denoise", models_dir_override, model_lease, err)) {
+    return false;
+  }
+  MLModel* model = (__bridge MLModel*)model_lease.model();
 
   @autoreleasepool {
     constexpr uint32_t kTile = 512u;
@@ -1744,8 +1712,11 @@ bool NeuralDenoiseSrEngine::run_scunet_rgb_denoise_f4(const float* rgba_in,
   }
 
   CoreMlProcessLock coreml_lock;
-  MLModel* model = impl_->get_or_load_model("scunet_rgb_denoise", "ai_denoise", models_dir_override, err);
-  if (!model) return false;
+  AiModelLease model_lease;
+  if (!Impl::acquire_model("scunet_rgb_denoise", "ai_denoise", models_dir_override, model_lease, err)) {
+    return false;
+  }
+  MLModel* model = (__bridge MLModel*)model_lease.model();
 
   @autoreleasepool {
     constexpr uint32_t kTile = 256u;
@@ -1894,8 +1865,11 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
   out_backend = (scale == 2u) ? "coreml_realplksr_2x_gpu" : "coreml_realplksr_4x_gpu";
 
   CoreMlProcessLock coreml_lock;
-  MLModel* model = impl_->get_or_load_model(model_id, "ai_upscale", models_dir_override, err);
-  if (!model) return false;
+  AiModelLease model_lease;
+  if (!Impl::acquire_model(model_id, "ai_upscale", models_dir_override, model_lease, err)) {
+    return false;
+  }
+  MLModel* model = (__bridge MLModel*)model_lease.model();
 
   @autoreleasepool {
     constexpr uint32_t kInTile = 512u;

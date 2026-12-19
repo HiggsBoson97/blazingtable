@@ -101,6 +101,12 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   and `ai` + drawn/parametric/raster masks compose on the same op.
 - Optics/look: `--auto-lens` (needs EXIF), `--auto-grade`, `--match-look <ref...>`,
   `--match-groups`, `--impact`, `--force-match`.
+- Warm AI residency: `--ai-cache-mb N` (bounded CoreML Unified-Memory budget, default 2048 MiB),
+  `--ai-idle-sec N` (evict a resident model idle for N s, default 600, 0 = never). `render`,
+  `batch` and `agent` all share the ONE process-wide residency cache, so a shoot keeps Ansel,
+  SCUNet, RealPLKSR 2x/4x, SAM 3.1 and BiRefNet v2 warm instead of reloading them per photo.
+  `--log-json` reports it as `ai_cache` (budget, hits, misses, loads, `load_ms_total`,
+  `evictions_lru|idle|explicit`, resident models/bytes, `rss_mb`, `peak_rss_mb`).
 - Diagnostics: `--log-json`, `--verbose`, `--no-fusion`, `--no-disk-write`.
 - Build parallelism: `make build` and `make package` automatically run CMake at `JOBS = ncpu - 1`
   (override with `make JOBS=N`) while keeping AI test suites strictly serial (`<= 2` concurrent CoreML renders).
@@ -124,9 +130,17 @@ echo '{"jsonrpc":"2.0","id":1,"method":"doc.open","params":{"doc":"a","path":"sh
   | blazingtable agent --store ./store --rpc-file -
 ```
 
-Methods: `studio.describe|status`, `doc.open|close|get|log|diff|inspect`,
+Methods: `studio.describe|status`, `ai.cache_status|prewarm|evict`,
+`doc.open|close|get|log|diff|inspect`,
 `branch.create|list|checkout|delete`, `grade.apply|patch|validate|undo|redo|import|export`,
 `batch.apply`, `shoot.cull`, `render`, `render.compare`, `ledger.list|verify`.
+
+Warm-AI residency over RPC: `ai.prewarm` (`models: [ansel_raw_denoise|scunet_rgb_denoise|realplksr_2x|realplksr_4x]`
+and/or `masks: [{"mode": "subject"|"background"|"sky"|"skin"|"text"|"exemplar"|"points"}]`) loads the
+CoreML bundles the shoot needs once; `ai.cache_status` returns the live `ai_cache` telemetry and
+`ai.evict` (`model?`) drops idle resident models. `render` and `doc.inspect` results carry the same
+`ai_cache` object. Never evicts a model that is running inference, and `--ai-cache-mb` /
+`--ai-idle-sec` configure the budget and TTL at launch.
 
 Rules an agent must respect:
 
@@ -151,6 +165,9 @@ blazingtable cull shots/ --json
 ```
 
 `batch` runs a byte-bounded 3-stage streaming pipeline (decoded RAW + output ring backpressure),
+prewarms the CoreML models the whole shoot needs once (overlapped with Metal init) and keeps them
+resident across frames under `--ai-cache-mb` / `--ai-idle-sec`, reports the `ai_cache` telemetry in
+`--json`, honors `--budget-mb N` to force the decode/export ByteBudget cap (throttling proof),
 honors `--bpp 8|16`, `--quality`, ICC profile/intent, and EXIF metadata across both serial and
 parallel paths, uses each `<input>.btgrade` when present, validates every grade before Metal init,
 and names every failure in its JSON report (exit 1 if any input failed). `cull` is read-only and ranks by ANE

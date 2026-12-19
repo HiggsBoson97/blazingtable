@@ -15,6 +15,8 @@
 // Every adapter shares the same exit-code contract, the same sidecar extension
 // and the same JSON diagnostics, so no invocation can drift from the others.
 
+#include "core/time_util.h"
+#include "core/types.h"
 #include "core/version.h"
 
 #include <string>
@@ -54,11 +56,40 @@ void print_render_usage(FILE* out = stderr);
 void print_help_subtopic(const std::string& topic);
 
 // Shared helpers (defined in main.mm).
-double now_ms();
 bool read_file_all(const std::string& path, std::string& out, std::string& err);
 bool parse_bool_str(const std::string& s, bool def = true);
 bool is_supported_image_ext(const std::string& path);
 void collect_images_from_path(const std::string& p, std::vector<std::string>& out);
+
+// ---------------------------------------------------------------------------
+// Warm-AI prewarm plan — the ONE answer to "which CoreML models does this grade
+// need?" that `render`, `batch` and `blazingtable agent` all share.
+// ---------------------------------------------------------------------------
+
+// Appends every enabled AI mask carried by a lowered PipeState.
+void append_state_ai_mask_specs(const bt::PipeState& st, std::vector<bt::AiMaskSpec>& out);
+
+struct AiPrewarmPlan {
+  bool ansel = false;     // ai_raw_denoise (Ansel)
+  bool scunet = false;    // ai_denoise (SCUNet)
+  bool sr_2x = false;    // ai_upscale (RealPLKSR 2x)
+  bool sr_4x = false;    // ai_upscale (RealPLKSR 4x)
+  std::vector<bt::AiMaskSpec> masks;  // SAM 3.1 + BiRefNet v2
+  bool empty() const { return !ansel && !scunet && !sr_2x && !sr_4x && masks.empty(); }
+  void merge(const AiPrewarmPlan& other) {
+    ansel = ansel || other.ansel;
+    scunet = scunet || other.scunet;
+    sr_2x = sr_2x || other.sr_2x;
+    sr_4x = sr_4x || other.sr_4x;
+    masks.insert(masks.end(), other.masks.begin(), other.masks.end());
+  }
+};
+
+AiPrewarmPlan plan_ai_prewarm(const bt::PipeState& st);
+
+// Loads every model in the plan into the bounded Warm-AI residency cache and
+// drops the lease again, so the first photo is a warm hit.
+void run_ai_prewarm(const AiPrewarmPlan& plan);
 
 }  // namespace cli
 }  // namespace bt

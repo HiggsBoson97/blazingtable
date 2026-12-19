@@ -22,11 +22,6 @@
 #include <string>
 #include <vector>
 
-static double now_ms_local() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
-
 struct ScrubResult {
   double first_frame_ms = 0;
   double p50_ms = 0;
@@ -161,7 +156,7 @@ int run_bench(int argc, char** argv) {
       if (std::filesystem::exists(cand)) grade_path = cand;
     }
 
-    const double t_boot = now_ms_local();
+    const double t_boot = now_ms();
     StdoutJsonGuard json_guard(json_only);
 
     bt::MetalEngine eng;
@@ -170,7 +165,7 @@ int run_bench(int argc, char** argv) {
       std::fprintf(stderr, "error[METAL_INIT_FAILED]: %s\n", err.c_str());
       return kExitBackendUnavailable;
     }
-    const double cold_init_ms = now_ms_local() - t_boot;
+    const double cold_init_ms = now_ms() - t_boot;
 
     if (!eng.load_raw(raw_path, err)) {
       std::fprintf(stderr, "error[IMAGE_LOAD_FAILED] %s: %s\n", raw_path.c_str(), err.c_str());

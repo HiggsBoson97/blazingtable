@@ -115,6 +115,15 @@ struct RenderResult {
   double timing_ms = 0.0;
   double gpu_ms = 0.0;
   double export_ms = 0.0;
+  // Warm-AI stage timings of this render: SAM 3.1 image encoder / prompt /
+  // BiRefNet v2, plus the Ansel, SCUNet and RealPLKSR runner times.
+  double ai_mask_ms = 0.0;
+  double ai_mask_image_encoder_ms = 0.0;
+  double ai_mask_prompt_ms = 0.0;
+  double ai_mask_birefnet_ms = 0.0;
+  double ai_raw_denoise_ms = 0.0;
+  double ai_rgb_denoise_ms = 0.0;
+  double ai_upscale_ms = 0.0;
   uint32_t dispatches = 0;
   uint32_t fused_ops = 0;
   uint32_t nan_count = 0;

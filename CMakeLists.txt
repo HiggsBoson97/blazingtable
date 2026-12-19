@@ -134,6 +134,7 @@ add_library(blazingtable_core STATIC
   src/studio/studio_capi.mm
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
+  src/silicon/ai_residency.mm
   src/silicon/ane_engine.mm
   src/silicon/clip_bpe_tokenizer.cpp
   src/silicon/sam31_mask_engine.mm

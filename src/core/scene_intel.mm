@@ -1,6 +1,7 @@
 #import "core/scene_intel.h"
 #import "core/raw_loader.h"
 #import "core/module_catalog.h"
+#import "core/time_util.h"
 #import "metal/metal_engine.h"
 
 #import <CoreGraphics/CoreGraphics.h>
@@ -25,11 +26,6 @@
 namespace bt {
 
 namespace {
-
-static double now_ms_s() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
 
 // Per-item CPU time. `dispatch_apply` workers share the wall clock, so elapsed
 // wall time per item is meaningless; thread CPU time is what an agent wants.
@@ -321,7 +317,7 @@ static float compute_frame_raw_sharpness(const std::vector<float>& luma, uint32_
 static CullResult analyze_one_cull(const std::string& path) {
   CullResult r;
   r.path = path;
-  const double t0 = now_ms_s();
+  const double t0 = now_ms();
   const double c0 = thread_cpu_ms();
 
   std::vector<uint8_t> rgba;
@@ -332,7 +328,7 @@ static CullResult analyze_one_cull(const std::string& path) {
     // not supported yet" from "this file is corrupt".
     const std::string diag = diagnose_raw_file(path);
     r.error = diag.empty() ? std::string("Failed to decode preview for culling") : diag;
-    r.wall_ms = now_ms_s() - t0;
+    r.wall_ms = now_ms() - t0;
     r.cpu_ms = thread_cpu_ms() - c0;
     r.ms = r.cpu_ms > 0.0 ? r.cpu_ms : r.wall_ms;
     return r;
@@ -512,7 +508,7 @@ static CullResult analyze_one_cull(const std::string& path) {
   else if (r.cull_score >= 75.0f) r.pick_flag = "pick";
   else r.pick_flag = "review";
 
-  r.wall_ms = now_ms_s() - t0;
+  r.wall_ms = now_ms() - t0;
   r.cpu_ms = thread_cpu_ms() - c0;
   r.ms = r.cpu_ms > 0.0 ? r.cpu_ms : r.wall_ms;
   return r;
@@ -778,7 +774,7 @@ static void populate_pipestate_from_look(const LookParams& p,
 }  // namespace
 
 std::vector<CullResult> cull_images(const std::vector<std::string>& paths, double& out_total_ms) {
-  const double t0 = now_ms_s();
+  const double t0 = now_ms();
   std::vector<CullResult> results(paths.size());
   const size_t count = paths.size();
   auto* res_ptr = results.data();
@@ -797,7 +793,7 @@ std::vector<CullResult> cull_images(const std::vector<std::string>& paths, doubl
   std::sort(results.begin(), results.end(), [](const CullResult& a, const CullResult& b) {
     return a.cull_score > b.cull_score;
   });
-  out_total_ms = now_ms_s() - t0;
+  out_total_ms = now_ms() - t0;
   return results;
 }
 
@@ -876,7 +872,7 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
                       PipeState& out_state,
                       MatchLookReport& out_report,
                       MetalEngine* engine_opt) {
-  const double t0 = now_ms_s();
+  const double t0 = now_ms();
   out_report = MatchLookReport{};
   out_report.impact = opts.impact;
 
@@ -1264,7 +1260,7 @@ bool solve_match_look(const std::vector<std::string>& ref_paths,
   out_report.reduction_pct = (out_report.pre_de2000 > 1e-4f)
       ? std::max(0.0f, (1.0f - out_report.post_de2000 / out_report.pre_de2000) * 100.0f)
       : 0.0f;
-  out_report.solve_ms = now_ms_s() - t0;
+  out_report.solve_ms = now_ms() - t0;
   out_report.ok = true;
   return true;
 }
@@ -1273,7 +1269,7 @@ bool solve_auto_grade(const std::string& target_path,
                       float impact,
                       PipeState& out_state,
                       MatchLookReport& out_report) {
-  const double t0 = now_ms_s();
+  const double t0 = now_ms();
   out_report = MatchLookReport{};
   out_report.impact = impact;
 
@@ -1310,7 +1306,7 @@ bool solve_auto_grade(const std::string& target_path,
   out_state.agx.curve_contrast_around_pivot = 2.75f;
 
   out_report.ok = true;
-  out_report.solve_ms = now_ms_s() - t0;
+  out_report.solve_ms = now_ms() - t0;
   return true;
 }
 

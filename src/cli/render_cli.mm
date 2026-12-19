@@ -20,6 +20,7 @@
 #include "core/raw_loader.h"
 #include "core/scene_intel.h"
 #include "metal/metal_engine.h"
+#include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"
 #include "silicon/media_export.h"
 #include "silicon/model_manager.h"
@@ -51,39 +52,6 @@ static int32_t parse_icc_intent(const std::string& s) {
   if (u == "SATURATION") return 2;
   if (u == "ABSOLUTE_COLORIMETRIC" || u == "ABSOLUTE") return 3;
   return 0;  // PERCEPTUAL
-}
-
-static void append_state_ai_mask_specs(const bt::PipeState& st, std::vector<bt::AiMaskSpec>& out) {
-  auto push_if = [&](const bt::AiMaskSpec& m) {
-    if (m.enabled) out.push_back(m);
-  };
-  if (st.ane.mask.enabled) {
-    out.push_back(st.ane.mask);
-  } else if (st.ane.enabled && st.ane.ai_subject_mask) {
-    bt::AiMaskSpec sub;
-    sub.enabled = true;
-    sub.mode = "subject";
-    out.push_back(std::move(sub));
-  }
-  if (st.exposure_instances.empty()) {
-    push_if(st.exposure.mask.ai);
-  } else {
-    for (const auto& ep : st.exposure_instances) push_if(ep.mask.ai);
-  }
-  if (st.colorbalancergb_instances.empty()) {
-    push_if(st.colorbalancergb.mask.ai);
-  } else {
-    for (const auto& cb : st.colorbalancergb_instances) push_if(cb.mask.ai);
-  }
-  if (st.toneequal_instances.empty()) {
-    push_if(st.toneequal.mask.ai);
-  } else {
-    for (const auto& te : st.toneequal_instances) push_if(te.mask.ai);
-  }
-  push_if(st.diffuse.mask.ai);
-  push_if(st.channelmixerrgb.mask.ai);
-  push_if(st.colorequal.mask.ai);
-  push_if(st.lut3d.mask.ai);
 }
 
 struct PrewarmGuard {
@@ -134,6 +102,8 @@ int run_render(int argc, char** argv) {
     std::string out_ext;
 
     uint32_t vp_w = 0, vp_h = 0;
+    long long cli_ai_cache_mb = -1;   // < 0 = keep the Warm-AI default budget
+    long long cli_ai_idle_sec = -1;   // < 0 = keep the Warm-AI default idle TTL
     bool upscale = false;
     bool display_p3 = false;
     bool enable_fusion = true;
@@ -304,6 +274,18 @@ int run_render(int argc, char** argv) {
         cli_ai_upscale = uint32_t(sc);
       } else if (a == "--ai-upscale-sharpness") {
         std::string v; if (next_val(v)) cli_ai_upscale_sharpness = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.0f);
+      } else if (a == "--ai-cache-mb" || a == "--ai-idle-sec") {
+        std::string v;
+        if (!next_val(v)) {
+          return fail_fast(kExitUsage, "MISSING_ARG", a + " requires a non-negative integer");
+        }
+        char* endp = nullptr;
+        const long long n = std::strtoll(v.c_str(), &endp, 10);
+        if (v.empty() || (endp && *endp) || n < 0) {
+          return fail_fast(kExitUsage, "INVALID_ARG", a + " needs a non-negative integer");
+        }
+        if (a == "--ai-cache-mb") cli_ai_cache_mb = n;
+        else cli_ai_idle_sec = n;
       } else if (a == "--session") {
         if (!next_val(session_name)) return fail_fast(kExitUsage, "MISSING_ARG", "--session requires a session name");
       } else if (a == "--serve-session") {
@@ -354,6 +336,15 @@ int run_render(int argc, char** argv) {
       if (!bt::parse_cli_ai_mask_arg(cli_ai_mask_arg, cli_ai_mask_spec, ai_code, ai_err)) {
         return fail_fast(kExitGradeRejected, ai_code.c_str(), "[" + ai_code + "] " + ai_err);
       }
+    }
+
+    // Warm-AI residency limits apply to every render this process performs (and to
+    // the warm-session listener below), so the CoreML budget is one decision.
+    if (cli_ai_cache_mb >= 0 || cli_ai_idle_sec >= 0) {
+      const bt::AiResidency::Limits cur = bt::AiResidency::limits();
+      bt::AiResidency::set_limits(
+          cli_ai_cache_mb >= 0 ? uint64_t(cli_ai_cache_mb) : cur.budget_mb,
+          cli_ai_idle_sec >= 0 ? uint64_t(cli_ai_idle_sec) : cur.idle_sec);
     }
 
     // Warm-session listener: bind the socket, then serve forever. This is the
@@ -630,47 +621,30 @@ int run_render(int argc, char** argv) {
           (void)bt::load_btgrade_file(cand, nullptr, seed, ignored_meta, ignored_err);
         }
       }
-      const bool prewarm_ansel =
-          cli_ai_raw_denoise ||
-          (seed.ane.raw_denoise.enabled && seed.ane.raw_denoise.strength > 1e-6f &&
-           seed.ane.raw_denoise.blend > 1e-6f);
-      const bool prewarm_scunet = cli_ai_rgb_denoise || seed.ane.rgb_denoise.enabled;
-      const uint32_t prewarm_sr =
-          (cli_ai_upscale == 2u || cli_ai_upscale == 4u)
-              ? cli_ai_upscale
-              : (seed.ane.upscale.enabled ? seed.ane.upscale.scale : 0u);
-      std::vector<bt::AiMaskSpec> prewarm_masks;
-      append_state_ai_mask_specs(seed, prewarm_masks);
+      // The ONE prewarm plan (shared with `batch`): the grade's AI ops plus any
+      // AI op the CLI flags add on top.
+      bt::cli::AiPrewarmPlan plan = bt::cli::plan_ai_prewarm(seed);
+      if (cli_ai_raw_denoise) plan.ansel = true;
+      if (cli_ai_rgb_denoise) plan.scunet = true;
+      if (cli_ai_upscale == 2u) plan.sr_2x = true;
+      else if (cli_ai_upscale == 4u) plan.sr_4x = true;
       if (cli_ai_mask_set) {
-        prewarm_masks.push_back(cli_ai_mask_spec);
+        plan.masks.push_back(cli_ai_mask_spec);
       } else if (use_ane || !cli_ai_mask_out.empty() || !cli_ai_mask_overlay.empty()) {
         bt::AiMaskSpec sub;
         sub.enabled = true;
         sub.mode = "subject";
-        prewarm_masks.push_back(std::move(sub));
+        plan.masks.push_back(std::move(sub));
       }
 
-      if (prewarm_ansel || prewarm_scunet || prewarm_sr == 2u || prewarm_sr == 4u ||
-          !prewarm_masks.empty()) {
+      if (!plan.empty()) {
         prewarm_guard.grp = dispatch_group_create();
         prewarm_guard.active = true;
+        bt::cli::AiPrewarmPlan plan_copy = plan;
         dispatch_queue_t pq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         dispatch_group_async(prewarm_guard.grp, pq, ^{
           @autoreleasepool {
-            if (prewarm_ansel) {
-              bt::NeuralDenoiseSrEngine::prewarm_model("ansel_raw_denoise", "ai_raw_denoise");
-            }
-            if (prewarm_scunet) {
-              bt::NeuralDenoiseSrEngine::prewarm_model("scunet_rgb_denoise", "ai_denoise");
-            }
-            if (prewarm_sr == 2u) {
-              bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_2x", "ai_upscale");
-            } else if (prewarm_sr == 4u) {
-              bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_4x", "ai_upscale");
-            }
-            if (!prewarm_masks.empty()) {
-              bt::AneEngine::prewarm_for_specs(prewarm_masks);
-            }
+            bt::cli::run_ai_prewarm(plan_copy);
           }
         });
       }
@@ -975,6 +949,9 @@ int run_render(int argc, char** argv) {
            << ",\"ai\":{\"used\":" << (stats.used_ane ? "true" : "false")
            << ",\"mask_backend\":\"" << bt::json_escape(stats.ai_mask_backend) << "\""
            << ",\"mask_ms\":" << stats.ai_mask_ms
+           << ",\"mask_image_encoder_ms\":" << stats.ai_mask_image_encoder_ms
+           << ",\"mask_prompt_ms\":" << stats.ai_mask_prompt_ms
+           << ",\"mask_birefnet_ms\":" << stats.ai_mask_birefnet_ms
            << ",\"preview_exposure\":" << stats.ai_preview_exposure
            << ",\"raw_denoise_backend\":\"" << bt::json_escape(stats.ai_raw_denoise_backend) << "\""
            << ",\"raw_denoise_ms\":" << stats.ai_raw_denoise_ms
@@ -986,6 +963,7 @@ int run_render(int argc, char** argv) {
            << ",\"rgb_denoise_iso\":" << stats.ai_rgb_denoise_iso
            << ",\"upscale_backend\":\"" << bt::json_escape(stats.ai_upscale_backend) << "\""
            << ",\"upscale_ms\":" << stats.ai_upscale_ms << "}"
+           << ",\"ai_cache\":" << bt::ai_cache_stats_json(true)
            << ",\"match_look\":{\"used\":" << (ml_rep.ok ? "true" : "false")
            << ",\"impact\":" << ml_rep.impact
            << ",\"groups\":\"" << bt::json_escape(ml_rep.groups) << "\""

@@ -47,8 +47,8 @@ third-party editor's sidecars, catalogs, config, or code.
 
 | Path | Responsibility |
 |---|---|
-| `src/core/`, `src/studio/` | `types.h` (`PipeState`, op params, masks), RAW ladder, the ONE op catalog + schemas, `.btgrade` codec, DNG colour, LUT loader; `grade_graph`, hash-chained `edit_ledger`, atomic `studio_store`, `studio_kernel` RPC |
-| `src/metal/`, `src/silicon/`, `src/bridge/` | Metal 4 FP32 kernels + function-constant `shader_fuser`; CoreML models + Media Engine export; C ABI to Swift 6 |
+| `src/core/`, `src/studio/` | `types.h` (`PipeState`, op params, masks), `time_util.h` (`now_ms`), RAW ladder, the ONE op catalog + schemas, `.btgrade` codec, DNG colour, LUT loader; `grade_graph`, hash-chained `edit_ledger`, atomic `studio_store`, `studio_kernel` RPC (`ai.prewarm|evict|cache_status`) |
+| `src/metal/`, `src/silicon/`, `src/bridge/` | Metal 4 FP32 kernels + function-constant `shader_fuser`; CoreML models behind the ONE Warm-AI residency controller (`ai_residency`) + Media Engine export; C ABI to Swift 6 |
 | `src/cli/`, `src/app/` | `blazingtable` dispatcher + adapters; SwiftUI + MetalKit 120 Hz darkroom |
 | `skills/blazingtable/` | Authoritative agent skill (`SKILL.md` + `references/ops-and-grade.md`) |
 | `tests/`, `bench/` | Behavioral/contract suites; `btio.py`, `edit_contract.py`, fixture generator, stacks |

@@ -1,5 +1,6 @@
 #import "core/raw_loader.h"
 #include "core/camera_profiles.h"
+#include "core/time_util.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
 #import <Foundation/Foundation.h>
@@ -38,11 +39,6 @@ std::string DecodeDiagnostic::message() const {
 }
 
 namespace {
-
-static double now_ms() {
-  using clk = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
-}
 
 static void mat3_mul(const float A[9], const float B[9], float C[9]) {
   for (int r = 0; r < 3; ++r) {

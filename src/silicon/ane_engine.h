@@ -58,11 +58,14 @@ class AneEngine {
                            std::string& out_backend,
                            double& out_ms,
                            std::string& err,
-                           uint64_t frame_key = 0);
+                           uint64_t frame_key = 0,
+                           double* out_image_encoder_ms = nullptr,
+                           double* out_prompt_ms = nullptr,
+                           double* out_birefnet_ms = nullptr);
 
   void clear_mask_cache();
 
-  static void prewarm_for_specs(const std::vector<AiMaskSpec>& specs);
+  static bool prewarm_for_specs(const std::vector<AiMaskSpec>& specs, std::string* err = nullptr);
 
  private:
   id<MTLDevice> device_;
