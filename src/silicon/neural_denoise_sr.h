@@ -69,9 +69,10 @@ class NeuralDenoiseSrEngine {
 
   // Prewarms a CoreML model into the process-wide thread-safe cache (safe to
   // call from a background prewarm queue concurrently with RAW decode / Metal init).
-  static void prewarm_model(const std::string& model_id,
+  static bool prewarm_model(const std::string& model_id,
                             const std::string& task,
-                            const std::string& models_dir_override = "");
+                            const std::string& models_dir_override = "",
+                            std::string* err = nullptr);
 
  private:
   struct Impl;

@@ -209,16 +209,29 @@ def test_rpc_error_envelopes(tmp: Path) -> None:
         r = s.rpc("ai.cache_status", {"nope": True})
         check("cache_status_unknown_field_typed", err_type(r) == "UNKNOWN_FIELD", json.dumps(r)[:200])
 
-        # A prewarm against an empty model dir must not fabricate residency, and
-        # must not crash the kernel for the next request.
-        r = s.rpc("ai.prewarm", {"models": ["ansel_raw_denoise"], "masks": [{"mode": "subject"}]})
-        res = r.get("result") or {}
-        cache = res.get("ai_cache") or {}
-        check("prewarm_missing_weights_stays_empty",
-              cache.get("resident_models") == 0 and res.get("models_requested") == 1
-              and res.get("masks_requested") == 1, json.dumps(r)[:300])
+        for name, params in (("model", {"models": ["ansel_raw_denoise"]}),
+                             ("mask", {"masks": [{"mode": "subject"}]})):
+            r = s.rpc("ai.prewarm", params)
+            check(f"prewarm_missing_{name}_fails_loudly",
+                  err_type(r) == "MODEL_NOT_INSTALLED" and "[MODEL_NOT_INSTALLED]" in json.dumps(r),
+                  json.dumps(r)[:300])
+
+        dng = tmp / "prewarm_doc.dng"
+        btio.run_plain([GEN, dng, "160", "120"])
+        r = s.rpc("doc.open", {"doc": "prewarm_doc", "path": str(dng)})
+        check("prewarm_doc_open", "error" not in r, json.dumps(r)[:200])
+        r = s.rpc("grade.apply", {"doc": "prewarm_doc", "expect_head": "*",
+                                  "ops": [{"op": "ai_raw_denoise"}]})
+        check("prewarm_doc_grade", "error" not in r, json.dumps(r)[:200])
+        r = s.rpc("ai.prewarm", {"doc": "prewarm_doc"})
+        check("prewarm_doc_missing_model_fails_loudly",
+              err_type(r) == "MODEL_NOT_INSTALLED" and "[MODEL_NOT_INSTALLED]" in json.dumps(r),
+              json.dumps(r)[:300])
+        r = s.rpc("ai.prewarm", {"doc": 17})
+        check("prewarm_doc_must_be_string", err_type(r) == "INVALID_PARAM", json.dumps(r)[:200])
         r = s.rpc("ai.cache_status", {})
-        check("session_survives_missing_prewarm", (r.get("result") or {}).get("ai_cache") is not None,
+        cache = (r.get("result") or {}).get("ai_cache") or {}
+        check("session_survives_missing_prewarm", cache.get("resident_models") == 0,
               json.dumps(r)[:200])
     finally:
         err = s.close()

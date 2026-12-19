@@ -2334,13 +2334,18 @@ void Sam31MaskEngine::clear_frame_cache() {
   impl_->frame_cache = CachedFrame{};
 }
 
-void Sam31MaskEngine::prewarm_for_specs(const Sam31ModelPaths& paths, const std::vector<AiMaskSpec>& specs) {
-  if (specs.empty()) return;
+bool Sam31MaskEngine::prewarm_for_specs(const Sam31ModelPaths& paths, const std::vector<AiMaskSpec>& specs,
+                                        std::string* err) {
+  if (specs.empty()) return true;
   namespace fs = std::filesystem;
   std::error_code ec;
-  if (paths.image_encoder_mlmodelc.empty() || !fs::exists(paths.image_encoder_mlmodelc, ec)) {
-    return;
-  }
+  auto require_model = [&](const std::string& path, const char* name) {
+    ec.clear();
+    if (!path.empty() && fs::exists(path, ec)) return true;
+    if (err) *err = std::string("[MODEL_NOT_INSTALLED] Missing model: ") + name;
+    return false;
+  };
+  if (!require_model(paths.image_encoder_mlmodelc, "SAM3.1_ImageEncoder_FP16")) return false;
 
   bool need_det = false;
   bool need_biref = false;
@@ -2371,6 +2376,16 @@ void Sam31MaskEngine::prewarm_for_specs(const Sam31ModelPaths& paths, const std:
     }
   }
 
+  if (need_det && !require_model(paths.detector_mlmodelc, "SAM3.1_Detector_FP16")) return false;
+  if (need_biref && !require_model(paths.birefnet_v2_mlmodelc, "birefnet_v2_lite_1024_fp16")) return false;
+  if (need_text_enc && !require_model(paths.text_encoder_mlmodelc, "SAM3.1_TextEncoder_FP16")) return false;
+  std::mutex err_mu;
+  std::string first_err;
+  bool ok = true;
+  auto* mu_ptr = &err_mu;
+  auto* err_ptr = &first_err;
+  auto* ok_ptr = &ok;
+
   // No CoreMlProcessLock on this thread: every worker's AiResidency::acquire()
   // takes it itself (it is a per-thread recursive mutex + one flock), so holding
   // it here while dispatch_group_wait() joins the workers would deadlock.
@@ -2384,24 +2399,29 @@ void Sam31MaskEngine::prewarm_for_specs(const Sam31ModelPaths& paths, const std:
       std::string p_copy = p;
       dispatch_group_async(grp, q, ^{
         @autoreleasepool {
-          std::string ignored_err;
+          std::string local_err;
           Sam31ModelLease lease;
-          (void)acquire_sam31_model(p_copy, model_id, lbl, lease, ignored_err);
+          if (!acquire_sam31_model(p_copy, model_id, lbl, lease, local_err)) {
+            std::lock_guard<std::mutex> lock(*mu_ptr);
+            if (*ok_ptr) { *ok_ptr = false; *err_ptr = local_err; }
+          }
         }
       });
     };
     spawn_load(paths.image_encoder_mlmodelc, "sam31_image_encoder", "SAM3.1_ImageEncoder_FP16");
-    if (need_det && !paths.detector_mlmodelc.empty() && fs::exists(paths.detector_mlmodelc, ec)) {
+    if (need_det) {
       spawn_load(paths.detector_mlmodelc, "sam31_detector", "SAM3.1_Detector_FP16");
     }
-    if (need_biref && !paths.birefnet_v2_mlmodelc.empty() && fs::exists(paths.birefnet_v2_mlmodelc, ec)) {
+    if (need_biref) {
       spawn_load(paths.birefnet_v2_mlmodelc, "birefnet_v2", "birefnet_v2_lite_1024_fp16");
     }
-    if (need_text_enc && !paths.text_encoder_mlmodelc.empty() && fs::exists(paths.text_encoder_mlmodelc, ec)) {
+    if (need_text_enc) {
       spawn_load(paths.text_encoder_mlmodelc, "sam31_text_encoder", "SAM3.1_TextEncoder_FP16");
     }
     dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
   }
+  if (!ok && err) *err = first_err;
+  return ok;
 }
 
 bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,

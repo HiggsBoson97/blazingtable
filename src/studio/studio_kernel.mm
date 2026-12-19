@@ -2278,7 +2278,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   if (canon == "ai.prewarm") {
-    if (jv(p, "doc") != nil && !doc(doc_id, code, err)) return fail(code, err);
+
     static const char* kNeutralModels[] = {"ansel_raw_denoise", "scunet_rgb_denoise",
                                            "realplksr_2x", "realplksr_4x"};
     std::vector<std::string> models;
@@ -2333,14 +2333,66 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
         masks.push_back(std::move(spec));
       }
     }
+    if (jv(p, "doc") != nil) {
+      DocState* pd = doc(doc_id, code, err);
+      if (!pd) return fail(code, err);
+      std::string commit, ghash, lerr;
+      GradeGraph g;
+      bt::PipeState st;
+      if (!load_ref_graph(*pd, "", commit, ghash, g, code, err)) return fail(code, err);
+      if (!lower_graph_to_pipestate(g, fs::path(pd->raw_path).parent_path().string(), pd->info, st, lerr))
+        return fail(rpc_error_from_prefix(lerr), lerr);
+      auto add_model = [&](const char* id) {
+        if (std::find(models.begin(), models.end(), id) == models.end()) models.emplace_back(id);
+      };
+      const auto& ane = st.ane;
+      if (ane.raw_denoise.enabled && ane.raw_denoise.strength > 1e-6f && ane.raw_denoise.blend > 1e-6f) add_model("ansel_raw_denoise");
+      if (ane.rgb_denoise.enabled && ane.rgb_denoise.strength > 1e-6f) add_model("scunet_rgb_denoise");
+      if (ane.upscale.enabled && (ane.upscale.scale == 2u || ane.upscale.scale == 4u))
+        add_model(ane.upscale.scale == 2u ? "realplksr_2x" : "realplksr_4x");
+      auto push_if = [&](const bt::AiMaskSpec& m) {
+        if (m.enabled) masks.push_back(m);
+      };
+      if (st.ane.mask.enabled) {
+        masks.push_back(st.ane.mask);
+      } else if (st.ane.enabled && st.ane.ai_subject_mask) {
+        bt::AiMaskSpec sub;
+        sub.enabled = true;
+        sub.mode = "subject";
+        masks.push_back(std::move(sub));
+      }
+      if (st.exposure_instances.empty()) {
+        push_if(st.exposure.mask.ai);
+      } else {
+        for (const auto& ep : st.exposure_instances) push_if(ep.mask.ai);
+      }
+      if (st.colorbalancergb_instances.empty()) {
+        push_if(st.colorbalancergb.mask.ai);
+      } else {
+        for (const auto& cb : st.colorbalancergb_instances) push_if(cb.mask.ai);
+      }
+      if (st.toneequal_instances.empty()) {
+        push_if(st.toneequal.mask.ai);
+      } else {
+        for (const auto& te : st.toneequal_instances) push_if(te.mask.ai);
+      }
+      push_if(st.diffuse.mask.ai);
+      push_if(st.channelmixerrgb.mask.ai);
+      push_if(st.colorequal.mask.ai);
+      push_if(st.lut3d.mask.ai);
+    }
     const double t0 = bt::now_ms();
     for (const auto& mid : models) {
       const std::string task = (mid == "ansel_raw_denoise")
                                    ? "ai_raw_denoise"
                                    : ((mid == "scunet_rgb_denoise") ? "ai_denoise" : "ai_upscale");
-      bt::NeuralDenoiseSrEngine::prewarm_model(mid, task);
+      std::string pw_err;
+      if (!bt::NeuralDenoiseSrEngine::prewarm_model(mid, task, "", &pw_err))
+        return fail(pw_err.find("[MODEL_NOT_INSTALLED]") != std::string::npos ? RpcError::ModelNotInstalled : RpcError::RenderFailed, pw_err);
     }
-    if (!masks.empty()) bt::AneEngine::prewarm_for_specs(masks);
+    std::string pw_err;
+    if (!bt::AneEngine::prewarm_for_specs(masks, &pw_err))
+      return fail(pw_err.find("[MODEL_NOT_INSTALLED]") != std::string::npos ? RpcError::ModelNotInstalled : RpcError::RenderFailed, pw_err);
     std::ostringstream os;
     os << "{\"prewarm_ms\":" << (bt::now_ms() - t0)
        << ",\"models_requested\":" << models.size()

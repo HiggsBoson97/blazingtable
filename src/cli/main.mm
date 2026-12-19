@@ -414,14 +414,14 @@ AiPrewarmPlan plan_ai_prewarm(const bt::PipeState& st) {
 
 void run_ai_prewarm(const AiPrewarmPlan& plan) {
   if (plan.empty()) return;
-  if (plan.ansel) bt::NeuralDenoiseSrEngine::prewarm_model("ansel_raw_denoise", "ai_raw_denoise");
-  if (plan.scunet) bt::NeuralDenoiseSrEngine::prewarm_model("scunet_rgb_denoise", "ai_denoise");
+  if (plan.ansel) (void)bt::NeuralDenoiseSrEngine::prewarm_model("ansel_raw_denoise", "ai_raw_denoise");
+  if (plan.scunet) (void)bt::NeuralDenoiseSrEngine::prewarm_model("scunet_rgb_denoise", "ai_denoise");
   if (plan.sr_scale == 2u) {
-    bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_2x", "ai_upscale");
+    (void)bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_2x", "ai_upscale");
   } else if (plan.sr_scale == 4u) {
-    bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_4x", "ai_upscale");
+    (void)bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_4x", "ai_upscale");
   }
-  if (!plan.masks.empty()) bt::AneEngine::prewarm_for_specs(plan.masks);
+  if (!plan.masks.empty()) (void)bt::AneEngine::prewarm_for_specs(plan.masks);
 }
 
 int run_docs(int argc, char** argv) {

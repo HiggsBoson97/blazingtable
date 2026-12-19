@@ -65,7 +65,7 @@ class AneEngine {
 
   void clear_mask_cache();
 
-  static void prewarm_for_specs(const std::vector<AiMaskSpec>& specs);
+  static bool prewarm_for_specs(const std::vector<AiMaskSpec>& specs, std::string* err = nullptr);
 
  private:
   id<MTLDevice> device_;
