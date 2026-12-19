@@ -27,7 +27,9 @@ PY_SUITES_FAST := \
 	bench/test_p3_ui_overhaul.py \
 	bench/test_v050.py \
 	tests/test_p5_track1b.py \
-	tests/test_v094_mask_validation_and_perf.py
+	tests/test_v094_mask_validation_and_perf.py \
+	tests/test_p16_warm_ai.py \
+	tests/test_p16_wave2_oracles.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \
@@ -46,7 +48,9 @@ PY_SUITES_AI := \
 	tests/test_p5b_residual_fixes.py \
 	tests/test_p6_independent_blazingtable.py \
 	tests/test_v093_field_polish.py \
-	tests/test_v095_silicon_leap.py
+	tests/test_v095_silicon_leap.py \
+	tests/test_p16_warm_ai_coreml.py \
+	tests/test_p16_tile_seams.py
 
 PY_SUITES := $(PY_SUITES_FAST) $(PY_SUITES_AI)
 
