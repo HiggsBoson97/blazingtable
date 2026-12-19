@@ -9,6 +9,8 @@
 #import <dispatch/dispatch.h>
 
 #include "core/raster_mask_loader.h"
+#include "core/time_util.h"
+#include "silicon/ai_residency.h"
 #include "silicon/clip_bpe_tokenizer.h"
 #include "silicon/coreml_guard.h"
 #include "silicon/sam31_mask_engine.h"
@@ -42,11 +44,6 @@ constexpr uint32_t kSamFpn2Size = 72u;
 constexpr uint32_t kSamFpnC = 256u;
 constexpr uint32_t kSamNumQueries = 200u;
 constexpr uint32_t kBiRefSize = 1024u;
-
-double now_ms() {
-  using Clock = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
-}
 
 std::string model_not_installed_error(const std::string& model_id,
                                       const std::string& task,
@@ -998,49 +995,37 @@ struct CachedFrame {
   std::unordered_map<std::string, CachedPromptResult> prompt_cache;
 };
 
-// Process-wide cache of compiled/loaded CoreML models (strictly MLComputeUnitsCPUAndGPU)
-// so prewarmed models and multiple Sam31MaskEngine instances share loaded networks cleanly.
-struct SharedSam31ModelCache {
-  std::mutex mu;
-  std::unordered_map<std::string, MLModel*> models;
+// SAM 3.1 + BiRefNet model handles are owned by the ONE Warm-AI Residency
+// Controller (`silicon/ai_residency.h`): strictly MLComputeUnitsCPUAndGPU,
+// bounded by the Unified-Memory budget, paged out by LRU/idle policy. Every
+// inference call borrows a lease so an in-flight model is never evicted.
+// NEVER MLComputeUnitsAll (macOS 26.5 E5RT ANE compiler stalls >90s on ViT/BiRefNet).
+struct Sam31ModelLease {
+  AiModelLease residency;
+  MLModel* __strong model = nil;
+  explicit operator bool() const { return model != nil; }
+  void release() {
+    residency.reset();
+    model = nil;
+  }
 };
 
-SharedSam31ModelCache& shared_sam31_model_cache() {
-  static SharedSam31ModelCache* cache = new SharedSam31ModelCache();
-  return *cache;
-}
-
-MLModel* load_shared_mlmodelc_locked_or_load(const std::string& path,
-                                             const char* label,
-                                             std::string& err) {
-  const std::string key = "CPU_GPU|" + path;
-  {
-    auto& sc = shared_sam31_model_cache();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    auto it = sc.models.find(key);
-    if (it != sc.models.end() && it->second != nil) {
-      return it->second;
+bool acquire_sam31_model(const std::string& path, const std::string& model_id,
+                         const char* label, Sam31ModelLease& lease, std::string& err) {
+  lease.release();
+  AiModelSpec spec;
+  spec.model_id = model_id;
+  spec.task = "ai_mask";
+  spec.path = path;
+  spec.compute_units = "CPU_AND_GPU";
+  if (!AiResidency::acquire(spec, lease.residency, err)) {
+    if (err.empty()) {
+      err = std::string("Failed to load CoreML model '") + label + "' from '" + path + "'";
     }
+    return false;
   }
-
-  NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-  MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
-  // Strictly CPU_AND_GPU (Metal 4 GPU + AMX) per Phase 1 M4 finding:
-  // NEVER MLComputeUnitsAll (macOS 26.5 E5RT ANE compiler stalls >90s on ViT/BiRefNet).
-  cfg.computeUnits = MLComputeUnitsCPUAndGPU;
-  NSError* nserr = nil;
-  MLModel* model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&nserr];
-  if (!model || nserr) {
-    err = std::string("Failed to load CoreML model '") + label + "' from '" + path + "': " +
-          (nserr ? nserr.localizedDescription.UTF8String : "unknown error");
-    return nil;
-  }
-
-  auto& sc = shared_sam31_model_cache();
-  std::lock_guard<std::mutex> lk(sc.mu);
-  auto [it, inserted] = sc.models.emplace(key, model);
-  if (!inserted && it->second != nil) return it->second;
-  return model;
+  lease.model = (__bridge MLModel*)lease.residency.model();
+  return lease.model != nil;
 }
 
 struct Digest128 {
@@ -1414,10 +1399,6 @@ struct Sam31MaskEngine::Impl {
   std::mutex mu;
 
   ClipBpeTokenizer tokenizer;
-  MLModel* image_encoder = nil;
-  MLModel* text_encoder = nil;
-  MLModel* detector = nil;
-  MLModel* birefnet_v2 = nil;
 
   std::unordered_map<std::string, CachedText> text_cache;
   CachedFrame frame_cache;
@@ -1454,22 +1435,14 @@ struct Sam31MaskEngine::Impl {
     return validate_sam31_installed(err) && validate_birefnet_installed(err);
   }
 
-  MLModel* load_mlmodelc(const std::string& path, const char* label, std::string& err) {
-    return load_shared_mlmodelc_locked_or_load(path, label, err);
-  }
-
-  bool ensure_image_encoder_locked(std::string& err) {
-    if (image_encoder != nil) return true;
+  bool image_encoder_path_ok(std::string& err) const {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (paths.image_encoder_mlmodelc.empty() || !fs::exists(paths.image_encoder_mlmodelc, ec)) {
       err = model_not_installed_error("sam31", "ai_mask", paths.models_root);
       return false;
     }
-    @autoreleasepool {
-      image_encoder = load_mlmodelc(paths.image_encoder_mlmodelc, "SAM3.1_ImageEncoder_FP16", err);
-    }
-    return image_encoder != nil;
+    return true;
   }
 
   bool validate_text_detector_paths_locked(std::string& err) const {
@@ -1486,46 +1459,43 @@ struct Sam31MaskEngine::Impl {
     return true;
   }
 
-  bool ensure_detector_locked(std::string& err) {
-    if (!validate_text_detector_paths_locked(err)) return false;
-    if (detector != nil) return true;
-    @autoreleasepool {
-      detector = load_mlmodelc(paths.detector_mlmodelc, "SAM3.1_Detector_FP16", err);
-    }
-    return detector != nil;
+  bool acquire_image_encoder(std::string& err, Sam31ModelLease& lease) {
+    if (!image_encoder_path_ok(err)) return false;
+    return acquire_sam31_model(paths.image_encoder_mlmodelc, "sam31_image_encoder",
+                               "SAM3.1_ImageEncoder_FP16", lease, err);
   }
 
-  bool ensure_text_encoder_locked(std::string& err) {
+  bool acquire_detector(std::string& err, Sam31ModelLease& lease) {
+    if (!validate_text_detector_paths_locked(err)) return false;
+    return acquire_sam31_model(paths.detector_mlmodelc, "sam31_detector",
+                               "SAM3.1_Detector_FP16", lease, err);
+  }
+
+  bool acquire_text_encoder(std::string& err, Sam31ModelLease& lease) {
     if (!validate_text_detector_paths_locked(err)) return false;
     if (!tokenizer.is_loaded() && !tokenizer.load_vocab_gz(paths.bpe_vocab_gz, err)) {
       return false;
     }
-    @autoreleasepool {
-      if (!text_encoder) {
-        text_encoder = load_mlmodelc(paths.text_encoder_mlmodelc, "SAM3.1_TextEncoder_FP16", err);
-        if (!text_encoder) return false;
-      }
-    }
-    return true;
+    return acquire_sam31_model(paths.text_encoder_mlmodelc, "sam31_text_encoder",
+                               "SAM3.1_TextEncoder_FP16", lease, err);
   }
 
-  bool ensure_text_detector_locked(std::string& err) {
-    return ensure_detector_locked(err) && ensure_text_encoder_locked(err);
-  }
-
-  bool ensure_birefnet_model_locked(std::string& err) {
-    if (birefnet_v2 != nil) return true;
+  bool acquire_birefnet(std::string& err, Sam31ModelLease& lease) {
     if (!validate_birefnet_installed(err)) return false;
-    @autoreleasepool {
-      birefnet_v2 = load_mlmodelc(paths.birefnet_v2_mlmodelc, "birefnet_v2_lite_1024_fp16", err);
-    }
-    return birefnet_v2 != nil;
+    return acquire_sam31_model(paths.birefnet_v2_mlmodelc, "birefnet_v2",
+                               "birefnet_v2_lite_1024_fp16", lease, err);
   }
 
+  // Forces every required bundle to compile + load once, then drops the lease so
+  // the models stay resident (warm) and evictable under the budget policy.
   bool ensure_loaded_locked(std::string& err) {
-    return ensure_image_encoder_locked(err) &&
-           ensure_text_detector_locked(err) &&
-           ensure_birefnet_model_locked(err);
+    Sam31ModelLease lease;
+    if (!acquire_image_encoder(err, lease)) return false;
+    if (!acquire_detector(err, lease)) return false;
+    if (!acquire_text_encoder(err, lease)) return false;
+    if (!acquire_birefnet(err, lease)) return false;
+    lease.release();
+    return true;
   }
 
   bool ensure_frame_encoded_locked(const uint8_t* upright_px,
@@ -1547,6 +1517,9 @@ struct Sam31MaskEngine::Impl {
 
     out_cache_hit = false;
     const double t0 = now_ms();
+    Sam31ModelLease image_encoder_lease;
+    if (!acquire_image_encoder(err, image_encoder_lease)) return false;
+    MLModel* image_encoder = image_encoder_lease.model;
     @autoreleasepool {
       MLMultiArray* img_arr = make_sam31_image_array(upright_px, uw, uh, channels, is_bgra, err);
       if (!img_arr) return false;
@@ -1598,6 +1571,9 @@ struct Sam31MaskEngine::Impl {
     }
 
     const double t0 = now_ms();
+    Sam31ModelLease birefnet_lease;
+    if (!acquire_birefnet(err, birefnet_lease)) return false;
+    MLModel* birefnet_v2 = birefnet_lease.model;
     @autoreleasepool {
       CVPixelBufferRef pb = make_birefnet_pixelbuffer(upright_px, uw, uh, channels, is_bgra, err);
       if (!pb) return false;
@@ -1696,7 +1672,9 @@ struct Sam31MaskEngine::Impl {
         return true;
       }
 
-      if (!ensure_text_encoder_locked(err)) return false;
+      Sam31ModelLease text_encoder_lease;
+      if (!acquire_text_encoder(err, text_encoder_lease)) return false;
+      MLModel* text_encoder = text_encoder_lease.model;
 
       const auto ids = tokenizer.encode_32(prompt);
       NSError* nserr = nil;
@@ -1964,6 +1942,10 @@ struct Sam31MaskEngine::Impl {
 
     CachedText txt;
     if (!encode_text_locked(prompt, txt, err)) return false;
+
+    Sam31ModelLease detector_lease;
+    if (!acquire_detector(err, detector_lease)) return false;
+    MLModel* detector = detector_lease.model;
 
     @autoreleasepool {
       NSError* nserr = nil;
@@ -2389,28 +2371,34 @@ void Sam31MaskEngine::prewarm_for_specs(const Sam31ModelPaths& paths, const std:
     }
   }
 
-  CoreMlProcessLock coreml_lock;
+  // No CoreMlProcessLock on this thread: every worker's AiResidency::acquire()
+  // takes it itself (it is a per-thread recursive mutex + one flock), so holding
+  // it here while dispatch_group_wait() joins the workers would deadlock.
   @autoreleasepool {
     dispatch_group_t grp = dispatch_group_create();
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    auto spawn_load = [&](const std::string& p, const char* lbl) {
+    // Every prewarm load goes through the same residency controller the
+    // inference path uses, so the model id, compute units and cache key match
+    // exactly: a prewarmed model is a warm hit for the first photo.
+    auto spawn_load = [&](const std::string& p, const char* model_id, const char* lbl) {
       std::string p_copy = p;
       dispatch_group_async(grp, q, ^{
         @autoreleasepool {
           std::string ignored_err;
-          (void)load_shared_mlmodelc_locked_or_load(p_copy, lbl, ignored_err);
+          Sam31ModelLease lease;
+          (void)acquire_sam31_model(p_copy, model_id, lbl, lease, ignored_err);
         }
       });
     };
-    spawn_load(paths.image_encoder_mlmodelc, "SAM3.1_ImageEncoder_FP16");
+    spawn_load(paths.image_encoder_mlmodelc, "sam31_image_encoder", "SAM3.1_ImageEncoder_FP16");
     if (need_det && !paths.detector_mlmodelc.empty() && fs::exists(paths.detector_mlmodelc, ec)) {
-      spawn_load(paths.detector_mlmodelc, "SAM3.1_Detector_FP16");
+      spawn_load(paths.detector_mlmodelc, "sam31_detector", "SAM3.1_Detector_FP16");
     }
     if (need_biref && !paths.birefnet_v2_mlmodelc.empty() && fs::exists(paths.birefnet_v2_mlmodelc, ec)) {
-      spawn_load(paths.birefnet_v2_mlmodelc, "birefnet_v2_lite_1024_fp16");
+      spawn_load(paths.birefnet_v2_mlmodelc, "birefnet_v2", "birefnet_v2_lite_1024_fp16");
     }
     if (need_text_enc && !paths.text_encoder_mlmodelc.empty() && fs::exists(paths.text_encoder_mlmodelc, ec)) {
-      spawn_load(paths.text_encoder_mlmodelc, "SAM3.1_TextEncoder_FP16");
+      spawn_load(paths.text_encoder_mlmodelc, "sam31_text_encoder", "SAM3.1_TextEncoder_FP16");
     }
     dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
   }
@@ -2485,9 +2473,11 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
 
   CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (!impl_->ensure_image_encoder_locked(err)) return false;
-  if (mode_needs_text_detector(spec.mode) && !impl_->ensure_detector_locked(err)) return false;
-  if (mode_needs_birefnet(spec.mode) && !impl_->ensure_birefnet_model_locked(err)) return false;
+  // Fail loud on a missing bundle before any inference work. The resident
+  // handles themselves are borrowed per inference call from AiResidency.
+  if (!impl_->image_encoder_path_ok(err)) return false;
+  if (mode_needs_text_detector(spec.mode) && !impl_->validate_text_detector_paths_locked(err)) return false;
+  if (mode_needs_birefnet(spec.mode) && !impl_->validate_birefnet_installed(err)) return false;
 
   const uint64_t fkey = (frame_key != 0) ? frame_key
                                          : hash_frame_u8(upright_pixels, upright_w, upright_h, channels, is_bgra);
