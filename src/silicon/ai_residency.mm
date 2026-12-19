@@ -39,8 +39,8 @@ struct Entry {
   ~Entry() {
     if (!handle) return;
     // Deallocating a CoreML plan can touch the shared E5RT bundle cache, so it
-    // runs under the same cross-process lock that every load/inference holds.
-    // `CoreMlProcessLock` is re-entrant, so eviction from inside inference is safe.
+    // runs under the same cross-process lock that every load/eviction holds.
+    // `CoreMlProcessLock` is re-entrant for nested residency operations.
     CoreMlProcessLock coreml_lock;
     CFBridgingRelease(handle);
     handle = nullptr;

@@ -12,7 +12,7 @@
 namespace bt {
 
 // Cross-process + in-process re-entrant RAII guard around Apple CoreML / E5RT
-// model loading, bundle compilation, and inference.
+// model loading, bundle compilation, eviction, and deallocation (NOT warm inference).
 //
 // macOS CoreML E5RT compiles/caches `.mlmodelc` plans into a shared per-app
 // directory (`~/Library/Caches/blazingtable/com.apple.e5rt.e5bundlecache/`)

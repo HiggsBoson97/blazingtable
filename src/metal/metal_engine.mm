@@ -1,7 +1,6 @@
 #import "metal/metal_engine.h"
 #include "core/raster_mask_loader.h"
 #include "core/time_util.h"
-#include "silicon/coreml_guard.h"
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
@@ -1751,11 +1750,6 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                           state.ane.rgb_denoise.enabled || state.ane.upscale.enabled || any_inst_ai_mask;
   const bool has_hdr_or_edr = state.colorout.hdr_gainmap || state.colorout.hdr_pq ||
                               state.colorout.edr_linear || state.colorout.clipping_zebras || drawable_tex != nil;
-
-  std::unique_ptr<CoreMlProcessLock> render_coreml_lock;
-  if (has_ai_ops || state.ane.raw_denoise.enabled) {
-    render_coreml_lock = std::make_unique<CoreMlProcessLock>();
-  }
 
   @autoreleasepool {
     ctx.cb = [queue_ commandBuffer];

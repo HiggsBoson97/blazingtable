@@ -21,6 +21,7 @@
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/media_export.h"
+#include "silicon/neural_denoise_sr.h"
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
@@ -177,6 +178,9 @@ struct DecodedItem {
   bt::LoadedRaw raw;
   size_t dec_bytes = 0;
   bool ok = false;
+  bool ansel_done = false;
+  double ansel_ms = 0.0;
+  bool model_missing = false;
 };
 
 namespace {
@@ -520,8 +524,6 @@ int run_batch(int argc, char** argv) {
           return kExitBackendUnavailable;
         }
       }
-      dispatch_group_wait(prewarm_group, DISPATCH_TIME_FOREVER);
-
       const size_t n_jobs = jobs.size();
       const int n_out_slots = std::max(1, std::min<int>(kOutRing, int(n_jobs)));
       // Lazy zero-copy Shared output ring slots (sized on demand to exact export
@@ -530,6 +532,15 @@ int run_batch(int argc, char** argv) {
       std::deque<int> free_out_slots;
       for (int s = 0; s < n_out_slots; ++s) {
         free_out_slots.push_back(s);
+      }
+
+      bool any_stage2a_ansel = false;
+      for (const auto& st : parsed_states) {
+        if (st.ane.raw_denoise.enabled && st.ane.raw_denoise.strength > 1e-6f &&
+            st.ane.raw_denoise.blend > 1e-6f && !st.hotpixels.enabled) {
+          any_stage2a_ansel = true;
+          break;
+        }
       }
 
       ByteBudget dec_budget(kMaxDecBytes);
@@ -557,7 +568,8 @@ int run_batch(int argc, char** argv) {
       auto* missing_flag_p = &any_model_missing;
       const float req_quality = float(quality) / 100.0f;
 
-      // Launch Stage 1: concurrent byte-bounded CPU RAW decode pool
+      // Launch Stage 1 BEFORE waiting on CoreML prewarm so initial CPU LibRaw
+      // decode overlaps with model loading.
       const int n_dec = std::max(1, std::min<int>(std::clamp(parallel_workers, 2, 6), int(n_jobs)));
       dispatch_group_t dec_group = dispatch_group_create();
       for (int t = 0; t < n_dec; ++t) {
@@ -594,18 +606,123 @@ int run_batch(int argc, char** argv) {
         });
       }
 
-      // Stage 2: Async double-buffered Metal 4 GPU dispatcher on main thread
+      dispatch_group_wait(prewarm_group, DISPATCH_TIME_FOREVER);
+
+      // Optional Stage 2a: single dedicated ANE lane (concurrency=1) for
+      // ai_raw_denoise (Ansel). Disabled completely when no job needs Ansel so
+      // pure Metal and non-Ansel batches stay on the untouched 2-lane path.
+      std::unique_ptr<bt::NeuralDenoiseSrEngine> ane_neural;
+      std::mutex ane_mtx;
+      std::deque<DecodedItem> ane_q;
+      dispatch_semaphore_t sem_ane_space = nil;
+      dispatch_semaphore_t sem_ane_ready = nil;
+      dispatch_group_t ane_group = nil;
+      if (any_stage2a_ansel) {
+        ane_neural = std::make_unique<bt::NeuralDenoiseSrEngine>();
+        sem_ane_space = dispatch_semaphore_create(2);
+        sem_ane_ready = dispatch_semaphore_create(0);
+        ane_group = dispatch_group_create();
+        auto* ane_neural_p = ane_neural.get();
+        auto* ane_mtx_p = &ane_mtx;
+        auto* ane_q_p = &ane_q;
+        dispatch_group_async(ane_group, dec_queue, ^{
+          for (size_t a_idx = 0; a_idx < n_jobs; ++a_idx) {
+            dispatch_semaphore_wait(sem_dec_ready, DISPATCH_TIME_FOREVER);
+            @autoreleasepool {
+              DecodedItem item;
+              {
+                std::lock_guard<std::mutex> lk(*dec_mtx_p);
+                item = std::move(dec_q_p->front());
+                dec_q_p->pop_front();
+              }
+              const size_t i = item.job_i;
+              const bt::PipeState& st = states_ptr[i];
+              const uint32_t raw_w = item.raw.info.raw_width;
+              const uint32_t raw_h = item.raw.info.raw_height;
+              const size_t raw_bytes = size_t(raw_w) * size_t(raw_h) * sizeof(uint16_t);
+              const bool can_stage2a_ansel =
+                  item.ok && !item.raw.info.is_rgb_input && !st.hotpixels.enabled &&
+                  st.ane.raw_denoise.enabled && st.ane.raw_denoise.strength > 1e-6f &&
+                  st.ane.raw_denoise.blend > 1e-6f &&
+                  item.raw.raw_buffer != nil &&
+                  item.raw.raw_buffer.storageMode == MTLStorageModeShared &&
+                  raw_w >= 8u && raw_h >= 8u &&
+                  size_t(item.raw.raw_buffer.length) >= raw_bytes;
+              if (can_stage2a_ansel) {
+                id<MTLBuffer> denoised_buf =
+                    [dev newBufferWithLength:raw_bytes options:MTLResourceStorageModeShared];
+                if (denoised_buf == nil) {
+                  std::fprintf(stderr, "job %d: cannot allocate %zu-byte Ansel buffer\n",
+                               jobs_ptr[i].idx, raw_bytes);
+                  item.ok = false;
+                } else {
+                  bt::RawImageInfo eff_info = item.raw.info;
+                  if (st.rawprepare.override_levels) {
+                    for (int c = 0; c < 4; ++c) eff_info.black[c] = st.rawprepare.black[c];
+                    eff_info.white = st.rawprepare.white;
+                  }
+                  std::string ansel_bk;
+                  double ansel_ms = 0.0;
+                  std::string aerr;
+                  const bool ok_a = ane_neural_p->run_ansel_raw_denoise_u16(
+                      static_cast<const uint16_t*>(item.raw.raw_buffer.contents),
+                      static_cast<uint16_t*>(denoised_buf.contents),
+                      raw_w, raw_h, eff_info, st.ane.raw_denoise, ansel_bk, ansel_ms, aerr);
+                  if (!ok_a) {
+                    if (aerr.find("[MODEL_NOT_INSTALLED]") != std::string::npos) {
+                      item.model_missing = true;
+                      missing_flag_p->store(true);
+                      std::fprintf(stderr, "error[MODEL_NOT_INSTALLED] job %d: %s\n",
+                                   jobs_ptr[i].idx, aerr.c_str());
+                    } else {
+                      std::fprintf(stderr, "job %d: ai_raw_denoise failed: %s\n",
+                                   jobs_ptr[i].idx, aerr.c_str());
+                    }
+                    item.ok = false;
+                  } else {
+                    item.raw.raw_buffer = denoised_buf;
+                    const size_t new_bytes = size_t(denoised_buf.length);
+                    dec_budget_p->adjust(item.dec_bytes, new_bytes);
+                    item.dec_bytes = new_bytes;
+                    item.ansel_done = true;
+                    item.ansel_ms = ansel_ms;
+                  }
+                }
+              }
+              // Bounded handoff without touching dec_budget (avoids --budget-mb 2 deadlock).
+              dispatch_semaphore_wait(sem_ane_space, DISPATCH_TIME_FOREVER);
+              {
+                std::lock_guard<std::mutex> lk(*ane_mtx_p);
+                ane_q_p->push_back(std::move(item));
+              }
+              dispatch_semaphore_signal(sem_ane_ready);
+            }
+          }
+        });
+      }
+
+      // Stage 2b: Async double-buffered Metal 4 GPU + GPU-AI dispatcher on main thread
       auto* out_mtx_p = &out_mtx;
       auto* free_slots_p = &free_out_slots;
       auto* out_ring_p = out_ring.data();
 
       for (size_t done_sub = 0; done_sub < n_jobs; ++done_sub) {
-        dispatch_semaphore_wait(sem_dec_ready, DISPATCH_TIME_FOREVER);
         DecodedItem item;
-        {
-          std::lock_guard<std::mutex> lk(dec_mtx);
-          item = std::move(dec_q.front());
-          dec_q.pop_front();
+        if (any_stage2a_ansel) {
+          dispatch_semaphore_wait(sem_ane_ready, DISPATCH_TIME_FOREVER);
+          {
+            std::lock_guard<std::mutex> lk(ane_mtx);
+            item = std::move(ane_q.front());
+            ane_q.pop_front();
+          }
+          dispatch_semaphore_signal(sem_ane_space);
+        } else {
+          dispatch_semaphore_wait(sem_dec_ready, DISPATCH_TIME_FOREVER);
+          {
+            std::lock_guard<std::mutex> lk(dec_mtx);
+            item = std::move(dec_q.front());
+            dec_q.pop_front();
+          }
         }
         const size_t i = item.job_i;
         const size_t item_dec_bytes = item.dec_bytes;
@@ -613,6 +730,8 @@ int run_batch(int argc, char** argv) {
         m.idx = jobs_ptr[i].idx;
         m.wf_idx = jobs_ptr[i].wf_idx;
         if (!item.ok) {
+          m.load_ms = item.raw.info.load_ms;
+          m.total_ms = m.load_ms;
           dec_budget.release(item_dec_bytes);
           dispatch_semaphore_signal(sem_dec_space);
           continue;
@@ -682,6 +801,16 @@ int run_batch(int argc, char** argv) {
         const int lane = int(done_sub & 1);
         dispatch_semaphore_wait(sem_gpu_lane[lane], DISPATCH_TIME_FOREVER);
 
+        const bool stage2a_done = item.ansel_done;
+        const double stage2a_ms = item.ansel_ms;
+        bt::PipeState eff_state_local;
+        const bt::PipeState* submit_state = &states_ptr[i];
+        if (stage2a_done) {
+          eff_state_local = states_ptr[i];
+          eff_state_local.ane.raw_denoise.enabled = false;
+          submit_state = &eff_state_local;
+        }
+
         gpu_engines[lane].set_preloaded_raw(std::move(item.raw));
         id<MTLBuffer> target_buf = out_ring_p[out_slot];
         dispatch_semaphore_t lane_sem = sem_gpu_lane[lane];
@@ -689,11 +818,11 @@ int run_batch(int argc, char** argv) {
         std::string gerr;
         dispatch_group_enter(export_group);
         bool sub_ok = gpu_engines[lane].submit_async(
-            states_ptr[i], vp_w, vp_h, is16, target_buf,
+            *submit_state, vp_w, vp_h, is16, target_buf,
             ^(const bt::PipeStats& st) {
               // GPU done! Immediately release GPU lane & decode budget/slot so next RAW runs with ZERO gap!
               met_ptr[i].gpu_ms = st.gpu_ms;
-              met_ptr[i].pipe_ms = st.wall_ms;
+              met_ptr[i].pipe_ms = stage2a_ms + st.wall_ms;
               met_ptr[i].dispatches = st.dispatch_count;
               dispatch_semaphore_signal(lane_sem);
               dec_budget_p->release(item_dec_bytes);
@@ -772,6 +901,9 @@ int run_batch(int argc, char** argv) {
       }
 
       dispatch_group_wait(dec_group, DISPATCH_TIME_FOREVER);
+      if (any_stage2a_ansel) {
+        dispatch_group_wait(ane_group, DISPATCH_TIME_FOREVER);
+      }
       dispatch_group_wait(export_group, DISPATCH_TIME_FOREVER);
     }
 
