@@ -69,15 +69,26 @@ Registry& registry() {
   return *r;
 }
 
+uint64_t resident_bytes_locked(const Registry& reg);
+uint64_t evict_lru_locked(Registry& reg, std::vector<std::shared_ptr<Entry>>& doomed);
+
 // Type-erased pin held by `AiModelLease`: keeps the entry alive and unpins on
 // destruction, so a model can never be evicted while inference is using it.
 struct LeasePin {
   std::shared_ptr<Entry> entry;
   ~LeasePin() {
-    auto& reg = registry();
-    std::lock_guard<std::recursive_mutex> lk(reg.mu);
-    if (entry->pins > 0) --entry->pins;
-    entry->last_used_ms = now_ms();
+    std::vector<std::shared_ptr<Entry>> doomed;
+    {
+      auto& reg = registry();
+      std::lock_guard<std::recursive_mutex> lk(reg.mu);
+      if (entry->pins > 0) --entry->pins;
+      entry->last_used_ms = now_ms();
+      if (entry->pins == 0 &&
+          resident_bytes_locked(reg) > reg.budget_mb * 1024ull * 1024ull) {
+        evict_lru_locked(reg, doomed);
+      }
+    }
+    doomed.clear();
   }
 };
 
@@ -255,12 +266,17 @@ bool AiResidency::acquire(const AiModelSpec& spec, AiModelLease& lease, std::str
     auto it = reg.entries.find(key);
     if (it != reg.entries.end() && it->second && it->second->handle) {
       auto e = it->second;
-      e->hits++;
-      e->last_used_ms = now_ms();
-      e->pins++;
-      reg.hits++;
-      lease.attach(make_pin(e), e->handle, e->spec.model_id, e->spec.path, 0.0, true);
-      return true;
+      const double now = now_ms();
+      const bool expired = (reg.idle_sec > 0 && e->pins == 0 &&
+                            (now - e->last_used_ms) > double(reg.idle_sec) * 1000.0);
+      if (!expired) {
+        e->hits++;
+        e->last_used_ms = now;
+        e->pins++;
+        reg.hits++;
+        lease.attach(make_pin(e), e->handle, e->spec.model_id, e->spec.path, 0.0, true);
+        return true;
+      }
     }
   }
 

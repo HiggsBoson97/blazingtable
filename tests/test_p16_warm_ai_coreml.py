@@ -392,6 +392,57 @@ def test_batch_warm_ai(tmp: Path) -> None:
         check(f"batch_frame{i}_matches_cold_render", rc == 0 and ok, detail)
 
 
+def test_idle_ttl_direct_acquire_without_status(tmp: Path) -> None:
+    dngs = [make_dng(tmp, f"ttl_direct{i}.dng") for i in range(2)]
+    s = Session(str(tmp / "ttl_direct_store"), extra=("--ai-idle-sec", "1"))
+    try:
+        denoise = {"op": "ai_raw_denoise", "params": {"strength": 0.8, "blend": 1.0}}
+        for i, dng in enumerate(dngs):
+            doc = f"td{i}"
+            opened = s.rpc("doc.open", {"doc": doc, "path": str(dng)})
+            check(f"ttl_direct_open_{i}", "error" not in opened, json.dumps(opened)[:200])
+            ops = ([{"op": "exposure", "params": {"ev": 0.25}}] if i else []) + [denoise]
+            applied = s.rpc("grade.apply", {"doc": doc, "expect_head": "*", "ops": ops})
+            check(f"ttl_direct_apply_{i}", "error" not in applied, json.dumps(applied)[:200])
+            r = s.rpc("render", {"doc": doc, "output": {"format": "png", "bit_depth": 8}})
+            check(f"ttl_direct_render_{i}", "error" not in r and (r.get("result") or {}).get("width", 0) > 0, json.dumps(r)[:200])
+            cache = cache_of(r)
+            if i == 0:
+                check("ttl_direct_initial_load", cache.get("loads") == 1 and cache.get("evictions_idle") == 0, json.dumps(cache))
+                time.sleep(1.6)
+            else:
+                check("ttl_direct_expired_reloads", cache.get("evictions_idle", 0) >= 1 and cache.get("loads") == 2 and cache.get("hits") == 0, json.dumps(cache))
+    finally:
+        s.close()
+
+
+def test_oversized_single_model_evicts_on_lease_drop(tmp: Path) -> None:
+    dng = make_dng(tmp, "oversize.dng")
+    cold, warm = tmp / "cold_oversize.png", tmp / "warm_oversize.png"
+    rc, _, err = run([CLI, "render", dng, cold, "--out-ext", "png", "--bpp", "8",
+                      "--ai-raw-denoise", "0.8", "--ai-raw-blend", "1.0", "--overwrite"])
+    check("oversize_cold_render", rc == 0 and cold.is_file(), f"rc={rc} {err[-200:]}")
+    s = Session(str(tmp / "oversize_store"), extra=("--ai-cache-mb", "1"))
+    try:
+        r = s.rpc("doc.open", {"doc": "ov0", "path": str(dng)})
+        check("oversize_open", "error" not in r, json.dumps(r)[:200])
+        r = s.rpc("grade.apply", {"doc": "ov0", "expect_head": "*", "ops": [
+            {"op": "ai_raw_denoise", "params": {"strength": 0.8, "blend": 1.0}}]})
+        check("oversize_apply", "error" not in r, json.dumps(r)[:200])
+        r = s.rpc("render", {"doc": "ov0", "out_path": str(warm),
+                             "output": {"format": "png", "bit_depth": 8}})
+        check("oversize_render", "error" not in r and (r.get("result") or {}).get("width", 0) > 0, json.dumps(r)[:200])
+        ok, detail = pixels_equal(cold, warm)
+        check("oversize_cold_warm_0lsb", ok, detail)
+        cache = cache_of(r)
+        check("oversize_evicts_on_lease_drop", cache.get("over_budget") is False
+              and cache.get("resident_models") == 0
+              and cache.get("resident_bytes", float("inf")) <= cache.get("budget_bytes", 0)
+              and cache.get("evictions_lru", 0) >= 1, json.dumps(cache))
+    finally:
+        s.close()
+
+
 def main() -> int:
     if not models_installed():
         print("[FAIL] CoreML models are not installed: run 'blazingtable models install'",
@@ -404,6 +455,8 @@ def main() -> int:
         test_render_session_parity(tmp)
         test_forced_lru_eviction(tmp)
         test_idle_ttl_eviction(tmp)
+        test_idle_ttl_direct_acquire_without_status(tmp)
+        test_oversized_single_model_evicts_on_lease_drop(tmp)
         test_batch_warm_ai(tmp)
     print(f"P16_WARM_AI_COREML pass={PASS} fail={FAIL}")
     return 1 if FAIL else 0
