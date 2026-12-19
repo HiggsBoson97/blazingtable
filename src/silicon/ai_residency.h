@@ -13,8 +13,9 @@
 //   * `idle_sec` elapses with no use -> the idle model is evicted,
 //   * an explicit `AiResidency::evict()`.
 //
-// Nothing here weakens a safety invariant: the caller still takes
-// `CoreMlProcessLock` around compilation and inference, `compute_units` is part
+// Nothing here weakens a safety invariant: `AiResidency` takes
+// `CoreMlProcessLock` around model load/compile/eviction/deallocation (warm
+// `predictionFromFeatures:` runs lock-free for ANE||GPU overlap), `compute_units` is part
 // of the cache key so a `CPU_AND_GPU` model can never alias an `ALL` one, and a
 // missing bundle still fails loudly with `[MODEL_NOT_INSTALLED]`.
 //

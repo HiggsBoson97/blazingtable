@@ -12,7 +12,6 @@
 #include "core/time_util.h"
 #include "silicon/ai_residency.h"
 #include "silicon/clip_bpe_tokenizer.h"
-#include "silicon/coreml_guard.h"
 #include "silicon/sam31_mask_engine.h"
 
 #include <arm_neon.h>
@@ -2324,7 +2323,6 @@ bool Sam31MaskEngine::validate_installed(std::string& err) const {
 }
 
 bool Sam31MaskEngine::ensure_loaded(std::string& err) {
-  CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
   return impl_->ensure_loaded_locked(err);
 }
@@ -2491,7 +2489,6 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
     }
   }
 
-  CoreMlProcessLock coreml_lock;
   std::lock_guard<std::mutex> lk(impl_->mu);
   // Fail loud on a missing bundle before any inference work. The resident
   // handles themselves are borrowed per inference call from AiResidency.
@@ -2511,7 +2508,7 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
   uint32_t work_w = kSamMaskSize, work_h = kSamMaskSize;
   std::vector<float> work_mask;
 
-  const double t_prompt0 = now_ms();
+  double t_prompt0 = now_ms();
   auto union_prompts = [&](const std::vector<std::pair<std::string, float>>& prompts,
                            std::vector<float>& dst_288) -> bool {
     dst_288.assign(size_t(kSamMaskSize) * kSamMaskSize, 0.0f);
@@ -2546,6 +2543,7 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
                                        out.birefnet_ms, err)) {
       return false;
     }
+    t_prompt0 = now_ms();
     std::vector<float> sam_person;
     if (!union_prompts({{"person", 0.35f}}, sam_person)) return false;
     work_w = kBiRefSize;
@@ -2604,6 +2602,7 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
                                        out.birefnet_ms, err)) {
       return false;
     }
+    t_prompt0 = now_ms();
     std::vector<float> sam_hair, sam_headwear, sam_fg_excl;
     if (!union_prompts({{"hair", 0.34f}}, sam_hair)) return false;
     if (!union_prompts({{"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.32f}, {"cap", 0.36f}, {"hood", 0.32f}}, sam_headwear)) return false;
@@ -2640,6 +2639,7 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
                                        out.birefnet_ms, err)) {
       return false;
     }
+    t_prompt0 = now_ms();
     std::vector<float> sam_clothes, sam_headwear, sam_person;
     if (!union_prompts({{"jacket", 0.35f}, {"coat", 0.35f}, {"shirt", 0.35f},
                         {"sweater", 0.35f}, {"dress", 0.35f}, {"pants", 0.35f}, {"scarf", 0.35f}}, sam_clothes)) {

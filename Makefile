@@ -50,7 +50,8 @@ PY_SUITES_AI := \
 	tests/test_v093_field_polish.py \
 	tests/test_v095_silicon_leap.py \
 	tests/test_p16_warm_ai_coreml.py \
-	tests/test_p16_tile_seams.py
+	tests/test_p16_tile_seams.py \
+	tests/test_p17_heterogeneous_overlap.py
 
 PY_SUITES := $(PY_SUITES_FAST) $(PY_SUITES_AI)
 

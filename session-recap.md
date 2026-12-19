@@ -4,57 +4,72 @@ Updated at the end of every merged package. It is the one file a new agent reads
 
 ## Current state
 
-- **Engine version:** `0.9.6` (unchanged in this package: `v0.9.6` is pinned, Wave 2 hardening lands on top).
+- **Engine version:** `0.9.6` (pinned, unchanged on top of `v0.9.6` / `p16` Warm-AI baseline).
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `feat/p16-warm-ai-shoot-and-polish` (Waves 1 and 2 of
-  `p16-warm-ai-shoot-and-polish`).
+- **Branch/worktree for this package:** `feat/p17-ai-quant-and-overlap` (`p17-ai-quant-and-overlap`, built on `d037535`).
 
-## What this package changed (on top of `v0.9.6`)
+## What this package changed (p17-ai-quant-and-overlap)
 
-1. **Persistent Warm-AI Shoot Session Mode.** `src/silicon/ai_residency.*` is now the ONE owner of
-   every resident CoreML `MLModel*` (`Ansel`, `SCUNet`, `RealPLKSR` 2x/4x, `SAM 3.1`
-   ImageEncoder/TextEncoder/Detector, `BiRefNet v2`). `NeuralDenoiseSrEngine` and `Sam31MaskEngine`
-   borrow a lease per inference call instead of keeping opaque process-wide maps; a lease pins the
-   model against eviction, and the cache is bounded by `--ai-cache-mb` (default 2048 MiB, LRU
-   eviction of the coldest idle model) plus an idle TTL `--ai-idle-sec` (default 600 s, 0 = never),
-   with live RSS (`mach_task_basic_info`). `CoreMlProcessLock` and
-   `MLComputeUnitsCPUAndGPU` for SAM/BiRefNet are unchanged, and missing weights still fail loud
-   with `[MODEL_NOT_INSTALLED]` (exit `4`).
-2. **One unified surface, no second CLI.** `blazingtable agent` / `StudioKernel` gained
-   `ai.cache_status`, `ai.prewarm` and `ai.evict` (registered in `studio_methods_json()` so
-   `agent --describe` is the authority) plus `--ai-cache-mb` / `--ai-idle-sec`.
-   `blazingtable batch` prewarms the shoot's CoreML models once (overlapped with Metal init) through
-   the shared `bt::cli::AiPrewarmPlan` (`src/cli/main.mm`, the same helper `render` uses), keeps
-   them warm across frames, reports `ai_cache` in `--json`, and accepts `--budget-mb N` to force
-   the decode/export `ByteBudget` cap. `render` (incl. multi-input and `--session`),
-   `batch`, `agent` and the legacy `src/core/daemon.mm` warm session all share the one controller;
-   `render --log-json`, the daemon response, the RPC `render`/`doc.inspect` results and
-   `batch --json` embed the same `ai_cache` telemetry. The render `ai` block also splits mask time
-   into `mask_image_encoder_ms` / `mask_prompt_ms` / `mask_birefnet_ms`.
-3. **Wave 2 hygiene.** `src/core/time_util.h` (`bt::now_ms()`) replaces the nine duplicated
-   `now_ms` / `now_ms_d` / `now_ms_s` / `now_ms_local` copies. `Formula/blazingtable.rb` pins
-   the `v0.9.6` tarball `sha256 9369c15a…83bb`.
-4. **Wave 2 behavioral oracles** (wired into the Makefile, so `check_repo_parity.py` sees 0 orphans):
-   `tests/test_p16_wave2_oracles.py` (CI-safe: EXIF 1/3/6/8 upright placement + exact rotation
-   permutations, forced `batch --parallel 2 --budget-mb 2` throttle/drain with byte-identical
-   outputs, strict JSON + contract exit codes under `BLAZINGTABLE_MODELS=<empty>` for
-   render/batch/agent/cull/models, PNG16 `iCCP`+`eXIf` on flat and noisy exports),
-   `tests/test_p16_warm_ai.py` (CI-safe: `ai.*` method catalogue, `--ai-cache-mb`/`--ai-idle-sec`
-   validation, typed JSON-RPC errors, `ai_cache` telemetry in `render`/`batch`),
-   `tests/test_p16_warm_ai_coreml.py` (CoreML: frame-2..N zero reloads + cache hits, cold-vs-warm
-   `0 LSB` pixels and `IoU 1.0` masks, forced LRU eviction under a 200 MiB cap with byte-identical
-   pixels, idle-TTL eviction and clean reload, `batch` prewarm parity),
-   `tests/test_p16_tile_seams.py` (CoreML: SCUNet 256 px and RealPLKSR 2x/4x 512 px tile-seam
-   curvature oracle + cold-vs-warm `0 LSB`).
+1. **Track A CoreML quantization ceiling (no model weights changed).** Probed 54 variants across all
+   5 production CoreML models (`ansel_raw_denoise`, `scunet_rgb_denoise`, `birefnet_v2`,
+   `realplksr_2x`, `SAM3.1_ImageEncoder_FP16`) on Apple M4: `0/5 KEEP`, FP16 retained everywhere.
+   `SAM3.1_ImageEncoder_FP16` is GPU compute-bound (1,592/1,592 ops; 3.3× smaller INT4 weights cut
+   latency only 2.3%); INT8/INT4 on `ALL` bounced 128 `linear` ops to GPU (0.58–0.59× ping-pong);
+   `realplksr_2x` `ALL` cleared speed (1.12×) but failed quality (`KILL_QUALITY`, min PSNR 40.90 dB,
+   max p99 ΔE 8.17).
+2. **`CoreMlProcessLock` narrowed to load / compile / evict / destroy.** Verified every
+   `modelWithContentsOfURL`, `CFBridgingRetain`, and `CFBridgingRelease` in `src/` lives inside
+   `src/silicon/ai_residency.mm`. Removed warm-inference locks in `src/metal/metal_engine.mm`,
+   `src/silicon/neural_denoise_sr.mm`, and `src/silicon/sam31_mask_engine.mm` (`ensure_loaded` +
+   `compute_mask_internal`, fixing a latent lock-order inversion) and updated lock comments in
+   `src/silicon/coreml_guard.h` and `src/silicon/ai_residency.{h,mm}`. `MLComputeUnitsCPUAndGPU`
+   for SAM/BiRefNet remains unchanged.
+3. **Decoupled 4-stage heterogeneous batch pipeline (`src/cli/batch_cli.mm`, `parallel > 1`).**
+   Starts Stage 1 CPU LibRaw decode before waiting on CoreML prewarm. When any job needs
+   `ai_raw_denoise` (strength > 0, blend > 0, no `hotpixels`), spawns one dedicated Stage 2a ANE
+   lane (concurrency=1) running Ansel concurrently with Stage 2b GPU Metal + SAM 3.1/SCUNet/RealPLKSR
+   and Stage 3 export. Pure Metal and non-Ansel batches stay untouched on the 2-lane path. Stage 2a
+   mirrors `rawprepare.override_levels`, adjusts `dec_budget` in place without calling `acquire`,
+   passes a local `raw_denoise.enabled = false` copy to Stage 2b, and fails loudly with exit `4` /
+   `[MODEL_NOT_INSTALLED]` on missing weights.
+4. **`mask_prompt_ms` telemetry fix (`src/silicon/sam31_mask_engine.mm`).** Reset
+   `t_prompt0 = now_ms()` after `ensure_birefnet_locked(...)` returns in `subject`/`background`,
+   `hair`, and `clothes`, eliminating BiRefNet double-counting (on `_DSC0003.ARW` `subject`,
+   `sum - mask_ms` went from `+358.7 ms` to `-61.8 ms`; `hair`: `-60.9 ms`).
+5. **Behavioral CoreML oracle suite (`tests/test_p17_heterogeneous_overlap.py`, wired in `Makefile`
+   `PY_SUITES_AI`).** 22/22 pass on synthetic DNGs (max 2 concurrent renders): W4/W5/mixed+`hotpixels`/
+   `--budget-mb 2` 0-LSB parity (`p=1` vs `p=2`), `ai_cache.loads` parity, fail-loud exit `4` /
+   `[MODEL_NOT_INSTALLED]` on Stage 2a, honest `mask_prompt_ms` telemetry, and 2-process lock-free
+   warm inference safety.
+6. **Apple M4 A/B (5 Sony A7 II RAW frames, 2400 px PNG16, warm `r2`):**
 
-## Wave 2 hardening and verification
+   | Workload | `p=1` (ms) | `p=2` (ms) | Speedup vs `p=1` | Speedup vs pre-fix `p=2` | Peak RSS | Parity |
+   |---|---:|---:|---:|---:|---:|---|
+   | W1 `pure_metal_png16` | 293.9 | 205.1 | `1.433×` | — | 418.1 MB | `0 LSB` |
+   | W2 `ansel_png16` | 7,011.8 | 6,786.4 | `1.033×` | — | 1,361.0 MB | `0 LSB` |
+   | W3 `sam_subject_png16` | 12,847.3 | 12,804.5 | `1.003×` | — | 2,118.5 MB | `0 LSB` |
+   | W4 `ansel_plus_sam_subject_png16` | 19,717.9 | 14,819.4 | **`1.331×`** | `1.313×` (19,452.7 ms) | 2,850.1 MB | `0 LSB` |
+   | W5 `ansel_plus_scunet_png16` | 67,438.6 | 63,177.9 | **`1.067×`** | `1.059×` (66,927.0 ms) | 1,656.6 MB | `0 LSB` |
 
-- Typed fail-loud prewarm errors and open-document prewarm merge; idle TTL is reaped on warm hits and over-budget models are evicted after lease release. EXIF 1/3/6/8 AI-mask alignment oracle reports IoU 1.000000.
-- Apple M4, five 2400 px Sony A7 II RAW frames: cold CLI median [range] versus warm agent frames 2–5 end-to-end / render-only ms: Ansel 1467.1 [1457.6, 1483.3] versus 1447.4 [1439.7, 1504.9] / 1400.1 [1397.1, 1461.9]; SAM 3210.3 [3163.7, 3988.7] versus 2731.6 [2729.8, 2743.0] / 2689.0 [2687.1, 2695.4]. Batch amortized 1401.96 / 2776.92 ms per photo.
-- Post-close RSS MiB over frames: Ansel 1102.0, 1108.3, 1110.3, 1114.8, 1117.8; SAM 1561.1, 1621.2, 1625.6, 1628.0, 1629.8. Growth slows but five samples do not prove a plateau. Pixel comparisons 5/5 identical for each warm arm, masks 5/5 identical (0 LSB, IoU 1.0).
-- Cold median load versus agent median inference: Ansel 30.1 vs 1280.8 ms; SAM 318.9 vs 2605.4 ms. Inference limits wall-clock gains despite no additional loads on frames 2–5. Resident bytes estimate bundle sizes, not CoreML allocation. Benchmark details and final gate results belong in the shared handoff.
+## Prior baseline on v0.9.6 (p16 Warm-AI Shoot Mode)
+
+- Established `src/silicon/ai_residency.*` as the ONE owner of resident CoreML `MLModel*` leases
+  (LRU `--ai-cache-mb` default 2048 MiB, idle TTL `--ai-idle-sec` default 600 s, live RSS via
+  `mach_task_basic_info`); `MLComputeUnitsCPUAndGPU` for SAM/BiRefNet and fail-loud
+  `[MODEL_NOT_INSTALLED]` (exit `4`) are retained, while `CoreMlProcessLock` is now narrowed by
+  `p17` above.
+- Unified `ai.cache_status`, `ai.prewarm`, and `ai.evict` RPCs (`studio_methods_json()`),
+  `batch` prewarm via shared `bt::cli::AiPrewarmPlan` + `--budget-mb`, `ai_cache` telemetry across
+  `render`/`batch`/`agent`/`daemon`, split mask timings
+  (`mask_image_encoder_ms` / `mask_prompt_ms` / `mask_birefnet_ms`), `src/core/time_util.h`
+  (`bt::now_ms()`), and the `v0.9.6` `Formula/blazingtable.rb` pin (`sha256 9369c15a…83bb`).
+- Added the 4 `test_p16_*` suites (`test_p16_wave2_oracles.py`, `test_p16_warm_ai.py`,
+  `test_p16_warm_ai_coreml.py`, `test_p16_tile_seams.py`). Wave 2 verification on Apple M4
+  (5× 2400 px Sony A7 II RAWs): EXIF 1/3/6/8 mask IoU `1.000000`, warm agent frames 2–5
+  end-to-end / render-only medians Ansel `1447.4 / 1400.1 ms` (cold `1467.1 ms`) and SAM
+  `2731.6 / 2689.0 ms` (cold `3210.3 ms`), 5/5 `0 LSB` / `IoU 1.0`.
 
 ## Open follow-ups (not in this package)
 

@@ -2,7 +2,6 @@
 
 #include "core/time_util.h"
 #include "silicon/ai_residency.h"
-#include "silicon/coreml_guard.h"
 #include "silicon/model_manager.h"
 
 #import <CoreML/CoreML.h>
@@ -1531,7 +1530,6 @@ bool NeuralDenoiseSrEngine::run_ansel_raw_denoise_u16(const uint16_t* raw_in,
     return true;
   }
 
-  CoreMlProcessLock coreml_lock;
   AiModelLease model_lease;
   if (!Impl::acquire_model("ansel_raw_denoise", "ai_raw_denoise", models_dir_override, model_lease, err)) {
     return false;
@@ -1711,7 +1709,6 @@ bool NeuralDenoiseSrEngine::run_scunet_rgb_denoise_f4(const float* rgba_in,
     return true;
   }
 
-  CoreMlProcessLock coreml_lock;
   AiModelLease model_lease;
   if (!Impl::acquire_model("scunet_rgb_denoise", "ai_denoise", models_dir_override, model_lease, err)) {
     return false;
@@ -1864,7 +1861,6 @@ bool NeuralDenoiseSrEngine::run_realplksr_upscale_f4(const float* rgba_in,
   const std::string model_id = (scale == 2u) ? "realplksr_2x" : "realplksr_4x";
   out_backend = (scale == 2u) ? "coreml_realplksr_2x_gpu" : "coreml_realplksr_4x_gpu";
 
-  CoreMlProcessLock coreml_lock;
   AiModelLease model_lease;
   if (!Impl::acquire_model(model_id, "ai_upscale", models_dir_override, model_lease, err)) {
     return false;
