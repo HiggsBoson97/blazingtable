@@ -8,12 +8,16 @@
 #include "studio/studio_kernel.h"
 
 #include "core/lut_loader.h"
+#include "core/time_util.h"
 #include "core/version.h"
 #include "core/scene_intel.h"
 #include "core/btgrade_codec.h"
 #include "core/module_catalog.h"
 #include "metal/metal_engine.h"
+#include "silicon/ai_residency.h"
+#include "silicon/ane_engine.h"
 #include "silicon/media_export.h"
+#include "silicon/neural_denoise_sr.h"
 #include "studio/edit_ledger.h"
 #include "studio/studio_store.h"
 #include "studio/btgrade_boundary.h"
@@ -1946,6 +1950,9 @@ const std::vector<MethodSpecEntry>& method_registry() {
   static const std::vector<MethodSpecEntry> kRegistry = {
       {"studio.describe", {"doc"}, "Lists every Studio Kernel method, its accepted fields and the GPU/store identity.", ""},
       {"studio.status", {"doc"}, "Reports version, GPU, store, decode_count and every open document.", ""},
+    {"ai.cache_status", {"doc"}, "Reports the Warm-AI CoreML residency cache: resident models and bytes, hits, misses, load ms, LRU/idle/explicit evictions and process RSS.", ""},
+    {"ai.prewarm", {"doc", "models", "masks"}, "Loads the CoreML models a shoot needs into the bounded Warm-AI residency cache so the first photo is a warm hit.", ""},
+    {"ai.evict", {"doc", "model"}, "Evicts idle resident CoreML models (every one when 'model' is omitted); never evicts a model running inference.", ""},
       {"doc.open", {"doc", "path", "branch"}, "Attaches a RAW/RGB source to a document and decodes it once into the shared zero-copy cache.", "\"path\""},
       {"doc.close", {"doc"}, "Releases the document and its unreferenced decoded source.", ""},
       {"doc.get", {"doc", "branch", "commit"}, "Returns the graph, actor and provenance of a branch head or commit.", ""},
@@ -1995,6 +2002,10 @@ std::string arg_type_name(const std::string& method, const char* field) {
     return "object {color_space, bit_depth, width, height, format, quality, roi?, icc_path?}";
   if (f == "patches") return "array of {action, op?, instance?, params?, ops?}";
   if (f == "paths") return "array of file paths";
+  if (f == "models")
+    return "array of model ids (ansel_raw_denoise, scunet_rgb_denoise, realplksr_2x, realplksr_4x)";
+  if (f == "masks") return "array of {mode, prompt?} ai_mask specs (SAM 3.1 + BiRefNet v2)";
+  if (f == "model") return "string (resident model id; omit to evict every idle model)";
   if (f == "out_dir") return "string (output directory, never a source RAW dir)";
   if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
@@ -2193,7 +2204,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   };
   const bool needs_open_doc = (canon != "studio.describe" && canon != "studio.status" &&
                                canon != "doc.open" && canon != "doc.close" &&
-                               canon != "shoot.cull" && canon != "batch.apply");
+                               canon != "shoot.cull" && canon != "batch.apply" &&
+                               canon != "ai.cache_status" && canon != "ai.evict" &&
+                               canon != "ai.prewarm");
   RpcError code = RpcError::Ok;
   std::string err;
   DocState* d = needs_open_doc ? doc(doc_id, code, err) : nullptr;
@@ -2233,6 +2246,95 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       os << doc_json(*kv.second);
     }
     os << "]}";
+    return ok_json(os.str());
+  }
+
+  // ---- ai.cache_status / ai.prewarm / ai.evict ---------------------------
+  // Warm-AI residency control. These are kernel-level (no document needed): the
+  // cache is one process-wide owner of every resident CoreML `MLModel*`.
+  if (canon == "ai.cache_status") {
+    std::ostringstream os;
+    os << "{\"ai_cache\":" << bt::ai_cache_stats_json(true) << "}";
+    return ok_json(os.str());
+  }
+
+  if (canon == "ai.evict") {
+    std::string model;
+    if (jv(p, "model") != nil && !jv_str(p, "model", model)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: 'model' must be a string");
+    }
+    const uint64_t evicted = bt::AiResidency::evict(model);
+    std::ostringstream os;
+    os << "{\"evicted\":" << evicted << ",\"model\":" << q(model)
+       << ",\"ai_cache\":" << bt::ai_cache_stats_json(true) << "}";
+    return ok_json(os.str());
+  }
+
+  if (canon == "ai.prewarm") {
+    static const char* kNeutralModels[] = {"ansel_raw_denoise", "scunet_rgb_denoise",
+                                           "realplksr_2x", "realplksr_4x"};
+    std::vector<std::string> models;
+    NSArray* models_arr = jv(p, "models");
+    if (models_arr != nil) {
+      if (![models_arr isKindOfClass:[NSArray class]]) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: 'models' must be an array of model ids");
+      }
+      for (NSString* item in models_arr) {
+        if (![item isKindOfClass:[NSString class]]) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: 'models' entries must be strings");
+        }
+        const std::string mid = [item UTF8String];
+        bool known_id = false;
+        for (const char* k : kNeutralModels) {
+          if (mid == k) { known_id = true; break; }
+        }
+        if (!known_id) {
+          return fail(RpcError::InvalidParam,
+                      "INVALID_PARAM: unknown model id '" + mid + "'",
+                      {"ai.prewarm accepts ansel_raw_denoise, scunet_rgb_denoise, realplksr_2x, "
+                       "realplksr_4x; SAM 3.1 / BiRefNet v2 are prewarmed through 'masks' specs"});
+        }
+        models.push_back(mid);
+      }
+    }
+    std::vector<bt::AiMaskSpec> masks;
+    NSArray* masks_arr = jv(p, "masks");
+    if (masks_arr != nil) {
+      if (![masks_arr isKindOfClass:[NSArray class]]) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: 'masks' must be an array of {mode} specs");
+      }
+      for (NSObject* item in masks_arr) {
+        if (![item isKindOfClass:[NSDictionary class]]) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: 'masks' entries must be objects");
+        }
+        NSDictionary* md = (NSDictionary*)item;
+        bt::AiMaskSpec spec;
+        spec.enabled = true;
+        std::string mode;
+        if (!jv_str(md, "mode", mode) || mode.empty()) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: each 'masks' entry needs a 'mode'",
+                      {"modes: subject, background, sky, skin, text, exemplar, points"});
+        }
+        spec.mode = mode;
+        if (jv(md, "prompt") != nil && !jv_str(md, "prompt", spec.prompt)) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: 'prompt' must be a string");
+        }
+        masks.push_back(std::move(spec));
+      }
+    }
+    const double t0 = bt::now_ms();
+    for (const auto& mid : models) {
+      const std::string task = (mid == "ansel_raw_denoise")
+                                   ? "ai_raw_denoise"
+                                   : ((mid == "scunet_rgb_denoise") ? "ai_denoise" : "ai_upscale");
+      bt::NeuralDenoiseSrEngine::prewarm_model(mid, task);
+    }
+    if (!masks.empty()) bt::AneEngine::prewarm_for_specs(masks);
+    std::ostringstream os;
+    os << "{\"prewarm_ms\":" << (bt::now_ms() - t0)
+       << ",\"models_requested\":" << models.size()
+       << ",\"masks_requested\":" << masks.size()
+       << ",\"ai_cache\":" << bt::ai_cache_stats_json(true) << "}";
     return ok_json(os.str());
   }
 
@@ -2570,7 +2672,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"timing_ms\":" << rr.timing_ms
        << ",\"gpu_ms\":" << rr.gpu_ms
        << ",\"decode_count\":" << rr.decode_count
-       << ",\"cfa_ptr\":" << q(rr.cfa_ptr);
+       << ",\"cfa_ptr\":" << q(rr.cfa_ptr)
+       << ",\"ai_cache\":" << bt::ai_cache_stats_json(true);
     if (unborn) {
       os << ",\"hint\":" << q("branch '" + rr.branch +
                                "' has no commit yet: this inspection describes the neutral "
@@ -2918,7 +3021,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"x0\":" << fnum(rr.roi[0]) << ",\"y0\":" << fnum(rr.roi[1])
        << ",\"x1\":" << fnum(rr.roi[2]) << ",\"y1\":" << fnum(rr.roi[3]) << "}"
        << ",\"icc\":{\"embedded\":" << (rr.icc_embedded ? "true" : "false")
-       << ",\"path\":" << q(spec.icc_path) << ",\"color_space\":" << q(spec.color_space) << "}";
+       << ",\"path\":" << q(spec.icc_path) << ",\"color_space\":" << q(spec.color_space) << "}"
+       << ",\"ai_cache\":" << bt::ai_cache_stats_json(true);
     if (rr.has_metrics) os << ",\"metrics\":" << metrics_json(rr.metrics);
     if (!not_executed.empty()) {
       os << ",\"warnings\":[{\"code\":\"OP_UNSUPPORTED\",\"message\":"

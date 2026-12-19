@@ -14,6 +14,7 @@
 #include "cli/cli.h"
 #include "cli/stdout_guard.h"
 
+#include "silicon/ai_residency.h"
 #include "studio/studio_kernel.h"
 
 #include <cstdint>
@@ -44,6 +45,8 @@ void usage(FILE* out = stderr) {
                "  --metallib PATH    override the Metal library path (auto-resolved by default)\n"
                "  --max-cached-sources N  bound the decoded-source LRU (default 12, 0 = unlimited)\n"
                "  --cache-mb N       additional decoded-source byte budget in MiB (default 0 = off)\n"
+               "  --ai-cache-mb N    Warm-AI CoreML residency budget in MiB (default 2048, 0 = no budget)\n"
+               "  --ai-idle-sec N    evict a resident CoreML model idle for N seconds (default 600, 0 = never)\n"
                "  --session NAME     bind a warm-session socket (used by render --session)\n"
                "  --rpc JSON         execute one JSON-RPC 2.0 request and print the response\n"
                "                     (newline-delimited requests run in one kernel session)\n"
@@ -116,6 +119,8 @@ int run_agent(int argc, char** argv) {
     std::string session;
     uint32_t max_cached_sources = 12;  // 0 == unlimited
     uint64_t cache_mb = 0;             // 0 == no extra byte budget
+    long long ai_cache_mb = -1;        // < 0 = keep the Warm-AI default budget
+    long long ai_idle_sec = -1;        // < 0 = keep the Warm-AI default idle TTL
     std::string rpc;
     std::string rpc_file;
     bool have_rpc = false;
@@ -161,6 +166,18 @@ int run_agent(int argc, char** argv) {
         cache_mb = static_cast<uint64_t>(n);
         continue;
       }
+      if (a == "--ai-cache-mb" || a == "--ai-idle-sec") {
+        const std::string v = next(a.c_str());
+        char* endp = nullptr;
+        const long long n = std::strtoll(v.c_str(), &endp, 10);
+        if (v.empty() || (endp && *endp) || n < 0) {
+          std::fprintf(stderr, "blazingtable agent: %s needs a non-negative integer\n", a.c_str());
+          return kExitUsage;
+        }
+        if (a == "--ai-cache-mb") ai_cache_mb = n;
+        else ai_idle_sec = n;
+        continue;
+      }
       if (a == "--rpc") { rpc = next("--rpc"); have_rpc = true; continue; }
       if (a == "--rpc-file") { rpc_file = next("--rpc-file"); continue; }
       if (a == "--serve") { serve = true; continue; }
@@ -188,6 +205,13 @@ int run_agent(int argc, char** argv) {
     // The bounded LRU defaults are sane for an interactive GUI; a batch agent can
     // widen them (0 = unlimited) or add a byte budget to survive huge shoots.
     kernel.set_cache_limits(max_cached_sources, cache_mb);
+    // Warm-AI residency limits for every CoreML model this session keeps warm.
+    if (ai_cache_mb >= 0 || ai_idle_sec >= 0) {
+      const bt::AiResidency::Limits cur = bt::AiResidency::limits();
+      bt::AiResidency::set_limits(
+          ai_cache_mb >= 0 ? uint64_t(ai_cache_mb) : cur.budget_mb,
+          ai_idle_sec >= 0 ? uint64_t(ai_idle_sec) : cur.idle_sec);
+    }
 
     if (describe) {
       json_guard.write_json(kernel.describe_json() + "\n");
