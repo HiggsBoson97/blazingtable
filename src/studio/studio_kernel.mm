@@ -2322,6 +2322,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
           return fail(RpcError::InvalidParam, "INVALID_PARAM: each 'masks' entry needs a 'mode'",
                       {"modes: subject, background, sky, skin, text, exemplar, points"});
         }
+        if (!bt::is_supported_ai_mode(mode)) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: unknown mask mode '" + mode + "'");
+        }
         spec.mode = mode;
         if (jv(md, "prompt") != nil && !jv_str(md, "prompt", spec.prompt)) {
           return fail(RpcError::InvalidParam, "INVALID_PARAM: 'prompt' must be a string");

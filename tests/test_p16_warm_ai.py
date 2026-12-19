@@ -197,6 +197,9 @@ def test_rpc_error_envelopes(tmp: Path) -> None:
         r = s.rpc("ai.prewarm", {"models": "ansel_raw_denoise"})
         check("prewarm_models_must_be_array", err_type(r) == "INVALID_PARAM", json.dumps(r)[:200])
 
+        r = s.rpc("ai.prewarm", {"masks": [{"mode": "not_a_mode"}]})
+        check("prewarm_unknown_mask_mode_typed", err_type(r) == "INVALID_PARAM", json.dumps(r)[:200])
+
         r = s.rpc("ai.prewarm", {"masks": [{"prompt": "x"}]})
         check("prewarm_mask_needs_mode", err_type(r) == "INVALID_PARAM", json.dumps(r)[:200])
 
