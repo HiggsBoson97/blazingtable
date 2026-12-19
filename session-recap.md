@@ -8,7 +8,7 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `feat/p16-warm-ai-shoot-and-polish` (Wave 1 of
+- **Branch/worktree for this package:** `feat/p16-warm-ai-shoot-and-polish` (Waves 1 and 2 of
   `p16-warm-ai-shoot-and-polish`).
 
 ## What this package changed (on top of `v0.9.6`)
@@ -49,22 +49,12 @@ Updated at the end of every merged package. It is the one file a new agent reads
    `tests/test_p16_tile_seams.py` (CoreML: SCUNet 256 px and RealPLKSR 2x/4x 512 px tile-seam
    curvature oracle + cold-vs-warm `0 LSB`).
 
-## How this package was verified
+## Wave 2 hardening and verification
 
-- `make build`, `make audit` (0 forbidden links, 0 tracked paths, 0 legacy symbols, REPO_PARITY
-  failures=0), `make check-fast`, `make test` — see the handoff JSON for the exact exit codes.
-- Real Apple M4 multi-photo cold-vs-warm benchmark on read-only Sony A7 II RAWs (5 frames, 2400 px,
-  max 2 concurrent renders) with per-stage `load_ms` vs `infer_ms` roofline, `0 LSB` / `IoU 1.0`
-  parity and bounded peak RSS: `warm-ai-benchmark.md` in the shared work dir.
-
-## Outstanding P16 issues
-
-- `ai.prewarm` currently suppresses missing-model errors; it must return a typed failure.
-- The residency budget uses bundle-file sizes as an estimate, not measured CoreML allocations;
-  a model larger than the cap can remain over budget after its lease is released. Idle TTL is
-  reaped on status/miss, not necessarily before a warm hit. These limits need hardening.
-- An EXIF 1/3/6/8 AI-mask alignment oracle is still needed; the fast oracle only covers pixels.
-- Gate exit codes must be captured for the final tree; the earlier full-test process lacked an exit-code record.
+- Typed fail-loud prewarm errors and open-document prewarm merge; idle TTL is reaped on warm hits and over-budget models are evicted after lease release. EXIF 1/3/6/8 AI-mask alignment oracle reports IoU 1.000000.
+- Apple M4, five 2400 px Sony A7 II RAW frames: cold CLI median [range] versus warm agent frames 2–5 end-to-end / render-only ms: Ansel 1467.1 [1457.6, 1483.3] versus 1447.4 [1439.7, 1504.9] / 1400.1 [1397.1, 1461.9]; SAM 3210.3 [3163.7, 3988.7] versus 2731.6 [2729.8, 2743.0] / 2689.0 [2687.1, 2695.4]. Batch amortized 1401.96 / 2776.92 ms per photo.
+- Post-close RSS MiB over frames: Ansel 1102.0, 1108.3, 1110.3, 1114.8, 1117.8; SAM 1561.1, 1621.2, 1625.6, 1628.0, 1629.8. Growth slows but five samples do not prove a plateau. Pixel comparisons 5/5 identical for each warm arm, masks 5/5 identical (0 LSB, IoU 1.0).
+- Cold median load versus agent median inference: Ansel 30.1 vs 1280.8 ms; SAM 318.9 vs 2605.4 ms. Inference limits wall-clock gains despite no additional loads on frames 2–5. Resident bytes estimate bundle sizes, not CoreML allocation. Benchmark details and final gate results belong in the shared handoff.
 
 ## Open follow-ups (not in this package)
 
