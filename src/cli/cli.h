@@ -72,13 +72,15 @@ void append_state_ai_mask_specs(const bt::PipeState& st, std::vector<bt::AiMaskS
 struct AiPrewarmPlan {
   bool ansel = false;     // ai_raw_denoise (Ansel)
   bool scunet = false;    // ai_denoise (SCUNet)
-  uint32_t sr_scale = 0;  // ai_upscale (RealPLKSR 2x / 4x), 0 = none
+  bool sr_2x = false;    // ai_upscale (RealPLKSR 2x)
+  bool sr_4x = false;    // ai_upscale (RealPLKSR 4x)
   std::vector<bt::AiMaskSpec> masks;  // SAM 3.1 + BiRefNet v2
-  bool empty() const { return !ansel && !scunet && sr_scale == 0u && masks.empty(); }
+  bool empty() const { return !ansel && !scunet && !sr_2x && !sr_4x && masks.empty(); }
   void merge(const AiPrewarmPlan& other) {
     ansel = ansel || other.ansel;
     scunet = scunet || other.scunet;
-    if (other.sr_scale != 0u) sr_scale = other.sr_scale;
+    sr_2x = sr_2x || other.sr_2x;
+    sr_4x = sr_4x || other.sr_4x;
     masks.insert(masks.end(), other.masks.begin(), other.masks.end());
   }
 };

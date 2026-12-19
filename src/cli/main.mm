@@ -405,8 +405,9 @@ AiPrewarmPlan plan_ai_prewarm(const bt::PipeState& st) {
   plan.ansel = ane.raw_denoise.enabled && ane.raw_denoise.strength > 1e-6f &&
                ane.raw_denoise.blend > 1e-6f;
   plan.scunet = ane.rgb_denoise.enabled && ane.rgb_denoise.strength > 1e-6f;
-  if (ane.upscale.enabled && (ane.upscale.scale == 2u || ane.upscale.scale == 4u)) {
-    plan.sr_scale = ane.upscale.scale;
+  if (ane.upscale.enabled) {
+    if (ane.upscale.scale == 2u) plan.sr_2x = true;
+    else if (ane.upscale.scale == 4u) plan.sr_4x = true;
   }
   append_state_ai_mask_specs(st, plan.masks);
   return plan;
@@ -416,9 +417,10 @@ void run_ai_prewarm(const AiPrewarmPlan& plan) {
   if (plan.empty()) return;
   if (plan.ansel) (void)bt::NeuralDenoiseSrEngine::prewarm_model("ansel_raw_denoise", "ai_raw_denoise");
   if (plan.scunet) (void)bt::NeuralDenoiseSrEngine::prewarm_model("scunet_rgb_denoise", "ai_denoise");
-  if (plan.sr_scale == 2u) {
+  if (plan.sr_2x) {
     (void)bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_2x", "ai_upscale");
-  } else if (plan.sr_scale == 4u) {
+  }
+  if (plan.sr_4x) {
     (void)bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_4x", "ai_upscale");
   }
   if (!plan.masks.empty()) (void)bt::AneEngine::prewarm_for_specs(plan.masks);

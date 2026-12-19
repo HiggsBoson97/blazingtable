@@ -191,6 +191,14 @@ def test_render_session_parity(tmp: Path) -> None:
     check("cold_render_loads_models", cold_cache.get("loads", 0) >= 3,
           f"loads={cold_cache.get('loads')}")
 
+    dng2 = make_dng(tmp, "parity2.dng", 640, 480)
+    cold2_png, cold2_mask = tmp / "cold2.png", tmp / "cold2_mask.png"
+    rc, _, err = run([CLI, "render", dng2, cold2_png, "--out-ext", "png", "--bpp", "8",
+                      "--ai-mask", "subject", "--ai-mask-out", cold2_mask,
+                      "--overwrite", "--log-json"])
+    check("cold_second_mask_render", rc == 0 and cold2_png.is_file() and cold2_mask.is_file(),
+          err[-200:])
+
     session = f"p16warm-{os.getpid()}"
     try:
         warm_png, warm_mask = tmp / "warm.png", tmp / "warm_mask.png"
@@ -205,7 +213,7 @@ def test_render_session_parity(tmp: Path) -> None:
         # Second frame: the daemon process is already warm, so the models are
         # cache hits, the pixels must not move by a single LSB.
         warm2_png, warm2_mask = tmp / "warm2.png", tmp / "warm2_mask.png"
-        rc2, out2, err2 = run([CLI, "render", dng, warm2_png, "--out-ext", "png", "--bpp", "8",
+        rc2, out2, err2 = run([CLI, "render", dng2, warm2_png, "--out-ext", "png", "--bpp", "8",
                                "--ai-mask", "subject", "--ai-mask-out", warm2_mask,
                                "--session", session, "--overwrite", "--log-json"], timeout=900)
         doc2 = json.loads(out2) if rc2 == 0 else {}
@@ -215,18 +223,18 @@ def test_render_session_parity(tmp: Path) -> None:
         # and the resident set must still hold the SAM 3.1 + BiRefNet v2 models.
         check("warm_second_frame_no_reload",
               rc2 == 0 and cache2.get("loads") == cache1.get("loads")
-              and cache2.get("resident_models", 0) >= 3,
+              and cache2.get("resident_models", 0) >= 3 and cache2.get("hits", 0) >= 3,
               f"loads={cache1.get('loads')}->{cache2.get('loads')} "
               f"resident={cache2.get('resident_models')} hits={cache2.get('hits')}")
         ok, detail = pixels_equal(cold_png, warm_png)
         check("cold_vs_warm_pixels_0lsb", ok, detail)
-        ok, detail = pixels_equal(cold_png, warm2_png)
+        ok, detail = pixels_equal(cold2_png, warm2_png)
         check("cold_vs_warm_second_frame_0lsb", ok, detail)
         # The exported SAM 3.1 + BiRefNet v2 matte must be identical too:
         # IoU 1.0 on the binary mask and zero LSB difference on every sample.
         ok, detail = pixels_equal(cold_mask, warm_mask)
         check("cold_vs_warm_mask_0lsb_iou1", ok, detail)
-        ok, detail = pixels_equal(cold_mask, warm2_mask)
+        ok, detail = pixels_equal(cold2_mask, warm2_mask)
         check("cold_vs_warm_mask_second_frame_0lsb", ok, detail)
     finally:
         run([CLI, "render", "--daemon-stop", "--session", session], timeout=60)
@@ -390,6 +398,21 @@ def test_batch_warm_ai(tmp: Path) -> None:
         hot = outdir / (dng.stem + ".png")
         ok, detail = pixels_equal(cold, hot)
         check(f"batch_frame{i}_matches_cold_render", rc == 0 and ok, detail)
+
+    mixed = [make_dng(tmp, f"mix{scale}x.dng", 256, 256) for scale in (2, 4)]
+    for dng, scale in zip(mixed, (2, 4)):
+        btio.write_btgrade(Path(str(dng) + ".btgrade"),
+                           [{"op": "ai_upscale", "params": {"scale": scale}}])
+    mixed_out = tmp / "mixed_batch_out"
+    mixed_out.mkdir()
+    rc, out, err = run([CLI, "batch", *mixed, mixed_out, "--parallel", "1",
+                        "--out-ext", "png", "--bpp", "8", "--json"], timeout=1200)
+    rep = json.loads(out) if rc == 0 else {}
+    cache = rep.get("ai_cache") or {}
+    check("batch_mixed_upscale_prewarmed",
+          rc == 0 and rep.get("photos_ok") == 2 and cache.get("loads") == 2
+          and cache.get("hits", 0) >= 2 and cache.get("resident_models", 0) >= 2,
+          f"rc={rc} photos={rep.get('photos_ok')} cache={cache} {err[-300:]}")
 
 
 def test_idle_ttl_direct_acquire_without_status(tmp: Path) -> None:

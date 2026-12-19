@@ -133,13 +133,13 @@ uint64_t resident_bytes_locked(const Registry& reg) {
 
 // Removes every MODEL_ID match (or all when empty) that is idle from the map and
 // moves the handles into `doomed`, so the caller drops them outside `mu`.
-uint64_t evict_locked(Registry& reg, const std::string& model_id, bool idle_only,
+uint64_t evict_locked(Registry& reg, const std::string& model_id,
                       uint64_t* counter, std::vector<std::shared_ptr<Entry>>& doomed) {
   uint64_t removed = 0;
   for (auto it = reg.entries.begin(); it != reg.entries.end();) {
     const auto& e = it->second;
     const bool match = (model_id.empty() || e->spec.model_id == model_id);
-    const bool evictable = (e->pins == 0) && (!idle_only);
+    const bool evictable = (e->pins == 0);
     if (match && evictable && e->handle) {
       doomed.push_back(e);
       it = reg.entries.erase(it);
@@ -401,7 +401,7 @@ uint64_t AiResidency::evict(const std::string& model_id) {
   {
     CoreMlProcessLock coreml_lock;
     std::lock_guard<std::recursive_mutex> lk(reg.mu);
-    removed = evict_locked(reg, model_id, /*idle_only=*/false, &reg.evictions_explicit, doomed);
+    removed = evict_locked(reg, model_id, &reg.evictions_explicit, doomed);
   }
   doomed.clear();
   return removed;
@@ -490,15 +490,14 @@ std::string ai_cache_stats_json(bool include_models) {
     for (size_t i = 0; i < s.models.size(); ++i) {
       const auto& m = s.models[i];
       if (i) os << ",";
+      os << "{\"model_id\":" << json_str(m.model_id) << ",\"task\":" << json_str(m.task)
+         << ",\"compute_units\":" << json_str(m.compute_units) << ",";
       std::snprintf(buf, sizeof(buf),
-                    "\"model_id\":%s,\"task\":%s,\"compute_units\":%s,\"bytes\":%llu,"
-                    "\"hits\":%llu,\"loads\":%llu,\"pins\":%u,\"load_ms\":%.2f,"
-                    "\"idle_ms\":%.1f",
-                    json_str(m.model_id).c_str(), json_str(m.task).c_str(),
-                    json_str(m.compute_units).c_str(), (unsigned long long)m.bytes,
-                    (unsigned long long)m.hits, (unsigned long long)m.loads, m.pins, m.load_ms,
-                    m.idle_ms);
-      os << "{" << buf << "}";
+                    "\"bytes\":%llu,\"hits\":%llu,\"loads\":%llu,\"pins\":%u,"
+                    "\"load_ms\":%.2f,\"idle_ms\":%.1f",
+                    (unsigned long long)m.bytes, (unsigned long long)m.hits,
+                    (unsigned long long)m.loads, m.pins, m.load_ms, m.idle_ms);
+      os << buf << "}";
     }
     os << "]";
   }

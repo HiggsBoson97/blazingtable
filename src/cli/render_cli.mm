@@ -626,7 +626,8 @@ int run_render(int argc, char** argv) {
       bt::cli::AiPrewarmPlan plan = bt::cli::plan_ai_prewarm(seed);
       if (cli_ai_raw_denoise) plan.ansel = true;
       if (cli_ai_rgb_denoise) plan.scunet = true;
-      if (cli_ai_upscale == 2u || cli_ai_upscale == 4u) plan.sr_scale = cli_ai_upscale;
+      if (cli_ai_upscale == 2u) plan.sr_2x = true;
+      else if (cli_ai_upscale == 4u) plan.sr_4x = true;
       if (cli_ai_mask_set) {
         plan.masks.push_back(cli_ai_mask_spec);
       } else if (use_ane || !cli_ai_mask_out.empty() || !cli_ai_mask_overlay.empty()) {
