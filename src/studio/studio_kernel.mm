@@ -1873,6 +1873,13 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
   const double t1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
   out.timing_ms = t1 - t0;
   out.gpu_ms = stats.gpu_ms;
+  out.ai_mask_ms = stats.ai_mask_ms;
+  out.ai_mask_image_encoder_ms = stats.ai_mask_image_encoder_ms;
+  out.ai_mask_prompt_ms = stats.ai_mask_prompt_ms;
+  out.ai_mask_birefnet_ms = stats.ai_mask_birefnet_ms;
+  out.ai_raw_denoise_ms = stats.ai_raw_denoise_ms;
+  out.ai_rgb_denoise_ms = stats.ai_rgb_denoise_ms;
+  out.ai_upscale_ms = stats.ai_upscale_ms;
   out.dispatches = stats.dispatch_count;
   out.fused_ops = stats.fused_ops_count;
   out.nan_count = stats.nan_count;
@@ -3022,7 +3029,14 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"x1\":" << fnum(rr.roi[2]) << ",\"y1\":" << fnum(rr.roi[3]) << "}"
        << ",\"icc\":{\"embedded\":" << (rr.icc_embedded ? "true" : "false")
        << ",\"path\":" << q(spec.icc_path) << ",\"color_space\":" << q(spec.color_space) << "}"
-       << ",\"ai_cache\":" << bt::ai_cache_stats_json(true);
+       << ",\"ai\":{\"mask_ms\":" << rr.ai_mask_ms
+         << ",\"mask_image_encoder_ms\":" << rr.ai_mask_image_encoder_ms
+         << ",\"mask_prompt_ms\":" << rr.ai_mask_prompt_ms
+         << ",\"mask_birefnet_ms\":" << rr.ai_mask_birefnet_ms
+         << ",\"raw_denoise_ms\":" << rr.ai_raw_denoise_ms
+         << ",\"rgb_denoise_ms\":" << rr.ai_rgb_denoise_ms
+         << ",\"upscale_ms\":" << rr.ai_upscale_ms << "}"
+         << ",\"ai_cache\":" << bt::ai_cache_stats_json(true);
     if (rr.has_metrics) os << ",\"metrics\":" << metrics_json(rr.metrics);
     if (!not_executed.empty()) {
       os << ",\"warnings\":[{\"code\":\"OP_UNSUPPORTED\",\"message\":"

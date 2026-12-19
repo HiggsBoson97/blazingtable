@@ -57,6 +57,15 @@ Updated at the end of every merged package. It is the one file a new agent reads
   max 2 concurrent renders) with per-stage `load_ms` vs `infer_ms` roofline, `0 LSB` / `IoU 1.0`
   parity and bounded peak RSS: `warm-ai-benchmark.md` in the shared work dir.
 
+## Outstanding P16 issues
+
+- `ai.prewarm` currently suppresses missing-model errors; it must return a typed failure.
+- The residency budget uses bundle-file sizes as an estimate, not measured CoreML allocations;
+  a model larger than the cap can remain over budget after its lease is released. Idle TTL is
+  reaped on status/miss, not necessarily before a warm hit. These limits need hardening.
+- An EXIF 1/3/6/8 AI-mask alignment oracle is still needed; the fast oracle only covers pixels.
+- Gate exit codes must be captured for the final tree; the earlier full-test process lacked an exit-code record.
+
 ## Open follow-ups (not in this package)
 
 - Sony A7 V `ARW 6.0` unpack (queued until the external disk is mounted).
