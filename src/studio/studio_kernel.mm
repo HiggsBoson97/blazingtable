@@ -2278,6 +2278,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   if (canon == "ai.prewarm") {
+    if (jv(p, "doc") != nil && !doc(doc_id, code, err)) return fail(code, err);
     static const char* kNeutralModels[] = {"ansel_raw_denoise", "scunet_rgb_denoise",
                                            "realplksr_2x", "realplksr_4x"};
     std::vector<std::string> models;

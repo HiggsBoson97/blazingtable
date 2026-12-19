@@ -191,6 +191,9 @@ def test_rpc_error_envelopes(tmp: Path) -> None:
         r = s.rpc("ai.evict", {"model": 17})
         check("evict_bad_type_typed", err_type(r) == "INVALID_PARAM", json.dumps(r)[:200])
 
+        r = s.rpc("ai.prewarm", {"doc": "missing_doc"})
+        check("prewarm_missing_doc_typed", err_type(r) == "DOC_NOT_FOUND", json.dumps(r)[:200])
+
         r = s.rpc("ai.prewarm", {"models": ["not_a_model"]})
         check("prewarm_unknown_model_typed", err_type(r) == "INVALID_PARAM", json.dumps(r)[:200])
 
