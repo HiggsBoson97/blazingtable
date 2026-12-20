@@ -31,6 +31,7 @@ PY_SUITES_FAST := \
 	tests/test_p16_warm_ai.py \
 	tests/test_p16_wave2_oracles.py \
 	tests/test_p18_track_a_retouch.py
+	tests/test_p18_track_b_color.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \

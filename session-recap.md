@@ -101,6 +101,54 @@ Updated at the end of every merged package. It is the one file a new agent reads
   end-to-end / render-only medians Ansel `1447.4 / 1400.1 ms` (cold `1467.1 ms`) and SAM
   `2731.6 / 2689.0 ms` (cold `3210.3 ms`), 5/5 `0 LSB` / `IoU 1.0`.
 
+
+## P18 Track B — Programmable Pro Color Engine (worktree `feat/p18-track-b-color-engine`)
+
+Unmerged track branch on top of `main @ dd7aac1`; reconcile with Track A/C at merge time.
+
+- **New host spline engine (`src/core/spline_lut.{h,cpp}`)**: Fritsch-Carlson monotone cubic
+  Hermite tangents for the four 9-knot tone curves (exact knot interpolation, C1, zero overshoot,
+  zero inversion on monotone input) + a C2 periodic cubic spline for the three 8-knot hue curves.
+  All seven are baked on the host into a compact `7 x 256` FP32 LUT (7168 bytes) uploaded once
+  into a `MTLResourceStorageModeShared` unified-memory buffer for O(1) branchless GPU sampling.
+  `src/core/spline_lut.cpp` is pinned `-fno-fast-math` in `CMakeLists.txt`.
+- **Four new ops, one op catalog** (`src/core/types.h`, `src/core/module_catalog.cpp`,
+  `src/metal/gpu_uniforms.h`, `src/metal/pointwise_math.h`, `src/metal/pro_color_fp32.metal`,
+  `src/metal/metal_engine.{h,mm}`), all scene-referred linear Rec.2020 and evaluated **before**
+  the view transform (`sigmoid`/`agx`/`filmicrgb`), each with its own `ModuleMask`:
+  - `curves`: `luma[9]`/`red[9]`/`green[9]`/`blue[9]` monotone tone curves (ratio-preserving
+    luma, exponent-2 perceptual tone domain, HDR shoulder above 1.0) + `hue_vs_hue[8]` (deg),
+    `hue_vs_sat[8]`, `hue_vs_luma[8]` (EV) periodic hue curves over OKLCH hue.
+  - `colorslice`: Point Color / Color Slice window (`hue_center`, `hue_range`, `chroma_min`,
+    `luma_min`, `luma_max`, `falloff`) with `hue_shift`, `sat_shift`, `luma_shift` and
+    **Subtractive Dye Density** (`density`: `L' = L * exp(-1.6 * density * C_norm)` while
+    enriching dye purity, so saturated colour never clips into neon).
+  - `skinuniformity`: 3D skin manifold contraction around an OKLCH anchor (`anchor_hue` 42,
+    `anchor_chroma` 0.085, `anchor_luma` 0.62) with a power-law lightness pull that preserves
+    multiplicative micro-contrast; non-skin hues stay untouched.
+  - `halation`: physical red-orange emulsion scatter (`halation_strength`, `halation_radius`,
+    `halation_hue` -30..45 deg, always `R > G > B`) plus neutral optical bloom
+    (`bloom_strength`, `bloom_radius`, exactly `R = G = B`) above a scene-linear `threshold`,
+    from quarter-resolution separable Gaussian pyramids with resolution-scaled radii
+    (`radius * max(w, h) / 2400`). The quarter-res extract is written as a side output of the
+    fused pass that ends just before the blur, so the pyramid costs no extra full-res read.
+- **120 Hz scrub proof** (`blazingtable bench`, full Track B stack + `agx`, frames=8,
+  `bench/stacks/p18_track_b_color.json`, Apple M4 / 16 GB):
+  | Light | retina 2560x1600 p50 | 4K viewport p50 | peak RSS |
+  |---|---:|---:|---:|
+  | synthetic 4K DNG | 3.27 ms | 7.60 ms | 53.7 MB |
+  | real 24 MP Sony A7 II `.ARW` | 2.03 ms | 3.62 ms | 115.1 MB |
+  Both viewports hold the 8.33 ms (120 Hz) budget; the same stack is single-dispatch when
+  `halation` is off.
+- **Tests**: `tests/test_p18_track_b_color.py` (11 cases, wired into `PY_SUITES_FAST`) proves
+  monotone spline knot exactness / zero overshoot / identity parity (0 LSB), S-curve contrast with
+  zero clipping, hue-curve and colour-slice window isolation, Subtractive Dye Density behaviour,
+  skin manifold spread + dE2000 cut >= 50% with blue/green controls < 0.5 dE2000, halation
+  R>G>B glow / neutral bloom / untouched dark regions / 0 NaN-Inf, `.btgrade` round trip and the
+  120 Hz benches. `python3 bench/edit_contract.py` reports `CONTRACT_RESULT failures=0` with
+  `bench/edit_contract.py` untouched; `skills/blazingtable/references/ops-and-grade.md` carries
+  the four new op rows plus a Pro Color Engine reference section.
+
 ## Open follow-ups (not in this package)
 
 - Sony A7 V `ARW 6.0` unpack (queued until the external disk is mounted).

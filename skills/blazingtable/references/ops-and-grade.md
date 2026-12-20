@@ -57,6 +57,10 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `rasterfile` | `mode`, `path`, `file`, `space` | no | yes |
 | `rgblevels` | `black`, `gray`, `white` | no | no |
 | `temperature` | `red`, `green`, `blue` | no | no |
+| `curves` | `luma`, `red`, `green`, `blue`, `hue_vs_hue`, `hue_vs_sat`, `hue_vs_luma` | yes | no |
+| `colorslice` | `hue_shift`, `sat_shift`, `luma_shift`, `density`, `hue_center`, `hue_range`, `chroma_min`, `luma_min`, `luma_max`, `falloff` | yes | no |
+| `skinuniformity` | `hue_uniformity`, `chroma_uniformity`, `luma_uniformity`, `smoothness`, `anchor_hue`, `anchor_chroma`, `anchor_luma`, `hue_range` | yes | no |
+| `halation` | `halation_strength`, `bloom_strength`, `threshold`, `halation_radius`, `halation_hue`, `bloom_radius` | yes | no |
 
 ### `retouch` — non-destructive spot heal, clone and object remove
 
@@ -177,6 +181,43 @@ RGB inputs or when `DefaultBlackRender = 1`).
 `bilat.mode` selects the response: `1` (default) is a fulcrum-weighted bilateral
 detail return that protects shadows, `2` is a plain bilateral detail boost with
 the same range-gated base and no fulcrum gate.
+
+### Programmable Pro Color Engine (`curves`, `colorslice`, `skinuniformity`, `halation`)
+
+All four run in scene-referred linear Rec.2020 Metal FP32 **before** the view
+transform (`agx`/`sigmoid`/`filmicrgb`), each honoring its own `mask`, and every
+one is a strict no-op at its default values (bit-identical to the op disabled).
+
+* `curves` — four 9-knot **Fritsch-Carlson monotone cubic** tone curves (`luma`,
+  `red`, `green`, `blue`; default = the identity ramp `0, 0.125, ... 1.0`) and
+  three 8-knot **C2 periodic cubic** hue curves over Oklab hue (`hue_vs_hue` deg,
+  `hue_vs_sat` chroma multiplier, `hue_vs_luma` EV, knots at 45 deg spacing,
+  seamless 0/360 deg wrap). The host bakes all seven curves into a 7 x 256 FP32
+  LUT (7 KB) uploaded once into a shared unified-memory Metal buffer. The luma
+  curve is ratio-preserving (contrast never shifts hue/chroma) and every curve
+  extends above scene white along its endpoint tangent, so HDR highlights keep a
+  smooth shoulder instead of clipping.
+* `colorslice` — Point Color / Color Slice in Oklab/OKLCH: a smooth 3D weight
+  from hue angular distance (`hue_center` +/- `hue_range`, `falloff` edge width),
+  a `chroma_min` floor and a `luma_min`..`luma_max` window selects the target
+  slice, then `hue_shift`/`sat_shift`/`luma_shift` act on it and `density`
+  applies **Subtractive Dye Density**: positive density deepens perceptual
+  lightness proportionally to chroma (`L' = L * exp(-1.6 * density * C_norm)`)
+  while gently enriching dye purity, so film-like rich color never clips into neon.
+* `skinuniformity` — Capture One-class 3D skin tone uniformity around an Oklab
+  anchor (`anchor_hue` 42 deg, `anchor_chroma` 0.085, `anchor_luma` 0.62) with a
+  `hue_range`/`smoothness` window: `hue_uniformity`, `chroma_uniformity` and
+  `luma_uniformity` pull the manifold toward the anchor. The lightness pull is a
+  power-law contraction that preserves multiplicative micro-contrast (no plastic
+  flattening), and non-skin hues (blue sky, green foliage) are outside the window
+  and stay untouched.
+* `halation` — physical red-orange highlight scatter + neutral optical bloom from
+  quarter-resolution separable Gaussian pyramids in linear light: `threshold`
+  (linear scene highlight threshold) extracts luminance excess, `halation_strength`
+  /`halation_radius`/`halation_hue` (deep crimson -30 deg .. amber +45 deg, always
+  `R > G > B`) tint the additive scatter and `bloom_strength`/`bloom_radius` add a
+  neutral `R = G = B` glow. Radii are authored at a 2400 px long edge and scale
+  with the working resolution; dark regions stay untouched (zero add).
 
 ## The `.btgrade` document
 

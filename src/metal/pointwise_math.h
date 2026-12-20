@@ -547,6 +547,242 @@ static inline float3 pw_colorout_oetf(float3 rgb,
 }
 
 // =============================================================================
+// 3b. P18 Track B — Programmable Pro Color Engine (scene-referred, pre-tonemap)
+// =============================================================================
+// Baked on the host by src/core/spline_lut.cpp into a 7 x 256 FP32 table
+// (channels: luma, red, green, blue, hue_vs_hue, hue_vs_sat, hue_vs_luma).
+//
+// The tone curves live in an exponent-2.0 perceptual domain: v = sqrt(scene
+// linear), scene linear = v^2. That is a perceptually uniform [0..1] domain
+// (mid grey 0.18 sits at 0.42, just under the centre knot), it is EXACTLY
+// invertible, and it costs a single hardware sqrt instead of two pow() per
+// channel - which is what keeps the whole Pro Color stack on the 120 Hz budget.
+// HDR values above 1.0 extend smoothly (sqrt keeps the shoulder monotone).
+static inline float pc_tone_encode(float x) {
+  return sqrt(max(x, 0.0f));
+}
+
+static inline float pc_tone_decode(float v) {
+  v = max(v, 0.0f);
+  return v * v;
+}
+
+// Wraps an angle difference into [-pi, pi] without atan2/sin/cos.
+static inline float pc_wrap_pi(float x) {
+  return x - 6.2831853071795864f * rint(x * 0.15915494309189535f);
+}
+
+static inline float pc_lut_tone(device const float* lut, uint ch, float t) {
+  t = clamp(t, 0.0f, 1.0f);
+  const float f = t * 255.0f;
+  int i = int(floor(f));
+  i = clamp(i, 0, 254);
+  const float frac = f - float(i);
+  const uint base = ch * 256u + uint(i);
+  return mix(lut[base], lut[base + 1u], frac);
+}
+
+static inline float pc_lut_hue(device const float* lut, uint ch, float t) {
+  t = t - floor(t);
+  const float f = t * 256.0f;
+  const int i = int(floor(f)) & 255;
+  const float frac = f - floor(f);
+  const uint base = ch * 256u;
+  return mix(lut[base + uint(i)], lut[base + uint((i + 1) & 255)], frac);
+}
+
+// Monotone cubic tone curve over the perceptual domain, extended above scene
+// white along the endpoint tangent so HDR highlights keep a smooth shoulder.
+static inline float pc_curve_apply(device const float* lut, uint ch, float x, float end_slope) {
+  const float v = pc_tone_encode(x);
+  float v2;
+  if (v <= 1.0f) {
+    v2 = pc_lut_tone(lut, ch, v);
+  } else {
+    v2 = pc_lut_tone(lut, ch, 1.0f) + (v - 1.0f) * end_slope;
+  }
+  return pc_tone_decode(max(v2, 0.0f));
+}
+
+static inline float3 pc_hal_bilerp(device const float4* buf, uint qw, uint qh, float sx, float sy) {
+  const int x0 = int(floor(sx));
+  const int y0 = int(floor(sy));
+  const float fx = sx - float(x0);
+  const float fy = sy - float(y0);
+  const int xa = clamp(x0, 0, int(qw) - 1);
+  const int xb = clamp(x0 + 1, 0, int(qw) - 1);
+  const int ya = clamp(y0, 0, int(qh) - 1);
+  const int yb = clamp(y0 + 1, 0, int(qh) - 1);
+  const float3 v00 = buf[uint(ya) * qw + uint(xa)].rgb;
+  const float3 v10 = buf[uint(ya) * qw + uint(xb)].rgb;
+  const float3 v01 = buf[uint(yb) * qw + uint(xa)].rgb;
+  const float3 v11 = buf[uint(yb) * qw + uint(xb)].rgb;
+  return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
+// curves: ratio-preserving monotone luma + per-channel RGB curves and the
+// periodic Oklab hue curves (hue shift / chroma / EV).
+static inline float3 pc_eval_curves(float3 rgb, uint idx, constant FusedPointwiseUniforms& u,
+                                    device const float* lut, device const float* mask_curves) {
+  if ((u.flags & (STAGE_CURVES_LUMA | STAGE_CURVES_RGB)) == 0u) return rgb;
+  const float3 in_rgb = rgb;
+  const float w = (u.mask_flags & PC_MASK_CURVES) ? clamp(mask_curves[idx], 0.0f, 1.0f) : 1.0f;
+  if (w <= 1e-6f) return rgb;
+  float3 c = rgb;
+  if ((u.flags & STAGE_CURVES_LUMA) != 0u) {
+    // Ratio-preserving luma curve: contrast in the perceptual tone domain scales
+    // every channel by the same luminance ratio, so midtone contrast never
+    // introduces a hue or chroma shift.
+    const float Y = max(dot(c, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);
+    const float Y2 = max(pc_curve_apply(lut, 0u, Y, u.pc_curve_slope_luma), 0.0f);
+    c = c * (Y2 / Y);
+  }
+  if ((u.flags & STAGE_CURVES_RGB) != 0u) {
+    c = float3(pc_curve_apply(lut, 1u, c.r, u.pc_curve_slope_red),
+               pc_curve_apply(lut, 2u, c.g, u.pc_curve_slope_green),
+               pc_curve_apply(lut, 3u, c.b, u.pc_curve_slope_blue));
+  }
+  return mix(in_rgb, c, w);
+}
+
+// (The Oklab stages live in slab form below: one Oklab evaluation serves the
+//  hue curves, colorslice and skinuniformity in that exact order.)
+static inline float3 pc_eval_oklab_stages(float3 rgb, uint idx, constant FusedPointwiseUniforms& u,
+                                          device const float* lut, device const float* mask_curves,
+                                          device const float* mask_slice, device const float* mask_skin) {
+  const bool curves_hue = (u.flags & STAGE_CURVES_HUE) != 0u;
+  const bool slice_on = (u.flags & STAGE_COLORSLICE) != 0u;
+  const bool skin_on = (u.flags & STAGE_SKINUNIFORMITY) != 0u;
+  if (!curves_hue && !slice_on && !skin_on) return rgb;
+  const float w_curves = (u.mask_flags & PC_MASK_CURVES) ? clamp(mask_curves[idx], 0.0f, 1.0f) : 1.0f;
+  const float w_slice = (u.mask_flags & PC_MASK_SLICE) ? clamp(mask_slice[idx], 0.0f, 1.0f) : 1.0f;
+  const float w_skin = (u.mask_flags & PC_MASK_SKIN) ? clamp(mask_skin[idx], 0.0f, 1.0f) : 1.0f;
+  if (w_curves <= 1e-6f && w_slice <= 1e-6f && w_skin <= 1e-6f) return rgb;
+  const float3 lab = oklab_from_linear(max(rgb, 1e-9f));
+  float L = lab.x;
+  float C = length(lab.yz);
+  float h = atan2(lab.z, lab.y);
+  bool touched = false;
+
+  // curves: periodic cubic hue curves (hue shift deg, chroma multiplier, EV)
+  if (curves_hue && w_curves > 1e-6f) {
+    float t = h * 0.15915494309189535f;   // Oklab hue -> [0, 1) (knot 0 = 0 deg)
+    t = t - floor(t);
+    const float dh = pc_lut_hue(lut, 4u, t) * 0.017453292519943295f;
+    const float sm = pc_lut_hue(lut, 5u, t);
+    const float ev = pc_lut_hue(lut, 6u, t);
+    const float gate = smoothstep(0.004f, 0.02f, C) * w_curves;
+    h += dh * gate;
+    C *= max(mix(1.0f, sm, gate), 0.0f);
+    L *= exp2(ev * gate * 0.33333334f);
+    touched = true;
+  }
+
+  // colorslice: Point Color / Color Slice with Subtractive Dye Density
+  if (slice_on && w_slice > 1e-6f) {
+    const float dHue = abs(pc_wrap_pi(h - u.pc_cs_hue_center_rad));
+    const float hr = max(u.pc_cs_hue_range_rad, 0.02f);
+    const float fo = clamp(u.pc_cs_falloff, 0.05f, 1.0f);
+    const float wHue = 1.0f - smoothstep(hr * (1.0f - fo), hr, dHue);
+    const float wChroma = smoothstep(u.pc_cs_chroma_min * 0.5f, u.pc_cs_chroma_min * 1.5f + 0.005f, C);
+    const float edge = clamp(0.08f * fo + 0.01f, 0.01f, 0.30f);
+    const float wLuma = smoothstep(u.pc_cs_luma_min - edge, u.pc_cs_luma_min + edge, L) *
+                        (1.0f - smoothstep(u.pc_cs_luma_max - edge, u.pc_cs_luma_max + edge, L));
+    const float w = wHue * wChroma * wLuma * w_slice;
+    if (w > 1e-6f) {
+      h += u.pc_cs_hue_shift_rad * w;
+      C *= max(1.0f + u.pc_cs_sat_shift * w, 0.0f);
+      L *= exp2(u.pc_cs_luma_shift * w);
+      // Subtractive Dye Density: positive density deepens perceptual lightness
+      // proportionally to chroma (L_new = L * exp(-k * density * C_norm)) while
+      // gently enriching dye purity - film-like density build-up that AgX then
+      // rolls off, so saturated color never clips into neon.
+      const float Cnorm = clamp(C / 0.25f, 0.0f, 1.0f);
+      const float dens = u.pc_cs_density * w;
+      L *= exp(-1.6f * dens * Cnorm);
+      C *= (1.0f + 0.35f * dens * Cnorm);
+      touched = true;
+    }
+  }
+
+  // skinuniformity: 3D skin tone uniformity around the Oklab anchor
+  if (skin_on && w_skin > 1e-6f) {
+    const float dh_anchor = pc_wrap_pi(u.pc_sk_anchor_hue_rad - h);
+    const float dHue = abs(dh_anchor);
+    const float hr = max(u.pc_sk_hue_range_rad, 0.02f);
+    const float soft = clamp(u.pc_sk_smoothness, 0.0f, 1.0f);
+    const float wHue = 1.0f - smoothstep(hr * (1.0f - soft), hr, dHue);
+    const float wChroma = smoothstep(0.004f, 0.02f, C);   // neutrals stay neutral
+    const float w = wHue * wChroma * w_skin;
+    if (w > 1e-6f) {
+      h += dh_anchor * clamp(u.pc_sk_hue_unif, 0.0f, 1.0f) * w;
+      C = max(mix(C, max(u.pc_sk_anchor_chroma, 0.0f), clamp(u.pc_sk_chroma_unif, 0.0f, 1.0f) * w), 0.0f);
+      // Power-law contraction toward the anchor lightness keeps multiplicative
+      // micro-contrast (no plastic flattening).
+      const float ul = clamp(u.pc_sk_luma_unif, 0.0f, 1.0f) * w;
+      if (ul > 1e-6f) {
+        const float anchor = max(u.pc_sk_anchor_luma, 1e-3f);
+        const float ratio = max(L, 1e-3f) / anchor;
+        L = anchor * pow(ratio, 1.0f - ul);
+      }
+      touched = true;
+    }
+  }
+
+  if (!touched) return rgb;
+  C = max(C, 0.0f);
+  L = clamp(L, 0.0f, 4.0f);
+  return max(linear_from_oklab(float3(L, C * cos(h), C * sin(h))), 0.0f);
+}
+
+// Scalar luminance excess above the halation threshold for a post-pro-color
+// scene-linear pixel.
+static inline float pc_hal_excess(float3 rgb, constant FusedPointwiseUniforms& u) {
+  if (u.pc_hal_strength <= 0.0f && u.pc_bloom_strength <= 0.0f) return 0.0f;
+  return max(dot(max(rgb, 0.0f), float3(0.2627f, 0.6780f, 0.0593f)) - u.pc_hal_threshold, 0.0f);
+}
+
+// Threadgroup-cooperative quarter-resolution extraction: every 16x16 threadgroup
+// holds four 4x4 pixel blocks, so the block average is staged in threadgroup
+// memory and one thread per block writes the tinted halation excess and the
+// neutral bloom excess. Runs inside the fused pass that ends just before the
+// halation blur, which removes an entire full-resolution read from the frame.
+static inline void pc_hal_extract_blocks(threadgroup float* ex, uint2 tid, uint2 tg, float excess,
+                                         constant FusedPointwiseUniforms& u,
+                                         device float4* hal_q4, device float4* bloom_q4) {
+  ex[tid.y * 16u + tid.x] = excess;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((tid.x & 3u) != 0u || (tid.y & 3u) != 0u) return;
+  float acc = 0.0f;
+  for (uint dy = 0u; dy < 4u; ++dy) {
+    const uint row = (tid.y + dy) * 16u + tid.x;
+    acc += ex[row] + ex[row + 1u] + ex[row + 2u] + ex[row + 3u];
+  }
+  const uint qx = (tg.x * 16u + tid.x) / 4u;
+  const uint qy = (tg.y * 16u + tid.y) / 4u;
+  if (qx >= u.pc_hal_q_w || qy >= u.pc_hal_q_h) return;
+  const float e = max(acc * 0.0625f, 0.0f);
+  const uint qi = qy * u.pc_hal_q_w + qx;
+  hal_q4[qi] = float4(e * u.pc_hal_tint.xyz, 1.0f);
+  bloom_q4[qi] = float4(e, e, e, 1.0f);
+}
+
+// halation: additive red-orange emulsion scatter + neutral optical bloom from
+// the quarter-resolution Gaussian pyramids, bilinear-sampled at this pixel.
+static inline float3 pc_eval_halation(float3 rgb, uint idx, uint2 gid, constant FusedPointwiseUniforms& u,
+                                      device const float4* hal_q4, device const float4* bloom_q4,
+                                      device const float* mask_hal) {
+  if (u.pc_hal_strength <= 0.0f && u.pc_bloom_strength <= 0.0f) return rgb;
+  const float w = (u.pc_hal_has_mask != 0u) ? clamp(mask_hal[idx], 0.0f, 1.0f) : 1.0f;
+  if (w <= 1e-6f) return rgb;
+  const float sx = (float(gid.x) + 0.5f) * (float(u.pc_hal_q_w) / float(u.width)) - 0.5f;
+  const float sy = (float(gid.y) + 0.5f) * (float(u.pc_hal_q_h) / float(u.height)) - 0.5f;
+  const float3 gh = (u.pc_hal_strength > 0.0f) ? pc_hal_bilerp(hal_q4, u.pc_hal_q_w, u.pc_hal_q_h, sx, sy) : float3(0.0f);
+  const float3 gb = (u.pc_bloom_strength > 0.0f) ? pc_hal_bilerp(bloom_q4, u.pc_hal_q_w, u.pc_hal_q_h, sx, sy) : float3(0.0f);
+  return max(rgb + w * (u.pc_hal_strength * gh + u.pc_bloom_strength * gb), 0.0f);
+}
+
+// =============================================================================
 // 4. Function-Constant Fused Pointwise Graph (Precompiled AIR, Zero JIT!)
 // =============================================================================
 #ifdef BT_DEFINE_FUSED_KERNELS
@@ -573,6 +809,18 @@ constant bool fc_stage_spektrafilm     [[function_constant(18)]];
 constant bool fc_stage_grain_dither    [[function_constant(19)]];
 constant bool fc_mask_exp              [[function_constant(20)]];
 constant bool fc_mask_cb               [[function_constant(21)]];
+// P18 Track B — Programmable Pro Color Engine (stage bits 23..28, mask bits 2..5)
+constant bool fc_stage_curves_luma     [[function_constant(22)]];
+constant bool fc_stage_curves_rgb      [[function_constant(23)]];
+constant bool fc_stage_curves_hue      [[function_constant(24)]];
+constant bool fc_stage_colorslice      [[function_constant(25)]];
+constant bool fc_stage_skinuniformity  [[function_constant(26)]];
+constant bool fc_stage_halation        [[function_constant(27)]];
+constant bool fc_mask_curves           [[function_constant(28)]];
+constant bool fc_mask_slice            [[function_constant(29)]];
+constant bool fc_mask_skin             [[function_constant(30)]];
+constant bool fc_mask_hal              [[function_constant(31)]];
+constant bool fc_hal_extract           [[function_constant(32)]];
 
 static inline float3 eval_fused_pointwise_stages(
     float3 rgb,
@@ -585,7 +833,14 @@ static inline float3 eval_fused_pointwise_stages(
     device const float4* dng_hsm,
     device const float4* dng_look,
     device const float* dng_tc,
-    texture2d<float, access::sample> te_map) {
+    texture2d<float, access::sample> te_map,
+    device const float* pc_lut,
+    device const float* pc_mask_curves,
+    device const float* pc_mask_slice,
+    device const float* pc_mask_skin,
+    device const float4* pc_hal_q4,
+    device const float4* pc_bloom_q4,
+    device const float* pc_mask_hal) {
   if (fc_stage_colorin) {
     rgb = float3(dot(u.cam_r0.xyz, rgb), dot(u.cam_r1.xyz, rgb), dot(u.cam_r2.xyz, rgb));
     rgb = dng_apply_profile_colorin(rgb, dng_hsm, u.dng_hsm_dims, dng_look, u.dng_look_dims,
@@ -684,6 +939,20 @@ static inline float3 eval_fused_pointwise_stages(
     float f0 = max(u.vig_falloff * 0.01f, 0.05f);
     float vf = smoothstep(s0, s0 + f0, r);
     rgb *= exp2(u.vig_brightness * vf);
+  }
+  // P18 Track B — Programmable Pro Color Engine, scene-referred and strictly
+  // before the view transform (sigmoid/agx/filmicrgb) so every stage rolls off
+  // filmically. Tone curves act in scene-linear; the hue curves, colorslice and
+  // skinuniformity share ONE Oklab evaluation; halation adds its quarter-res
+  // pyramid glow in linear light.
+  if (fc_stage_curves_luma || fc_stage_curves_rgb) {
+    rgb = pc_eval_curves(rgb, idx, u, pc_lut, pc_mask_curves);
+  }
+  if (fc_stage_curves_hue || fc_stage_colorslice || fc_stage_skinuniformity) {
+    rgb = pc_eval_oklab_stages(rgb, idx, u, pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin);
+  }
+  if (fc_stage_halation) {
+    rgb = pc_eval_halation(rgb, idx, gid, u, pc_hal_q4, pc_bloom_q4, pc_mask_hal);
   }
   if (fc_stage_sigmoid) {
     rgb = pw_sigmoid(rgb, u.sig_in0.xyz, u.sig_in1.xyz, u.sig_in2.xyz,

@@ -860,6 +860,63 @@ struct WatermarkParams {
   float opacity = 100.0f;
 };
 
+// ---- P18 Track B: Programmable Pro Color Engine (scene-referred Metal FP32) ----
+// Monotone cubic (Fritsch-Carlson) tone curves (+ periodic cubic hue curves),
+// Point Color / Color Slice with Subtractive Dye Density, 3D skin tone uniformity
+// and physical halation/bloom. Every op is a no-op at its default values.
+struct CurvesParams {
+  bool enabled = false;
+  // 9-knot monotone cubic spline over the perceptual tone domain [0..1].
+  float luma[9] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+  float red[9] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+  float green[9] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+  float blue[9] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+  // 8-knot periodic cubic spline over Oklab hue [0..360) at 45 deg knot spacing.
+  float hue_vs_hue[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};   // deg [-60..60]
+  float hue_vs_sat[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};   // chroma multiplier [0..2]
+  float hue_vs_luma[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};  // EV [-1..1]
+  ModuleMask mask;
+};
+
+struct ColorSliceParams {
+  bool enabled = false;
+  float hue_center = 30.0f;   // Oklab hue deg [0..360]
+  float hue_range = 60.0f;    // deg [5..180]
+  float chroma_min = 0.02f;   // [0..0.5]
+  float luma_min = 0.0f;      // [0..1]
+  float luma_max = 1.0f;      // [0..1]
+  float falloff = 0.35f;      // window edge softness [0.05..1.0]
+  float hue_shift = 0.0f;     // deg [-90..90]
+  float sat_shift = 0.0f;     // [-1..1]
+  float luma_shift = 0.0f;    // [-1..1] EV in Oklab L
+  float density = 0.0f;       // Subtractive dye density [-1..1]
+  ModuleMask mask;
+};
+
+struct SkinUniformityParams {
+  bool enabled = false;
+  float anchor_hue = 42.0f;    // Oklab skin hue deg
+  float anchor_chroma = 0.085f;
+  float anchor_luma = 0.62f;
+  float hue_range = 32.0f;     // deg [5..90]
+  float hue_uniformity = 0.0f;    // [0..1]
+  float chroma_uniformity = 0.0f; // [0..1]
+  float luma_uniformity = 0.0f;   // [0..1]
+  float smoothness = 0.35f;    // [0.05..1.0]
+  ModuleMask mask;
+};
+
+struct HalationParams {
+  bool enabled = false;
+  float threshold = 0.85f;          // linear scene highlight threshold [0.1..4]
+  float halation_strength = 0.0f;   // [0..2]
+  float halation_radius = 12.0f;    // px at a 2400px long edge, resolution-scaled
+  float halation_hue = 12.0f;       // deg [-30..45] red-orange scatter tint
+  float bloom_strength = 0.0f;      // [0..2]
+  float bloom_radius = 24.0f;       // px at a 2400px long edge, resolution-scaled
+  ModuleMask mask;
+};
+
 struct DiagnosticIssue {
   std::string severity;      // "error" | "warning" | "info"
   std::string code;          // e.g. "UNSUPPORTED_OP", "MISSING_MASK_ID", "RASTER_DIM_MISMATCH"
@@ -934,6 +991,11 @@ struct PipeState {
   LiquifyParams liquify;
   OverlayParams overlay;
   WatermarkParams watermark;
+  // P18 Track B: Programmable Pro Color Engine
+  CurvesParams curves;
+  ColorSliceParams colorslice;
+  SkinUniformityParams skinuniformity;
+  HalationParams halation;
 
   // `render --export-masks` support
   bool export_masks = false;

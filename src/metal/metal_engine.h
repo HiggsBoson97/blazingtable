@@ -232,6 +232,19 @@ class MetalEngine {
   void fill_grain_dither_stage(const PipeState& state, bool pack_16bit, FusedPointwiseUniforms& u) const;
   void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u) const;
 
+  // P18 Track B — Programmable Pro Color Engine: curves / colorslice /
+  // skinuniformity join the fused pointwise pass as function-constant stages
+  // (scene-referred, right before the view transform); the halation / bloom
+  // quarter-resolution Gaussian pyramids run between the two fused segments.
+  bool upload_pro_color_lut(const PipeState& state);
+  bool prep_pro_color_stages(RenderCtx& ctx,
+                             const PipeState& state,
+                             id<MTLBuffer> img_buf,
+                             FusedPointwiseUniforms& u,
+                             uint32_t& sbits);
+  void fill_halation_stage(const PipeState& state, bool has_mask, FusedPointwiseUniforms& u) const;
+  bool encode_halation_pyramids(RenderCtx& ctx, const PipeState& state, id<MTLBuffer> img_buf);
+
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
   id<MTLLibrary> spatial_lib_ = nil;
@@ -297,6 +310,31 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_retouch_heal_apply_f4_ = nil;
   id<MTLComputePipelineState> pso_retouch_pm_search_f4_ = nil;
   id<MTLComputePipelineState> pso_retouch_pm_apply_f4_ = nil;
+
+  // P18 Track B — Programmable Pro Color Engine pipelines + unified-memory state
+  id<MTLComputePipelineState> pso_hal_extract_q4_f4_ = nil;
+  id<MTLComputePipelineState> pso_hal_blur_h_f4_ = nil;
+  id<MTLComputePipelineState> pso_hal_blur_v_f4_ = nil;
+  id<MTLComputePipelineState> pso_hal_composite_f4_ = nil;
+  id<MTLBuffer> buf_pro_color_lut_f32_ = nil;   // 7 x 256 FP32 spline LUT (shared unified memory)
+  uint64_t pro_color_lut_hash_ = 0;
+  bool pro_color_lut_valid_ = false;
+  id<MTLBuffer> buf_hal_q4_a_ = nil;            // halation pyramid (extract -> blur h -> blur v)
+  id<MTLBuffer> buf_hal_q4_b_ = nil;            // bloom pyramid
+  id<MTLBuffer> buf_hal_q4_c_ = nil;            // halation blur scratch
+  id<MTLBuffer> buf_hal_q4_d_ = nil;            // bloom blur scratch
+  uint32_t hal_q_w_ = 0, hal_q_h_ = 0;
+  id<MTLBuffer> buf_mask_curves_f32_ = nil;     // lazy per-op mask slots (allocated only when used)
+  id<MTLBuffer> buf_mask_slice_f32_ = nil;
+  id<MTLBuffer> buf_mask_skin_f32_ = nil;
+  // Bindings the fused pointwise kernel reads on buffers 9..15 (nil = dummy).
+  id<MTLBuffer> pc_bind_lut_ = nil;
+  id<MTLBuffer> pc_bind_mask_curves_ = nil;
+  id<MTLBuffer> pc_bind_mask_slice_ = nil;
+  id<MTLBuffer> pc_bind_mask_skin_ = nil;
+  id<MTLBuffer> pc_bind_hal_q4_ = nil;
+  id<MTLBuffer> pc_bind_bloom_q4_ = nil;
+  id<MTLBuffer> pc_bind_mask_hal_ = nil;
 
   LoadedRaw raw_;
   std::string raster_root_override_;
