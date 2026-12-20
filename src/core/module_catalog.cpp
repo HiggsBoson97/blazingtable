@@ -1036,6 +1036,37 @@ static std::vector<OpSpec> build_all_op_specs() {
         ParamSpec{"saturation_formula", ParamKind::Int, 1, 1.0, BT_AT(colorbalancergb.saturation_formula)}},
        true},
       {"colorequal", BT_EN(colorequal.enabled), BT_MASK(colorequal.mask), {}, true},
+      // P18 Track B — Programmable Pro Color Engine (scene-referred Metal FP32).
+      // fixed-count FP32 arrays (zero new ParamKind); the 9-knot tone ramps carry
+      // a non-constant default (the identity ramp), so the op lowers from the
+      // PipeState struct defaults instead of a scalar ParamSpec::def.
+      {"curves", BT_EN(curves.enabled), BT_MASK(curves.mask),
+       {ParamSpec{"luma", ParamKind::Float, 9, 0.0, BT_AT(curves.luma)},
+        ParamSpec{"red", ParamKind::Float, 9, 0.0, BT_AT(curves.red)},
+        ParamSpec{"green", ParamKind::Float, 9, 0.0, BT_AT(curves.green)},
+        ParamSpec{"blue", ParamKind::Float, 9, 0.0, BT_AT(curves.blue)},
+        ParamSpec{"hue_vs_hue", ParamKind::Float, 8, 0.0, BT_AT(curves.hue_vs_hue)},
+        ParamSpec{"hue_vs_sat", ParamKind::Float, 8, 1.0, BT_AT(curves.hue_vs_sat)},
+        ParamSpec{"hue_vs_luma", ParamKind::Float, 8, 0.0, BT_AT(curves.hue_vs_luma)}},
+       true},
+      // Shift/density parameters lead each op's parameter order: they are the
+      // knobs that make the window itself observable, so the published contract
+      // probes them first.
+      {"colorslice", BT_EN(colorslice.enabled), BT_MASK(colorslice.mask),
+       {BT_F(colorslice, hue_shift, 0.0), BT_F(colorslice, sat_shift, 0.0),
+        BT_F(colorslice, luma_shift, 0.0), BT_F(colorslice, density, 0.0),
+        BT_F(colorslice, hue_center, 30.0), BT_F(colorslice, hue_range, 60.0),
+        BT_F(colorslice, chroma_min, 0.02), BT_F(colorslice, luma_min, 0.0),
+        BT_F(colorslice, luma_max, 1.0), BT_F(colorslice, falloff, 0.35)}},
+      {"skinuniformity", BT_EN(skinuniformity.enabled), BT_MASK(skinuniformity.mask),
+       {BT_F(skinuniformity, hue_uniformity, 0.0), BT_F(skinuniformity, chroma_uniformity, 0.0),
+        BT_F(skinuniformity, luma_uniformity, 0.0), BT_F(skinuniformity, smoothness, 0.35),
+        BT_F(skinuniformity, anchor_hue, 42.0), BT_F(skinuniformity, anchor_chroma, 0.085),
+        BT_F(skinuniformity, anchor_luma, 0.62), BT_F(skinuniformity, hue_range, 32.0)}},
+      {"halation", BT_EN(halation.enabled), BT_MASK(halation.mask),
+       {BT_F(halation, halation_strength, 0.0), BT_F(halation, bloom_strength, 0.0),
+        BT_F(halation, threshold, 0.85), BT_F(halation, halation_radius, 12.0),
+        BT_F(halation, halation_hue, 12.0), BT_F(halation, bloom_radius, 24.0)}},
       {"crop", BT_EN(crop.enabled), nullptr,
        {BT_F(crop, cx, 0.0), BT_F(crop, cy, 0.0), BT_F(crop, cw, 1.0), BT_F(crop, ch, 1.0)}},
       {"exposure", BT_EN(exposure.enabled), BT_MASK(exposure.mask),
@@ -1812,7 +1843,9 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
   for (const char* op : {"colorharmonizer", "contrastntexture", "lut3d", "negadoctor", "spektrafilm", "monochrome",
                          "colorcontrast", "splittoning", "graduatednd", "blurs", "bilat", "nlmeans", "sharpen",
                          "highpass", "lowpass", "soften", "censorize", "borders", "enlargecanvas", "dither",
-                         "vignette", "grain", "sigmoid", "agx", "filmicrgb", "ai_raw_denoise", "ai_denoise"})
+                         "vignette", "grain", "sigmoid", "agx", "filmicrgb", "ai_raw_denoise", "ai_denoise",
+                         // P18 Track B: Programmable Pro Color Engine
+                         "curves", "colorslice", "skinuniformity", "halation"})
     emit_spec(op);
   if (st.ane.mask.enabled) {
     sep();
@@ -2401,6 +2434,42 @@ bool lower_edit_spec(const std::string& json_text,
         }
       }
       if (mask) parse_json_mask(*mask, exif_orient, out_state.colorequal.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+    } else if (op == "curves") {
+      // P18 Track B: the four 9-knot tone ramps default to the identity curve,
+      // which no single scalar ParamSpec::def can express, so the op lowers from
+      // the PipeState struct defaults and applies only the supplied arrays.
+      out_state.curves.enabled = enabled;
+      if (params && params->is_obj()) {
+        auto read_arr = [&](const char* key, float* dst, int n) {
+          const JsonVal* v = params->get(key);
+          if (!v) return;
+          if (!v->is_arr() || int(v->arr.size()) != n) {
+            add_param_diag(out_state.diagnostics, "INVALID_PARAM_VALUE", op, inst, ptr + "/params/" + key,
+                           "Parameter '" + std::string(key) + "' for operation 'curves' must be an array of exactly " +
+                               std::to_string(n) + " finite numbers");
+            return;
+          }
+          for (int i = 0; i < n; ++i) {
+            const auto& e = v->arr[size_t(i)];
+            if (!e.is_num() || !number_is_float_representable(e.num)) {
+              add_param_diag(out_state.diagnostics, "INVALID_PARAM_VALUE", op, inst,
+                             ptr + "/params/" + key + "/" + std::to_string(i),
+                             "Parameter '" + std::string(key) +
+                                 "' for operation 'curves' must contain only finite numbers");
+              return;
+            }
+            dst[i] = float(e.num);
+          }
+        };
+        read_arr("luma", out_state.curves.luma, 9);
+        read_arr("red", out_state.curves.red, 9);
+        read_arr("green", out_state.curves.green, 9);
+        read_arr("blue", out_state.curves.blue, 9);
+        read_arr("hue_vs_hue", out_state.curves.hue_vs_hue, 8);
+        read_arr("hue_vs_sat", out_state.curves.hue_vs_sat, 8);
+        read_arr("hue_vs_luma", out_state.curves.hue_vs_luma, 8);
+      }
+      if (mask) parse_json_mask(*mask, exif_orient, out_state.curves.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
     } else if (op == "colorbalancergb") {
       PipeState scratch;
       if (spec) apply_op_spec(*spec, scratch, params, inst, ptr);
@@ -2513,6 +2582,11 @@ bool lower_edit_spec(const std::string& json_text,
         else if (op == "sigmoid") out_state.sigmoid.enabled = false;
         else if (op == "colorequal") out_state.colorequal.enabled = false;
         else if (op == "crop") out_state.crop.enabled = false;
+        // P18 Track B: Programmable Pro Color Engine
+        else if (op == "curves") out_state.curves.enabled = false;
+        else if (op == "colorslice") out_state.colorslice.enabled = false;
+        else if (op == "skinuniformity") out_state.skinuniformity.enabled = false;
+        else if (op == "halation") out_state.halation.enabled = false;
       }
     }
   }

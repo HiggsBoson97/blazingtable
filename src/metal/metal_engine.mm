@@ -1,5 +1,6 @@
 #import "metal/metal_engine.h"
 #include "core/raster_mask_loader.h"
+#include "core/spline_lut.h"   // P18 Track B: monotone/periodic spline LUT baker
 #include "core/time_util.h"
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
@@ -405,7 +406,11 @@ static const uint32_t kPointwiseStageOrder[] = {
     STAGE_PRIMARIES, STAGE_NEGADOCTOR, STAGE_RGBLEVELS, STAGE_COLOREQUAL,
     STAGE_COLORBALANCERGB, STAGE_COLORHARMONIZER, STAGE_MONOCHROME,
     STAGE_COLORCONTRAST, STAGE_SPLITTONING, STAGE_GRADUATEDND,
-    STAGE_VIGNETTE, STAGE_SIGMOID, STAGE_AGX, STAGE_FILMICRGB,
+    STAGE_VIGNETTE,
+    // P18 Track B — Pro Color Engine stages sit right before the view transform
+    STAGE_CURVES_LUMA, STAGE_CURVES_RGB, STAGE_CURVES_HUE,
+    STAGE_COLORSLICE, STAGE_SKINUNIFORMITY, STAGE_HALATION,
+    STAGE_SIGMOID, STAGE_AGX, STAGE_FILMICRGB,
     STAGE_SPEKTRAFILM, STAGE_GRAIN_DITHER};
 
 static void dispatch_2d(id<MTLComputeCommandEncoder> enc,
@@ -568,6 +573,11 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
       {&pso_bilat_f4_, @"bilat_l1_1x2_f4"},
       {&pso_blurs_censor_f4_, @"blurs_censor_f4"},
       {&pso_borders_f4_, @"borders_enlarge_f4"},
+      // P18 Track B — Programmable Pro Color Engine (pro_color_fp32.metal)
+      {&pso_hal_extract_q4_f4_, @"halation_extract_q4_f4"},
+      {&pso_hal_blur_h_f4_, @"halation_blur_h_f4"},
+      {&pso_hal_blur_v_f4_, @"halation_blur_v_f4"},
+      {&pso_hal_composite_f4_, @"halation_composite_f4"},
   };
   for (const auto& entry : kPsoTable) {
     id<MTLFunction> fn = [spatial_lib_ newFunctionWithName:entry.name];
@@ -640,6 +650,15 @@ bool MetalEngine::ensure_buffers(uint32_t full_w, uint32_t full_h, uint32_t work
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     tex_te_q4_ = [device_ newTextureWithDescriptor:td];
+
+    // P18 Track B: quarter-resolution halation / bloom pyramid scratch (private,
+    // GPU-only). Sized from the working resolution like the tone-equalizer map.
+    hal_q_w_ = std::max(1u, (work_w + 3u) / 4u);
+    hal_q_h_ = std::max(1u, (work_h + 3u) / 4u);
+    const size_t hal_bytes = size_t(hal_q_w_) * hal_q_h_ * sizeof(float) * 4;
+    for (id<MTLBuffer> __strong* b : {&buf_hal_q4_a_, &buf_hal_q4_b_, &buf_hal_q4_c_, &buf_hal_q4_d_}) {
+      *b = [device_ newBufferWithLength:hal_bytes options:priv];
+    }
 
     alloc_work_w_ = work_w;
     alloc_work_h_ = work_h;
@@ -1083,6 +1102,15 @@ bool MetalEngine::encode_pointwise_segment(RenderCtx& ctx, uint32_t sbits, uint3
     [ctx.enc setBuffer:(bind_dng && dng_has_hsm_ ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:6];
     [ctx.enc setBuffer:(bind_dng && dng_has_look_ ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:7];
     [ctx.enc setBuffer:(bind_dng && dng_has_tc_ ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:8];
+    // P18 Track B — Pro Color Engine bindings (spline LUT, per-op masks,
+    // halation/bloom quarter-res pyramids); the function constants gate use.
+    [ctx.enc setBuffer:(pc_bind_lut_ ? pc_bind_lut_ : buf_dummy_f32_) offset:0 atIndex:9];
+    [ctx.enc setBuffer:(pc_bind_mask_curves_ ? pc_bind_mask_curves_ : buf_dummy_f32_) offset:0 atIndex:10];
+    [ctx.enc setBuffer:(pc_bind_mask_slice_ ? pc_bind_mask_slice_ : buf_dummy_f32_) offset:0 atIndex:11];
+    [ctx.enc setBuffer:(pc_bind_mask_skin_ ? pc_bind_mask_skin_ : buf_dummy_f32_) offset:0 atIndex:12];
+    [ctx.enc setBuffer:(pc_bind_hal_q4_ ? pc_bind_hal_q4_ : buf_dummy_f32_) offset:0 atIndex:13];
+    [ctx.enc setBuffer:(pc_bind_bloom_q4_ ? pc_bind_bloom_q4_ : buf_dummy_f32_) offset:0 atIndex:14];
+    [ctx.enc setBuffer:(pc_bind_mask_hal_ ? pc_bind_mask_hal_ : buf_dummy_f32_) offset:0 atIndex:15];
     [ctx.enc setTexture:tex_te_q4_ atIndex:0];
     if (use_drawable && drawable_tex != nil) {
       [ctx.enc setTexture:drawable_tex atIndex:1];
@@ -1443,6 +1471,176 @@ void MetalEngine::fill_colorout_stage(const PipeState& state, FusedPointwiseUnif
   set_mat3_rows(u.out_r0, u.out_r1, u.out_r2, omat);
   set_mat3_rows(u.out_ox0, u.out_ox1, u.out_ox2, matrix_memo_.colorout_ox);
   set_mat3_rows(u.out_ix0, u.out_ix1, u.out_ix2, matrix_memo_.colorout_ix);
+}
+
+// ---- P18 Track B: Programmable Pro Color Engine --------------------------------
+// curves / colorslice / skinuniformity join the fused pointwise pass as
+// function-constant stages (scene-referred linear, right before the view
+// transform), so the whole Pro Color stack scrubs at 120 Hz in the same
+// dispatch as the rest of the grade. Halation and bloom are the only stage that
+// needs an intermediate frame: their quarter-resolution Gaussian pyramids run
+// in linear light between the two fused segments.
+
+bool MetalEngine::upload_pro_color_lut(const PipeState& state) {
+  uint64_t h = 14695981039346656037ULL;
+  h = fnv_mix(h, state.curves.luma, sizeof(state.curves.luma));
+  h = fnv_mix(h, state.curves.red, sizeof(state.curves.red));
+  h = fnv_mix(h, state.curves.green, sizeof(state.curves.green));
+  h = fnv_mix(h, state.curves.blue, sizeof(state.curves.blue));
+  h = fnv_mix(h, state.curves.hue_vs_hue, sizeof(state.curves.hue_vs_hue));
+  h = fnv_mix(h, state.curves.hue_vs_sat, sizeof(state.curves.hue_vs_sat));
+  h = fnv_mix(h, state.curves.hue_vs_luma, sizeof(state.curves.hue_vs_luma));
+  if (pro_color_lut_valid_ && h == pro_color_lut_hash_ && buf_pro_color_lut_f32_ != nil) return true;
+  SplineLutTable table;
+  bake_pro_color_lut(state.curves, table);
+  buf_pro_color_lut_f32_ = [device_ newBufferWithBytes:table.data
+                                                length:sizeof(table.data)
+                                               options:MTLResourceStorageModeShared];
+  if (buf_pro_color_lut_f32_ == nil) return false;
+  pro_color_lut_hash_ = h;
+  pro_color_lut_valid_ = true;
+  return true;
+}
+
+bool MetalEngine::prep_pro_color_stages(RenderCtx& ctx, const PipeState& state,
+                                        id<MTLBuffer> img_buf, FusedPointwiseUniforms& u,
+                                        uint32_t& sbits) {
+  constexpr float kDeg = 3.14159265f / 180.0f;
+  const size_t npix = size_t(ctx.work_w) * ctx.work_h;
+  const ColorSliceParams& csl = state.colorslice;
+  const SkinUniformityParams& sku = state.skinuniformity;
+  // Every sub-curve family is its own stage bit, so an untouched curve compiles
+  // out entirely (an all-default curves op is bit-identical to disabled).
+  const bool luma_on = state.curves.enabled && !curves_luma_identity(state.curves);
+  const bool rgb_on = state.curves.enabled && !curves_rgb_identity(state.curves);
+  const bool hue_on = state.curves.enabled && !curves_hue_default(state.curves);
+  const bool slice_on = csl.enabled && (csl.hue_shift != 0.0f || csl.sat_shift != 0.0f ||
+                                        csl.luma_shift != 0.0f || csl.density != 0.0f);
+  const bool skin_on = sku.enabled && (sku.hue_uniformity != 0.0f || sku.chroma_uniformity != 0.0f ||
+                                       sku.luma_uniformity != 0.0f);
+  if (!(luma_on || rgb_on || hue_on || slice_on || skin_on)) return true;
+
+  if (!upload_pro_color_lut(state)) {
+    ctx.err = "Failed to allocate Pro Color spline LUT buffer";
+    return false;
+  }
+  pc_bind_lut_ = buf_pro_color_lut_f32_;
+  if (luma_on) sbits |= STAGE_CURVES_LUMA;
+  if (rgb_on) sbits |= STAGE_CURVES_RGB;
+  if (hue_on) sbits |= STAGE_CURVES_HUE;
+  if (slice_on) sbits |= STAGE_COLORSLICE;
+  if (skin_on) sbits |= STAGE_SKINUNIFORMITY;
+
+  auto prep_mask = [&](const ModuleMask& m, const char* op_name, id<MTLBuffer> __strong& slot,
+                       uint32_t mask_bit, id<MTLBuffer> __strong& bind_slot) -> bool {
+    if (!mask_has_active(m)) return true;
+    ensure_buf_opts(device_, slot, npix * sizeof(float), MTLResourceStorageModeShared);
+    if (slot == nil) {
+      ctx.err = std::string("Failed to allocate ") + op_name + " mask buffer";
+      return false;
+    }
+    bool needs = false;
+    if (!encode_module_mask(ctx, state, img_buf, m, op_name, 0, slot, needs)) return false;
+    if (needs) {
+      bind_slot = slot;
+      u.mask_flags |= mask_bit;
+    }
+    return true;
+  };
+  if (!prep_mask(state.curves.mask, "curves", buf_mask_curves_f32_, PC_MASK_CURVES, pc_bind_mask_curves_)) return false;
+  if (!prep_mask(state.colorslice.mask, "colorslice", buf_mask_slice_f32_, PC_MASK_SLICE, pc_bind_mask_slice_)) return false;
+  if (!prep_mask(state.skinuniformity.mask, "skinuniformity", buf_mask_skin_f32_, PC_MASK_SKIN, pc_bind_mask_skin_)) return false;
+
+  u.pc_curve_slope_luma = monotone_cubic_end_slope(state.curves.luma);
+  u.pc_curve_slope_red = monotone_cubic_end_slope(state.curves.red);
+  u.pc_curve_slope_green = monotone_cubic_end_slope(state.curves.green);
+  u.pc_curve_slope_blue = monotone_cubic_end_slope(state.curves.blue);
+  u.pc_cs_hue_center_rad = csl.hue_center * kDeg;
+  u.pc_cs_hue_range_rad = std::clamp(csl.hue_range, 5.0f, 180.0f) * kDeg;
+  u.pc_cs_chroma_min = std::clamp(csl.chroma_min, 0.0f, 4.0f);
+  u.pc_cs_luma_min = std::clamp(csl.luma_min, 0.0f, 1.0f);
+  u.pc_cs_luma_max = std::max(std::clamp(csl.luma_max, 0.0f, 1.0f), u.pc_cs_luma_min + 0.02f);
+  u.pc_cs_falloff = std::clamp(csl.falloff, 0.05f, 1.0f);
+  u.pc_cs_hue_shift_rad = csl.hue_shift * kDeg;
+  u.pc_cs_sat_shift = csl.sat_shift;
+  u.pc_cs_luma_shift = csl.luma_shift;
+  u.pc_cs_density = csl.density;
+  u.pc_sk_anchor_hue_rad = sku.anchor_hue * kDeg;
+  u.pc_sk_anchor_chroma = std::max(sku.anchor_chroma, 0.0f);
+  u.pc_sk_anchor_luma = std::max(sku.anchor_luma, 0.0f);
+  u.pc_sk_hue_range_rad = std::clamp(sku.hue_range, 5.0f, 90.0f) * kDeg;
+  u.pc_sk_hue_unif = std::clamp(sku.hue_uniformity, 0.0f, 1.0f);
+  u.pc_sk_chroma_unif = std::clamp(sku.chroma_uniformity, 0.0f, 1.0f);
+  u.pc_sk_luma_unif = std::clamp(sku.luma_uniformity, 0.0f, 1.0f);
+  u.pc_sk_smoothness = std::clamp(sku.smoothness, 0.05f, 1.0f);
+  return true;
+}
+
+void MetalEngine::fill_halation_stage(const PipeState& state, bool has_mask,
+                                      FusedPointwiseUniforms& u) const {
+  const HalationParams& hp = state.halation;
+  const float hs = std::max(hp.halation_strength, 0.0f);
+  const float bs = std::max(hp.bloom_strength, 0.0f);
+  // Emulsion scatter tint: halation_hue spans deep crimson (-30 deg) to amber
+  // (+45 deg), always luma-normalized R > G > B.
+  const float t = std::clamp((hp.halation_hue + 30.0f) / 75.0f, 0.0f, 1.0f);
+  float tr = 1.0f;
+  float tg = 0.08f + (0.50f - 0.08f) * t;
+  float tb = 0.035f + (0.12f - 0.035f) * t;
+  const float tl = std::max(0.2627f * tr + 0.6780f * tg + 0.0593f * tb, 1e-4f);
+  tr /= tl; tg /= tl; tb /= tl;
+  u.pc_hal_tint = simd_float4{tr, tg, tb, 0.0f};
+  u.pc_hal_strength = hs;
+  u.pc_bloom_strength = bs;
+  u.pc_hal_threshold = hp.threshold;
+  u.pc_hal_q_w = hal_q_w_;
+  u.pc_hal_q_h = hal_q_h_;
+  u.pc_hal_has_mask = has_mask ? 1u : 0u;
+  if (has_mask) u.mask_flags |= PC_MASK_HAL;
+}
+
+bool MetalEngine::encode_halation_pyramids(RenderCtx& ctx, const PipeState& state,
+                                           id<MTLBuffer> img_buf) {
+  const HalationParams& hp = state.halation;
+  const float hs = std::max(hp.halation_strength, 0.0f);
+  const float bs = std::max(hp.bloom_strength, 0.0f);
+  if (hs <= 1e-6f && bs <= 1e-6f) return true;
+  const float scale = float(std::max(ctx.work_w, ctx.work_h)) / 2400.0f;
+  const float hal_px = std::clamp(hp.halation_radius, 1.0f, 64.0f) * scale;
+  const float bloom_px = std::clamp(hp.bloom_radius, 1.0f, 96.0f) * scale;
+  // A quarter-res texel is 4 working pixels; the sigma floor keeps the smallest
+  // radii a real (band-free) blur instead of a texel copy.
+  const float hal_sigma = std::max(hal_px * 0.25f, 0.30f);
+  const float bloom_sigma = std::max(bloom_px * 0.25f, 0.30f);
+
+  if (!ctx.fusion_allowed) {
+    // Unfused verification path: the fused segment could not write the extract
+    // as a side output, so fill the quarter-res pyramids here (same math, 4x4
+    // box average, then blur).
+    HalationUniforms hu{};
+    hu.width = ctx.work_w;
+    hu.height = ctx.work_h;
+    hu.q_w = hal_q_w_;
+    hu.q_h = hal_q_h_;
+    hu.threshold = hp.threshold;
+    hu.hal_strength = hs;
+    hu.hal_sigma = hal_sigma;
+    hu.bloom_strength = bs;
+    hu.bloom_sigma = bloom_sigma;
+    bind_dispatch(ctx.enc, pso_hal_extract_q4_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                  ctx.stats.dispatch_count, {img_buf, buf_hal_q4_a_, buf_hal_q4_b_}, &hu, sizeof(hu));
+  }
+  const HalationBlurUniforms hbs{hal_q_w_, hal_q_h_, hal_sigma, 0u};
+  bind_dispatch(ctx.enc, pso_hal_blur_h_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                ctx.stats.dispatch_count, {buf_hal_q4_a_, buf_hal_q4_c_}, &hbs, sizeof(hbs));
+  bind_dispatch(ctx.enc, pso_hal_blur_v_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                ctx.stats.dispatch_count, {buf_hal_q4_c_, buf_hal_q4_a_}, &hbs, sizeof(hbs));
+  const HalationBlurUniforms bbs{hal_q_w_, hal_q_h_, bloom_sigma, 0u};
+  bind_dispatch(ctx.enc, pso_hal_blur_h_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                ctx.stats.dispatch_count, {buf_hal_q4_b_, buf_hal_q4_d_}, &bbs, sizeof(bbs));
+  bind_dispatch(ctx.enc, pso_hal_blur_v_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                ctx.stats.dispatch_count, {buf_hal_q4_d_, buf_hal_q4_b_}, &bbs, sizeof(bbs));
+  return true;
 }
 
 bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) {
@@ -1997,6 +2195,44 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       [bl endEncoding];
       ctx.cb_has_work = true;
       ctx.enc = [ctx.cb computeCommandEncoder];
+    }
+
+    // P18 Track B: Programmable Pro Color Engine. curves / colorslice /
+    // skinuniformity join this fused segment as scene-referred linear stages
+    // right before the view transform (agx/sigmoid/filmicrgb), so they
+    // forward-compose into the tonemapper with zero clipping in a single
+    // dispatch. Halation/bloom is the only stage that needs an intermediate
+    // frame: flush, build the quarter-resolution pyramids in linear light, then
+    // add the scatter inside the final segment (also before the view transform).
+    if (state.curves.enabled || state.colorslice.enabled || state.skinuniformity.enabled || state.halation.enabled) {
+      if (!prep_pro_color_stages(ctx, state, cur, seg_u, seg_sbits)) { [ctx.enc endEncoding]; return abort_render(err); }
+      seg_mbits = seg_u.mask_flags;
+      const HalationParams& hp = state.halation;
+      const bool hal_on = hp.enabled && (hp.halation_strength > 1e-6f || hp.bloom_strength > 1e-6f);
+      if (hal_on) {
+        // The pass that ends here also writes the quarter-res highlight extract
+        // (fc_hal_extract), so the halation pyramid costs no extra full-res read.
+        fill_halation_stage(state, false, seg_u);
+        seg_sbits |= STAGE_HAL_EXTRACT;
+        seg_mbits = seg_u.mask_flags;
+        pc_bind_hal_q4_ = buf_hal_q4_a_;
+        pc_bind_bloom_q4_ = buf_hal_q4_b_;
+        if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
+        if (!encode_halation_pyramids(ctx, state, cur)) { [ctx.enc endEncoding]; return abort_render(err); }
+        id<MTLBuffer> hmask = buf_dummy_f32_;
+        bool has_mask = false;
+        if (mask_has_active(hp.mask)) {
+          bool needs = false;
+          if (!encode_module_mask(ctx, state, cur, hp.mask, "halation", 0, buf_mask_f32_, needs)) {
+            [ctx.enc endEncoding]; return abort_render(err);
+          }
+          if (needs) { hmask = buf_mask_f32_; has_mask = true; }
+        }
+        fill_halation_stage(state, has_mask, seg_u);
+        seg_sbits |= STAGE_HALATION;
+        seg_mbits = seg_u.mask_flags;
+        pc_bind_mask_hal_ = hmask;
+      }
     }
 
     seg_sbits |= fill_creative_tail_stages(state, !(state.colorout.hdr_pq || state.colorout.edr_linear), seg_u);
