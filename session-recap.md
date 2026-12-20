@@ -9,6 +9,47 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
 - **Branch/worktree for this package:** `feat/p17-ai-quant-and-overlap` (`p17-ai-quant-and-overlap`, built on `d037535`).
+  P18 is split across the sibling worktrees `feat/p18-track-a-retouch`, `feat/p18-track-b-color-engine`
+  and `feat/p18-track-c-scopes-softproof` (all based on `main @ dd7aac1`).
+
+## What this package changed (p18-track-c-scopes-softproof — P18 Track C)
+
+1. **Real-time Metal-computed Pro Scopes, zero CPU pixel readback.** New
+   `src/metal/scopes_fp32.metal` (compiled to `scopes_fp32.air`, linked into
+   `spatial_kernels.metallib`): `clear_pro_scopes_f4`, `compute_pro_scopes_f4` (per-pixel
+   atomic scatter + strided metric accumulation), `render_pro_scopes_tex_f4` (256×256 RGBA8
+   Vectorscope with Rec.709 CbCr scatter, outer circle, 75% R/Mg/B/Cy/G/Yl targets and the
+   123° I-line skin axis; 256×128 Luma Waveform; 384×128 RGB Parade with IRE graticules).
+   The existing 1024-bin histogram (`compute_scopes_f4`) is untouched. Uniforms live in
+   `src/metal/gpu_uniforms.h` (layout-locked). `bt_studio_get_scope_texture` /
+   `bt_studio_get_scope_metrics` (`studio_capi`) and `bt_get_scope_texture` /
+   `bt_get_scope_metrics` (`bt_capi`) expose the borrowed textures (same `MTLDevice`, zero
+   copy) plus 8 unified-memory metrics; `scopes.inspect` is the Studio JSON-RPC twin.
+2. **Apple ColorSync ICC soft-proofing + out-of-gamut overlay.** New
+   `src/silicon/icc_softproof.{h,mm}` builds a cached 33×33×33 RGBA32Float 3D LUT with
+   `CGColorConversionInfoCreateFromList` + `vImageConvert_AnyToAny` (no lcms2, `-fno-fast-math`
+   pinned): `.rgb` = target-profile encoded RGB, `.a` = round-trip gamut clip distance in
+   linear Rec.2020. `softproof_colorout_{blit,pack16,pack8}_f4` apply it in Metal FP32 with an
+   optional magenta/cyan hatched out-of-gamut overlay on the Studio drawable and on
+   `blazingtable render --soft-proof <srgb|display-p3|adobe-rgb|rec2020|/path.icc> [--gamut-warning]`
+   (reported as `"soft_proof"` in `--log-json`, loud exit on a bad/unreadable .icc). View state
+   is display-only: `ViewOptions` gained `gamut_warning` + `soft_proof_icc_path` (appended at
+   the end of `bt_studio_view_opts_c`), never touching commit hashes or master pixels.
+3. **Native SwiftUI + MetalKit live scopes and soft-proof UI.** New
+   `src/app/Theme/ProScopesView.swift` (`ProScopeMode` Hist | Vector | Wave | Parade,
+   `ProScopeMTKView` blitting the borrowed GPU scope texture through CoreImage on the shared
+   device at 120 Hz, `SoftProofControlsView` with sRGB / Display P3 / AdobeRGB / Rec.2020 /
+   Custom .icc… via `NSOpenPanel` and the gamut warning toggle), wired into `PipeDocument`,
+   `StudioKernelClient` (`StudioScopeMetrics`), `FocusIntentPrototype` and
+   `VelocityShootPrototype`; the app still builds under Swift 6 with zero warnings.
+4. **Behavioral proof + 120 Hz zero-stall benchmark.** `tests/test_p18_track_c_scopes_softproof.py`
+   (wired into `Makefile` `PY_SUITES_FAST`): 65 checks green — skin patch on the I-line
+   (hue 125.5° vs 123°, 100% skin-line), red/green/blue at 102.9°/229.7°/352.9°, populated
+   GPU scope textures, ramp luma 0..1 with p50 0.494, wide-gamut sRGB proof 100% out-of-gamut /
+   Rec.2020 0%, system ColorSync `.icc` transform, invalid ICC loud failure, ViewOptions never
+   mutating `pixels_sha256`/commit, and `render_to_drawable` at 2560×1440 with Vectorscope +
+   Waveform + Parade + ICC soft proof + gamut warning active: **p50 4.90 ms** on a synthetic
+   4K DNG and **p50 2.04 ms** on a real 24 MP Sony A7 II `.ARW` (budget 8.33 ms, Apple M4).
 
 ## What this package changed (p17-ai-quant-and-overlap)
 

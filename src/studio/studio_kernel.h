@@ -194,6 +194,12 @@ class StudioKernel {
   // 1024-bin RGB/luma histogram of the most recent drawable render.
   bool copy_scopes_histogram(uint32_t out_hist1024[1024]);
 
+  // P18 Track C — borrowed live GPU scope texture (0=vectorscope 256x256,
+  // 1=waveform 256x128, 2=parade 384x128) on the kernel's MTLLDevice, zero copy.
+  void* scope_texture(int32_t kind);
+  // P18 Track C — GPU-accumulated scope metrics of the most recent drawable render.
+  bool scope_metrics(ScopeMetrics& out);
+
   // Raw MTLDevice handle (bridged void*) for the SwiftUI MTKView integration.
   void* mtl_device() const;
   void* mtl_queue() const;

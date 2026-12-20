@@ -67,6 +67,11 @@ class MetalEngine {
   const float* linear_hdr_pixels() const;
   const uint8_t* hdr_gainmap_pixels() const;
   bool copy_scopes_histogram(uint32_t out_hist1024[1024]) const;
+  // P18 Track C — zero-copy borrowed live scope textures on this engine's MTLDevice.
+  // kind: 0 = vectorscope (256x256), 1 = luma waveform (256x128), 2 = RGB parade (384x128).
+  void* scope_texture(int32_t kind) const;
+  // Lightweight GPU-accumulated scope metrics of the most recent drawable render.
+  bool scope_metrics(ScopeMetrics& out) const;
   uint32_t output_width() const { return cur_w_; }
   uint32_t output_height() const { return cur_h_; }
 
@@ -134,6 +139,10 @@ class MetalEngine {
   void invalidate_cache_state();
   bool ensure_rasters(const PipeState& state, std::string& err);
   bool ensure_lut3d(const Lut3DParams& p, std::string& err);
+  // P18 Track C — live pro scopes (density buffers + scope textures) and ICC soft-proof LUT.
+  bool ensure_scope_resources();
+  bool ensure_softproof_lut(const SoftProofParams& sp, const ColorOutParams& co, bool soft_proof_active,
+                            std::string& err);
   struct RenderCtx {
     id<MTLCommandBuffer> __strong cb = nil;
     id<MTLComputeCommandEncoder> __strong enc = nil;
@@ -287,6 +296,14 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_blurs_censor_f4_ = nil;
   id<MTLComputePipelineState> pso_borders_f4_ = nil;
 
+  // P18 Track C — live GPU pro scopes + ICC soft-proof pipelines
+  id<MTLComputePipelineState> pso_clear_pro_scopes_ = nil;
+  id<MTLComputePipelineState> pso_compute_pro_scopes_ = nil;
+  id<MTLComputePipelineState> pso_render_pro_scopes_ = nil;
+  id<MTLComputePipelineState> pso_softproof_blit_ = nil;
+  id<MTLComputePipelineState> pso_softproof_pack16_ = nil;
+  id<MTLComputePipelineState> pso_softproof_pack8_ = nil;
+
   LoadedRaw raw_;
   std::string raster_root_override_;
   std::unordered_map<int32_t, LoadedRaster> raster_cache_;
@@ -322,6 +339,20 @@ class MetalEngine {
   bool dng_has_tc_ = false;
   id<MTLBuffer> buf_audit_ = nil;
   id<MTLBuffer> buf_scopes_hist_ = nil;
+
+  // P18 Track C — live pro scope GPU density buffers, metrics and borrowed textures.
+  id<MTLBuffer> buf_vs_density_ = nil;    // 256x256 uint
+  id<MTLBuffer> buf_wf_density_ = nil;    // 256x128 uint
+  id<MTLBuffer> buf_pd_density_ = nil;    // 384x128 uint
+  id<MTLBuffer> buf_scope_metrics_ = nil; // 16 uints, unified memory (no pixel readback)
+  id<MTLTexture> tex_scope_vs_ = nil;     // 256x256 RGBA8Unorm
+  id<MTLTexture> tex_scope_wf_ = nil;     // 256x128 RGBA8Unorm
+  id<MTLTexture> tex_scope_pd_ = nil;     // 384x128 RGBA8Unorm
+  id<MTLTexture> tex_softproof_lut_ = nil;  // 33x33x33 RGBA32Float ColorSync 3D LUT
+  std::string softproof_lut_key_;
+  std::string softproof_profile_label_;
+  bool softproof_lut_gamut_valid_ = false;
+  bool scopes_rendered_ = false;
   id<MTLBuffer> buf_hdr_linear_f4_ = nil;
   id<MTLBuffer> buf_hdr_gainmap_u8_ = nil;
   id<MTLBuffer> buf_out_pack_ = nil;

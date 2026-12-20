@@ -678,6 +678,51 @@ struct FusedPointwiseUniforms {
   float _pad_gd0, _pad_gd1;
 };
 
+
+// -----------------------------------------------------------------------------
+// P18 Track C — Live Pro Scopes & ICC Soft-Proofing Uniforms
+// -----------------------------------------------------------------------------
+
+// Per-pixel scatter + metric accumulation uniforms (compute_pro_scopes_f4).
+struct ProScopesUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT flags;          // bit0 soft-proof active, bit1 gamut warning, bit2 gamut LUT valid
+  BT_UINT sample_mask;    // (x + y*3) & sample_mask == 0 select metric samples
+  float gamut_threshold;
+  float scope_gain;       // vectorscope / waveform / parade density gain
+  float lut_scale;        // (N-1)/N 3D LUT coordinate scale
+  float lut_offset;       // 0.5/N    3D LUT texel-centre offset
+};
+
+// Scope texture renderer uniforms (render_pro_scopes_tex_f4).
+struct ProScopeRenderUniforms {
+  BT_UINT kind;           // 0=vectorscope 1=luma waveform 2=RGB parade
+  BT_UINT out_w;
+  BT_UINT out_h;
+  float gain;
+};
+
+// Density buffer clear uniforms (clear_pro_scopes_f4).
+struct ProScopeClearUniforms {
+  BT_UINT vs_n;
+  BT_UINT wf_n;
+  BT_UINT pd_n;
+  BT_UINT pad;
+};
+
+// ICC soft-proof colorout uniforms (softproof_colorout_*_f4).
+struct SoftProofUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT flags;          // bit0 gamut warning overlay, bit1 count out-of-gamut pixels
+  float gamut_threshold;
+  float lut_scale;        // (N-1)/N
+  float lut_offset;       // 0.5/N
+  float warn_strength;
+  float _pad0;
+};
+
 #ifndef __METAL_VERSION__
 
 // -----------------------------------------------------------------------------
@@ -810,6 +855,12 @@ static_assert(offsetof(FusedPointwiseUniforms, cam_r0) == 96 &&
               offsetof(FusedPointwiseUniforms, grain_en) == 1232 &&
               sizeof(FusedPointwiseUniforms) == 1264,
               "FusedPointwiseUniforms layout mismatch");
+
+// P18 Track C — live pro scopes & ICC soft-proof uniform layout locks
+static_assert(sizeof(ProScopesUniforms) == 32, "ProScopesUniforms size mismatch");
+static_assert(sizeof(ProScopeRenderUniforms) == 16, "ProScopeRenderUniforms size mismatch");
+static_assert(sizeof(ProScopeClearUniforms) == 16, "ProScopeClearUniforms size mismatch");
+static_assert(sizeof(SoftProofUniforms) == 32, "SoftProofUniforms size mismatch");
 
 }  // namespace bt
 #endif

@@ -29,7 +29,8 @@ PY_SUITES_FAST := \
 	tests/test_p5_track1b.py \
 	tests/test_v094_mask_validation_and_perf.py \
 	tests/test_p16_warm_ai.py \
-	tests/test_p16_wave2_oracles.py
+	tests/test_p16_wave2_oracles.py \
+	tests/test_p18_track_c_scopes_softproof.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \

@@ -59,7 +59,11 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
 - Export: `--out-ext jpg|png|tiff|heic`, `--quality 1..100`, `--bpp 8|16`,
   `--icc-type SRGB|DISPLAYP3|ADOBERGB|REC2020|LIN_REC2020`, `--icc-file <icc>`,
   `--icc-intent PERCEPTUAL|RELATIVE_COLORIMETRIC|SATURATION|ABSOLUTE_COLORIMETRIC`,
-  `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom <n>`. PNG8/PNG16 uses an ARM64 NEON Sub row filter
+  `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom <n>`.
+  `--soft-proof <srgb|display-p3|adobe-rgb|rec2020|/path.icc>` (+ `--gamut-warning`) renders a
+  ColorSync ICC soft-proof verification frame and reports `soft_proof` (profile,
+  `out_of_gamut_pixels`, `out_of_gamut_pct`) in `--log-json`; a bad .icc fails loudly.
+  PNG8/PNG16 uses an ARM64 NEON Sub row filter
   and parallel RFC 1951 fast-Huffman encoder with full `iCCP` + `eXIf` chunks and atomic disk writes.
 - AI (CoreML, zero fallbacks — install weights once with `blazingtable models install`, else exit `4`
   `MODEL_NOT_INSTALLED`; cross-process CoreML/E5RT access is serialized via `flock`, CPU RAW decode
