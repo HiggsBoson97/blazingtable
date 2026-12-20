@@ -576,6 +576,42 @@ struct BordersUniforms {
 };
 
 // -----------------------------------------------------------------------------
+// P18 Track A — Non-Destructive Pro Retouch (heal / clone / PatchMatch remove)
+// -----------------------------------------------------------------------------
+// One retouch spot after the host has mapped it into upright working pixels
+// (sensor-space spots are transformed through flip_mode + crop on the host, so
+// the GPU never has to know about EXIF orientation or crop).
+struct RetouchSpotGPU {
+  BT_UINT kind;        // 0 = heal, 1 = clone, 2 = remove
+  BT_UINT _pad0;
+  float cx;            // working-space pixel centre x
+  float cy;            // working-space pixel centre y
+  float sx;            // working-space pixel source x (clone / heal sample)
+  float sy;            // working-space pixel source y
+  float radius_px;     // spot radius in working pixels
+  float feather;       // cosine feather width fraction [0..1]
+  float opacity;       // blend strength [0..1]
+  float _pad1;
+};
+
+struct RetouchUniforms {
+  BT_UINT width;       // working image width
+  BT_UINT height;      // working image height
+  BT_UINT kind;        // 0 = heal, 1 = clone, 2 = remove
+  BT_UINT flags;       // bit0 = mask buffer bound
+  BT_UINT spot_index;  // index into the RetouchSpotGPU array
+  BT_UINT iters;       // PatchMatch iteration index (remove)
+  BT_UINT patch_w;     // patch grid width (heal / remove scratch)
+  BT_UINT patch_h;     // patch grid height
+  BT_UINT hx;          // patch origin x in working pixels
+  BT_UINT hy;          // patch origin y in working pixels
+  BT_UINT patch_half;  // PatchMatch patch half-size (taps radius)
+  BT_UINT seed;        // deterministic PatchMatch seed (spot geometry hash)
+  float omega;         // Jacobi relaxation weight (heal)
+  float _pad0;
+};
+
+// -----------------------------------------------------------------------------
 // Fused Pointwise Graph Uniforms (Precompiled Function-Constant Pipeline)
 // -----------------------------------------------------------------------------
 struct FusedPointwiseUniforms {
@@ -789,6 +825,16 @@ static_assert(sizeof(LocalContrastUniforms) == 32, "LocalContrastUniforms size m
 static_assert(sizeof(BlurCensorUniforms) == 32, "BlurCensorUniforms size mismatch");
 static_assert(sizeof(GrainDitherUniforms) == 32, "GrainDitherUniforms size mismatch");
 static_assert(offsetof(BordersUniforms, fill_color) == 32 && sizeof(BordersUniforms) == 48, "BordersUniforms layout mismatch");
+
+// P18 Track A — retouch uniform layout locks (host array <-> device struct).
+static_assert(offsetof(RetouchSpotGPU, cx) == 8 &&
+              offsetof(RetouchSpotGPU, radius_px) == 24 &&
+              sizeof(RetouchSpotGPU) == 40,
+              "RetouchSpotGPU layout mismatch");
+static_assert(offsetof(RetouchUniforms, patch_w) == 24 &&
+              offsetof(RetouchUniforms, omega) == 48 &&
+              sizeof(RetouchUniforms) == 56,
+              "RetouchUniforms layout mismatch");
 
 static_assert(offsetof(FusedPointwiseUniforms, cam_r0) == 96 &&
               offsetof(FusedPointwiseUniforms, cm_r0) == 144 &&

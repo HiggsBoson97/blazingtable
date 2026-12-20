@@ -1,4 +1,5 @@
 #import "metal/metal_engine.h"
+#include "core/module_catalog.h"
 #include "core/raster_mask_loader.h"
 #include "core/time_util.h"
 #import <Foundation/Foundation.h>
@@ -87,6 +88,18 @@ static uint64_t hash_mask(const ModuleMask& m, uint32_t w, uint32_t h, uint32_t 
   const auto& ai = m.ai;
   k = fnv_pack(k, ai.enabled, ai.has_box, ai.invert, ai.feather, ai.refine_radius, ai.box, ai.mode, ai.prompt);
   for (const auto& p : ai.points) k = fnv_pack(k, p.x, p.y, p.label);
+  return k;
+}
+
+// P18 Track A — retouch state joins the spatial cache hash, so a 120 Hz color
+// scrub never re-runs a spot heal/clone/PatchMatch pass (0.0 ms scrub cost).
+static uint64_t hash_retouch(const RetouchParams& rt, uint32_t w, uint32_t h, uint32_t flip_mode,
+                             const CropParams& crop) {
+  uint64_t k = fnv_pack(14695981039346656037ULL, rt.enabled, rt.patchmatch_iters, w, h, flip_mode,
+                        crop.enabled, crop.cx, crop.cy, crop.cw, crop.ch);
+  for (const auto& s : rt.spots) {
+    k = fnv_pack(k, s.kind, s.space, s.x, s.y, s.src_x, s.src_y, s.radius, s.feather, s.opacity);
+  }
   return k;
 }
 
@@ -568,6 +581,13 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
       {&pso_bilat_f4_, @"bilat_l1_1x2_f4"},
       {&pso_blurs_censor_f4_, @"blurs_censor_f4"},
       {&pso_borders_f4_, @"borders_enlarge_f4"},
+        // P18 Track A — non-destructive retouch (heal / clone / PatchMatch remove)
+      {&pso_retouch_clone_f4_, @"retouch_clone_f4"},
+      {&pso_retouch_heal_seed_f4_, @"retouch_heal_seed_f4"},
+      {&pso_retouch_heal_relax_f4_, @"retouch_heal_relax_f4"},
+      {&pso_retouch_heal_apply_f4_, @"retouch_heal_apply_f4"},
+      {&pso_retouch_pm_search_f4_, @"retouch_pm_search_f4"},
+      {&pso_retouch_pm_apply_f4_, @"retouch_pm_apply_f4"},
   };
   for (const auto& entry : kPsoTable) {
     id<MTLFunction> fn = [spatial_lib_ newFunctionWithName:entry.name];
@@ -1445,6 +1465,147 @@ void MetalEngine::fill_colorout_stage(const PipeState& state, FusedPointwiseUnif
   set_mat3_rows(u.out_ix0, u.out_ix1, u.out_ix2, matrix_memo_.colorout_ix);
 }
 
+// ===========================================================================
+// P18 Track A — Non-destructive retouch (spot heal / clone / PatchMatch remove)
+//
+// Runs in scene-linear FP32 on the post-geometry working buffer, before the
+// spatial cache swap. "sensor"-space spots are mapped to upright working pixels
+// on the host through the active EXIF flip and crop, so a dust spot authored on
+// the sensor plane lands on the same physical sensor site for EXIF 1/3/6/8 and
+// any cropped view.
+// ===========================================================================
+bool MetalEngine::encode_retouch_stage(RenderCtx& ctx, const PipeState& state,
+                                       id<MTLBuffer> __strong& cur, id<MTLBuffer> __strong& nxt) {
+  const RetouchParams& rt = state.retouch;
+  const uint32_t W = ctx.work_w, H = ctx.work_h;
+  if (!rt.enabled || rt.spots.empty() || W == 0u || H == 0u) return true;
+
+  const bool swap_wh = (ctx.flip_mode == 5u || ctx.flip_mode == 6u);
+  const float Uw = swap_wh ? float(ctx.full_h) : float(ctx.full_w);
+  const float Uh = swap_wh ? float(ctx.full_w) : float(ctx.full_h);
+  // CropParams carries the crop RECT (cx, cy = left/top, cw, ch = right/bottom),
+  // exactly like the mask contract; the working frame spans the difference.
+  const float ccx = state.crop.enabled ? state.crop.cx : 0.0f;
+  const float ccy = state.crop.enabled ? state.crop.cy : 0.0f;
+  const float ccw = state.crop.enabled ? std::max(1e-3f, state.crop.cw - state.crop.cx) : 1.0f;
+  const float cch = state.crop.enabled ? std::max(1e-3f, state.crop.ch - state.crop.cy) : 1.0f;
+  const float scale = float(W) / std::max(ccw * Uw, 1e-3f);  // upright full px -> working px
+  const float sensor_min = float(std::min(ctx.full_w, ctx.full_h));
+  const float upright_min = std::min(Uw, Uh);
+  const int32_t exif_eff =
+      (ctx.flip_mode == 5u) ? 8 : (ctx.flip_mode == 6u) ? 6 : (ctx.flip_mode == 3u) ? 3 : 1;
+
+  std::vector<RetouchSpotGPU> gpu;
+  gpu.reserve(rt.spots.size());
+  for (const auto& s : rt.spots) {
+    RetouchSpotGPU g{};
+    g.kind = (s.kind == "clone") ? 1u : ((s.kind == "remove") ? 2u : 0u);
+    auto map_point = [&](float ax, float ay, float& px, float& py) {
+      float ux = ax, uy = ay;
+      if (s.space == "sensor") sensor_to_upright_point(ax, ay, exif_eff, ux, uy);
+      px = (ux - ccx) / std::max(ccw, 1e-3f) * float(W);
+      py = (uy - ccy) / std::max(cch, 1e-3f) * float(H);
+    };
+    map_point(s.x, s.y, g.cx, g.cy);
+    map_point(s.src_x, s.src_y, g.sx, g.sy);
+    const float rad = (s.space == "sensor") ? (s.radius * sensor_min) : (s.radius * upright_min);
+    g.radius_px = std::max(1.5f, rad * scale);
+    g.feather = std::clamp(s.feather, 0.0f, 1.0f);
+    g.opacity = std::clamp(s.opacity, 0.0f, 1.0f);
+    gpu.push_back(g);
+  }
+
+  ensure_buf_opts(device_, buf_retouch_spots_, gpu.size() * sizeof(RetouchSpotGPU), MTLResourceStorageModeShared);
+  if (!buf_retouch_spots_) { ctx.err = "retouch spot buffer allocation failed"; return false; }
+  std::memcpy(buf_retouch_spots_.contents, gpu.data(), gpu.size() * sizeof(RetouchSpotGPU));
+
+  bool has_mask = false;
+  if (!encode_module_mask(ctx, state, cur, rt.mask, "retouch", 0, buf_mask_f32_, has_mask)) return false;
+
+  auto bind_retouch = [&](id<MTLComputePipelineState> pso, uint32_t gw, uint32_t gh,
+                          std::initializer_list<id<MTLBuffer>> bufs, const RetouchUniforms& u) {
+    NSUInteger bi = 0;
+    for (id<MTLBuffer> b : bufs) [ctx.enc setBuffer:b offset:0 atIndex:bi++];
+    [ctx.enc setBytes:&u length:sizeof(u) atIndex:bi++];
+    dispatch_2d(ctx.enc, pso, gw, gh);
+    ctx.cb_has_work = true;
+    ctx.stats.dispatch_count += 1;
+  };
+
+  const uint32_t pm_half = 2u;                                  // 5x5 comparison patch
+  const int pm_iters = std::clamp(int(rt.patchmatch_iters), 1, 16);
+  id<MTLBuffer> mask_buf = has_mask ? buf_mask_f32_ : buf_dummy_f32_;
+
+  for (size_t si = 0; si < gpu.size(); ++si) {
+    const RetouchSpotGPU sp = gpu[si];
+    const float r_px = sp.radius_px;
+    const int32_t pad = int32_t(std::ceil(r_px)) + 2;
+    const int32_t hx0 = std::max<int32_t>(0, int32_t(std::floor(sp.cx)) - pad);
+    const int32_t hy0 = std::max<int32_t>(0, int32_t(std::floor(sp.cy)) - pad);
+    const int32_t hx1 = std::min<int32_t>(int32_t(W) - 1, int32_t(std::ceil(sp.cx)) + pad);
+    const int32_t hy1 = std::min<int32_t>(int32_t(H) - 1, int32_t(std::ceil(sp.cy)) + pad);
+    if (hx1 <= hx0 || hy1 <= hy0) continue;                     // spot entirely off-frame
+    const uint32_t patch_w = uint32_t(hx1 - hx0 + 1);
+    const uint32_t patch_h = uint32_t(hy1 - hy0 + 1);
+
+    RetouchUniforms u{};
+    u.width = W; u.height = H; u.kind = sp.kind;
+    u.flags = has_mask ? 1u : 0u;
+    u.spot_index = uint32_t(si);
+    u.patch_w = patch_w; u.patch_h = patch_h;
+    u.hx = uint32_t(hx0); u.hy = uint32_t(hy0);
+    u.patch_half = pm_half;
+
+    if (sp.kind == 1u) {                                       // clone
+      bind_retouch(pso_retouch_clone_f4_, W, H, {cur, nxt, buf_retouch_spots_, mask_buf}, u);
+      std::swap(cur, nxt);
+      ctx.stats.spatial_passes += 1;
+      continue;
+    }
+
+    if (patch_w < 3u || patch_h < 3u) continue;                // degenerate patch
+    const size_t patch_bytes = size_t(patch_w) * patch_h * sizeof(float) * 4;
+    ensure_buf_opts(device_, buf_retouch_a_f4_, patch_bytes, MTLResourceStorageModePrivate);
+    ensure_buf_opts(device_, buf_retouch_b_f4_, patch_bytes, MTLResourceStorageModePrivate);
+    if (!buf_retouch_a_f4_ || !buf_retouch_b_f4_) {
+      ctx.err = "retouch patch scratch allocation failed";
+      return false;
+    }
+
+    if (sp.kind == 0u) {                                       // heal (Poisson)
+      u.omega = 1.5f;
+      bind_retouch(pso_retouch_heal_seed_f4_, patch_w, patch_h, {cur, buf_retouch_a_f4_, buf_retouch_spots_}, u);
+      id<MTLBuffer> ca = buf_retouch_a_f4_, cbuf = buf_retouch_b_f4_;
+      const int relax = std::clamp(int(r_px * 0.5f), 6, 48);
+      for (int it = 0; it < relax; ++it) {
+        bind_retouch(pso_retouch_heal_relax_f4_, patch_w, patch_h, {ca, cbuf}, u);
+        std::swap(ca, cbuf);
+      }
+      bind_retouch(pso_retouch_heal_apply_f4_, W, H, {cur, nxt, ca, buf_retouch_spots_, mask_buf}, u);
+      std::swap(cur, nxt);
+      ctx.stats.spatial_passes += 1;
+      continue;
+    }
+
+    // remove — deterministic on-device PatchMatch (seed from spot geometry).
+    u.seed = uint32_t((fnv_pack(14695981039346656037ULL, sp.cx, sp.cy, r_px, sp.feather) >> 32) ^
+                      0xA5A5A5A5u);
+    id<MTLBuffer> na = buf_retouch_a_f4_, nb = buf_retouch_b_f4_;
+    for (int it = 0; it < pm_iters; ++it) {
+      u.iters = uint32_t(it);
+      u.flags = (has_mask ? 1u : 0u) | (it == 0 ? 2u : 0u);    // bit1 = NNF init pass
+      bind_retouch(pso_retouch_pm_search_f4_, patch_w, patch_h,
+                   {cur, na, nb, buf_retouch_spots_}, u);
+      std::swap(na, nb);
+    }
+    u.flags = has_mask ? 1u : 0u;
+    bind_retouch(pso_retouch_pm_apply_f4_, W, H, {cur, nxt, na, buf_retouch_spots_, mask_buf}, u);
+    std::swap(cur, nxt);
+    ctx.stats.spatial_passes += 1;
+  }
+  return true;
+}
+
 bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) {
   id<MTLBuffer> cur = buf_ping_f4_, nxt = buf_pong_f4_;
   auto swap_io = [&]() { std::swap(cur, nxt); };
@@ -1579,6 +1740,13 @@ bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) 
       swap_io();
       ctx.stats.spatial_passes += 2;
     }
+  }
+
+  // P18 Track A — non-destructive retouch right after geometry/flip/crop/lens and
+  // BEFORE the spatial cache swap, so spot heal/clone/PatchMatch are cached across
+  // 120 Hz color scrubs (0.0 ms per-scrub retouch overhead).
+  if (state.retouch.enabled && !state.retouch.spots.empty()) {
+    if (!encode_retouch_stage(ctx, state, cur, nxt)) return false;
   }
 
   if (state.denoiseprofile.enabled || state.nlmeans.enabled) {
@@ -1732,6 +1900,10 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       state.lowpass.enabled, state.lowpass.radius, state.lowpass.contrast, state.lowpass.brightness,
       state.soften.enabled, state.soften.amount,
       state.censorize.enabled, state.censorize.pixelate, hash_mask(state.censorize.mask, work_w, work_h, flip_mode, state.crop));
+  // P18 Track A — retouch state joins the spatial cache hash.
+  sh = fnv_pack(sh, state.retouch.enabled, state.retouch.patchmatch_iters,
+               hash_retouch(state.retouch, work_w, work_h, flip_mode, state.crop),
+               hash_mask(state.retouch.mask, work_w, work_h, flip_mode, state.crop));
 
   ctx.full_w = full_w; ctx.full_h = full_h; ctx.work_w = work_w; ctx.work_h = work_h;
   ctx.rp_l = rp_l; ctx.rp_t = rp_t; ctx.flip_mode = flip_mode; ctx.fcu_aa_mode = fcu_aa_mode;

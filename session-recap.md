@@ -10,6 +10,36 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
 - **Branch/worktree for this package:** `feat/p17-ai-quant-and-overlap` (`p17-ai-quant-and-overlap`, built on `d037535`).
 
+## What this package changed (p18-track-a-retouch)
+
+- **Non-destructive `retouch` op** (`src/metal/retouch_fp32.metal`, `src/core/types.h`,
+  `src/core/module_catalog.cpp`, `src/metal/metal_engine.{h,mm}`, `src/metal/gpu_uniforms.h`):
+  `RetouchSpot` + `RetouchParams` (`patchmatch_iters` + `spots[]`), `ParamKind::RetouchSpots`
+  (`type: "spots"`) with strict validation and canonical JSON round-trip, and six Metal 4 FP32
+  kernels — cosine-feathered `clone`, gradient-domain Poisson `heal` (Coons seed + damped Jacobi
+  relaxation on the correction field), and deterministic on-device PatchMatch `remove`
+  (geometry-hash seed, 0-LSB replay). The stage runs inside `encode_spatial_stages()` **before**
+  `buf_spatial_cache_f4_` and joins the spatial cache hash, so color scrubs stay at 120 Hz.
+  Sensor-space spots transform through `flip_mode` + the crop rect on the host (EXIF 1/3/6/8).
+- **Cross-photo sensor dust radar** (`src/core/dust_radar.{h,mm}`, `src/cli/dust_cli.mm`,
+  `dust.detect` in `src/studio/studio_kernel.mm`): `blazingtable dust-detect <dir|file...>
+  [--min-frames N] [--sensitivity F] [--write-grades <out-dir>] [--json]`; strictly read-only,
+  green-sublattice sensor-plane luminance grid, normalized local attenuation residual with
+  saturated/deep-shadow/busy-edge masking, robust median across compatible frames, connected-blob
+  extraction with ellipse/edge rejection, sensor-space heal spots with a nearby clean source point,
+  and non-destructive `.btgrade` writing/merging that never touches a source RAW folder.
+- **Behavioral oracle** `tests/test_p18_track_a_retouch.py` (wired in `Makefile` `PY_SUITES_FAST`,
+  62 checks): heal/clone/remove on synthetic DNGs, 0-LSB `.btgrade` + canonical JSON replay,
+  sensor-space alignment across EXIF 1/3/6/8 and crops, dust-radar precision/recall (1.0 recall,
+  0 false positives on the clean control shoot), valid sidecars, graded render removing the dust,
+  and `dust.detect` RPC parity with the CLI.
+- **Measured on real 24 MP Sony A7 II RAW** (read-only corpus, runtime-resolved): 5-spot retouch
+  stack (3 heal + clone + PatchMatch remove) — 2560 px scrub p50 0.77 ms vs 0.76 ms without
+  retouch (<= 8.33 ms 120 Hz budget, 0 NaN/Inf), 4K scrub p50 1.21 ms, full-res export
+  78.6 ms vs 36.4 ms (retouch cached once in the spatial stage, never on a scrub).
+  `dust-detect` across 6 A7 II frames: 334 ms wall, sensor 6024x4024 -> 1024x684 grid,
+  6/6 frames used, 5 sensor-space heal spots (confidence 0.19-0.26, attenuation -0.10 to -0.13).
+
 ## What this package changed (p17-ai-quant-and-overlap)
 
 1. **Track A CoreML quantization ceiling (no model weights changed).** Probed 54 variants across all

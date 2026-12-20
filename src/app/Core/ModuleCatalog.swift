@@ -609,7 +609,12 @@ public enum ModuleCatalog {
            "Supply an external matte PNG/TIFF image as a mask producer in sensor or upright space.",
            ["raster", "matte", "mask file", "alpha", "png mask"],
            [("mode", .s("Blend Source Mode", 0, 4, "", 0)), ("path", .p("Mask Directory")),
-            ("file", .p("Mask Filename")), ("space", .p("Mask Space"))])
+            ("file", .p("Mask Filename")), ("space", .p("Mask Space"))]),
+         // P18 Track A — non-destructive pro retouch (heal / clone / PatchMatch remove)
+        ov("retouch", "Spot Retouch & Object Remove", .detailAI, 3,
+           "Non-destructive spot heal, clone stamps and on-device PatchMatch object removal.",
+           ["dust", "heal", "clone stamp", "object removal", "inpaint", "dust radar", "spots"],
+           [("patchmatch_iters", .s("PatchMatch Iterations", 1, 16, "", 0))])
     ]
 
     private static func decodeNativeCatalog() -> [String: NativeOpSchema] {
@@ -671,6 +676,8 @@ public enum ModuleCatalog {
     private static func hydrateParam(op: String, native: NativeParamSchema, ui: ParamUI?) -> ParamSpec? {
         if native.aliasOf != nil || native.effect == "carried" || native.effect == "writes_file" { return nil }
         if native.type == "points" { return nil }
+        // P18 Track A — the retouch spot list is a structured array, not a slider.
+        if native.type == "spots" { return nil }
         if native.count > 1 {
             if op == "toneequal", native.key == "ev", native.count == 9 {
                 return ParamSpec(

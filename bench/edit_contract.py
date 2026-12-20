@@ -135,6 +135,7 @@ class Contract:
         if p['type'] == 'boolean': return [not d]
         if p['type'] == 'string': return []
         if p['type'] == 'points': return [[{'x': 0.3, 'y': 0.4, 'label': 1}], [{'x': 0.7, 'y': 0.6, 'label': 1}]]
+        if p['type'] == 'spots': return [[{'kind': 'remove', 'x': 0.5, 'y': 0.5, 'src_x': 0.4, 'src_y': 0.4, 'radius': 0.08, 'feather': 0.3, 'opacity': 1.0, 'space': 'upright'}], [{'kind': 'heal', 'x': 0.4, 'y': 0.4, 'src_x': 0.6, 'src_y': 0.6, 'radius': 0.06, 'feather': 0.3, 'opacity': 1.0, 'space': 'upright'}]]
         if p['type'] == 'integer': return [v for v in (d + 1, d - 1, d + 2, d + 4, 2, 1, 3) if v != d]
         if d is None and p.get('count'): return [[0.1 + 0.2 * i for i in range(p['count'])], [0.3 + 0.15 * i for i in range(p['count'])]]
         if isinstance(d, list): return [[c[i] for c in map(number_candidates, d)] for i in range(3)]

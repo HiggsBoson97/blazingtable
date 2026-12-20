@@ -7,8 +7,8 @@ third-party editor's sidecars, catalogs, config, or code.
 ## 1. Non-negotiable architecture
 
 1. **One binary — `blazingtable`** (`src/cli/main.mm` dispatcher, adapters in `src/cli/*_cli.mm`).
-   Subcommands: `render`, `batch`, `agent`, `cull`, `models`, `schema`, `docs`, `bench`,
-   `list-ai-models`, `version`, `help`. Never add a second CLI, side protocol, or server bridge.
+   Subcommands: `render`, `batch`, `agent`, `cull`, `dust-detect`, `models`, `schema`, `docs`,
+   `bench`, `list-ai-models`, `version`, `help`. Never add a second CLI, side protocol, server bridge.
 2. **One sidecar format — `.btgrade`** (`src/core/btgrade_codec.*`, `src/studio/`): JSON, versioned,
    content-addressed graph + hash-chained ledger + atomic store. `ops[]` is the same declarative
    array `render --edit-json` accepts. No other sidecar format may be introduced, imported or exported.
@@ -47,7 +47,7 @@ third-party editor's sidecars, catalogs, config, or code.
 
 | Path | Responsibility |
 |---|---|
-| `src/core/`, `src/studio/` | `types.h` (`PipeState`, op params, masks), `time_util.h` (`now_ms`), RAW ladder, the ONE op catalog + schemas, `.btgrade` codec, DNG colour, LUT loader; `grade_graph`, hash-chained `edit_ledger`, atomic `studio_store`, `studio_kernel` RPC (`ai.prewarm|evict|cache_status`) |
+| `src/core/`, `src/studio/` | `types.h` (`PipeState`, op params, masks), `time_util.h` (`now_ms`), RAW ladder, the ONE op catalog + schemas, `.btgrade` codec, DNG colour, LUT loader; `grade_graph`, hash-chained `edit_ledger`, atomic `studio_store`, `studio_kernel` RPC (`ai.prewarm|evict|cache_status|dust.detect`) |
 | `src/metal/`, `src/silicon/`, `src/bridge/` | Metal 4 FP32 kernels + function-constant `shader_fuser`; CoreML models behind the ONE Warm-AI residency controller (`ai_residency`) + Media Engine export; C ABI to Swift 6 |
 | `src/cli/`, `src/app/` | `blazingtable` dispatcher + adapters; SwiftUI + MetalKit 120 Hz darkroom |
 | `skills/blazingtable/` | Authoritative agent skill (`SKILL.md` + `references/ops-and-grade.md`) |

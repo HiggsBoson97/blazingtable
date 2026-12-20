@@ -41,6 +41,7 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `borders` | `size`, `r`, `g`, `b` | no | no |
 | `enlargecanvas` | `percent_left`, `percent_right`, `percent_top`, `percent_bottom` | no | no |
 | `dither` |  | no | no |
+| `retouch` | `patchmatch_iters`, `spots` | yes | no |
 | `sigmoid` | `middle_grey_contrast`, `contrast_skewness`, `display_white_target`, `display_black_target`, `color_processing`, `hue_preservation`, `red_inset`, `green_inset`, `blue_inset` | no | no |
 | `agx` | `look_lift`, `look_slope`, `look_brightness`, `look_saturation`, `look_original_hue_mix_ratio`, `look_chroma_gain_limit`, `range_black_relative_ev`, `range_white_relative_ev`, `dynamic_range_scaling`, `curve_pivot_x`, `curve_pivot_y_linear_output`, `curve_contrast_around_pivot`, `curve_linear_ratio_below_pivot`, `curve_linear_ratio_above_pivot`, `curve_toe_power`, `curve_shoulder_power`, `curve_gamma`, `auto_gamma`, `curve_target_display_black_ratio`, `curve_target_display_white_ratio`, `base_primaries`, `disable_primaries_adjustments`, `red_inset`, `red_rotation`, `green_inset`, `green_rotation`, `blue_inset`, `blue_rotation`, `master_outset_ratio`, `master_unrotation_ratio`, `red_outset`, `red_unrotation`, `green_outset`, `green_unrotation`, `blue_outset`, `blue_unrotation`, `completely_reverse_primaries`, `target_white_from_output`, `hdr_purity` | no | no |
 | `filmicrgb` | `grey_source`, `gray`, `black_ev`, `white_ev`, `contrast`, `saturation` | no | no |
@@ -56,6 +57,52 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `rasterfile` | `mode`, `path`, `file`, `space` | no | yes |
 | `rgblevels` | `black`, `gray`, `white` | no | no |
 | `temperature` | `red`, `green`, `blue` | no | no |
+
+### `retouch` — non-destructive spot heal, clone and object remove
+
+`retouch` is the one non-destructive spot editor. It runs in scene-linear FP32 on
+Metal inside the spatial stage, after geometry/flip/crop/lens and **before** the
+spatial cache, so a 120 Hz color scrub never re-runs it (measured `0.01 ms`
+difference at 2560 px on a 24 MP Sony A7 II RAW).
+
+* `spots[]` — each entry is `{"kind", "x", "y", "src_x", "src_y", "radius",
+  "feather", "opacity", "space"}`. `kind` is one of `heal`, `clone`, `remove`; `space` is
+  `upright` or `sensor`; all of `x`, `y`, `src_x`, `src_y` are finite `[0, 1]`
+  normalized coordinates; `radius` is in `(0, 0.5]` (fraction of the frame short side);
+  `feather` and `opacity` are `[0, 1]`. Anything else is a typed
+  `INVALID_PARAM_VALUE` rejection, never a silent clamp.
+* `clone` — cosine-feathered offset stamp from `(src_x, src_y)` to `(x, y)`
+  with an opacity mix in linear FP32.
+* `heal` — gradient-domain Poisson blend: the correction field
+  `c = dst - src_sample` is pinned on the patch ring, seeded with a transfinite
+  (Coons) interpolation of that ring and relaxed with damped Jacobi passes so it
+  converges to the harmonic member. The composite `src_sample + c` keeps the
+  low-frequency gradient of the untouched frame while the interior receives the
+  sampled texture — no seam ring, no NaN/Inf.
+* `remove` and `patchmatch_iters` (`1..16`, default `4`) — deterministic
+  on-device Metal FP32 PatchMatch: a per-iteration search over the previous best
+  offset, a propagated neighbour offset and two hash-seeded random candidates
+  (seed derived from the spot geometry), followed by a confidence-weighted
+  discard vote and a cosine-feathered composite. Because the seed and every
+  reduction are deterministic, a `.btgrade` replay is 0-LSB identical.
+* `space: "sensor"` — the spot is authored on the sensor plane and transformed
+  through the active EXIF flip (1/3/6/8) and the crop rect on the host before the
+  GPU upload, so the same spot lands on the same physical sensor site in every
+  orientation and cropped view.
+
+### `blazingtable dust-detect` — cross-photo sensor dust radar
+
+`blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F]
+[--write-grades <dir>] [--json]` (and the `dust.detect` Studio RPC) reads every
+frame strictly read-only, builds a sensor-plane luminance grid from the green
+sublattice, computes the normalized local attenuation residual
+`(I - local_bg) / max(local_bg, eps)` while masking saturated highlights, deep
+shadows and busy high-gradient edges, takes the robust **median** residual across
+`>= min_frames` compatible frames, thresholds connected dark blobs (rejecting
+elongated edges and the frame border band), and emits sensor-space `heal` spots
+with `(x, y, radius, confidence)` plus a clean nearby `(src_x, src_y)`.
+`--write-grades <out-dir>` writes/merges non-destructive `.btgrade` sidecars and
+never touches the source RAW folder.
 
 ### Carried vs rendered parameters
 

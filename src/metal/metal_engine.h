@@ -207,6 +207,10 @@ class MetalEngine {
                                 id<MTLBuffer> cb_mask,
                                 bool advance_after);
   bool encode_spatial_stages(RenderCtx& ctx, const PipeState& state);
+  // P18 Track A — retouch stage (runs inside encode_spatial_stages before the
+  // spatial cache swap, so color scrubs never pay for it).
+  bool encode_retouch_stage(RenderCtx& ctx, const PipeState& state,
+                            id<MTLBuffer> __strong& cur, id<MTLBuffer> __strong& nxt);
   void resolve_colorout_mats(const PipeState& state,
                              bool allow_hdr_pq,
                              OutputColorSpace& ocs,
@@ -286,6 +290,13 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_bilat_f4_ = nil;
   id<MTLComputePipelineState> pso_blurs_censor_f4_ = nil;
   id<MTLComputePipelineState> pso_borders_f4_ = nil;
+  // P18 Track A — non-destructive retouch (heal / clone / PatchMatch remove)
+  id<MTLComputePipelineState> pso_retouch_clone_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_heal_seed_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_heal_relax_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_heal_apply_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_pm_search_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_pm_apply_f4_ = nil;
 
   LoadedRaw raw_;
   std::string raster_root_override_;
@@ -311,6 +322,10 @@ class MetalEngine {
   id<MTLBuffer> buf_mask_exp_f32_ = nil;      // Cached exposure mask for fused path
   id<MTLBuffer> buf_mask_cb_f32_ = nil;       // Cached colorbalancergb mask for fused path
   id<MTLBuffer> buf_dummy_f32_ = nil;
+  // P18 Track A — retouch spot array (working-space pixels) + patch scratch
+  id<MTLBuffer> buf_retouch_spots_ = nil;
+  id<MTLBuffer> buf_retouch_a_f4_ = nil;
+  id<MTLBuffer> buf_retouch_b_f4_ = nil;
   // DNG 1.4 color profile GPU tables (ProPhoto 3D HSV LUTs + 257-knot ProfileToneCurve)
   id<MTLBuffer> buf_dng_hsm_f4_ = nil;
   id<MTLBuffer> buf_dng_look_f4_ = nil;

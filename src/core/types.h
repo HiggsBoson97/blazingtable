@@ -825,9 +825,24 @@ struct ColorZonesParams {
   ModuleMask mask;
 };
 
+// P18 Track A — non-destructive pro retouch spot (heal / clone / remove).
+// `space` is the authored coordinate space: "upright" (viewer pixels) or
+// "sensor" (pre-flip sensor plane, so a dust spot stays glued to the sensor
+// across EXIF orientations 1/3/6/8 and cropped views).
+struct RetouchSpot {
+  std::string kind = "heal";       // "heal" | "clone" | "remove"
+  float x = 0.5f, y = 0.5f;        // spot centre, normalised [0..1]
+  float src_x = 0.5f, src_y = 0.5f;  // source centre for clone/heal, normalised [0..1]
+  float radius = 0.015f;           // spot radius, normalised to the frame min side
+  float feather = 0.35f;           // cosine feather width fraction [0..1]
+  float opacity = 1.0f;            // blend strength [0..1]
+  std::string space = "upright";   // "upright" | "sensor"
+};
+
 struct RetouchParams {
   bool enabled = false;
-  int32_t algorithm = 0;
+  int32_t patchmatch_iters = 4;    // deterministic on-device PatchMatch iterations [1..16]
+  std::vector<RetouchSpot> spots;
   ModuleMask mask;
 };
 

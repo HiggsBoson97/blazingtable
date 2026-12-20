@@ -13,6 +13,7 @@
 #include "core/scene_intel.h"
 #include "core/btgrade_codec.h"
 #include "core/module_catalog.h"
+#include "core/dust_radar.h"  // P18 Track A — dust.detect
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"
@@ -1979,6 +1980,8 @@ const std::vector<MethodSpecEntry>& method_registry() {
       {"grade.export", {"doc", "branch", "commit", "path", "allow_lossy"}, "Exports a commit to a native .btgrade document, refusing Studio-only constructs unless allow_lossy is set.", ""},
       {"batch.apply", {"path", "paths", "out_dir", "ops", "output", "actor", "message", "timestamp", "prompt", "request_id"}, "Applies one ops list to many sources, rendering each to out_dir with transient documents; never writes into the source RAW directory.", "\"paths\",\"ops\""},
       {"shoot.cull", {"path", "limit"}, "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON.", "\"path\""},
+      // P18 Track A — cross-photo sensor dust radar (read-only over the sources)
+      {"dust.detect", {"paths", "path", "sensitivity", "min_frames"}, "Cross-photo sensor dust radar: read-only attenuation-median across compatible frames, returns sensor-space retouch heal spots with confidence and a clean source point.", "\"paths\""},
       {"render", {"doc", "branch", "commit", "output", "out_path", "view", "cache_only", "include_metrics"}, "Renders a commit and returns render_key, pixels_sha256, file_sha256 and the audit counters.", ""},
       {"render.compare", {"doc", "a", "b", "output"}, "Renders two commits with identical output specs and reports whether pixels are bit-identical.", "\"a\",\"b\""},
       {"ledger.list", {"doc", "limit"}, "Returns the hash-chained ledger entries for the document.", ""},
@@ -2014,6 +2017,8 @@ std::string arg_type_name(const std::string& method, const char* field) {
   if (f == "masks") return "array of {mode, prompt?} ai_mask specs (SAM 3.1 + BiRefNet v2)";
   if (f == "model") return "string (resident model id; omit to evict every idle model)";
   if (f == "out_dir") return "string (output directory, never a source RAW dir)";
+  if (f == "sensitivity") return "number [0..1] (dust.detect detection sensitivity)";
+  if (f == "min_frames") return "integer (dust.detect: frames required, default 3)";
   if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
   if (f == "limit") return "integer";
@@ -2211,7 +2216,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   };
   const bool needs_open_doc = (canon != "studio.describe" && canon != "studio.status" &&
                                canon != "doc.open" && canon != "doc.close" &&
-                               canon != "shoot.cull" && canon != "batch.apply" &&
+                               canon != "shoot.cull" && canon != "batch.apply" && canon != "dust.detect" &&
                                canon != "ai.cache_status" && canon != "ai.evict" &&
                                canon != "ai.prewarm");
   RpcError code = RpcError::Ok;
@@ -2781,6 +2786,51 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       payload += ",\"read_only\":true}";
     }
     return std::string("{\"jsonrpc\":\"2.0\",\"id\":") + id + ",\"result\":" + payload + "}";
+  }
+
+  // ---- dust.detect (P18 Track A — read-only cross-photo sensor dust radar) --
+  if (canon == "dust.detect") {
+    NSArray* paths_arr = jv_array(p, "paths");
+    std::string single;
+    jv_str(p, "path", single);
+    std::vector<std::string> targets;
+    if (paths_arr) {
+      for (NSObject* e in paths_arr) {
+        if (![e isKindOfClass:[NSString class]]) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: dust.detect 'paths' must be an array of strings");
+        }
+        targets.emplace_back([(NSString*)e UTF8String]);
+      }
+    } else if (!single.empty()) {
+      std::error_code ec;
+      if (!fs::exists(single, ec)) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: no such path: " + single);
+      }
+      std::vector<std::string> found = collect_target_images(single);
+      targets.insert(targets.end(), found.begin(), found.end());
+    }
+    if (targets.empty()) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: dust.detect needs 'paths' or 'path'",
+                  {"pass a shoot directory or a list of RAW/RGB frames (>= min_frames compatible frames)"});
+    }
+    bt::DustDetectOptions dopts;
+    double sens = dopts.sensitivity, minf = double(dopts.min_frames);
+    jv_num(p, "sensitivity", sens);
+    jv_num(p, "min_frames", minf);
+    if (!(sens >= 0.0 && sens <= 1.0)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: dust.detect 'sensitivity' must be in [0, 1]");
+    }
+    if (minf < 1.0) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: dust.detect 'min_frames' must be >= 1");
+    }
+    dopts.sensitivity = sens;
+    dopts.min_frames = int32_t(std::lround(minf));
+    const bt::DustDetectResult dres = bt::detect_sensor_dust(targets, dopts);
+    if (!dres.ok) {
+      return fail(RpcError::RenderFailed, "DUST_DETECT_FAILED: " + dres.error,
+                  {"frames must decode and share one sensor geometry (>= min_frames)"});
+    }
+    return ok_json(compact_json_ws(bt::format_dust_detect_json(dres)));
   }
 
   // ---- batch.apply (one ops list over many sources) -----------------------

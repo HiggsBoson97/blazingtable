@@ -819,7 +819,10 @@ static bool mask_is_meaningful(const ModuleMask& m) {
          m.ai.enabled || (m.blend.mask_mode & 0x0Eu) != 0u;
 }
 
-enum class ParamKind { Float, Int, UInt, Bool, String, Points };
+// P18 Track A — RetouchSpots carries the structured `retouch.spots` array
+// ([{kind, x, y, src_x, src_y, radius, feather, opacity, space}, ...]); every
+// other kind is a scalar or a fixed-count array.
+enum class ParamKind { Float, Int, UInt, Bool, String, Points, RetouchSpots };
 
 struct ParamSpec {
   const char* key;
@@ -1058,6 +1061,13 @@ static std::vector<OpSpec> build_all_op_specs() {
         ParamSpec{"green", ParamKind::Float, 1, 1.0},
         ParamSpec{"blue", ParamKind::Float, 1, 1.0}},
        true, -1, "red and blue are stored as ratios to green"},
+       // P18 Track A — non-destructive pro retouch (spot heal / clone / on-device
+      // PatchMatch remove). `spots` is the structured spot catalog
+      // ([{kind, x, y, src_x, src_y, radius, feather, opacity, space}]).
+      {"retouch", BT_EN(retouch.enabled), BT_MASK(retouch.mask),
+       {ParamSpec{"patchmatch_iters", ParamKind::Int, 1, 4.0, BT_AT(retouch.patchmatch_iters),
+                  {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}},
+        ParamSpec{"spots", ParamKind::RetouchSpots, 1, 0.0, BT_AT(retouch.spots)}}},
   };
   // Append colorequal base array keys + 24 named scalar aliases (e.g. sat_red -> sat[0]).
   for (auto& spec : specs) {
@@ -1139,6 +1149,7 @@ static bool json_matches_kind(const JsonVal& v, ParamKind kind, bool strict_bool
     case ParamKind::UInt: return v.is_num() && v.num == std::floor(v.num);
     case ParamKind::Float: return v.is_num();
     case ParamKind::Points: return v.is_arr();
+    case ParamKind::RetouchSpots: return v.is_arr();
   }
   return false;
 }
@@ -1166,7 +1177,8 @@ static bool number_fits_kind(double v, ParamKind kind) {
     case ParamKind::UInt: return number_is_int_representable(v, true);
     case ParamKind::Bool: return fp_bits_finite(v) && v >= 0.0 && v <= 1.0;
     case ParamKind::String:
-    case ParamKind::Points: return false;
+    case ParamKind::Points:
+    case ParamKind::RetouchSpots: return false;
   }
   return false;
 }
@@ -1190,16 +1202,153 @@ static void assign_param(const ParamSpec& p, void* dst, int idx, double v) {
     case ParamKind::UInt: static_cast<uint32_t*>(dst)[idx] = uint32_t(std::llround(v)); break;
     case ParamKind::Bool: static_cast<bool*>(dst)[idx] = v != 0.0; break;
     case ParamKind::String:
-    case ParamKind::Points: break;
+    case ParamKind::Points:
+    case ParamKind::RetouchSpots: break;
   }
 }
 
+
+// -----------------------------------------------------------------------------
+// P18 Track A — `retouch.spots` contract (parse + canonical emit)
+//
+// Every spot is validated strictly: kind in {heal, clone, remove}, space in
+// {upright, sensor}, finite x/y/src_x/src_y in [0, 1], radius in (0, 0.5],
+// feather and opacity in [0, 1]. Anything else is a typed INVALID_PARAM_VALUE
+// diagnostic, never a silent clamp.
+// -----------------------------------------------------------------------------
+static bool retouch_spot_kind_ok(const std::string& k) {
+  return k == "heal" || k == "clone" || k == "remove";
+}
+
+static bool retouch_spot_space_ok(const std::string& s) {
+  return s == "upright" || s == "sensor";
+}
+
+static bool retouch_spot_scalar(const JsonVal& e, const char* key, float def, float lo, float hi,
+                                bool lo_open, const std::string& op, int32_t inst,
+                                const std::string& ptr, std::vector<DiagnosticIssue>& diags,
+                                float& out) {
+  out = def;
+  const JsonVal* v = e.get(key);
+  if (!v) return true;
+  if (!v->is_num()) {
+    add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, ptr + "/" + key,
+                   std::string("retouch spot field '") + key + "' must be a finite JSON number");
+    return false;
+  }
+  const float f = float(v->num);
+  const bool finite = fp_bits_finite(v->num) && std::isfinite(f);
+  const bool lower_ok = lo_open ? (f > lo) : (f >= lo);
+  if (!finite || !lower_ok || f > hi) {
+    add_param_diag(diags, "INVALID_PARAM_VALUE", op, inst, ptr + "/" + key,
+                   std::string("retouch spot field '") + key + "' must be finite and in " +
+                       (lo_open ? std::string("(") : std::string("[")) + std::to_string(lo) + ", " +
+                       std::to_string(hi) + "]");
+    return false;
+  }
+  out = f;
+  return true;
+}
+
+static void parse_retouch_spots(const OpSpec& spec, const JsonVal& v, int32_t inst,
+                                const std::string& kp, std::vector<RetouchSpot>& out,
+                                std::vector<DiagnosticIssue>& diags) {
+  out.clear();
+  if (!v.is_arr()) {
+    add_param_diag(diags, "INVALID_PARAM_VALUE", spec.op, inst, kp,
+                   "Parameter 'spots' for operation '" + std::string(spec.op) +
+                       "' must be an array of spot objects");
+    return;
+  }
+  for (size_t i = 0; i < v.arr.size(); ++i) {
+    const JsonVal& e = v.arr[i];
+    const std::string ptr = kp + "/" + std::to_string(i);
+    if (!e.is_obj()) {
+      add_param_diag(diags, "INVALID_PARAM_VALUE", spec.op, inst, ptr,
+                     "retouch spot must be an object {kind, x, y, src_x, src_y, radius, feather, opacity, space}");
+      continue;
+    }
+    RetouchSpot s;
+    const JsonVal* kv = e.get("kind");
+    if (kv) {
+      if (!kv->is_str()) {
+        add_param_diag(diags, "INVALID_PARAM_VALUE", spec.op, inst, ptr + "/kind",
+                       "retouch spot field 'kind' must be a string (heal, clone, remove)");
+        continue;
+      }
+      s.kind = kv->str;
+    }
+    if (!retouch_spot_kind_ok(s.kind)) {
+      add_param_diag(diags, "INVALID_PARAM_VALUE", spec.op, inst, ptr + "/kind",
+                     "retouch spot kind '" + s.kind + "' must be one of heal, clone, remove");
+      continue;
+    }
+    const JsonVal* sv = e.get("space");
+    if (sv) {
+      if (!sv->is_str()) {
+        add_param_diag(diags, "INVALID_PARAM_VALUE", spec.op, inst, ptr + "/space",
+                       "retouch spot field 'space' must be a string (upright, sensor)");
+        continue;
+      }
+      s.space = sv->str;
+    }
+    if (!retouch_spot_space_ok(s.space)) {
+      add_param_diag(diags, "INVALID_PARAM_VALUE", spec.op, inst, ptr + "/space",
+                     "retouch spot space '" + s.space + "' must be one of upright, sensor");
+      continue;
+    }
+    bool ok = true;
+    ok = ok && retouch_spot_scalar(e, "x", s.x, 0.0f, 1.0f, false, spec.op, inst, ptr, diags, s.x);
+    ok = ok && retouch_spot_scalar(e, "y", s.y, 0.0f, 1.0f, false, spec.op, inst, ptr, diags, s.y);
+    ok = ok && retouch_spot_scalar(e, "src_x", s.src_x, 0.0f, 1.0f, false, spec.op, inst, ptr, diags, s.src_x);
+    ok = ok && retouch_spot_scalar(e, "src_y", s.src_y, 0.0f, 1.0f, false, spec.op, inst, ptr, diags, s.src_y);
+    ok = ok && retouch_spot_scalar(e, "radius", s.radius, 0.0f, 0.5f, true, spec.op, inst, ptr, diags, s.radius);
+    ok = ok && retouch_spot_scalar(e, "feather", s.feather, 0.0f, 1.0f, false, spec.op, inst, ptr, diags, s.feather);
+    ok = ok && retouch_spot_scalar(e, "opacity", s.opacity, 0.0f, 1.0f, false, spec.op, inst, ptr, diags, s.opacity);
+    if (!ok) continue;
+    out.push_back(std::move(s));
+  }
+}
+
+static void emit_retouch_spots_json(std::ostringstream& os, const std::vector<RetouchSpot>& spots) {
+  os << "[";
+  for (size_t i = 0; i < spots.size(); ++i) {
+    const RetouchSpot& s = spots[i];
+    if (i) os << ",";
+    os << "{\"kind\":\"" << json_escape(s.kind) << "\",\"x\":";
+    emit_json_number(os, s.x, "retouch.spots.x");
+    os << ",\"y\":";
+    emit_json_number(os, s.y, "retouch.spots.y");
+    os << ",\"src_x\":";
+    emit_json_number(os, s.src_x, "retouch.spots.src_x");
+    os << ",\"src_y\":";
+    emit_json_number(os, s.src_y, "retouch.spots.src_y");
+    os << ",\"radius\":";
+    emit_json_number(os, s.radius, "retouch.spots.radius");
+    os << ",\"feather\":";
+    emit_json_number(os, s.feather, "retouch.spots.feather");
+    os << ",\"opacity\":";
+    emit_json_number(os, s.opacity, "retouch.spots.opacity");
+    os << ",\"space\":\"" << json_escape(s.space) << "\"}";
+  }
+  os << "]";
+}
+
 static void apply_op_spec(const OpSpec& spec, PipeState& st, const JsonVal* params, int32_t inst,
-                          const std::string& ptr) {
+                           const std::string& ptr) {
   if (!params || !params->is_obj()) return;
   for (const auto& p : spec.params) {
     if (!p.at) continue;
     void* dst = p.at(st);
+    // P18 Track A — the structured retouch spot array is the one non-scalar kind.
+    if (p.kind == ParamKind::RetouchSpots) {
+      const JsonVal* v = params->get(p.key);
+      if (!v && p.alias) v = params->get(p.alias);
+      if (!v) continue;
+      parse_retouch_spots(spec, *v, inst, ptr + "/params/" + p.key,
+                          *static_cast<std::vector<RetouchSpot>*>(dst), st.diagnostics);
+      continue;
+    }
     if (p.kind == ParamKind::String) {
       *static_cast<std::string*>(dst) = std::string();
     } else {
@@ -1295,6 +1444,11 @@ static void emit_spec_params(std::ostringstream& os, const OpSpec& spec, PipeSta
     os << (first ? "" : ",") << "\"" << p.key << "\":";
     first = false;
     const void* src = p.at(st);
+    // P18 Track A — structured retouch spot array.
+    if (p.kind == ParamKind::RetouchSpots) {
+      emit_retouch_spots_json(os, *static_cast<const std::vector<RetouchSpot>*>(src));
+      continue;
+    }
     if (p.count > 1) {
       os << "[";
       for (int k = 0; k < p.count; ++k) {
@@ -1338,6 +1492,8 @@ const char* engine_param_type(ParamKind k) {
     case ParamKind::Bool: return "boolean";
     case ParamKind::String: return "string";
     case ParamKind::Points: return "points";
+    // P18 Track A — structured retouch spot list.
+    case ParamKind::RetouchSpots: return "spots";
     case ParamKind::Int:
     case ParamKind::UInt: return "integer";
   }
@@ -1812,7 +1968,9 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
   for (const char* op : {"colorharmonizer", "contrastntexture", "lut3d", "negadoctor", "spektrafilm", "monochrome",
                          "colorcontrast", "splittoning", "graduatednd", "blurs", "bilat", "nlmeans", "sharpen",
                          "highpass", "lowpass", "soften", "censorize", "borders", "enlargecanvas", "dither",
-                         "vignette", "grain", "sigmoid", "agx", "filmicrgb", "ai_raw_denoise", "ai_denoise"})
+                         "vignette", "grain", "sigmoid", "agx", "filmicrgb", "ai_raw_denoise", "ai_denoise",
+                          // P18 Track A
+                        "retouch"})
     emit_spec(op);
   if (st.ane.mask.enabled) {
     sep();
@@ -1871,6 +2029,26 @@ void flatten_points(const JsonVal& arr, std::vector<float>& out) {
   }
 }
 
+// P18 Track A — retouch spots ride the canonical graph as 9-float records
+// [kind(0=heal,1=clone,2=remove), space(0=upright,1=sensor), x, y, src_x,
+// src_y, radius, feather, opacity], the same flattening trick `points` uses.
+void flatten_retouch_spots(const JsonVal& arr, std::vector<float>& out) {
+  for (const auto& sp : arr.arr) {
+    if (!sp.is_obj()) continue;
+    const std::string kind = sp.get_s("kind", "heal");
+    const std::string space = sp.get_s("space", "upright");
+    out.push_back(kind == "clone" ? 1.0f : (kind == "remove" ? 2.0f : 0.0f));
+    out.push_back(space == "sensor" ? 1.0f : 0.0f);
+    out.push_back(sp.get_f("x", 0.5f));
+    out.push_back(sp.get_f("y", 0.5f));
+    out.push_back(sp.get_f("src_x", 0.5f));
+    out.push_back(sp.get_f("src_y", 0.5f));
+    out.push_back(sp.get_f("radius", 0.015f));
+    out.push_back(sp.get_f("feather", 0.35f));
+    out.push_back(sp.get_f("opacity", 1.0f));
+  }
+}
+
 DeclarativeParam declarative_param_from_json(const EngineOpMeta* meta, const std::string& key,
                                              const JsonVal& v) {
   DeclarativeParam out;
@@ -1889,6 +2067,12 @@ DeclarativeParam declarative_param_from_json(const EngineOpMeta* meta, const std
   if (type == "points") {
     out.kind = DeclarativeParam::Kind::Number;
     if (v.is_arr()) flatten_points(v, out.nums);
+    return out;
+  }
+  // P18 Track A — structured retouch spots.
+  if (type == "spots") {
+    out.kind = DeclarativeParam::Kind::Number;
+    if (v.is_arr()) flatten_retouch_spots(v, out.nums);
     return out;
   }
   const bool wants_int = (type == "integer");
