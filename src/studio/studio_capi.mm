@@ -46,6 +46,12 @@ static bt::studio::ViewOptions to_view(const bt_studio_view_opts_c* o) {
     case 1:
     default: v.soft_proof_profile = "display-p3"; break;
   }
+  // P18 Track C — custom ICC soft-proof profile + out-of-gamut warning overlay.
+  v.gamut_warning = o->gamut_warning;
+  if (o->soft_proof_icc_path && o->soft_proof_icc_path[0] != '\0') {
+    v.soft_proof_icc_path = o->soft_proof_icc_path;
+    v.soft_proof_profile = o->soft_proof_icc_path;
+  }
   v.zoom = o->zoom > 0.0f ? o->zoom : 1.0f;
   return v;
 }
@@ -144,6 +150,29 @@ bool bt_studio_render_original_to_texture(bt_studio_t* studio,
 bool bt_studio_get_scopes_histogram(bt_studio_t* studio, uint32_t out_hist1024[1024]) {
   if (!studio || !studio->ready || !out_hist1024) return false;
   return studio->kernel.copy_scopes_histogram(out_hist1024);
+}
+
+// P18 Track C — borrowed GPU scope texture (zero copy on the kernel's MTLDevice).
+void* bt_studio_get_scope_texture(bt_studio_t* studio, int32_t kind) {
+  if (!studio || !studio->ready) return nullptr;
+  return studio->kernel.scope_texture(kind);
+}
+
+bool bt_studio_get_scope_metrics(bt_studio_t* studio, bt_studio_scope_metrics_c* out) {
+  if (!studio || !studio->ready || !out) return false;
+  bt::ScopeMetrics m;
+  if (!studio->kernel.scope_metrics(m) || !m.valid) return false;
+  out->vectorscope_skin_line_pct = m.vectorscope_skin_line_pct;
+  out->vectorscope_mean_hue_deg = m.vectorscope_mean_hue_deg;
+  out->vectorscope_mean_chroma = m.vectorscope_mean_chroma;
+  out->gamut_out_of_gamut_pixels = m.gamut_out_of_gamut_pixels;
+  out->gamut_total_pixels = m.gamut_total_pixels;
+  out->gamut_out_of_gamut_pct = m.gamut_out_of_gamut_pct;
+  out->luma_min = m.luma_min;
+  out->luma_p50 = m.luma_p50;
+  out->luma_max = m.luma_max;
+  out->valid = true;
+  return true;
 }
 
 void* bt_studio_get_mtl_device(bt_studio_t* studio) {

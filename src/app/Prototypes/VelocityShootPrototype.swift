@@ -703,12 +703,16 @@ public struct VelocityShootPrototype: View {
         ScrollView {
             VStack(alignment: .leading, spacing: BTSpace.lg) {
                 shootBrainCard
-                LiveScopeView(histogram: doc.histogram, height: 92)
-                    .padding(BTSpace.md)
-                    .background(
-                        RoundedRectangle(cornerRadius: BTRadius.lg)
-                            .fill(BTTheme.panelSurface)
-                    )
+                // P18 Track C — live GPU Pro Scopes + ICC soft-proof controls.
+                VStack(alignment: .leading, spacing: BTSpace.sm) {
+                    ProScopesView(doc: doc, height: 92, showHeader: true)
+                    SoftProofControlsView(doc: doc, compact: true)
+                }
+                .padding(BTSpace.md)
+                .background(
+                    RoundedRectangle(cornerRadius: BTRadius.lg)
+                        .fill(BTTheme.panelSurface)
+                )
                 accordionGroupsView
             }
             .padding(BTSpace.md)

@@ -2,6 +2,7 @@
 #include "core/module_catalog.h"
 #include "core/raster_mask_loader.h"
 #include "core/spline_lut.h"   // P18 Track B: monotone/periodic spline LUT baker
+#include "silicon/icc_softproof.h"  // P18 Track C — ColorSync ICC soft-proof LUT
 #include "core/time_util.h"
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
@@ -598,6 +599,13 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
       {&pso_hal_blur_h_f4_, @"halation_blur_h_f4"},
       {&pso_hal_blur_v_f4_, @"halation_blur_v_f4"},
       {&pso_hal_composite_f4_, @"halation_composite_f4"},
+    // P18 Track C — live GPU pro scopes + ICC soft-proof
+    {&pso_clear_pro_scopes_, @"clear_pro_scopes_f4"},
+    {&pso_compute_pro_scopes_, @"compute_pro_scopes_f4"},
+    {&pso_render_pro_scopes_, @"render_pro_scopes_tex_f4"},
+    {&pso_softproof_blit_, @"softproof_colorout_blit_f4"},
+    {&pso_softproof_pack16_, @"softproof_colorout_pack16_f4"},
+    {&pso_softproof_pack8_, @"softproof_colorout_pack8_f4"},
   };
   for (const auto& entry : kPsoTable) {
     id<MTLFunction> fn = [spatial_lib_ newFunctionWithName:entry.name];
@@ -613,6 +621,30 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
   buf_dummy_f32_ = [device_ newBufferWithLength:64 options:MTLResourceStorageModePrivate];
   buf_audit_ = [device_ newBufferWithLength:sizeof(uint32_t) * 2 options:MTLResourceStorageModeShared];
   buf_scopes_hist_ = [device_ newBufferWithLength:sizeof(uint32_t) * 1024 options:MTLResourceStorageModeShared];
+  // P18 Track C — lightweight scope metrics + identity soft-proof 3D LUT fallback.
+  buf_scope_metrics_ = [device_ newBufferWithLength:sizeof(uint32_t) * 16 options:MTLResourceStorageModeShared];
+  {
+    SoftProofLut ident = softproof_identity_lut();
+    const int kn = SoftProofLut::kSize;
+    MTLTextureDescriptor* ltd = [MTLTextureDescriptor new];
+    ltd.textureType = MTLTextureType3D;
+    ltd.pixelFormat = MTLPixelFormatRGBA32Float;
+    ltd.width = kn; ltd.height = kn; ltd.depth = kn;
+    ltd.mipmapLevelCount = 1;
+    ltd.storageMode = MTLStorageModeShared;
+    ltd.usage = MTLTextureUsageShaderRead;
+    tex_softproof_lut_ = [device_ newTextureWithDescriptor:ltd];
+    if (tex_softproof_lut_) {
+      [tex_softproof_lut_ replaceRegion:MTLRegionMake3D(0, 0, 0, kn, kn, kn)
+                            mipmapLevel:0 slice:0
+                              withBytes:ident.rgba.data()
+                            bytesPerRow:size_t(kn) * 4 * sizeof(float)
+                          bytesPerImage:size_t(kn) * kn * 4 * sizeof(float)];
+    }
+    softproof_lut_key_ = "identity";
+    softproof_profile_label_ = "identity";
+    softproof_lut_gamut_valid_ = false;
+  }
 
   fuser_ = std::make_unique<ShaderGraphFuser>(device_, spatial_lib_);
   ane_ = std::make_unique<AneEngine>(device_);
@@ -742,6 +774,153 @@ bool MetalEngine::ensure_lut3d(const Lut3DParams& p, std::string& err) {
   std::memcpy(lut3d_cache_.dom_min, cube.domain_min, sizeof(cube.domain_min));
   std::memcpy(lut3d_cache_.dom_max, cube.domain_max, sizeof(cube.domain_max));
   return true;
+}
+
+// -----------------------------------------------------------------------------
+// P18 Track C — live GPU pro scopes + ColorSync ICC soft-proof 3D LUT
+// -----------------------------------------------------------------------------
+bool MetalEngine::ensure_scope_resources() {
+if (!buf_scope_metrics_) {
+  buf_scope_metrics_ = [device_ newBufferWithLength:sizeof(uint32_t) * 16
+                                           options:MTLResourceStorageModeShared];
+}
+if (!buf_vs_density_) {
+  buf_vs_density_ = [device_ newBufferWithLength:256u * 256u * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
+  buf_wf_density_ = [device_ newBufferWithLength:256u * 128u * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
+  buf_pd_density_ = [device_ newBufferWithLength:384u * 128u * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
+}
+if (!tex_scope_vs_) {
+  auto make = [&](uint32_t w, uint32_t h) -> id<MTLTexture> {
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:w
+                                                                                height:h
+                                                                             mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    return [device_ newTextureWithDescriptor:td];
+  };
+  tex_scope_vs_ = make(256u, 256u);
+  tex_scope_wf_ = make(256u, 128u);
+  tex_scope_pd_ = make(384u, 128u);
+}
+return buf_scope_metrics_ && buf_vs_density_ && buf_wf_density_ && buf_pd_density_ &&
+       tex_scope_vs_ && tex_scope_wf_ && tex_scope_pd_;
+}
+
+bool MetalEngine::ensure_softproof_lut(const SoftProofParams& sp, const ColorOutParams& co,
+                                     bool soft_proof_active, std::string& err) {
+std::string target;
+std::string icc_path;
+int32_t intent = 1;  // relative colorimetric for the gamut probe
+if (soft_proof_active) {
+  target = sp.profile;
+  icc_path = sp.icc_path;
+  intent = sp.intent;
+} else {
+  if (!co.icc_file.empty()) {
+    target = co.icc_file;
+  } else {
+    switch (co.color_space) {
+      case OutputColorSpace::DisplayP3: target = "display-p3"; break;
+      case OutputColorSpace::AdobeRGB: target = "adobe-rgb"; break;
+      case OutputColorSpace::Rec2020: target = "rec2020"; break;
+      case OutputColorSpace::CustomICC: target = co.icc_file; break;
+      case OutputColorSpace::SRGB:
+      default: target = co.display_p3 ? "display-p3" : "srgb"; break;
+    }
+  }
+}
+std::string label, icc_file, rerr;
+if (!softproof_resolve_target(target, icc_path, label, icc_file, rerr)) {
+  if (soft_proof_active) { err = rerr; return false; }
+  // An unresolvable display gamut must never fail a render: keep identity metrics.
+  if (softproof_lut_key_ != "identity") {
+    SoftProofLut ident = softproof_identity_lut();
+    const int kn = SoftProofLut::kSize;
+    if (tex_softproof_lut_) {
+      [tex_softproof_lut_ replaceRegion:MTLRegionMake3D(0, 0, 0, kn, kn, kn)
+                            mipmapLevel:0 slice:0
+                              withBytes:ident.rgba.data()
+                            bytesPerRow:size_t(kn) * 4 * sizeof(float)
+                          bytesPerImage:size_t(kn) * kn * 4 * sizeof(float)];
+    }
+    softproof_lut_key_ = "identity";
+    softproof_profile_label_ = "identity";
+    softproof_lut_gamut_valid_ = false;
+  }
+  return true;
+}
+const std::string key = label + "|" + icc_file + "|" + std::to_string(intent);
+if (key == softproof_lut_key_ && tex_softproof_lut_ != nil) return true;
+SoftProofLut lut;
+std::string lerr;
+if (!softproof_build_lut(target, icc_path, intent, lut, lerr) || !tex_softproof_lut_) {
+  if (soft_proof_active) {
+    err = lerr.empty() ? "SOFT_PROOF_LUT_FAILED: cannot build the soft-proof 3D LUT" : lerr;
+    return false;
+  }
+  softproof_lut_key_ = key;
+  softproof_profile_label_ = label;
+  softproof_lut_gamut_valid_ = false;
+  return true;
+}
+const int kn = SoftProofLut::kSize;
+[tex_softproof_lut_ replaceRegion:MTLRegionMake3D(0, 0, 0, kn, kn, kn)
+                      mipmapLevel:0 slice:0
+                        withBytes:lut.rgba.data()
+                      bytesPerRow:size_t(kn) * 4 * sizeof(float)
+                    bytesPerImage:size_t(kn) * kn * 4 * sizeof(float)];
+softproof_lut_key_ = key;
+softproof_profile_label_ = label;
+softproof_lut_gamut_valid_ = lut.gamut_valid;
+return true;
+}
+
+void* MetalEngine::scope_texture(int32_t kind) const {
+id<MTLTexture> t = nil;
+if (kind == 0) t = tex_scope_vs_;
+else if (kind == 1) t = tex_scope_wf_;
+else if (kind == 2) t = tex_scope_pd_;
+if (!t) return nullptr;
+return (__bridge void*)t;
+}
+
+bool MetalEngine::scope_metrics(ScopeMetrics& out) const {
+out = ScopeMetrics{};
+if (!buf_scope_metrics_ || !buf_scopes_hist_) return false;
+if (!scopes_rendered_) return false;
+const uint32_t* mp = static_cast<const uint32_t*>(buf_scope_metrics_.contents);
+const uint32_t samples = mp[0];
+if (samples == 0u) return false;
+out.vectorscope_skin_line_pct = 100.0f * float(mp[1]) / float(samples);
+out.vectorscope_mean_hue_deg = float(mp[2]) / (10.0f * float(samples));
+out.vectorscope_mean_chroma = float(mp[3]) / (1000.0f * float(samples));
+uint32_t oog = mp[8], total = mp[9];
+if (total == 0u) { oog = mp[4]; total = mp[5]; }
+out.gamut_out_of_gamut_pixels = oog;
+out.gamut_total_pixels = total;
+out.gamut_out_of_gamut_pct = total ? (100.0f * float(oog) / float(total)) : 0.0f;
+out.luma_min = float(mp[6]) / 65535.0f;
+out.luma_max = float(mp[7]) / 65535.0f;
+if (out.luma_min > out.luma_max) std::swap(out.luma_min, out.luma_max);
+const uint32_t* hist = static_cast<const uint32_t*>(buf_scopes_hist_.contents);
+uint64_t tot = 0;
+for (int i = 768; i < 1024; ++i) tot += hist[i];
+if (tot > 0) {
+  uint64_t acc = 0;
+  for (int i = 768; i < 1024; ++i) {
+    acc += hist[i];
+    if (acc * 2u >= tot) {
+      out.luma_p50 = float(i - 768) / 255.0f;
+      break;
+    }
+  }
+}
+out.valid = true;
+return true;
 }
 
 void MetalEngine::encode_mask_f4(RenderCtx& ctx, id<MTLBuffer> img_buf, id<MTLBuffer> dst_mask_buf,
@@ -2120,6 +2299,9 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                           state.ane.rgb_denoise.enabled || state.ane.upscale.enabled || any_inst_ai_mask;
   const bool has_hdr_or_edr = state.colorout.hdr_gainmap || state.colorout.hdr_pq ||
                               state.colorout.edr_linear || state.colorout.clipping_zebras || drawable_tex != nil;
+    // P18 Track C — an active ICC soft proof runs its own colorout pass (3D LUT +
+    // gamut warning), so an export must take the tail path, not the fused pack stage.
+    const bool soft_proof_path = state.soft_proof.enabled;
 
   @autoreleasepool {
     ctx.cb = [queue_ commandBuffer];
@@ -2437,7 +2619,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     const bool has_upscale = state.ane.upscale.enabled &&
                              (state.ane.upscale.scale == 2u || state.ane.upscale.scale == 4u) &&
                              drawable_tex == nil;
-    if (!has_borders && !has_upscale && !has_hdr_or_edr && drawable_tex == nil) {
+    if (!has_borders && !has_upscale && !has_hdr_or_edr && !soft_proof_path && drawable_tex == nil) {
       id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
       if (custom_out_buf) {
         const size_t need = size_t(work_w) * work_h * (pack_16bit ? 8u : 4u);
@@ -2514,12 +2696,92 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       set_mat3_rows(cou.ox0, cou.ox1, cou.ox2, matrix_memo_.colorout_ox);
       set_mat3_rows(cou.ix0, cou.ix1, cou.ix2, matrix_memo_.colorout_ix);
 
+      // P18 Track C — ICC soft-proof 3D LUT + live GPU pro scopes. Both run inside
+      // this command buffer; the UI reads zero pixels back to the CPU.
+      const bool soft_proof_on = state.soft_proof.enabled;
+      if (!ensure_scope_resources()) {
+        [ctx.enc endEncoding];
+        return abort_render("Live scope GPU buffers could not be allocated");
+      }
+      if (!ensure_softproof_lut(state.soft_proof, state.colorout, soft_proof_on, err)) {
+        [ctx.enc endEncoding];
+        return abort_render(err);
+      }
+      const float lut_scale = float(bt::SoftProofLut::kSize - 1) / float(bt::SoftProofLut::kSize);
+      const float lut_offset = 0.5f / float(bt::SoftProofLut::kSize);
+      SoftProofUniforms spu{};
+      spu.width = out_w; spu.height = out_h;
+      spu.flags = (state.soft_proof.gamut_warning ? 1u : 0u) | (soft_proof_on ? 2u : 0u);
+      spu.gamut_threshold = state.soft_proof.gamut_threshold;
+      spu.lut_scale = lut_scale;
+      spu.lut_offset = lut_offset;
+      spu.warn_strength = 0.85f;
+      {
+        uint32_t* mp = static_cast<uint32_t*>(buf_scope_metrics_.contents);
+        for (int mi = 0; mi < 16; ++mi) mp[mi] = 0u;
+        mp[6] = 0xFFFFu;  // luma-min sentinel consumed by atomic_fetch_min
+      }
+
       if (drawable_tex != nil) {
         std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
-        bind_dispatch(ctx.enc, pso_blit_f4_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
-                      ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_audit_}, &cou, sizeof(cou), {drawable_tex});
+        if (soft_proof_on) {
+          spu.flags |= 2u;
+          bind_dispatch(ctx.enc, pso_softproof_blit_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
+                        ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_scope_metrics_}, &spu, sizeof(spu),
+                        {drawable_tex, tex_softproof_lut_});
+          stats.soft_proof_enabled = true;
+          stats.soft_proof_profile = state.soft_proof.icc_path.empty()
+                                         ? softproof_profile_label_
+                                         : state.soft_proof.icc_path;
+        } else {
+          bind_dispatch(ctx.enc, pso_blit_f4_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
+                        ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_audit_}, &cou, sizeof(cou), {drawable_tex});
+        }
         bind_dispatch(ctx.enc, pso_scopes_f4_, (out_w + 1u) / 2u, (out_h + 1u) / 2u,
                       ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_scopes_hist_}, &cou, sizeof(cou));
+
+        // Live GPU pro scopes: clear densities -> scatter -> render textures.
+        ProScopeClearUniforms clr{256u * 256u, 256u * 128u, 384u * 128u, 0u};
+        bind_dispatch(ctx.enc, pso_clear_pro_scopes_, 256u * 256u, 1u, ctx.cb_has_work, stats.dispatch_count,
+                      {buf_vs_density_, buf_wf_density_, buf_pd_density_}, &clr, sizeof(clr), {}, nil, 64u, 1u);
+        ProScopesUniforms pu{};
+        pu.width = out_w; pu.height = out_h;
+        pu.flags = (soft_proof_on ? 1u : 0u) | (state.soft_proof.gamut_warning ? 2u : 0u) |
+                   (softproof_lut_gamut_valid_ ? 4u : 0u);
+        pu.sample_mask = 0u;
+        {
+          const uint64_t npix = uint64_t(out_w) * uint64_t(out_h);
+          uint64_t div = 1u;
+          while ((npix / div) > 250000u && pu.sample_mask < 255u) {
+            pu.sample_mask = (pu.sample_mask << 1u) | 1u;
+            div <<= 1u;
+          }
+        }
+        pu.gamut_threshold = state.soft_proof.gamut_threshold;
+        pu.scope_gain = 0.75f;
+        pu.lut_scale = lut_scale;
+        pu.lut_offset = lut_offset;
+        [ctx.enc setComputePipelineState:pso_compute_pro_scopes_];
+        [ctx.enc setBuffer:final_f4 offset:0 atIndex:0];
+        [ctx.enc setBuffer:buf_vs_density_ offset:0 atIndex:1];
+        [ctx.enc setBuffer:buf_wf_density_ offset:0 atIndex:2];
+        [ctx.enc setBuffer:buf_pd_density_ offset:0 atIndex:3];
+        [ctx.enc setBuffer:buf_scope_metrics_ offset:0 atIndex:4];
+        [ctx.enc setBytes:&cou length:sizeof(cou) atIndex:5];
+        [ctx.enc setBytes:&pu length:sizeof(pu) atIndex:6];
+        [ctx.enc setTexture:tex_softproof_lut_ atIndex:0];
+        dispatch_2d(ctx.enc, pso_compute_pro_scopes_, out_w, out_h);
+        ctx.cb_has_work = true;
+        stats.dispatch_count += 1;
+        auto render_scope = [&](uint32_t kind, uint32_t tw, uint32_t th, id<MTLBuffer> dens, id<MTLTexture> tex) {
+          ProScopeRenderUniforms ru{kind, tw, th, 0.85f};
+          bind_dispatch(ctx.enc, pso_render_pro_scopes_, tw, th, ctx.cb_has_work, stats.dispatch_count,
+                        {dens}, &ru, sizeof(ru), {tex});
+        };
+        render_scope(0u, 256u, 256u, buf_vs_density_, tex_scope_vs_);
+        render_scope(1u, 256u, 128u, buf_wf_density_, tex_scope_wf_);
+        render_scope(2u, 384u, 128u, buf_pd_density_, tex_scope_pd_);
+        scopes_rendered_ = true;
       } else {
         id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
         if (custom_out_buf) {
@@ -2530,8 +2792,20 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                                 " bytes, have " + std::to_string(custom_out_buf.length));
           }
         }
-        bind_dispatch(ctx.enc, pack_16bit ? pso_pack16_f4_ : pso_pack8_f4_, out_w, out_h,
-                      ctx.cb_has_work, stats.dispatch_count, {final_f4, target_out, buf_audit_}, &cou, sizeof(cou));
+        if (soft_proof_on) {
+          spu.flags |= 2u;  // count out-of-gamut pixels for the export telemetry
+          bind_dispatch(ctx.enc, pack_16bit ? pso_softproof_pack16_ : pso_softproof_pack8_, out_w, out_h,
+                        ctx.cb_has_work, stats.dispatch_count,
+                        {final_f4, target_out, buf_audit_, buf_scope_metrics_}, &spu, sizeof(spu),
+                        {tex_softproof_lut_});
+          stats.soft_proof_enabled = true;
+          stats.soft_proof_profile = state.soft_proof.icc_path.empty()
+                                         ? softproof_profile_label_
+                                         : state.soft_proof.icc_path;
+        } else {
+          bind_dispatch(ctx.enc, pack_16bit ? pso_pack16_f4_ : pso_pack8_f4_, out_w, out_h,
+                        ctx.cb_has_work, stats.dispatch_count, {final_f4, target_out, buf_audit_}, &cou, sizeof(cou));
+        }
 
         if (state.colorout.hdr_gainmap && !pack_16bit && buf_hdr_linear_f4_) {
           ensure_buf_opts(device_, buf_hdr_gainmap_u8_, size_t(out_w) * out_h, MTLResourceStorageModeShared);
@@ -2563,6 +2837,13 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
         auto* ap = static_cast<const uint32_t*>(audit_ref.contents);
         fin.nan_count = failed ? UINT32_MAX : ap[0];
         fin.inf_count = failed ? UINT32_MAX : ap[1];
+        // P18 Track C — soft-proof out-of-gamut telemetry from the GPU counters.
+        id<MTLBuffer> metrics_ref = buf_scope_metrics_;
+        if (base_stats.soft_proof_enabled && metrics_ref) {
+          const uint32_t* mp = static_cast<const uint32_t*>(metrics_ref.contents);
+          fin.soft_proof_out_of_gamut_pixels = mp[8];
+          fin.soft_proof_total_pixels = mp[9];
+        }
         fin.wall_ms = now_ms() - t_wall0;
         fin.peak_rss_mb = current_rss_mb();
         on_done(fin);
@@ -2581,6 +2862,12 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     if (ctx.cb.GPUEndTime > ctx.cb.GPUStartTime) stats.gpu_ms = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1000.0;
     stats.nan_count = audit_ptr[0];
     stats.inf_count = audit_ptr[1];
+    // P18 Track C — soft-proof out-of-gamut telemetry from the GPU counters.
+    if (stats.soft_proof_enabled && buf_scope_metrics_) {
+      const uint32_t* mp = static_cast<const uint32_t*>(buf_scope_metrics_.contents);
+      stats.soft_proof_out_of_gamut_pixels = mp[8];
+      stats.soft_proof_total_pixels = mp[9];
+    }
   }
 
   stats.wall_ms = now_ms() - t_wall0;

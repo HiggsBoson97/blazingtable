@@ -519,6 +519,17 @@ struct ColorOutParams {
   bool clipping_zebras = false; // Live Desktop highlight/shadow clipping zebras
 };
 
+// P18 Track C — ICC soft-proofing + out-of-gamut warning. Display-only: it is
+// never part of a grade graph, a commit hash, a .btgrade or an exported master.
+struct SoftProofParams {
+  bool enabled = false;
+  bool gamut_warning = false;
+  std::string profile;      // "srgb"|"display-p3"|"adobe-rgb"|"rec2020"|"<icc path>"
+  std::string icc_path;     // explicit custom .icc/.icm path (optional)
+  int32_t intent = 1;       // 0=perceptual 1=relative 2=saturation 3=absolute
+  float gamut_threshold = 0.02f;  // round-trip linear distance that counts as out of gamut
+};
+
 // =============================================================================
 // v0.4.0 Complete Modern IOP Suite Structs (5.7 parameter ABI, native Metal 4 FP32)
 // =============================================================================
@@ -948,6 +959,7 @@ struct PipeState {
   AgXParams agx;
   AneAiParams ane;
   ColorOutParams colorout;
+  SoftProofParams soft_proof;  // P18 Track C — display/export soft-proof (never hashed)
 
   // v0.4.0 Complete Modern IOP Suite (5.7 parameter ABI)
   HotPixelsParams hotpixels;
@@ -1112,6 +1124,25 @@ struct PipeStats {
   uint32_t out_width = 0;
   uint32_t out_height = 0;
   double peak_rss_mb = 0.0;
+// P18 Track C — ICC soft-proof telemetry of the last render.
+bool soft_proof_enabled = false;
+std::string soft_proof_profile;
+uint32_t soft_proof_out_of_gamut_pixels = 0;
+uint32_t soft_proof_total_pixels = 0;
+};
+
+// P18 Track C — Live GPU pro scope metrics (atomic GPU accumulation, no pixel readback).
+struct ScopeMetrics {
+  float vectorscope_skin_line_pct = 0.0f;
+  float vectorscope_mean_hue_deg = 0.0f;
+  float vectorscope_mean_chroma = 0.0f;
+  uint32_t gamut_out_of_gamut_pixels = 0;
+  uint32_t gamut_total_pixels = 0;
+  float gamut_out_of_gamut_pct = 0.0f;
+  float luma_min = 0.0f;
+  float luma_p50 = 0.0f;
+  float luma_max = 0.0f;
+  bool valid = false;
 };
 
 }  // namespace bt

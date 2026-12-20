@@ -543,6 +543,9 @@ bool encode_view_options(const ViewOptions& view, std::vector<uint8_t>& out, std
   w.u8(view.zebras ? 1u : 0u);
   w.u8(view.soft_proof ? 1u : 0u);
   w.str(view.soft_proof_profile);
+  // P18 Track C — ICC soft-proof mode is part of the display-only view hash.
+  w.u8(view.gamut_warning ? 1u : 0u);
+  w.str(view.soft_proof_icc_path);
   w.f32(view.exposure_boost);
   w.f32(view.zoom);
   if (!w.ok()) {

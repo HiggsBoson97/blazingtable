@@ -1023,12 +1023,17 @@ void apply_view_options(const ViewOptions& view, bt::PipeState& state) {
   state.enable_fusion = true;
   state.colorout.edr_linear = view.edr;
   state.colorout.clipping_zebras = view.zebras;
+  // P18 Track C — out-of-gamut warning overlay + ICC soft-proof are display-only.
+  state.soft_proof.gamut_warning = view.gamut_warning;
   if (view.soft_proof) {
     OutputColorSpace cs = OutputColorSpace::SRGB;
     bool p3 = false;
     if (!view.soft_proof_profile.empty()) parse_color_space(view.soft_proof_profile, cs, p3);
     state.colorout.color_space = cs;
     state.colorout.display_p3 = p3;
+    state.soft_proof.enabled = true;
+    state.soft_proof.profile = view.soft_proof_profile;
+    state.soft_proof.icc_path = view.soft_proof_icc_path;
   }
 }
 
@@ -1958,6 +1963,7 @@ const std::vector<MethodSpecEntry>& method_registry() {
   static const std::vector<MethodSpecEntry> kRegistry = {
       {"studio.describe", {"doc"}, "Lists every Studio Kernel method, its accepted fields and the GPU/store identity.", ""},
       {"studio.status", {"doc"}, "Reports version, GPU, store, decode_count and every open document.", ""},
+      {"scopes.inspect", {"doc"}, "Returns the live GPU pro scope metrics of the most recent drawable render (vectorscope skin-line %, mean hue/chroma, gamut out-of-gamut %, luma min/p50/max) with zero pixel readback.", ""},
     {"ai.cache_status", {"doc"}, "Reports the Warm-AI CoreML residency cache: resident models and bytes, hits, misses, load ms, LRU/idle/explicit evictions and process RSS.", ""},
     {"ai.prewarm", {"doc", "models", "masks"}, "Loads the CoreML models a shoot needs into the bounded Warm-AI residency cache so the first photo is a warm hit.", ""},
     {"ai.evict", {"doc", "model"}, "Evicts idle resident CoreML models (every one when 'model' is omitted); never evicts a model running inference.", ""},
@@ -2019,7 +2025,7 @@ std::string arg_type_name(const std::string& method, const char* field) {
   if (f == "out_dir") return "string (output directory, never a source RAW dir)";
   if (f == "sensitivity") return "number [0..1] (dust.detect detection sensitivity)";
   if (f == "min_frames") return "integer (dust.detect: frames required, default 3)";
-  if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom}";
+  if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom, gamut_warning, soft_proof_icc_path}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
   if (f == "limit") return "integer";
   if (f == "allow_lossy") return "boolean (default false: refuse Studio-only constructs)";
@@ -2633,6 +2639,36 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- doc.inspect (EXIF + graph + optical telemetry) ---------------------
+  // ---- P18 Track C: scopes.inspect ---------------------------------------
+  // Live GPU pro scope metrics (vectorscope, waveform, parade, gamut) of the
+  // most recent drawable render. The GPU accumulates them atomically; the UI
+  // never reads a frame of pixels back.
+  if (canon == "scopes.inspect") {
+    ScopeMetrics m;
+    bool have = false;
+    auto it = docs.find(last_rendered_doc);
+    if (it != docs.end() && it->second->engine) have = it->second->engine->scope_metrics(m);
+    const bool vt = have && it->second->engine->scope_texture(0) != nullptr;
+    const bool wt = have && it->second->engine->scope_texture(1) != nullptr;
+    const bool pt = have && it->second->engine->scope_texture(2) != nullptr;
+    std::ostringstream os;
+    os << "{\"doc\":" << q(last_rendered_doc.empty() ? d->doc_id : last_rendered_doc)
+       << ",\"valid\":" << (have && m.valid ? "true" : "false")
+       << ",\"vectorscope_skin_line_pct\":" << fnum(m.vectorscope_skin_line_pct)
+       << ",\"vectorscope_mean_hue_deg\":" << fnum(m.vectorscope_mean_hue_deg)
+       << ",\"vectorscope_mean_chroma\":" << fnum(m.vectorscope_mean_chroma)
+       << ",\"gamut_out_of_gamut_pixels\":" << m.gamut_out_of_gamut_pixels
+       << ",\"gamut_total_pixels\":" << m.gamut_total_pixels
+       << ",\"gamut_out_of_gamut_pct\":" << fnum(m.gamut_out_of_gamut_pct)
+       << ",\"luma_min\":" << fnum(m.luma_min)
+       << ",\"luma_p50\":" << fnum(m.luma_p50)
+       << ",\"luma_max\":" << fnum(m.luma_max)
+       << ",\"scope_textures\":{\"vectorscope\":" << (vt ? "true" : "false")
+       << ",\"waveform\":" << (wt ? "true" : "false")
+       << ",\"parade\":" << (pt ? "true" : "false") << "}}";
+    return ok_json(os.str());
+  }
+
   if (canon == "doc.inspect") {
     std::string ref;
     // `ref_requested` distinguishes "inspect the document's own active branch"
@@ -3100,6 +3136,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       jv_bool(vj, "zebras", view.zebras);
       jv_bool(vj, "soft_proof", view.soft_proof);
       jv_str(vj, "soft_proof_profile", view.soft_proof_profile);
+      // P18 Track C — display-only out-of-gamut warning + custom ICC soft-proof.
+      jv_bool(vj, "gamut_warning", view.gamut_warning);
+      jv_str(vj, "soft_proof_icc_path", view.soft_proof_icc_path);
     }
 
     bool include_metrics = false;
@@ -3507,6 +3546,23 @@ bool StudioKernel::copy_scopes_histogram(uint32_t out_hist1024[1024]) {
   auto it = impl_->docs.find(impl_->last_rendered_doc);
   if (it == impl_->docs.end() || !it->second->engine) return false;
   return it->second->engine->copy_scopes_histogram(out_hist1024);
+}
+
+// P18 Track C — borrowed live scope textures + GPU scope metrics.
+void* StudioKernel::scope_texture(int32_t kind) {
+  if (!impl_) return nullptr;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  auto it = impl_->docs.find(impl_->last_rendered_doc);
+  if (it == impl_->docs.end() || !it->second->engine) return nullptr;
+  return it->second->engine->scope_texture(kind);
+}
+
+bool StudioKernel::scope_metrics(ScopeMetrics& out) {
+  if (!impl_) return false;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  auto it = impl_->docs.find(impl_->last_rendered_doc);
+  if (it == impl_->docs.end() || !it->second->engine) return false;
+  return it->second->engine->scope_metrics(out);
 }
 
 std::string StudioKernel::describe_json() const {

@@ -231,6 +231,9 @@ struct ViewOptions {
   std::string soft_proof_profile;
   float exposure_boost = 0.0f;
   float zoom = 1.0f;
+  // P18 Track C — display-only ICC soft-proofing + out-of-gamut warning overlay.
+  bool gamut_warning = false;
+  std::string soft_proof_icc_path;
 };
 
 // ---------------------------------------------------------------------------

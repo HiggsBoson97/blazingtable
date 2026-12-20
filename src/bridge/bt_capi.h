@@ -122,6 +122,27 @@ void bt_set_display_options(bt_engine_t* eng,
                             int32_t soft_proof_cs,  // 0=sRGB, 1=DisplayP3, 2=AdobeRGB, 3=Rec2020
                             bool auto_lens);
 bool bt_get_scopes_histogram(bt_engine_t* eng, uint32_t out_hist1024[1024]);
+
+// P18 Track C — live GPU pro scopes: borrowed MTLTexture on the engine's device
+// (0=vectorscope 256x256, 1=waveform 256x128, 2=parade 384x128), zero copy.
+void* bt_get_scope_texture(bt_engine_t* eng, int32_t kind);
+typedef struct bt_scope_metrics_c {
+  float vectorscope_skin_line_pct;
+  float vectorscope_mean_hue_deg;
+  float vectorscope_mean_chroma;
+  uint32_t gamut_out_of_gamut_pixels;
+  uint32_t gamut_total_pixels;
+  float gamut_out_of_gamut_pct;
+  float luma_min;
+  float luma_p50;
+  float luma_max;
+  bool valid;
+} bt_scope_metrics_c;
+bool bt_get_scope_metrics(bt_engine_t* eng, bt_scope_metrics_c* out);
+// Display-only ICC soft-proofing + out-of-gamut warning. profile_or_icc_path is
+// "srgb" | "display-p3" | "adobe-rgb" | "rec2020" | "/path/to.icc".
+void bt_set_soft_proof(bt_engine_t* eng, bool enabled, const char* profile_or_icc_path,
+                       bool gamut_warning, int32_t intent);
 bool bt_export_hdr_gainmap(bt_engine_t* eng,
                            const char* out_path,
                            float hdr_headroom_ev,

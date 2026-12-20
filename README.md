@@ -78,6 +78,7 @@ Grades are validated *before* Metal initialises: a bad sidecar fails in microsec
 |---|---|
 | Geometry | `--width`, `--height`, `--vp WxH`, `--upscale`, `--bpp` |
 | Export | `--out-ext`, `--quality`, `--p3`, `--icc-type`, `--icc-file`, `--icc-intent`, `--hdr-gainmap`, `--hdr-pq`, `--hdr-headroom` |
+| Soft proof | `--soft-proof <srgb\|display-p3\|adobe-rgb\|rec2020\|/path.icc>`, `--gamut-warning` (ColorSync ICC 3D-LUT proof + out-of-gamut overlay) |
 | AI | `--ai-raw-denoise`, `--ai-raw-blend`, `--ai-denoise`, `--ai-detail`, `--ai-upscale`, `--ai-upscale-sharpness`, `--ai-mask`, `--ai-mask-out`, `--ai-mask-overlay`, `--ane` |
 | Optics / look | `--auto-lens`, `--auto-grade`, `--match-look`, `--match-groups`, `--impact`, `--force-match` |
 | Diagnostics | `--log-json`, `--verbose`, `--no-fusion`, `--no-grade-autoload`, `--no-disk-write` |
