@@ -13,6 +13,7 @@
 #include "core/scene_intel.h"
 #include "core/btgrade_codec.h"
 #include "core/module_catalog.h"
+#include "core/dust_radar.h"  // P18 Track A — dust.detect
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"
@@ -136,6 +137,13 @@ bool jv_num(NSDictionary* d, const char* key, double& out) {
   if (![v isKindOfClass:[NSNumber class]]) return false;
   out = [(NSNumber*)v doubleValue];
   return true;
+}
+
+// JSON numbers only: Foundation bridges JSON true/false to NSNumber as well, so a
+// boolean must never pass a numeric field check.
+bool jv_is_number(id v) {
+  if (![v isKindOfClass:[NSNumber class]]) return false;
+  return CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID();
 }
 
 bool jv_bool(NSDictionary* d, const char* key, bool& out) {
@@ -1022,12 +1030,17 @@ void apply_view_options(const ViewOptions& view, bt::PipeState& state) {
   state.enable_fusion = true;
   state.colorout.edr_linear = view.edr;
   state.colorout.clipping_zebras = view.zebras;
+  // P18 Track C — out-of-gamut warning overlay + ICC soft-proof are display-only.
+  state.soft_proof.gamut_warning = view.gamut_warning;
   if (view.soft_proof) {
     OutputColorSpace cs = OutputColorSpace::SRGB;
     bool p3 = false;
     if (!view.soft_proof_profile.empty()) parse_color_space(view.soft_proof_profile, cs, p3);
     state.colorout.color_space = cs;
     state.colorout.display_p3 = p3;
+    state.soft_proof.enabled = true;
+    state.soft_proof.profile = view.soft_proof_profile;
+    state.soft_proof.icc_path = view.soft_proof_icc_path;
   }
 }
 
@@ -1178,6 +1191,93 @@ int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, int32_t 
         }
         err = "INVALID_PARAM: " + where + " entries need numeric x and y";
         return static_cast<int>(RpcError::InvalidParam);
+      }
+      out.params.push_back(GradeParamValue::f32(pm.key, std::move(flat)));
+      continue;
+    }
+    if (pm.type == "spots") {
+      if (![v isKindOfClass:[NSArray class]]) {
+        err = "INVALID_PARAM: " + where +
+              " must be an array of {kind, x, y, src_x, src_y, radius, feather, opacity, space} objects";
+        return static_cast<int>(RpcError::InvalidParam);
+      }
+      // P18 Track A — the canonical graph stores each spot as the same 9-float
+      // record the catalog's flatten_retouch_spots() writes into a .btgrade, so a
+      // Studio commit and a CLI grade hash the spots identically.
+      std::vector<float> flat;
+      for (id e in (NSArray*)v) {
+        if (![e isKindOfClass:[NSDictionary class]]) {
+          err = "INVALID_PARAM: " + where + " entries must be spot objects";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        NSDictionary* d = (NSDictionary*)e;
+        // Strict schema: reject unknown keys and wrong-typed fields here instead of
+        // letting jv_str/jv_num silently coerce them to defaults and commit a
+        // malformed spot into the hash-chained ledger.
+        for (id key in d) {
+          const std::string k = jstr(key);
+          if (k == "kind" || k == "space") {
+            if (![jv(d, k.c_str()) isKindOfClass:[NSString class]]) {
+              err = "INVALID_PARAM: " + where + "." + k + " must be a string";
+              return static_cast<int>(RpcError::InvalidParam);
+            }
+            continue;
+          }
+          if (k == "x" || k == "y" || k == "src_x" || k == "src_y" ||
+              k == "radius" || k == "feather" || k == "opacity") {
+            if (!jv_is_number(jv(d, k.c_str()))) {
+              err = "INVALID_PARAM: " + where + "." + k + " must be a finite JSON number";
+              return static_cast<int>(RpcError::InvalidParam);
+            }
+            continue;
+          }
+          err = "INVALID_PARAM: " + where + " has unknown key '" + k +
+                "' (allowed: kind, space, x, y, src_x, src_y, radius, feather, opacity)";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        std::string kind = "heal", space = "upright";
+        jv_str(d, "kind", kind);
+        jv_str(d, "space", space);
+        double x = 0.5, y = 0.5, sx = 0.5, sy = 0.5;
+        double radius = 0.015, feather = 0.35, opacity = 1.0;
+        jv_num(d, "x", x);
+        jv_num(d, "y", y);
+        jv_num(d, "src_x", sx);
+        jv_num(d, "src_y", sy);
+        jv_num(d, "radius", radius);
+        jv_num(d, "feather", feather);
+        jv_num(d, "opacity", opacity);
+        if (kind != "heal" && kind != "clone" && kind != "remove") {
+          err = "INVALID_PARAM: " + where + ".kind must be 'heal', 'clone' or 'remove'";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        if (space != "upright" && space != "sensor") {
+          err = "INVALID_PARAM: " + where + ".space must be 'upright' or 'sensor'";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(sx) || !std::isfinite(sy) ||
+            x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 || sx < 0.0 || sx > 1.0 || sy < 0.0 || sy > 1.0) {
+          err = "INVALID_PARAM: " + where + ".x/y/src_x/src_y must be finite in [0, 1]";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        if (!std::isfinite(radius) || radius <= 0.0 || radius > 0.5) {
+          err = "INVALID_PARAM: " + where + ".radius must be in (0, 0.5]";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        if (!std::isfinite(feather) || feather < 0.0 || feather > 1.0 ||
+            !std::isfinite(opacity) || opacity < 0.0 || opacity > 1.0) {
+          err = "INVALID_PARAM: " + where + ".feather and .opacity must be in [0, 1]";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        flat.push_back(kind == "clone" ? 1.0f : (kind == "remove" ? 2.0f : 0.0f));
+        flat.push_back(space == "sensor" ? 1.0f : 0.0f);
+        flat.push_back(static_cast<float>(x));
+        flat.push_back(static_cast<float>(y));
+        flat.push_back(static_cast<float>(sx));
+        flat.push_back(static_cast<float>(sy));
+        flat.push_back(static_cast<float>(radius));
+        flat.push_back(static_cast<float>(feather));
+        flat.push_back(static_cast<float>(opacity));
       }
       out.params.push_back(GradeParamValue::f32(pm.key, std::move(flat)));
       continue;
@@ -1957,6 +2057,7 @@ const std::vector<MethodSpecEntry>& method_registry() {
   static const std::vector<MethodSpecEntry> kRegistry = {
       {"studio.describe", {"doc"}, "Lists every Studio Kernel method, its accepted fields and the GPU/store identity.", ""},
       {"studio.status", {"doc"}, "Reports version, GPU, store, decode_count and every open document.", ""},
+      {"scopes.inspect", {"doc"}, "Returns the live GPU pro scope metrics of the most recent drawable render (vectorscope skin-line %, mean hue/chroma, gamut out-of-gamut %, luma min/p50/max) with zero pixel readback.", ""},
     {"ai.cache_status", {"doc"}, "Reports the Warm-AI CoreML residency cache: resident models and bytes, hits, misses, load ms, LRU/idle/explicit evictions and process RSS.", ""},
     {"ai.prewarm", {"doc", "models", "masks"}, "Loads the CoreML models a shoot needs into the bounded Warm-AI residency cache so the first photo is a warm hit.", ""},
     {"ai.evict", {"doc", "model"}, "Evicts idle resident CoreML models (every one when 'model' is omitted); never evicts a model running inference.", ""},
@@ -1979,6 +2080,8 @@ const std::vector<MethodSpecEntry>& method_registry() {
       {"grade.export", {"doc", "branch", "commit", "path", "allow_lossy"}, "Exports a commit to a native .btgrade document, refusing Studio-only constructs unless allow_lossy is set.", ""},
       {"batch.apply", {"path", "paths", "out_dir", "ops", "output", "actor", "message", "timestamp", "prompt", "request_id"}, "Applies one ops list to many sources, rendering each to out_dir with transient documents; never writes into the source RAW directory.", "\"paths\",\"ops\""},
       {"shoot.cull", {"path", "limit"}, "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON.", "\"path\""},
+      // P18 Track A — cross-photo sensor dust radar (read-only over the sources)
+      {"dust.detect", {"paths", "path", "sensitivity", "min_frames"}, "Cross-photo sensor dust radar: read-only attenuation-median across compatible frames, returns sensor-space retouch heal spots with confidence and a clean source point.", "\"paths\""},
       {"render", {"doc", "branch", "commit", "output", "out_path", "view", "cache_only", "include_metrics"}, "Renders a commit and returns render_key, pixels_sha256, file_sha256 and the audit counters.", ""},
       {"render.compare", {"doc", "a", "b", "output"}, "Renders two commits with identical output specs and reports whether pixels are bit-identical.", "\"a\",\"b\""},
       {"ledger.list", {"doc", "limit"}, "Returns the hash-chained ledger entries for the document.", ""},
@@ -2014,7 +2117,9 @@ std::string arg_type_name(const std::string& method, const char* field) {
   if (f == "masks") return "array of {mode, prompt?} ai_mask specs (SAM 3.1 + BiRefNet v2)";
   if (f == "model") return "string (resident model id; omit to evict every idle model)";
   if (f == "out_dir") return "string (output directory, never a source RAW dir)";
-  if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom}";
+  if (f == "sensitivity") return "number [0..1] (dust.detect detection sensitivity)";
+  if (f == "min_frames") return "integer (dust.detect: frames required, default 3)";
+  if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom, gamut_warning, soft_proof_icc_path}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
   if (f == "limit") return "integer";
   if (f == "allow_lossy") return "boolean (default false: refuse Studio-only constructs)";
@@ -2211,7 +2316,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   };
   const bool needs_open_doc = (canon != "studio.describe" && canon != "studio.status" &&
                                canon != "doc.open" && canon != "doc.close" &&
-                               canon != "shoot.cull" && canon != "batch.apply" &&
+                               canon != "shoot.cull" && canon != "batch.apply" && canon != "dust.detect" &&
                                canon != "ai.cache_status" && canon != "ai.evict" &&
                                canon != "ai.prewarm");
   RpcError code = RpcError::Ok;
@@ -2628,6 +2733,36 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   }
 
   // ---- doc.inspect (EXIF + graph + optical telemetry) ---------------------
+  // ---- P18 Track C: scopes.inspect ---------------------------------------
+  // Live GPU pro scope metrics (vectorscope, waveform, parade, gamut) of the
+  // most recent drawable render. The GPU accumulates them atomically; the UI
+  // never reads a frame of pixels back.
+  if (canon == "scopes.inspect") {
+    ScopeMetrics m;
+    bool have = false;
+    auto it = docs.find(last_rendered_doc);
+    if (it != docs.end() && it->second->engine) have = it->second->engine->scope_metrics(m);
+    const bool vt = have && it->second->engine->scope_texture(0) != nullptr;
+    const bool wt = have && it->second->engine->scope_texture(1) != nullptr;
+    const bool pt = have && it->second->engine->scope_texture(2) != nullptr;
+    std::ostringstream os;
+    os << "{\"doc\":" << q(last_rendered_doc.empty() ? d->doc_id : last_rendered_doc)
+       << ",\"valid\":" << (have && m.valid ? "true" : "false")
+       << ",\"vectorscope_skin_line_pct\":" << fnum(m.vectorscope_skin_line_pct)
+       << ",\"vectorscope_mean_hue_deg\":" << fnum(m.vectorscope_mean_hue_deg)
+       << ",\"vectorscope_mean_chroma\":" << fnum(m.vectorscope_mean_chroma)
+       << ",\"gamut_out_of_gamut_pixels\":" << m.gamut_out_of_gamut_pixels
+       << ",\"gamut_total_pixels\":" << m.gamut_total_pixels
+       << ",\"gamut_out_of_gamut_pct\":" << fnum(m.gamut_out_of_gamut_pct)
+       << ",\"luma_min\":" << fnum(m.luma_min)
+       << ",\"luma_p50\":" << fnum(m.luma_p50)
+       << ",\"luma_max\":" << fnum(m.luma_max)
+       << ",\"scope_textures\":{\"vectorscope\":" << (vt ? "true" : "false")
+       << ",\"waveform\":" << (wt ? "true" : "false")
+       << ",\"parade\":" << (pt ? "true" : "false") << "}}";
+    return ok_json(os.str());
+  }
+
   if (canon == "doc.inspect") {
     std::string ref;
     // `ref_requested` distinguishes "inspect the document's own active branch"
@@ -2781,6 +2916,51 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       payload += ",\"read_only\":true}";
     }
     return std::string("{\"jsonrpc\":\"2.0\",\"id\":") + id + ",\"result\":" + payload + "}";
+  }
+
+  // ---- dust.detect (P18 Track A — read-only cross-photo sensor dust radar) --
+  if (canon == "dust.detect") {
+    NSArray* paths_arr = jv_array(p, "paths");
+    std::string single;
+    jv_str(p, "path", single);
+    std::vector<std::string> targets;
+    if (paths_arr) {
+      for (NSObject* e in paths_arr) {
+        if (![e isKindOfClass:[NSString class]]) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: dust.detect 'paths' must be an array of strings");
+        }
+        targets.emplace_back([(NSString*)e UTF8String]);
+      }
+    } else if (!single.empty()) {
+      std::error_code ec;
+      if (!fs::exists(single, ec)) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: no such path: " + single);
+      }
+      std::vector<std::string> found = collect_target_images(single);
+      targets.insert(targets.end(), found.begin(), found.end());
+    }
+    if (targets.empty()) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: dust.detect needs 'paths' or 'path'",
+                  {"pass a shoot directory or a list of RAW/RGB frames (>= min_frames compatible frames)"});
+    }
+    bt::DustDetectOptions dopts;
+    double sens = dopts.sensitivity, minf = double(dopts.min_frames);
+    jv_num(p, "sensitivity", sens);
+    jv_num(p, "min_frames", minf);
+    if (!(sens >= 0.0 && sens <= 1.0)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: dust.detect 'sensitivity' must be in [0, 1]");
+    }
+    if (minf < 1.0) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: dust.detect 'min_frames' must be >= 1");
+    }
+    dopts.sensitivity = sens;
+    dopts.min_frames = int32_t(std::lround(minf));
+    const bt::DustDetectResult dres = bt::detect_sensor_dust(targets, dopts);
+    if (!dres.ok) {
+      return fail(RpcError::RenderFailed, "DUST_DETECT_FAILED: " + dres.error,
+                  {"frames must decode and share one sensor geometry (>= min_frames)"});
+    }
+    return ok_json(compact_json_ws(bt::format_dust_detect_json(dres)));
   }
 
   // ---- batch.apply (one ops list over many sources) -----------------------
@@ -3050,6 +3230,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       jv_bool(vj, "zebras", view.zebras);
       jv_bool(vj, "soft_proof", view.soft_proof);
       jv_str(vj, "soft_proof_profile", view.soft_proof_profile);
+      // P18 Track C — display-only out-of-gamut warning + custom ICC soft-proof.
+      jv_bool(vj, "gamut_warning", view.gamut_warning);
+      jv_str(vj, "soft_proof_icc_path", view.soft_proof_icc_path);
     }
 
     bool include_metrics = false;
@@ -3457,6 +3640,23 @@ bool StudioKernel::copy_scopes_histogram(uint32_t out_hist1024[1024]) {
   auto it = impl_->docs.find(impl_->last_rendered_doc);
   if (it == impl_->docs.end() || !it->second->engine) return false;
   return it->second->engine->copy_scopes_histogram(out_hist1024);
+}
+
+// P18 Track C — borrowed live scope textures + GPU scope metrics.
+void* StudioKernel::scope_texture(int32_t kind) {
+  if (!impl_) return nullptr;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  auto it = impl_->docs.find(impl_->last_rendered_doc);
+  if (it == impl_->docs.end() || !it->second->engine) return nullptr;
+  return it->second->engine->scope_texture(kind);
+}
+
+bool StudioKernel::scope_metrics(ScopeMetrics& out) {
+  if (!impl_) return false;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  auto it = impl_->docs.find(impl_->last_rendered_doc);
+  if (it == impl_->docs.end() || !it->second->engine) return false;
+  return it->second->engine->scope_metrics(out);
 }
 
 std::string StudioKernel::describe_json() const {

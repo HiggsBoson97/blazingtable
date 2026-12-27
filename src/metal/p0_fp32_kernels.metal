@@ -1083,15 +1083,35 @@ kernel void fused_pointwise_f4(device const float4* src [[buffer(0)]],
                                device const float4* dng_hsm [[buffer(6)]],
                                device const float4* dng_look [[buffer(7)]],
                                device const float* dng_tc [[buffer(8)]],
+                               device const float* pc_lut [[buffer(9)]],
+                               device const float* pc_mask_curves [[buffer(10)]],
+                               device const float* pc_mask_slice [[buffer(11)]],
+                               device const float* pc_mask_skin [[buffer(12)]],
+                               device float4* pc_hal_q4 [[buffer(13)]],
+                               device float4* pc_bloom_q4 [[buffer(14)]],
+                               device const float* pc_mask_hal [[buffer(15)]],
                                texture2d<float, access::sample> te_map [[texture(0)]],
-                               uint2 gid [[thread_position_in_grid]]) {
+                               uint2 gid [[thread_position_in_grid]],
+                               uint2 tid [[thread_position_in_threadgroup]],
+                               uint2 tg [[threadgroup_position_in_grid]]) {
   (void)audit;
-  if (gid.x >= u.width || gid.y >= u.height) return;
-  const uint idx = gid.y * u.width + gid.x;
-  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
-  float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
-                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map);
-  dst[idx] = float4(rgb, 1.0f);
+  // P18 Track B: this pass may be the one that ends just before the halation
+  // blur, in which case it also fills the quarter-res extract (fc_hal_extract).
+  threadgroup float pc_hal_ex[256];
+  float pc_excess = 0.0f;
+  if (gid.x < u.width && gid.y < u.height) {
+    const uint idx = gid.y * u.width + gid.x;
+    const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+    float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
+                                             mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map,
+                                             pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
+                                             pc_hal_q4, pc_bloom_q4, pc_mask_hal);
+    dst[idx] = float4(rgb, 1.0f);
+    if (fc_hal_extract) pc_excess = pc_hal_excess(rgb, u);
+  }
+  if (fc_hal_extract) {
+    pc_hal_extract_blocks(pc_hal_ex, tid, tg, pc_excess, u, pc_hal_q4, pc_bloom_q4);
+  }
 }
 
 kernel void fused_pointwise_pack16(device const float4* src [[buffer(0)]],
@@ -1103,13 +1123,26 @@ kernel void fused_pointwise_pack16(device const float4* src [[buffer(0)]],
                                    device const float4* dng_hsm [[buffer(6)]],
                                    device const float4* dng_look [[buffer(7)]],
                                    device const float* dng_tc [[buffer(8)]],
+                               device const float* pc_lut [[buffer(9)]],
+                               device const float* pc_mask_curves [[buffer(10)]],
+                               device const float* pc_mask_slice [[buffer(11)]],
+                               device const float* pc_mask_skin [[buffer(12)]],
+                               device float4* pc_hal_q4 [[buffer(13)]],
+                               device float4* pc_bloom_q4 [[buffer(14)]],
+                               device const float* pc_mask_hal [[buffer(15)]],
                                    texture2d<float, access::sample> te_map [[texture(0)]],
-                                   uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= u.width || gid.y >= u.height) return;
+                                   uint2 gid [[thread_position_in_grid]],
+                                   uint2 tid [[thread_position_in_threadgroup]],
+                                   uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float pc_hal_ex[256];
+  float pc_excess = 0.0f;
+  if (gid.x < u.width && gid.y < u.height) {
   const uint idx = gid.y * u.width + gid.x;
   const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
   float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
-                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map);
+                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map,
+                                           pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
+                                           pc_hal_q4, pc_bloom_q4, pc_mask_hal);
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 o = clamp(pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
@@ -1120,6 +1153,11 @@ kernel void fused_pointwise_pack16(device const float4* src [[buffer(0)]],
                      ushort(o.g * 65535.0f + 0.5f),
                      ushort(o.b * 65535.0f + 0.5f),
                      65535);
+  if (fc_hal_extract) pc_excess = pc_hal_excess(rgb, u);
+  }
+  if (fc_hal_extract) {
+    pc_hal_extract_blocks(pc_hal_ex, tid, tg, pc_excess, u, pc_hal_q4, pc_bloom_q4);
+  }
 }
 
 kernel void fused_pointwise_pack8(device const float4* src [[buffer(0)]],
@@ -1131,13 +1169,26 @@ kernel void fused_pointwise_pack8(device const float4* src [[buffer(0)]],
                                   device const float4* dng_hsm [[buffer(6)]],
                                   device const float4* dng_look [[buffer(7)]],
                                   device const float* dng_tc [[buffer(8)]],
+                               device const float* pc_lut [[buffer(9)]],
+                               device const float* pc_mask_curves [[buffer(10)]],
+                               device const float* pc_mask_slice [[buffer(11)]],
+                               device const float* pc_mask_skin [[buffer(12)]],
+                               device float4* pc_hal_q4 [[buffer(13)]],
+                               device float4* pc_bloom_q4 [[buffer(14)]],
+                               device const float* pc_mask_hal [[buffer(15)]],
                                   texture2d<float, access::sample> te_map [[texture(0)]],
-                                  uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= u.width || gid.y >= u.height) return;
+                                  uint2 gid [[thread_position_in_grid]],
+                                   uint2 tid [[thread_position_in_threadgroup]],
+                                   uint2 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float pc_hal_ex[256];
+  float pc_excess = 0.0f;
+  if (gid.x < u.width && gid.y < u.height) {
   const uint idx = gid.y * u.width + gid.x;
   const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
   float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
-                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map);
+                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map,
+                                           pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
+                                           pc_hal_q4, pc_bloom_q4, pc_mask_hal);
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 o = clamp(pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
@@ -1148,6 +1199,11 @@ kernel void fused_pointwise_pack8(device const float4* src [[buffer(0)]],
                     uchar(o.g * 255.0f + 0.5f),
                     uchar(o.b * 255.0f + 0.5f),
                     255);
+  if (fc_hal_extract) pc_excess = pc_hal_excess(rgb, u);
+  }
+  if (fc_hal_extract) {
+    pc_hal_extract_blocks(pc_hal_ex, tid, tg, pc_excess, u, pc_hal_q4, pc_bloom_q4);
+  }
 }
 
 kernel void fused_pointwise_blit(device const float4* src [[buffer(0)]],
@@ -1159,6 +1215,13 @@ kernel void fused_pointwise_blit(device const float4* src [[buffer(0)]],
                                  device const float4* dng_hsm [[buffer(6)]],
                                  device const float4* dng_look [[buffer(7)]],
                                  device const float* dng_tc [[buffer(8)]],
+                               device const float* pc_lut [[buffer(9)]],
+                               device const float* pc_mask_curves [[buffer(10)]],
+                               device const float* pc_mask_slice [[buffer(11)]],
+                               device const float* pc_mask_skin [[buffer(12)]],
+                               device float4* pc_hal_q4 [[buffer(13)]],
+                               device float4* pc_bloom_q4 [[buffer(14)]],
+                               device const float* pc_mask_hal [[buffer(15)]],
                                  texture2d<float, access::sample> te_map [[texture(0)]],
                                  texture2d<float, access::write> out_tex [[texture(1)]],
                                  uint2 gid [[thread_position_in_grid]]) {
@@ -1170,7 +1233,9 @@ kernel void fused_pointwise_blit(device const float4* src [[buffer(0)]],
   const uint idx = sy * u.width + sx;
   const float2 uv = (float2(float(sx), float(sy)) + 0.5f) / float2(float(u.width), float(u.height));
   float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, uint2(sx, sy), uv, u,
-                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map);
+                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map,
+                                           pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
+                                           pc_hal_q4, pc_bloom_q4, pc_mask_hal);
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   float3 o = pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,

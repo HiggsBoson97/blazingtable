@@ -69,10 +69,19 @@ set(METAL_P0_SRC           ${CMAKE_SOURCE_DIR}/src/metal/p0_fp32_kernels.metal)
 set(METAL_AI_SRC           ${CMAKE_SOURCE_DIR}/src/metal/ai_fp32_kernels.metal)
 set(METAL_MOD_SRC          ${CMAKE_SOURCE_DIR}/src/metal/modern_iops_fp32.metal)
 set(METAL_XTRANS_SRC       ${CMAKE_SOURCE_DIR}/src/metal/xtrans_demosaic.metal)
+# P18 Track A — non-destructive retouch (heal / clone / PatchMatch remove)
+set(METAL_RETOUCH_SRC      ${CMAKE_SOURCE_DIR}/src/metal/retouch_fp32.metal)
+# P18 Track B: Programmable Pro Color Engine (curves/colorslice/skinuniformity/halation)
+set(METAL_PROCOLOR_SRC     ${CMAKE_SOURCE_DIR}/src/metal/pro_color_fp32.metal)
+set(METAL_SCOPES_SRC       ${CMAKE_SOURCE_DIR}/src/metal/scopes_fp32.metal)
 set(METAL_P0_AIR           ${CMAKE_BINARY_DIR}/p0_fp32_kernels.air)
 set(METAL_AI_AIR           ${CMAKE_BINARY_DIR}/ai_fp32_kernels.air)
 set(METAL_MOD_AIR          ${CMAKE_BINARY_DIR}/modern_iops_fp32.air)
 set(METAL_XTRANS_AIR       ${CMAKE_BINARY_DIR}/xtrans_demosaic.air)
+# P18 Track A
+set(METAL_RETOUCH_AIR      ${CMAKE_BINARY_DIR}/retouch_fp32.air)
+set(METAL_PROCOLOR_AIR     ${CMAKE_BINARY_DIR}/pro_color_fp32.air)
+set(METAL_SCOPES_AIR       ${CMAKE_BINARY_DIR}/scopes_fp32.air)
 set(METAL_LIB              ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
 
 set(METAL_INC_FLAGS -I ${CMAKE_SOURCE_DIR}/src -I ${CMAKE_SOURCE_DIR}/src/metal)
@@ -105,10 +114,33 @@ add_custom_command(
   COMMENT "Compiling Metal FP32 X-Trans demosaic kernel (xtrans_demosaic.metal)"
 )
 
+# P18 Track A — retouch FP32 kernels
+add_custom_command(
+  OUTPUT ${METAL_RETOUCH_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_RETOUCH_SRC} -o ${METAL_RETOUCH_AIR}
+  DEPENDS ${METAL_RETOUCH_SRC} ${METAL_GPU_UNIFORMS_HDR} ${METAL_POINTWISE_HDR}
+  COMMENT "Compiling Metal FP32 retouch kernels (retouch_fp32.metal)"
+)
+# P18 Track B: Pro Color Engine FP32 kernels (curves LUT sampling, colorslice,
+# skinuniformity, halation/bloom pyramids)
+add_custom_command(
+  OUTPUT ${METAL_PROCOLOR_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_PROCOLOR_SRC} -o ${METAL_PROCOLOR_AIR}
+  DEPENDS ${METAL_PROCOLOR_SRC} ${METAL_GPU_UNIFORMS_HDR} ${METAL_POINTWISE_HDR}
+  COMMENT "Compiling Metal FP32 Pro Color kernels (pro_color_fp32.metal)"
+)
+# P18 Track C — live GPU pro scopes + ICC soft-proof kernels
+add_custom_command(
+  OUTPUT ${METAL_SCOPES_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_SCOPES_SRC} -o ${METAL_SCOPES_AIR}
+  DEPENDS ${METAL_SCOPES_SRC} ${METAL_GPU_UNIFORMS_HDR} ${METAL_POINTWISE_HDR}
+  COMMENT "Compiling Metal FP32 pro scopes + soft-proof kernels (scopes_fp32.metal)"
+)
+
 add_custom_command(
   OUTPUT ${METAL_LIB}
-  COMMAND xcrun metallib ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} -o ${METAL_LIB}
-  DEPENDS ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR}
+  COMMAND xcrun metallib ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} -o ${METAL_LIB}
+  DEPENDS ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR}
   COMMENT "Linking spatial_kernels.metallib"
 )
 
@@ -121,11 +153,14 @@ add_library(blazingtable_core STATIC
   src/core/raster_mask_loader.mm
   src/core/dng_color.cpp
   src/core/module_catalog.cpp
+  src/core/spline_lut.cpp   # P18 Track B: monotone + periodic spline LUT baker
   src/core/btgrade_codec.cpp
   src/core/json.h
   src/core/lut_loader.cpp
   src/core/daemon.mm
   src/core/scene_intel.mm
+  # P18 Track A — cross-photo sensor dust radar
+  src/core/dust_radar.mm
   src/studio/grade_graph.cpp
   src/studio/edit_ledger.cpp
   src/studio/studio_store.cpp
@@ -141,6 +176,7 @@ add_library(blazingtable_core STATIC
   src/silicon/model_manager.mm
   src/silicon/neural_denoise_sr.mm
   src/silicon/media_export.mm
+  src/silicon/icc_softproof.mm
   src/bridge/bt_capi.mm
 )
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
@@ -152,7 +188,9 @@ set_source_files_properties(
   src/core/dng_color.cpp
   src/core/camera_profiles.cpp
   src/core/lut_loader.cpp
+  src/core/spline_lut.cpp   # P18 Track B: monotone spline tangents must stay IEEE-754 exact
   src/silicon/neural_denoise_sr.mm
+  src/silicon/icc_softproof.mm
   PROPERTIES COMPILE_OPTIONS "-fno-fast-math"
 )
 # PUBLIC: every target that links the core (CLIs, app, tests) must report the SAME
@@ -194,6 +232,8 @@ add_executable(blazingtable
   src/cli/agent_cli.mm
   src/cli/bench_cli.mm
   src/cli/models_cli.mm
+  # P18 Track A — `dust-detect` adapter
+  src/cli/dust_cli.mm
 )
 target_compile_options(blazingtable PRIVATE ${COMMON_FLAGS})
 target_link_libraries(blazingtable PRIVATE blazingtable_core)

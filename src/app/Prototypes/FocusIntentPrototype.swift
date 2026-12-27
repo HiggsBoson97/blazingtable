@@ -77,7 +77,6 @@ public struct FocusIntentPrototype: View {
     @State private var catalogQuery: String = ""
     @State private var selectedMaskInstance: Int?
     @State private var scopeExpanded: Bool = true
-    @State private var scopeMode: ScopeMode = .histogram
     @State private var showOpticsCard: Bool = false
     @State private var showLookCard: Bool = false
     @State private var categoryFilter: IntentCategory?
@@ -296,69 +295,50 @@ public struct FocusIntentPrototype: View {
 
     private var stickyScopeHeader: some View {
         VStack(alignment: .leading, spacing: BTSpace.xs) {
-            HStack(spacing: BTSpace.xs) {
-                Text("SCOPE")
-                    .font(BTTheme.fontSection)
-                    .tracking(0.8)
-                    .foregroundStyle(BTTheme.textSecondary)
-                    .fixedSize()
-
-                HStack(spacing: 2) {
-                    ForEach(ScopeMode.allCases) { mode in
-                        scopeModePill(mode)
-                    }
-                }
-
-                Spacer(minLength: BTSpace.sm)
-
-                Text(doc.histogram.count >= 1024 ? "LIVE" : "IDLE")
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                    .tracking(0.6)
-                    .foregroundStyle(doc.histogram.count >= 1024 ? BTTheme.accentCyan.opacity(0.85) : BTTheme.textMuted)
-                    .fixedSize()
-
-                Button {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        scopeExpanded.toggle()
-                    }
-                } label: {
-                    Image(systemName: scopeExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(BTTheme.textMuted)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(scopeExpanded ? "Collapse the scope" : "Expand the scope")
-            }
-            .padding(.horizontal, BTSpace.md)
-            .padding(.vertical, BTSpace.sm)
-
             if scopeExpanded {
-                LiveScopeView(
-                    histogram: doc.histogram,
+                // P18 Track C — live 120 Hz Metal-backed Pro Scopes (Hist | Vector | Wave | Parade).
+                ProScopesView(
+                    doc: doc,
                     height: 88,
-                    showHeader: false,
-                    mode: $scopeMode
+                    showHeader: true,
+                    onCollapse: {
+                        withAnimation(.easeOut(duration: 0.14)) { scopeExpanded = false }
+                    }
                 )
                 .padding(.horizontal, BTSpace.md)
-                .padding(.bottom, BTSpace.sm)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .padding(.top, BTSpace.sm)
+
+                SoftProofControlsView(doc: doc)
+                    .padding(.horizontal, BTSpace.md)
+                    .padding(.bottom, BTSpace.sm)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            } else {
+                HStack(spacing: BTSpace.xs) {
+                    Text("SCOPE")
+                        .font(BTTheme.fontSection)
+                        .tracking(0.8)
+                        .foregroundStyle(BTTheme.textSecondary)
+                        .fixedSize()
+                    Spacer(minLength: 0)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) { scopeExpanded = true }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(BTTheme.textMuted)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Expand the live pro scopes and soft-proof controls")
+                }
+                .padding(.horizontal, BTSpace.md)
+                .padding(.vertical, BTSpace.sm)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(BTTheme.chromeBase)
         .animation(.easeOut(duration: 0.14), value: scopeExpanded)
-    }
-
-    private func scopeModePill(_ mode: ScopeMode) -> some View {
-        DarkroomChipButton(
-            title: mode.shortLabel, isActive: scopeMode == mode,
-            activeText: BTTheme.textPrimary, inactiveText: BTTheme.textMuted,
-            activeFill: BTTheme.controlSurface, height: 18, horizontalPadding: 5,
-            fontSize: 9, weightWhenInactive: .medium, fixedSizeLabel: true
-        ) { scopeMode = mode }
-        .help(mode.helpText)
     }
 
     private var inspectorTabs: some View {
@@ -1615,7 +1595,8 @@ public struct ApertureCanvasPrototype: View {
         VStack(alignment: .trailing, spacing: BTSpace.sm) {
             HStack(spacing: BTSpace.xs) {
                 if showScopePill {
-                    LiveScopeView(histogram: doc.histogram, height: 62, showHeader: true)
+                    // P18 Track C — live GPU Pro Scopes on the canvas overlay.
+                    ProScopesView(doc: doc, height: 62, showHeader: true)
                         .frame(width: 236)
                         .clipShape(RoundedRectangle(cornerRadius: BTRadius.md))
                 }

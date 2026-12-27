@@ -41,6 +41,7 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `borders` | `size`, `r`, `g`, `b` | no | no |
 | `enlargecanvas` | `percent_left`, `percent_right`, `percent_top`, `percent_bottom` | no | no |
 | `dither` |  | no | no |
+| `retouch` | `patchmatch_iters`, `spots` | yes | no |
 | `sigmoid` | `middle_grey_contrast`, `contrast_skewness`, `display_white_target`, `display_black_target`, `color_processing`, `hue_preservation`, `red_inset`, `green_inset`, `blue_inset` | no | no |
 | `agx` | `look_lift`, `look_slope`, `look_brightness`, `look_saturation`, `look_original_hue_mix_ratio`, `look_chroma_gain_limit`, `range_black_relative_ev`, `range_white_relative_ev`, `dynamic_range_scaling`, `curve_pivot_x`, `curve_pivot_y_linear_output`, `curve_contrast_around_pivot`, `curve_linear_ratio_below_pivot`, `curve_linear_ratio_above_pivot`, `curve_toe_power`, `curve_shoulder_power`, `curve_gamma`, `auto_gamma`, `curve_target_display_black_ratio`, `curve_target_display_white_ratio`, `base_primaries`, `disable_primaries_adjustments`, `red_inset`, `red_rotation`, `green_inset`, `green_rotation`, `blue_inset`, `blue_rotation`, `master_outset_ratio`, `master_unrotation_ratio`, `red_outset`, `red_unrotation`, `green_outset`, `green_unrotation`, `blue_outset`, `blue_unrotation`, `completely_reverse_primaries`, `target_white_from_output`, `hdr_purity` | no | no |
 | `filmicrgb` | `grey_source`, `gray`, `black_ev`, `white_ev`, `contrast`, `saturation` | no | no |
@@ -56,6 +57,56 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `rasterfile` | `mode`, `path`, `file`, `space` | no | yes |
 | `rgblevels` | `black`, `gray`, `white` | no | no |
 | `temperature` | `red`, `green`, `blue` | no | no |
+| `curves` | `luma`, `red`, `green`, `blue`, `hue_vs_hue`, `hue_vs_sat`, `hue_vs_luma` | yes | no |
+| `colorslice` | `hue_shift`, `sat_shift`, `luma_shift`, `density`, `hue_center`, `hue_range`, `chroma_min`, `luma_min`, `luma_max`, `falloff` | yes | no |
+| `skinuniformity` | `hue_uniformity`, `chroma_uniformity`, `luma_uniformity`, `smoothness`, `anchor_hue`, `anchor_chroma`, `anchor_luma`, `hue_range` | yes | no |
+| `halation` | `halation_strength`, `bloom_strength`, `threshold`, `halation_radius`, `halation_hue`, `bloom_radius` | yes | no |
+
+### `retouch` — non-destructive spot heal, clone and object remove
+
+`retouch` is the one non-destructive spot editor. It runs in scene-linear FP32 on
+Metal inside the spatial stage, after geometry/flip/crop/lens and **before** the
+spatial cache, so a 120 Hz color scrub never re-runs it (measured `0.01 ms`
+difference at 2560 px on a 24 MP Sony A7 II RAW).
+
+* `spots[]` — each entry is `{"kind", "x", "y", "src_x", "src_y", "radius",
+  "feather", "opacity", "space"}`. `kind` is one of `heal`, `clone`, `remove`; `space` is
+  `upright` or `sensor`; all of `x`, `y`, `src_x`, `src_y` are finite `[0, 1]`
+  normalized coordinates; `radius` is in `(0, 0.5]` (fraction of the frame short side);
+  `feather` and `opacity` are `[0, 1]`. Anything else is a typed
+  `INVALID_PARAM_VALUE` rejection, never a silent clamp.
+* `clone` — cosine-feathered offset stamp from `(src_x, src_y)` to `(x, y)`
+  with an opacity mix in linear FP32.
+* `heal` — gradient-domain Poisson blend: the correction field
+  `c = dst - src_sample` is pinned on the patch ring, seeded with a transfinite
+  (Coons) interpolation of that ring and relaxed with damped Jacobi passes so it
+  converges to the harmonic member. The composite `src_sample + c` keeps the
+  low-frequency gradient of the untouched frame while the interior receives the
+  sampled texture — no seam ring, no NaN/Inf.
+* `remove` and `patchmatch_iters` (`1..16`, default `4`) — deterministic
+  on-device Metal FP32 PatchMatch: a per-iteration search over the previous best
+  offset, a propagated neighbour offset and two hash-seeded random candidates
+  (seed derived from the spot geometry), followed by a confidence-weighted
+  discard vote and a cosine-feathered composite. Because the seed and every
+  reduction are deterministic, a `.btgrade` replay is 0-LSB identical.
+* `space: "sensor"` — the spot is authored on the sensor plane and transformed
+  through the active EXIF flip (1/3/6/8) and the crop rect on the host before the
+  GPU upload, so the same spot lands on the same physical sensor site in every
+  orientation and cropped view.
+
+### `blazingtable dust-detect` — cross-photo sensor dust radar
+
+`blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F]
+[--write-grades <dir>] [--json]` (and the `dust.detect` Studio RPC) reads every
+frame strictly read-only, builds a sensor-plane luminance grid from the green
+sublattice, computes the normalized local attenuation residual
+`(I - local_bg) / max(local_bg, eps)` while masking saturated highlights, deep
+shadows and busy high-gradient edges, takes the robust **median** residual across
+`>= min_frames` compatible frames, thresholds connected dark blobs (rejecting
+elongated edges and the frame border band), and emits sensor-space `heal` spots
+with `(x, y, radius, confidence)` plus a clean nearby `(src_x, src_y)`.
+`--write-grades <out-dir>` writes/merges non-destructive `.btgrade` sidecars and
+never touches the source RAW folder.
 
 ### Carried vs rendered parameters
 
@@ -130,6 +181,70 @@ RGB inputs or when `DefaultBlackRender = 1`).
 `bilat.mode` selects the response: `1` (default) is a fulcrum-weighted bilateral
 detail return that protects shadows, `2` is a plain bilateral detail boost with
 the same range-gated base and no fulcrum gate.
+
+### Programmable Pro Color Engine (`curves`, `colorslice`, `skinuniformity`, `halation`)
+
+All four run in scene-referred linear Rec.2020 Metal FP32 **before** the view
+transform (`agx`/`sigmoid`/`filmicrgb`), each honoring its own `mask`, and every
+one is a strict no-op at its default values (bit-identical to the op disabled).
+
+* `curves` — four 9-knot **Fritsch-Carlson monotone cubic** tone curves (`luma`,
+  `red`, `green`, `blue`; default = the identity ramp `0, 0.125, ... 1.0`) and
+  three 8-knot **C2 periodic cubic** hue curves over Oklab hue (`hue_vs_hue` deg,
+  `hue_vs_sat` chroma multiplier, `hue_vs_luma` EV, knots at 45 deg spacing,
+  seamless 0/360 deg wrap). The host bakes all seven curves into a 7 x 256 FP32
+  LUT (7 KB) uploaded once into a shared unified-memory Metal buffer. The luma
+  curve is ratio-preserving (contrast never shifts hue/chroma) and every curve
+  extends above scene white along its endpoint tangent, so HDR highlights keep a
+  smooth shoulder instead of clipping.
+* `colorslice` — Point Color / Color Slice in Oklab/OKLCH: a smooth 3D weight
+  from hue angular distance (`hue_center` +/- `hue_range`, `falloff` edge width),
+  a `chroma_min` floor and a `luma_min`..`luma_max` window selects the target
+  slice, then `hue_shift`/`sat_shift`/`luma_shift` act on it and `density`
+  applies **Subtractive Dye Density**: positive density deepens perceptual
+  lightness proportionally to chroma (`L' = L * exp(-1.6 * density * C_norm)`)
+  while gently enriching dye purity, so film-like rich color never clips into neon.
+* `skinuniformity` — Capture One-class 3D skin tone uniformity around an Oklab
+  anchor (`anchor_hue` 42 deg, `anchor_chroma` 0.085, `anchor_luma` 0.62) with a
+  `hue_range`/`smoothness` window: `hue_uniformity`, `chroma_uniformity` and
+  `luma_uniformity` pull the manifold toward the anchor. The lightness pull is a
+  power-law contraction that preserves multiplicative micro-contrast (no plastic
+  flattening), and non-skin hues (blue sky, green foliage) are outside the window
+  and stay untouched.
+* `halation` — physical red-orange highlight scatter + neutral optical bloom from
+  quarter-resolution separable Gaussian pyramids in linear light: `threshold`
+  (linear scene highlight threshold) extracts luminance excess, `halation_strength`
+  /`halation_radius`/`halation_hue` (deep crimson -30 deg .. amber +45 deg, always
+  `R > G > B`) tint the additive scatter and `bloom_strength`/`bloom_radius` add a
+  neutral `R = G = B` glow. Radii are authored at a 2400 px long edge and scale
+  with the working resolution; dark regions stay untouched (zero add).
+
+### ICC soft-proofing and live GPU pro scopes (display-only)
+
+Both run strictly in display space — in the Studio drawable and on the CLI verification
+export — and never change a `.btgrade` commit hash, a `pixels_sha256` or an exported
+master pixel (`ViewOptions` is display-only).
+
+* **ICC soft-proofing** — `blazingtable render ... --soft-proof
+  <srgb|display-p3|adobe-rgb|rec2020|/path.icc> [--gamut-warning]` builds a cached
+  33x33x33 RGBA32Float 3D LUT through Apple ColorSync / vImage
+  (`src/silicon/icc_softproof.mm`, no external library): `.rgb` is the target-profile
+  encoded colour, `.a` the round-trip gamut clip distance. The Metal kernels
+  `softproof_colorout_{blit,pack16,pack8}_f4` apply it in FP32, optionally painting the
+  hatched out-of-gamut warning overlay, and count out-of-gamut pixels across the **whole**
+  frame (row 0 included). `--log-json` reports
+  `"soft_proof": {"enabled", "profile", "out_of_gamut_pixels", "out_of_gamut_pct"}`;
+  a missing or malformed `.icc` fails loudly with a `SOFT_PROOF*` diagnostic.
+* **Live GPU pro scopes** — `clear_pro_scopes_f4` / `compute_pro_scopes_f4` /
+  `render_pro_scopes_tex_f4` (`src/metal/scopes_fp32.metal`) accumulate per-pixel atomics
+  and render three GPU textures on the kernel's own `MTLDevice`:
+  a 256x256 **Vectorscope** (Rec.709 CbCr scatter, 75% target boxes, 123 deg I-line skin
+  axis), a 256x128 **Luma Waveform** and a 384x128 **RGB Parade** (IRE graticules). The
+  1024-bin histogram is unchanged. Zero CPU readback: the app borrows the textures through
+  `bt_studio_get_scope_texture` / `bt_get_scope_texture` (0 vectorscope, 1 waveform,
+  2 parade) and reads the atomic metrics through `bt_studio_get_scope_metrics` /
+  `bt_get_scope_metrics` (skin-line %, mean hue/chroma, out-of-gamut pixels/%, luma
+  min/p50/max). The `scopes.inspect` Studio RPC returns the same metrics as JSON.
 
 ## The `.btgrade` document
 

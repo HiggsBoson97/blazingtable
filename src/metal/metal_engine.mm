@@ -1,5 +1,8 @@
 #import "metal/metal_engine.h"
+#include "core/module_catalog.h"
 #include "core/raster_mask_loader.h"
+#include "core/spline_lut.h"   // P18 Track B: monotone/periodic spline LUT baker
+#include "silicon/icc_softproof.h"  // P18 Track C — ColorSync ICC soft-proof LUT
 #include "core/time_util.h"
 #import <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
@@ -87,6 +90,18 @@ static uint64_t hash_mask(const ModuleMask& m, uint32_t w, uint32_t h, uint32_t 
   const auto& ai = m.ai;
   k = fnv_pack(k, ai.enabled, ai.has_box, ai.invert, ai.feather, ai.refine_radius, ai.box, ai.mode, ai.prompt);
   for (const auto& p : ai.points) k = fnv_pack(k, p.x, p.y, p.label);
+  return k;
+}
+
+// P18 Track A — retouch state joins the spatial cache hash, so a 120 Hz color
+// scrub never re-runs a spot heal/clone/PatchMatch pass (0.0 ms scrub cost).
+static uint64_t hash_retouch(const RetouchParams& rt, uint32_t w, uint32_t h, uint32_t flip_mode,
+                             const CropParams& crop) {
+  uint64_t k = fnv_pack(14695981039346656037ULL, rt.enabled, rt.patchmatch_iters, w, h, flip_mode,
+                        crop.enabled, crop.cx, crop.cy, crop.cw, crop.ch);
+  for (const auto& s : rt.spots) {
+    k = fnv_pack(k, s.kind, s.space, s.x, s.y, s.src_x, s.src_y, s.radius, s.feather, s.opacity);
+  }
   return k;
 }
 
@@ -405,7 +420,11 @@ static const uint32_t kPointwiseStageOrder[] = {
     STAGE_PRIMARIES, STAGE_NEGADOCTOR, STAGE_RGBLEVELS, STAGE_COLOREQUAL,
     STAGE_COLORBALANCERGB, STAGE_COLORHARMONIZER, STAGE_MONOCHROME,
     STAGE_COLORCONTRAST, STAGE_SPLITTONING, STAGE_GRADUATEDND,
-    STAGE_VIGNETTE, STAGE_SIGMOID, STAGE_AGX, STAGE_FILMICRGB,
+    STAGE_VIGNETTE,
+    // P18 Track B — Pro Color Engine stages sit right before the view transform
+    STAGE_CURVES_LUMA, STAGE_CURVES_RGB, STAGE_CURVES_HUE,
+    STAGE_COLORSLICE, STAGE_SKINUNIFORMITY, STAGE_HALATION,
+    STAGE_SIGMOID, STAGE_AGX, STAGE_FILMICRGB,
     STAGE_SPEKTRAFILM, STAGE_GRAIN_DITHER};
 
 static void dispatch_2d(id<MTLComputeCommandEncoder> enc,
@@ -568,6 +587,25 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
       {&pso_bilat_f4_, @"bilat_l1_1x2_f4"},
       {&pso_blurs_censor_f4_, @"blurs_censor_f4"},
       {&pso_borders_f4_, @"borders_enlarge_f4"},
+        // P18 Track A — non-destructive retouch (heal / clone / PatchMatch remove)
+      {&pso_retouch_clone_f4_, @"retouch_clone_f4"},
+      {&pso_retouch_heal_seed_f4_, @"retouch_heal_seed_f4"},
+      {&pso_retouch_heal_relax_f4_, @"retouch_heal_relax_f4"},
+      {&pso_retouch_heal_apply_f4_, @"retouch_heal_apply_f4"},
+      {&pso_retouch_pm_search_f4_, @"retouch_pm_search_f4"},
+      {&pso_retouch_pm_apply_f4_, @"retouch_pm_apply_f4"},
+      // P18 Track B — Programmable Pro Color Engine (pro_color_fp32.metal)
+      {&pso_hal_extract_q4_f4_, @"halation_extract_q4_f4"},
+      {&pso_hal_blur_h_f4_, @"halation_blur_h_f4"},
+      {&pso_hal_blur_v_f4_, @"halation_blur_v_f4"},
+      {&pso_hal_composite_f4_, @"halation_composite_f4"},
+    // P18 Track C — live GPU pro scopes + ICC soft-proof
+    {&pso_clear_pro_scopes_, @"clear_pro_scopes_f4"},
+    {&pso_compute_pro_scopes_, @"compute_pro_scopes_f4"},
+    {&pso_render_pro_scopes_, @"render_pro_scopes_tex_f4"},
+    {&pso_softproof_blit_, @"softproof_colorout_blit_f4"},
+    {&pso_softproof_pack16_, @"softproof_colorout_pack16_f4"},
+    {&pso_softproof_pack8_, @"softproof_colorout_pack8_f4"},
   };
   for (const auto& entry : kPsoTable) {
     id<MTLFunction> fn = [spatial_lib_ newFunctionWithName:entry.name];
@@ -583,6 +621,30 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
   buf_dummy_f32_ = [device_ newBufferWithLength:64 options:MTLResourceStorageModePrivate];
   buf_audit_ = [device_ newBufferWithLength:sizeof(uint32_t) * 2 options:MTLResourceStorageModeShared];
   buf_scopes_hist_ = [device_ newBufferWithLength:sizeof(uint32_t) * 1024 options:MTLResourceStorageModeShared];
+  // P18 Track C — lightweight scope metrics + identity soft-proof 3D LUT fallback.
+  buf_scope_metrics_ = [device_ newBufferWithLength:sizeof(uint32_t) * 16 options:MTLResourceStorageModeShared];
+  {
+    SoftProofLut ident = softproof_identity_lut();
+    const int kn = SoftProofLut::kSize;
+    MTLTextureDescriptor* ltd = [MTLTextureDescriptor new];
+    ltd.textureType = MTLTextureType3D;
+    ltd.pixelFormat = MTLPixelFormatRGBA32Float;
+    ltd.width = kn; ltd.height = kn; ltd.depth = kn;
+    ltd.mipmapLevelCount = 1;
+    ltd.storageMode = MTLStorageModeShared;
+    ltd.usage = MTLTextureUsageShaderRead;
+    tex_softproof_lut_ = [device_ newTextureWithDescriptor:ltd];
+    if (tex_softproof_lut_) {
+      [tex_softproof_lut_ replaceRegion:MTLRegionMake3D(0, 0, 0, kn, kn, kn)
+                            mipmapLevel:0 slice:0
+                              withBytes:ident.rgba.data()
+                            bytesPerRow:size_t(kn) * 4 * sizeof(float)
+                          bytesPerImage:size_t(kn) * kn * 4 * sizeof(float)];
+    }
+    softproof_lut_key_ = "identity";
+    softproof_profile_label_ = "identity";
+    softproof_lut_gamut_valid_ = false;
+  }
 
   fuser_ = std::make_unique<ShaderGraphFuser>(device_, spatial_lib_);
   ane_ = std::make_unique<AneEngine>(device_);
@@ -640,6 +702,15 @@ bool MetalEngine::ensure_buffers(uint32_t full_w, uint32_t full_h, uint32_t work
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     tex_te_q4_ = [device_ newTextureWithDescriptor:td];
+
+    // P18 Track B: quarter-resolution halation / bloom pyramid scratch (private,
+    // GPU-only). Sized from the working resolution like the tone-equalizer map.
+    hal_q_w_ = std::max(1u, (work_w + 3u) / 4u);
+    hal_q_h_ = std::max(1u, (work_h + 3u) / 4u);
+    const size_t hal_bytes = size_t(hal_q_w_) * hal_q_h_ * sizeof(float) * 4;
+    for (id<MTLBuffer> __strong* b : {&buf_hal_q4_a_, &buf_hal_q4_b_, &buf_hal_q4_c_, &buf_hal_q4_d_}) {
+      *b = [device_ newBufferWithLength:hal_bytes options:priv];
+    }
 
     alloc_work_w_ = work_w;
     alloc_work_h_ = work_h;
@@ -703,6 +774,153 @@ bool MetalEngine::ensure_lut3d(const Lut3DParams& p, std::string& err) {
   std::memcpy(lut3d_cache_.dom_min, cube.domain_min, sizeof(cube.domain_min));
   std::memcpy(lut3d_cache_.dom_max, cube.domain_max, sizeof(cube.domain_max));
   return true;
+}
+
+// -----------------------------------------------------------------------------
+// P18 Track C — live GPU pro scopes + ColorSync ICC soft-proof 3D LUT
+// -----------------------------------------------------------------------------
+bool MetalEngine::ensure_scope_resources() {
+if (!buf_scope_metrics_) {
+  buf_scope_metrics_ = [device_ newBufferWithLength:sizeof(uint32_t) * 16
+                                           options:MTLResourceStorageModeShared];
+}
+if (!buf_vs_density_) {
+  buf_vs_density_ = [device_ newBufferWithLength:256u * 256u * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
+  buf_wf_density_ = [device_ newBufferWithLength:256u * 128u * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
+  buf_pd_density_ = [device_ newBufferWithLength:384u * 128u * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
+}
+if (!tex_scope_vs_) {
+  auto make = [&](uint32_t w, uint32_t h) -> id<MTLTexture> {
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:w
+                                                                                height:h
+                                                                             mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    return [device_ newTextureWithDescriptor:td];
+  };
+  tex_scope_vs_ = make(256u, 256u);
+  tex_scope_wf_ = make(256u, 128u);
+  tex_scope_pd_ = make(384u, 128u);
+}
+return buf_scope_metrics_ && buf_vs_density_ && buf_wf_density_ && buf_pd_density_ &&
+       tex_scope_vs_ && tex_scope_wf_ && tex_scope_pd_;
+}
+
+bool MetalEngine::ensure_softproof_lut(const SoftProofParams& sp, const ColorOutParams& co,
+                                     bool soft_proof_active, std::string& err) {
+std::string target;
+std::string icc_path;
+int32_t intent = 1;  // relative colorimetric for the gamut probe
+if (soft_proof_active) {
+  target = sp.profile;
+  icc_path = sp.icc_path;
+  intent = sp.intent;
+} else {
+  if (!co.icc_file.empty()) {
+    target = co.icc_file;
+  } else {
+    switch (co.color_space) {
+      case OutputColorSpace::DisplayP3: target = "display-p3"; break;
+      case OutputColorSpace::AdobeRGB: target = "adobe-rgb"; break;
+      case OutputColorSpace::Rec2020: target = "rec2020"; break;
+      case OutputColorSpace::CustomICC: target = co.icc_file; break;
+      case OutputColorSpace::SRGB:
+      default: target = co.display_p3 ? "display-p3" : "srgb"; break;
+    }
+  }
+}
+std::string label, icc_file, rerr;
+if (!softproof_resolve_target(target, icc_path, label, icc_file, rerr)) {
+  if (soft_proof_active) { err = rerr; return false; }
+  // An unresolvable display gamut must never fail a render: keep identity metrics.
+  if (softproof_lut_key_ != "identity") {
+    SoftProofLut ident = softproof_identity_lut();
+    const int kn = SoftProofLut::kSize;
+    if (tex_softproof_lut_) {
+      [tex_softproof_lut_ replaceRegion:MTLRegionMake3D(0, 0, 0, kn, kn, kn)
+                            mipmapLevel:0 slice:0
+                              withBytes:ident.rgba.data()
+                            bytesPerRow:size_t(kn) * 4 * sizeof(float)
+                          bytesPerImage:size_t(kn) * kn * 4 * sizeof(float)];
+    }
+    softproof_lut_key_ = "identity";
+    softproof_profile_label_ = "identity";
+    softproof_lut_gamut_valid_ = false;
+  }
+  return true;
+}
+const std::string key = label + "|" + icc_file + "|" + std::to_string(intent);
+if (key == softproof_lut_key_ && tex_softproof_lut_ != nil) return true;
+SoftProofLut lut;
+std::string lerr;
+if (!softproof_build_lut(target, icc_path, intent, lut, lerr) || !tex_softproof_lut_) {
+  if (soft_proof_active) {
+    err = lerr.empty() ? "SOFT_PROOF_LUT_FAILED: cannot build the soft-proof 3D LUT" : lerr;
+    return false;
+  }
+  softproof_lut_key_ = key;
+  softproof_profile_label_ = label;
+  softproof_lut_gamut_valid_ = false;
+  return true;
+}
+const int kn = SoftProofLut::kSize;
+[tex_softproof_lut_ replaceRegion:MTLRegionMake3D(0, 0, 0, kn, kn, kn)
+                      mipmapLevel:0 slice:0
+                        withBytes:lut.rgba.data()
+                      bytesPerRow:size_t(kn) * 4 * sizeof(float)
+                    bytesPerImage:size_t(kn) * kn * 4 * sizeof(float)];
+softproof_lut_key_ = key;
+softproof_profile_label_ = label;
+softproof_lut_gamut_valid_ = lut.gamut_valid;
+return true;
+}
+
+void* MetalEngine::scope_texture(int32_t kind) const {
+id<MTLTexture> t = nil;
+if (kind == 0) t = tex_scope_vs_;
+else if (kind == 1) t = tex_scope_wf_;
+else if (kind == 2) t = tex_scope_pd_;
+if (!t) return nullptr;
+return (__bridge void*)t;
+}
+
+bool MetalEngine::scope_metrics(ScopeMetrics& out) const {
+out = ScopeMetrics{};
+if (!buf_scope_metrics_ || !buf_scopes_hist_) return false;
+if (!scopes_rendered_) return false;
+const uint32_t* mp = static_cast<const uint32_t*>(buf_scope_metrics_.contents);
+const uint32_t samples = mp[0];
+if (samples == 0u) return false;
+out.vectorscope_skin_line_pct = 100.0f * float(mp[1]) / float(samples);
+out.vectorscope_mean_hue_deg = float(mp[2]) / (10.0f * float(samples));
+out.vectorscope_mean_chroma = float(mp[3]) / (1000.0f * float(samples));
+uint32_t oog = mp[8], total = mp[9];
+if (total == 0u) { oog = mp[4]; total = mp[5]; }
+out.gamut_out_of_gamut_pixels = oog;
+out.gamut_total_pixels = total;
+out.gamut_out_of_gamut_pct = total ? (100.0f * float(oog) / float(total)) : 0.0f;
+out.luma_min = float(mp[6]) / 65535.0f;
+out.luma_max = float(mp[7]) / 65535.0f;
+if (out.luma_min > out.luma_max) std::swap(out.luma_min, out.luma_max);
+const uint32_t* hist = static_cast<const uint32_t*>(buf_scopes_hist_.contents);
+uint64_t tot = 0;
+for (int i = 768; i < 1024; ++i) tot += hist[i];
+if (tot > 0) {
+  uint64_t acc = 0;
+  for (int i = 768; i < 1024; ++i) {
+    acc += hist[i];
+    if (acc * 2u >= tot) {
+      out.luma_p50 = float(i - 768) / 255.0f;
+      break;
+    }
+  }
+}
+out.valid = true;
+return true;
 }
 
 void MetalEngine::encode_mask_f4(RenderCtx& ctx, id<MTLBuffer> img_buf, id<MTLBuffer> dst_mask_buf,
@@ -1083,6 +1301,15 @@ bool MetalEngine::encode_pointwise_segment(RenderCtx& ctx, uint32_t sbits, uint3
     [ctx.enc setBuffer:(bind_dng && dng_has_hsm_ ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:6];
     [ctx.enc setBuffer:(bind_dng && dng_has_look_ ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:7];
     [ctx.enc setBuffer:(bind_dng && dng_has_tc_ ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:8];
+    // P18 Track B — Pro Color Engine bindings (spline LUT, per-op masks,
+    // halation/bloom quarter-res pyramids); the function constants gate use.
+    [ctx.enc setBuffer:(pc_bind_lut_ ? pc_bind_lut_ : buf_dummy_f32_) offset:0 atIndex:9];
+    [ctx.enc setBuffer:(pc_bind_mask_curves_ ? pc_bind_mask_curves_ : buf_dummy_f32_) offset:0 atIndex:10];
+    [ctx.enc setBuffer:(pc_bind_mask_slice_ ? pc_bind_mask_slice_ : buf_dummy_f32_) offset:0 atIndex:11];
+    [ctx.enc setBuffer:(pc_bind_mask_skin_ ? pc_bind_mask_skin_ : buf_dummy_f32_) offset:0 atIndex:12];
+    [ctx.enc setBuffer:(pc_bind_hal_q4_ ? pc_bind_hal_q4_ : buf_dummy_f32_) offset:0 atIndex:13];
+    [ctx.enc setBuffer:(pc_bind_bloom_q4_ ? pc_bind_bloom_q4_ : buf_dummy_f32_) offset:0 atIndex:14];
+    [ctx.enc setBuffer:(pc_bind_mask_hal_ ? pc_bind_mask_hal_ : buf_dummy_f32_) offset:0 atIndex:15];
     [ctx.enc setTexture:tex_te_q4_ atIndex:0];
     if (use_drawable && drawable_tex != nil) {
       [ctx.enc setTexture:drawable_tex atIndex:1];
@@ -1445,6 +1672,325 @@ void MetalEngine::fill_colorout_stage(const PipeState& state, FusedPointwiseUnif
   set_mat3_rows(u.out_ix0, u.out_ix1, u.out_ix2, matrix_memo_.colorout_ix);
 }
 
+// ===========================================================================
+// P18 Track A — Non-destructive retouch (spot heal / clone / PatchMatch remove)
+//
+// Runs in scene-linear FP32 on the post-geometry working buffer, before the
+// spatial cache swap. "sensor"-space spots are mapped to upright working pixels
+// on the host through the active EXIF flip and crop, so a dust spot authored on
+// the sensor plane lands on the same physical sensor site for EXIF 1/3/6/8 and
+// any cropped view.
+// ===========================================================================
+bool MetalEngine::encode_retouch_stage(RenderCtx& ctx, const PipeState& state,
+                                       id<MTLBuffer> __strong& cur, id<MTLBuffer> __strong& nxt) {
+  const RetouchParams& rt = state.retouch;
+  const uint32_t W = ctx.work_w, H = ctx.work_h;
+  if (!rt.enabled || rt.spots.empty() || W == 0u || H == 0u) return true;
+
+  const bool swap_wh = (ctx.flip_mode == 5u || ctx.flip_mode == 6u);
+  const float Uw = swap_wh ? float(ctx.full_h) : float(ctx.full_w);
+  const float Uh = swap_wh ? float(ctx.full_w) : float(ctx.full_h);
+  // CropParams carries the crop RECT (cx, cy = left/top, cw, ch = right/bottom),
+  // exactly like the mask contract; the working frame spans the difference.
+  const float ccx = state.crop.enabled ? state.crop.cx : 0.0f;
+  const float ccy = state.crop.enabled ? state.crop.cy : 0.0f;
+  const float ccw = state.crop.enabled ? std::max(1e-3f, state.crop.cw - state.crop.cx) : 1.0f;
+  const float cch = state.crop.enabled ? std::max(1e-3f, state.crop.ch - state.crop.cy) : 1.0f;
+  const float scale = float(W) / std::max(ccw * Uw, 1e-3f);  // upright full px -> working px
+  const float sensor_min = float(std::min(ctx.full_w, ctx.full_h));
+  const float upright_min = std::min(Uw, Uh);
+  const int32_t exif_eff =
+      (ctx.flip_mode == 5u) ? 8 : (ctx.flip_mode == 6u) ? 6 : (ctx.flip_mode == 3u) ? 3 : 1;
+
+  std::vector<RetouchSpotGPU> gpu;
+  gpu.reserve(rt.spots.size());
+  for (const auto& s : rt.spots) {
+    RetouchSpotGPU g{};
+    g.kind = (s.kind == "clone") ? 1u : ((s.kind == "remove") ? 2u : 0u);
+    auto map_point = [&](float ax, float ay, float& px, float& py) {
+      float ux = ax, uy = ay;
+      if (s.space == "sensor") sensor_to_upright_point(ax, ay, exif_eff, ux, uy);
+      px = (ux - ccx) / std::max(ccw, 1e-3f) * float(W);
+      py = (uy - ccy) / std::max(cch, 1e-3f) * float(H);
+    };
+    map_point(s.x, s.y, g.cx, g.cy);
+    map_point(s.src_x, s.src_y, g.sx, g.sy);
+    const float rad = (s.space == "sensor") ? (s.radius * sensor_min) : (s.radius * upright_min);
+    g.radius_px = std::max(1.5f, rad * scale);
+    g.feather = std::clamp(s.feather, 0.0f, 1.0f);
+    g.opacity = std::clamp(s.opacity, 0.0f, 1.0f);
+    gpu.push_back(g);
+  }
+
+  ensure_buf_opts(device_, buf_retouch_spots_, gpu.size() * sizeof(RetouchSpotGPU), MTLResourceStorageModeShared);
+  if (!buf_retouch_spots_) { ctx.err = "retouch spot buffer allocation failed"; return false; }
+  std::memcpy(buf_retouch_spots_.contents, gpu.data(), gpu.size() * sizeof(RetouchSpotGPU));
+
+  bool has_mask = false;
+  if (!encode_module_mask(ctx, state, cur, rt.mask, "retouch", 0, buf_mask_f32_, has_mask)) return false;
+
+  auto bind_retouch = [&](id<MTLComputePipelineState> pso, uint32_t gw, uint32_t gh,
+                          std::initializer_list<id<MTLBuffer>> bufs, const RetouchUniforms& u) {
+    NSUInteger bi = 0;
+    for (id<MTLBuffer> b : bufs) [ctx.enc setBuffer:b offset:0 atIndex:bi++];
+    [ctx.enc setBytes:&u length:sizeof(u) atIndex:bi++];
+    dispatch_2d(ctx.enc, pso, gw, gh);
+    ctx.cb_has_work = true;
+    ctx.stats.dispatch_count += 1;
+  };
+
+  const uint32_t pm_half = 2u;                                  // 5x5 comparison patch
+  const int pm_iters = std::clamp(int(rt.patchmatch_iters), 1, 16);
+  id<MTLBuffer> mask_buf = has_mask ? buf_mask_f32_ : buf_dummy_f32_;
+
+  for (size_t si = 0; si < gpu.size(); ++si) {
+    const RetouchSpotGPU sp = gpu[si];
+    const float r_px = sp.radius_px;
+    const int32_t pad = int32_t(std::ceil(r_px)) + 2;
+    const int32_t hx0 = std::max<int32_t>(0, int32_t(std::floor(sp.cx)) - pad);
+    const int32_t hy0 = std::max<int32_t>(0, int32_t(std::floor(sp.cy)) - pad);
+    const int32_t hx1 = std::min<int32_t>(int32_t(W) - 1, int32_t(std::ceil(sp.cx)) + pad);
+    const int32_t hy1 = std::min<int32_t>(int32_t(H) - 1, int32_t(std::ceil(sp.cy)) + pad);
+    if (hx1 <= hx0 || hy1 <= hy0) continue;                     // spot entirely off-frame
+    const uint32_t patch_w = uint32_t(hx1 - hx0 + 1);
+    const uint32_t patch_h = uint32_t(hy1 - hy0 + 1);
+
+    RetouchUniforms u{};
+    u.width = W; u.height = H; u.kind = sp.kind;
+    u.flags = has_mask ? 1u : 0u;
+    u.spot_index = uint32_t(si);
+    u.patch_w = patch_w; u.patch_h = patch_h;
+    u.hx = uint32_t(hx0); u.hy = uint32_t(hy0);
+    u.patch_half = pm_half;
+
+    if (sp.kind == 1u) {                                       // clone
+      bind_retouch(pso_retouch_clone_f4_, W, H, {cur, nxt, buf_retouch_spots_, mask_buf}, u);
+      std::swap(cur, nxt);
+      ctx.stats.spatial_passes += 1;
+      continue;
+    }
+
+    if (patch_w < 3u || patch_h < 3u) continue;                // degenerate patch
+    const size_t patch_bytes = size_t(patch_w) * patch_h * sizeof(float) * 4;
+    ensure_buf_opts(device_, buf_retouch_a_f4_, patch_bytes, MTLResourceStorageModePrivate);
+    ensure_buf_opts(device_, buf_retouch_b_f4_, patch_bytes, MTLResourceStorageModePrivate);
+    if (!buf_retouch_a_f4_ || !buf_retouch_b_f4_) {
+      ctx.err = "retouch patch scratch allocation failed";
+      return false;
+    }
+
+    if (sp.kind == 0u) {                                       // heal (Poisson)
+      u.omega = 1.5f;
+      bind_retouch(pso_retouch_heal_seed_f4_, patch_w, patch_h, {cur, buf_retouch_a_f4_, buf_retouch_spots_}, u);
+      id<MTLBuffer> ca = buf_retouch_a_f4_, cbuf = buf_retouch_b_f4_;
+      const int relax = std::clamp(int(r_px * 0.5f), 6, 48);
+      for (int it = 0; it < relax; ++it) {
+        bind_retouch(pso_retouch_heal_relax_f4_, patch_w, patch_h, {ca, cbuf}, u);
+        std::swap(ca, cbuf);
+      }
+      bind_retouch(pso_retouch_heal_apply_f4_, W, H, {cur, nxt, ca, buf_retouch_spots_, mask_buf}, u);
+      std::swap(cur, nxt);
+      ctx.stats.spatial_passes += 1;
+      continue;
+    }
+
+    // remove — deterministic on-device PatchMatch (seed from spot geometry).
+    u.seed = uint32_t((fnv_pack(14695981039346656037ULL, sp.cx, sp.cy, r_px, sp.feather) >> 32) ^
+                      0xA5A5A5A5u);
+    id<MTLBuffer> na = buf_retouch_a_f4_, nb = buf_retouch_b_f4_;
+    for (int it = 0; it < pm_iters; ++it) {
+      u.iters = uint32_t(it);
+      u.flags = (has_mask ? 1u : 0u) | (it == 0 ? 2u : 0u);    // bit1 = NNF init pass
+      bind_retouch(pso_retouch_pm_search_f4_, patch_w, patch_h,
+                   {cur, na, nb, buf_retouch_spots_}, u);
+      std::swap(na, nb);
+    }
+    u.flags = has_mask ? 1u : 0u;
+    bind_retouch(pso_retouch_pm_apply_f4_, W, H, {cur, nxt, na, buf_retouch_spots_, mask_buf}, u);
+    std::swap(cur, nxt);
+    ctx.stats.spatial_passes += 1;
+  }
+  return true;
+}
+
+// ---- P18 Track B: Programmable Pro Color Engine --------------------------------
+// curves / colorslice / skinuniformity join the fused pointwise pass as
+// function-constant stages (scene-referred linear, right before the view
+// transform), so the whole Pro Color stack scrubs at 120 Hz in the same
+// dispatch as the rest of the grade. Halation and bloom are the only stage that
+// needs an intermediate frame: their quarter-resolution Gaussian pyramids run
+// in linear light between the two fused segments.
+
+bool MetalEngine::upload_pro_color_lut(const PipeState& state) {
+  uint64_t h = 14695981039346656037ULL;
+  h = fnv_mix(h, state.curves.luma, sizeof(state.curves.luma));
+  h = fnv_mix(h, state.curves.red, sizeof(state.curves.red));
+  h = fnv_mix(h, state.curves.green, sizeof(state.curves.green));
+  h = fnv_mix(h, state.curves.blue, sizeof(state.curves.blue));
+  h = fnv_mix(h, state.curves.hue_vs_hue, sizeof(state.curves.hue_vs_hue));
+  h = fnv_mix(h, state.curves.hue_vs_sat, sizeof(state.curves.hue_vs_sat));
+  h = fnv_mix(h, state.curves.hue_vs_luma, sizeof(state.curves.hue_vs_luma));
+  if (pro_color_lut_valid_ && h == pro_color_lut_hash_ && buf_pro_color_lut_f32_ != nil) return true;
+  SplineLutTable table;
+  bake_pro_color_lut(state.curves, table);
+  buf_pro_color_lut_f32_ = [device_ newBufferWithBytes:table.data
+                                                length:sizeof(table.data)
+                                               options:MTLResourceStorageModeShared];
+  if (buf_pro_color_lut_f32_ == nil) return false;
+  pro_color_lut_hash_ = h;
+  pro_color_lut_valid_ = true;
+  return true;
+}
+
+bool MetalEngine::prep_pro_color_stages(RenderCtx& ctx, const PipeState& state,
+                                        id<MTLBuffer> img_buf, FusedPointwiseUniforms& u,
+                                        uint32_t& sbits) {
+  constexpr float kDeg = 3.14159265f / 180.0f;
+  const size_t npix = size_t(ctx.work_w) * ctx.work_h;
+  const ColorSliceParams& csl = state.colorslice;
+  const SkinUniformityParams& sku = state.skinuniformity;
+  // Every sub-curve family is its own stage bit, so an untouched curve compiles
+  // out entirely (an all-default curves op is bit-identical to disabled).
+  const bool luma_on = state.curves.enabled && !curves_luma_identity(state.curves);
+  const bool rgb_on = state.curves.enabled && !curves_rgb_identity(state.curves);
+  const bool hue_on = state.curves.enabled && !curves_hue_default(state.curves);
+  const bool slice_on = csl.enabled && (csl.hue_shift != 0.0f || csl.sat_shift != 0.0f ||
+                                        csl.luma_shift != 0.0f || csl.density != 0.0f);
+  const bool skin_on = sku.enabled && (sku.hue_uniformity != 0.0f || sku.chroma_uniformity != 0.0f ||
+                                       sku.luma_uniformity != 0.0f);
+  if (!(luma_on || rgb_on || hue_on || slice_on || skin_on)) return true;
+
+  if (!upload_pro_color_lut(state)) {
+    ctx.err = "Failed to allocate Pro Color spline LUT buffer";
+    return false;
+  }
+  pc_bind_lut_ = buf_pro_color_lut_f32_;
+  if (luma_on) sbits |= STAGE_CURVES_LUMA;
+  if (rgb_on) sbits |= STAGE_CURVES_RGB;
+  if (hue_on) sbits |= STAGE_CURVES_HUE;
+  if (slice_on) sbits |= STAGE_COLORSLICE;
+  if (skin_on) sbits |= STAGE_SKINUNIFORMITY;
+
+  auto prep_mask = [&](const ModuleMask& m, const char* op_name, id<MTLBuffer> __strong& slot,
+                       uint32_t mask_bit, id<MTLBuffer> __strong& bind_slot) -> bool {
+    if (!mask_has_active(m)) return true;
+    ensure_buf_opts(device_, slot, npix * sizeof(float), MTLResourceStorageModeShared);
+    if (slot == nil) {
+      ctx.err = std::string("Failed to allocate ") + op_name + " mask buffer";
+      return false;
+    }
+    bool needs = false;
+    if (!encode_module_mask(ctx, state, img_buf, m, op_name, 0, slot, needs)) return false;
+    if (needs) {
+      bind_slot = slot;
+      u.mask_flags |= mask_bit;
+    }
+    return true;
+  };
+  if (!prep_mask(state.curves.mask, "curves", buf_mask_curves_f32_, PC_MASK_CURVES, pc_bind_mask_curves_)) return false;
+  if (!prep_mask(state.colorslice.mask, "colorslice", buf_mask_slice_f32_, PC_MASK_SLICE, pc_bind_mask_slice_)) return false;
+  if (!prep_mask(state.skinuniformity.mask, "skinuniformity", buf_mask_skin_f32_, PC_MASK_SKIN, pc_bind_mask_skin_)) return false;
+
+  u.pc_curve_slope_luma = monotone_cubic_end_slope(state.curves.luma);
+  u.pc_curve_slope_red = monotone_cubic_end_slope(state.curves.red);
+  u.pc_curve_slope_green = monotone_cubic_end_slope(state.curves.green);
+  u.pc_curve_slope_blue = monotone_cubic_end_slope(state.curves.blue);
+  u.pc_cs_hue_center_rad = csl.hue_center * kDeg;
+  u.pc_cs_hue_range_rad = std::clamp(csl.hue_range, 5.0f, 180.0f) * kDeg;
+  u.pc_cs_chroma_min = std::clamp(csl.chroma_min, 0.0f, 4.0f);
+  u.pc_cs_luma_min = std::clamp(csl.luma_min, 0.0f, 1.0f);
+  u.pc_cs_luma_max = std::max(std::clamp(csl.luma_max, 0.0f, 1.0f), u.pc_cs_luma_min + 0.02f);
+  u.pc_cs_falloff = std::clamp(csl.falloff, 0.05f, 1.0f);
+  u.pc_cs_hue_shift_rad = csl.hue_shift * kDeg;
+  u.pc_cs_sat_shift = csl.sat_shift;
+  u.pc_cs_luma_shift = csl.luma_shift;
+  u.pc_cs_density = csl.density;
+  u.pc_sk_anchor_hue_rad = sku.anchor_hue * kDeg;
+  u.pc_sk_anchor_chroma = std::max(sku.anchor_chroma, 0.0f);
+  u.pc_sk_anchor_luma = std::max(sku.anchor_luma, 0.0f);
+  u.pc_sk_hue_range_rad = std::clamp(sku.hue_range, 5.0f, 90.0f) * kDeg;
+  u.pc_sk_hue_unif = std::clamp(sku.hue_uniformity, 0.0f, 1.0f);
+  u.pc_sk_chroma_unif = std::clamp(sku.chroma_uniformity, 0.0f, 1.0f);
+  u.pc_sk_luma_unif = std::clamp(sku.luma_uniformity, 0.0f, 1.0f);
+  u.pc_sk_smoothness = std::clamp(sku.smoothness, 0.05f, 1.0f);
+  return true;
+}
+
+// Emulsion scatter tint shared by the fused halation stage and the unfused
+// quarter-res extract: halation_hue spans deep crimson (-30 deg) to amber
+// (+45 deg), always luma-normalized R > G > B.
+static simd_float4 halation_scatter_tint(float halation_hue) {
+  const float t = std::clamp((halation_hue + 30.0f) / 75.0f, 0.0f, 1.0f);
+  const float tr = 1.0f;
+  const float tg = 0.08f + (0.50f - 0.08f) * t;
+  const float tb = 0.035f + (0.12f - 0.035f) * t;
+  const float tl = std::max(0.2627f * tr + 0.6780f * tg + 0.0593f * tb, 1e-4f);
+  return simd_float4{tr / tl, tg / tl, tb / tl, 0.0f};
+}
+
+void MetalEngine::fill_halation_stage(const PipeState& state, bool has_mask,
+                                      FusedPointwiseUniforms& u) const {
+  const HalationParams& hp = state.halation;
+  const float hs = std::max(hp.halation_strength, 0.0f);
+  const float bs = std::max(hp.bloom_strength, 0.0f);
+  u.pc_hal_tint = halation_scatter_tint(hp.halation_hue);
+  u.pc_hal_strength = hs;
+  u.pc_bloom_strength = bs;
+  u.pc_hal_threshold = hp.threshold;
+  u.pc_hal_q_w = hal_q_w_;
+  u.pc_hal_q_h = hal_q_h_;
+  u.pc_hal_has_mask = has_mask ? 1u : 0u;
+  if (has_mask) u.mask_flags |= PC_MASK_HAL;
+}
+
+bool MetalEngine::encode_halation_pyramids(RenderCtx& ctx, const PipeState& state,
+                                           id<MTLBuffer> img_buf) {
+  const HalationParams& hp = state.halation;
+  const float hs = std::max(hp.halation_strength, 0.0f);
+  const float bs = std::max(hp.bloom_strength, 0.0f);
+  if (hs <= 1e-6f && bs <= 1e-6f) return true;
+  const float scale = float(std::max(ctx.work_w, ctx.work_h)) / 2400.0f;
+  const float hal_px = std::clamp(hp.halation_radius, 1.0f, 64.0f) * scale;
+  const float bloom_px = std::clamp(hp.bloom_radius, 1.0f, 96.0f) * scale;
+  // A quarter-res texel is 4 working pixels; the sigma floor keeps the smallest
+  // radii a real (band-free) blur instead of a texel copy.
+  const float hal_sigma = std::max(hal_px * 0.25f, 0.30f);
+  const float bloom_sigma = std::max(bloom_px * 0.25f, 0.30f);
+
+  if (!ctx.fusion_allowed) {
+    // Unfused verification path: the fused segment could not write the extract
+    // as a side output, so fill the quarter-res pyramids here (same math, 4x4
+    // box average, then blur).
+    HalationUniforms hu{};
+    hu.width = ctx.work_w;
+    hu.height = ctx.work_h;
+    hu.q_w = hal_q_w_;
+    hu.q_h = hal_q_h_;
+    const simd_float4 tint = halation_scatter_tint(hp.halation_hue);
+    hu.hal_tint_r = tint.x;
+    hu.hal_tint_g = tint.y;
+    hu.hal_tint_b = tint.z;
+    hu.threshold = hp.threshold;
+    hu.hal_strength = hs;
+    hu.hal_sigma = hal_sigma;
+    hu.bloom_strength = bs;
+    hu.bloom_sigma = bloom_sigma;
+    bind_dispatch(ctx.enc, pso_hal_extract_q4_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                  ctx.stats.dispatch_count, {img_buf, buf_hal_q4_a_, buf_hal_q4_b_}, &hu, sizeof(hu));
+  }
+  const HalationBlurUniforms hbs{hal_q_w_, hal_q_h_, hal_sigma, 0u};
+  bind_dispatch(ctx.enc, pso_hal_blur_h_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                ctx.stats.dispatch_count, {buf_hal_q4_a_, buf_hal_q4_c_}, &hbs, sizeof(hbs));
+  bind_dispatch(ctx.enc, pso_hal_blur_v_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                ctx.stats.dispatch_count, {buf_hal_q4_c_, buf_hal_q4_a_}, &hbs, sizeof(hbs));
+  const HalationBlurUniforms bbs{hal_q_w_, hal_q_h_, bloom_sigma, 0u};
+  bind_dispatch(ctx.enc, pso_hal_blur_h_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                ctx.stats.dispatch_count, {buf_hal_q4_b_, buf_hal_q4_d_}, &bbs, sizeof(bbs));
+  bind_dispatch(ctx.enc, pso_hal_blur_v_f4_, hal_q_w_, hal_q_h_, ctx.cb_has_work,
+                ctx.stats.dispatch_count, {buf_hal_q4_d_, buf_hal_q4_b_}, &bbs, sizeof(bbs));
+  return true;
+}
+
 bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) {
   id<MTLBuffer> cur = buf_ping_f4_, nxt = buf_pong_f4_;
   auto swap_io = [&]() { std::swap(cur, nxt); };
@@ -1581,6 +2127,13 @@ bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) 
     }
   }
 
+  // P18 Track A — non-destructive retouch right after geometry/flip/crop/lens and
+  // BEFORE the spatial cache swap, so spot heal/clone/PatchMatch are cached across
+  // 120 Hz color scrubs (0.0 ms per-scrub retouch overhead).
+  if (state.retouch.enabled && !state.retouch.spots.empty()) {
+    if (!encode_retouch_stage(ctx, state, cur, nxt)) return false;
+  }
+
   if (state.denoiseprofile.enabled || state.nlmeans.enabled) {
     const float str = state.denoiseprofile.enabled ? state.denoiseprofile.strength : (state.nlmeans.strength * 0.02f);
     SpatialF32Uniforms du{ctx.work_w, ctx.work_h, 0u, 0u, 0.002f * std::max(str, 0.1f), 0.0025f * str, 0.0015f * str, 0.0f};
@@ -1656,6 +2209,17 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
   const double t_wall0 = now_ms();
   RenderCtx ctx(stats, err);
   mask_pool_.cursor = 0;
+  // P18 Track B/C: every per-render binding is re-established by this frame, so
+  // clear them up front — a stage that ends up compiled out can never read a
+  // buffer (or report scopes) left over from a previous render.
+  pc_bind_lut_ = nil;
+  pc_bind_mask_curves_ = nil;
+  pc_bind_mask_slice_ = nil;
+  pc_bind_mask_skin_ = nil;
+  pc_bind_hal_q4_ = nil;
+  pc_bind_bloom_q4_ = nil;
+  pc_bind_mask_hal_ = nil;
+  scopes_rendered_ = false;
   auto abort_render = [&](const std::string& msg) { invalidate_cache_state(); err = msg; return false; };
 
   if (!has_raw()) return abort_render("No image loaded");
@@ -1732,6 +2296,10 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       state.lowpass.enabled, state.lowpass.radius, state.lowpass.contrast, state.lowpass.brightness,
       state.soften.enabled, state.soften.amount,
       state.censorize.enabled, state.censorize.pixelate, hash_mask(state.censorize.mask, work_w, work_h, flip_mode, state.crop));
+  // P18 Track A — retouch state joins the spatial cache hash.
+  sh = fnv_pack(sh, state.retouch.enabled, state.retouch.patchmatch_iters,
+               hash_retouch(state.retouch, work_w, work_h, flip_mode, state.crop),
+               hash_mask(state.retouch.mask, work_w, work_h, flip_mode, state.crop));
 
   ctx.full_w = full_w; ctx.full_h = full_h; ctx.work_w = work_w; ctx.work_h = work_h;
   ctx.rp_l = rp_l; ctx.rp_t = rp_t; ctx.flip_mode = flip_mode; ctx.fcu_aa_mode = fcu_aa_mode;
@@ -1750,6 +2318,9 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                           state.ane.rgb_denoise.enabled || state.ane.upscale.enabled || any_inst_ai_mask;
   const bool has_hdr_or_edr = state.colorout.hdr_gainmap || state.colorout.hdr_pq ||
                               state.colorout.edr_linear || state.colorout.clipping_zebras || drawable_tex != nil;
+    // P18 Track C — an active ICC soft proof runs its own colorout pass (3D LUT +
+    // gamut warning), so an export must take the tail path, not the fused pack stage.
+    const bool soft_proof_path = state.soft_proof.enabled;
 
   @autoreleasepool {
     ctx.cb = [queue_ commandBuffer];
@@ -1999,6 +2570,44 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       ctx.enc = [ctx.cb computeCommandEncoder];
     }
 
+    // P18 Track B: Programmable Pro Color Engine. curves / colorslice /
+    // skinuniformity join this fused segment as scene-referred linear stages
+    // right before the view transform (agx/sigmoid/filmicrgb), so they
+    // forward-compose into the tonemapper with zero clipping in a single
+    // dispatch. Halation/bloom is the only stage that needs an intermediate
+    // frame: flush, build the quarter-resolution pyramids in linear light, then
+    // add the scatter inside the final segment (also before the view transform).
+    if (state.curves.enabled || state.colorslice.enabled || state.skinuniformity.enabled || state.halation.enabled) {
+      if (!prep_pro_color_stages(ctx, state, cur, seg_u, seg_sbits)) { [ctx.enc endEncoding]; return abort_render(err); }
+      seg_mbits = seg_u.mask_flags;
+      const HalationParams& hp = state.halation;
+      const bool hal_on = hp.enabled && (hp.halation_strength > 1e-6f || hp.bloom_strength > 1e-6f);
+      if (hal_on) {
+        // The pass that ends here also writes the quarter-res highlight extract
+        // (fc_hal_extract), so the halation pyramid costs no extra full-res read.
+        fill_halation_stage(state, false, seg_u);
+        seg_sbits |= STAGE_HAL_EXTRACT;
+        seg_mbits = seg_u.mask_flags;
+        pc_bind_hal_q4_ = buf_hal_q4_a_;
+        pc_bind_bloom_q4_ = buf_hal_q4_b_;
+        if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
+        if (!encode_halation_pyramids(ctx, state, cur)) { [ctx.enc endEncoding]; return abort_render(err); }
+        id<MTLBuffer> hmask = buf_dummy_f32_;
+        bool has_mask = false;
+        if (mask_has_active(hp.mask)) {
+          bool needs = false;
+          if (!encode_module_mask(ctx, state, cur, hp.mask, "halation", 0, buf_mask_f32_, needs)) {
+            [ctx.enc endEncoding]; return abort_render(err);
+          }
+          if (needs) { hmask = buf_mask_f32_; has_mask = true; }
+        }
+        fill_halation_stage(state, has_mask, seg_u);
+        seg_sbits |= STAGE_HALATION;
+        seg_mbits = seg_u.mask_flags;
+        pc_bind_mask_hal_ = hmask;
+      }
+    }
+
     seg_sbits |= fill_creative_tail_stages(state, !(state.colorout.hdr_pq || state.colorout.edr_linear), seg_u);
 
     if (state.ane.rgb_denoise.enabled && std::clamp(state.ane.rgb_denoise.strength, 0.0f, 1.0f) > 1e-6f) {
@@ -2029,7 +2638,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     const bool has_upscale = state.ane.upscale.enabled &&
                              (state.ane.upscale.scale == 2u || state.ane.upscale.scale == 4u) &&
                              drawable_tex == nil;
-    if (!has_borders && !has_upscale && !has_hdr_or_edr && drawable_tex == nil) {
+    if (!has_borders && !has_upscale && !has_hdr_or_edr && !soft_proof_path && drawable_tex == nil) {
       id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
       if (custom_out_buf) {
         const size_t need = size_t(work_w) * work_h * (pack_16bit ? 8u : 4u);
@@ -2106,12 +2715,92 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       set_mat3_rows(cou.ox0, cou.ox1, cou.ox2, matrix_memo_.colorout_ox);
       set_mat3_rows(cou.ix0, cou.ix1, cou.ix2, matrix_memo_.colorout_ix);
 
+      // P18 Track C — ICC soft-proof 3D LUT + live GPU pro scopes. Both run inside
+      // this command buffer; the UI reads zero pixels back to the CPU.
+      const bool soft_proof_on = state.soft_proof.enabled;
+      if (!ensure_scope_resources()) {
+        [ctx.enc endEncoding];
+        return abort_render("Live scope GPU buffers could not be allocated");
+      }
+      if (!ensure_softproof_lut(state.soft_proof, state.colorout, soft_proof_on, err)) {
+        [ctx.enc endEncoding];
+        return abort_render(err);
+      }
+      const float lut_scale = float(bt::SoftProofLut::kSize - 1) / float(bt::SoftProofLut::kSize);
+      const float lut_offset = 0.5f / float(bt::SoftProofLut::kSize);
+      SoftProofUniforms spu{};
+      spu.width = out_w; spu.height = out_h;
+      spu.flags = (state.soft_proof.gamut_warning ? 1u : 0u) | (soft_proof_on ? 2u : 0u);
+      spu.gamut_threshold = state.soft_proof.gamut_threshold;
+      spu.lut_scale = lut_scale;
+      spu.lut_offset = lut_offset;
+      spu.warn_strength = 0.85f;
+      {
+        uint32_t* mp = static_cast<uint32_t*>(buf_scope_metrics_.contents);
+        for (int mi = 0; mi < 16; ++mi) mp[mi] = 0u;
+        mp[6] = 0xFFFFu;  // luma-min sentinel consumed by atomic_fetch_min
+      }
+
       if (drawable_tex != nil) {
         std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
-        bind_dispatch(ctx.enc, pso_blit_f4_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
-                      ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_audit_}, &cou, sizeof(cou), {drawable_tex});
+        if (soft_proof_on) {
+          spu.flags |= 2u;
+          bind_dispatch(ctx.enc, pso_softproof_blit_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
+                        ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_scope_metrics_, buf_audit_}, &spu,
+                        sizeof(spu), {drawable_tex, tex_softproof_lut_});
+          stats.soft_proof_enabled = true;
+          stats.soft_proof_profile = state.soft_proof.icc_path.empty()
+                                         ? softproof_profile_label_
+                                         : state.soft_proof.icc_path;
+        } else {
+          bind_dispatch(ctx.enc, pso_blit_f4_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
+                        ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_audit_}, &cou, sizeof(cou), {drawable_tex});
+        }
         bind_dispatch(ctx.enc, pso_scopes_f4_, (out_w + 1u) / 2u, (out_h + 1u) / 2u,
                       ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_scopes_hist_}, &cou, sizeof(cou));
+
+        // Live GPU pro scopes: clear densities -> scatter -> render textures.
+        ProScopeClearUniforms clr{256u * 256u, 256u * 128u, 384u * 128u, 0u};
+        bind_dispatch(ctx.enc, pso_clear_pro_scopes_, 256u * 256u, 1u, ctx.cb_has_work, stats.dispatch_count,
+                      {buf_vs_density_, buf_wf_density_, buf_pd_density_}, &clr, sizeof(clr), {}, nil, 64u, 1u);
+        ProScopesUniforms pu{};
+        pu.width = out_w; pu.height = out_h;
+        pu.flags = (soft_proof_on ? 1u : 0u) | (state.soft_proof.gamut_warning ? 2u : 0u) |
+                   (softproof_lut_gamut_valid_ ? 4u : 0u);
+        pu.sample_mask = 0u;
+        {
+          const uint64_t npix = uint64_t(out_w) * uint64_t(out_h);
+          uint64_t div = 1u;
+          while ((npix / div) > 250000u && pu.sample_mask < 255u) {
+            pu.sample_mask = (pu.sample_mask << 1u) | 1u;
+            div <<= 1u;
+          }
+        }
+        pu.gamut_threshold = state.soft_proof.gamut_threshold;
+        pu.scope_gain = 0.75f;
+        pu.lut_scale = lut_scale;
+        pu.lut_offset = lut_offset;
+        [ctx.enc setComputePipelineState:pso_compute_pro_scopes_];
+        [ctx.enc setBuffer:final_f4 offset:0 atIndex:0];
+        [ctx.enc setBuffer:buf_vs_density_ offset:0 atIndex:1];
+        [ctx.enc setBuffer:buf_wf_density_ offset:0 atIndex:2];
+        [ctx.enc setBuffer:buf_pd_density_ offset:0 atIndex:3];
+        [ctx.enc setBuffer:buf_scope_metrics_ offset:0 atIndex:4];
+        [ctx.enc setBytes:&cou length:sizeof(cou) atIndex:5];
+        [ctx.enc setBytes:&pu length:sizeof(pu) atIndex:6];
+        [ctx.enc setTexture:tex_softproof_lut_ atIndex:0];
+        dispatch_2d(ctx.enc, pso_compute_pro_scopes_, out_w, out_h);
+        ctx.cb_has_work = true;
+        stats.dispatch_count += 1;
+        auto render_scope = [&](uint32_t kind, uint32_t tw, uint32_t th, id<MTLBuffer> dens, id<MTLTexture> tex) {
+          ProScopeRenderUniforms ru{kind, tw, th, 0.85f};
+          bind_dispatch(ctx.enc, pso_render_pro_scopes_, tw, th, ctx.cb_has_work, stats.dispatch_count,
+                        {dens}, &ru, sizeof(ru), {tex});
+        };
+        render_scope(0u, 256u, 256u, buf_vs_density_, tex_scope_vs_);
+        render_scope(1u, 256u, 128u, buf_wf_density_, tex_scope_wf_);
+        render_scope(2u, 384u, 128u, buf_pd_density_, tex_scope_pd_);
+        scopes_rendered_ = true;
       } else {
         id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
         if (custom_out_buf) {
@@ -2122,8 +2811,20 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                                 " bytes, have " + std::to_string(custom_out_buf.length));
           }
         }
-        bind_dispatch(ctx.enc, pack_16bit ? pso_pack16_f4_ : pso_pack8_f4_, out_w, out_h,
-                      ctx.cb_has_work, stats.dispatch_count, {final_f4, target_out, buf_audit_}, &cou, sizeof(cou));
+        if (soft_proof_on) {
+          spu.flags |= 2u;  // count out-of-gamut pixels for the export telemetry
+          bind_dispatch(ctx.enc, pack_16bit ? pso_softproof_pack16_ : pso_softproof_pack8_, out_w, out_h,
+                        ctx.cb_has_work, stats.dispatch_count,
+                        {final_f4, target_out, buf_audit_, buf_scope_metrics_}, &spu, sizeof(spu),
+                        {tex_softproof_lut_});
+          stats.soft_proof_enabled = true;
+          stats.soft_proof_profile = state.soft_proof.icc_path.empty()
+                                         ? softproof_profile_label_
+                                         : state.soft_proof.icc_path;
+        } else {
+          bind_dispatch(ctx.enc, pack_16bit ? pso_pack16_f4_ : pso_pack8_f4_, out_w, out_h,
+                        ctx.cb_has_work, stats.dispatch_count, {final_f4, target_out, buf_audit_}, &cou, sizeof(cou));
+        }
 
         if (state.colorout.hdr_gainmap && !pack_16bit && buf_hdr_linear_f4_) {
           ensure_buf_opts(device_, buf_hdr_gainmap_u8_, size_t(out_w) * out_h, MTLResourceStorageModeShared);
@@ -2155,6 +2856,13 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
         auto* ap = static_cast<const uint32_t*>(audit_ref.contents);
         fin.nan_count = failed ? UINT32_MAX : ap[0];
         fin.inf_count = failed ? UINT32_MAX : ap[1];
+        // P18 Track C — soft-proof out-of-gamut telemetry from the GPU counters.
+        id<MTLBuffer> metrics_ref = buf_scope_metrics_;
+        if (base_stats.soft_proof_enabled && metrics_ref) {
+          const uint32_t* mp = static_cast<const uint32_t*>(metrics_ref.contents);
+          fin.soft_proof_out_of_gamut_pixels = mp[8];
+          fin.soft_proof_total_pixels = mp[9];
+        }
         fin.wall_ms = now_ms() - t_wall0;
         fin.peak_rss_mb = current_rss_mb();
         on_done(fin);
@@ -2173,6 +2881,12 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     if (ctx.cb.GPUEndTime > ctx.cb.GPUStartTime) stats.gpu_ms = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1000.0;
     stats.nan_count = audit_ptr[0];
     stats.inf_count = audit_ptr[1];
+    // P18 Track C — soft-proof out-of-gamut telemetry from the GPU counters.
+    if (stats.soft_proof_enabled && buf_scope_metrics_) {
+      const uint32_t* mp = static_cast<const uint32_t*>(buf_scope_metrics_.contents);
+      stats.soft_proof_out_of_gamut_pixels = mp[8];
+      stats.soft_proof_total_pixels = mp[9];
+    }
   }
 
   stats.wall_ms = now_ms() - t_wall0;

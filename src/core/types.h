@@ -519,6 +519,17 @@ struct ColorOutParams {
   bool clipping_zebras = false; // Live Desktop highlight/shadow clipping zebras
 };
 
+// P18 Track C — ICC soft-proofing + out-of-gamut warning. Display-only: it is
+// never part of a grade graph, a commit hash, a .btgrade or an exported master.
+struct SoftProofParams {
+  bool enabled = false;
+  bool gamut_warning = false;
+  std::string profile;      // "srgb"|"display-p3"|"adobe-rgb"|"rec2020"|"<icc path>"
+  std::string icc_path;     // explicit custom .icc/.icm path (optional)
+  int32_t intent = 1;       // 0=perceptual 1=relative 2=saturation 3=absolute
+  float gamut_threshold = 0.02f;  // round-trip linear distance that counts as out of gamut
+};
+
 // =============================================================================
 // v0.4.0 Complete Modern IOP Suite Structs (5.7 parameter ABI, native Metal 4 FP32)
 // =============================================================================
@@ -825,9 +836,24 @@ struct ColorZonesParams {
   ModuleMask mask;
 };
 
+// P18 Track A — non-destructive pro retouch spot (heal / clone / remove).
+// `space` is the authored coordinate space: "upright" (viewer pixels) or
+// "sensor" (pre-flip sensor plane, so a dust spot stays glued to the sensor
+// across EXIF orientations 1/3/6/8 and cropped views).
+struct RetouchSpot {
+  std::string kind = "heal";       // "heal" | "clone" | "remove"
+  float x = 0.5f, y = 0.5f;        // spot centre, normalised [0..1]
+  float src_x = 0.5f, src_y = 0.5f;  // source centre for clone/heal, normalised [0..1]
+  float radius = 0.015f;           // spot radius, normalised to the frame min side
+  float feather = 0.35f;           // cosine feather width fraction [0..1]
+  float opacity = 1.0f;            // blend strength [0..1]
+  std::string space = "upright";   // "upright" | "sensor"
+};
+
 struct RetouchParams {
   bool enabled = false;
-  int32_t algorithm = 0;
+  int32_t patchmatch_iters = 4;    // deterministic on-device PatchMatch iterations [1..16]
+  std::vector<RetouchSpot> spots;
   ModuleMask mask;
 };
 
@@ -843,6 +869,63 @@ struct OverlayParams {
 struct WatermarkParams {
   bool enabled = false;
   float opacity = 100.0f;
+};
+
+// ---- P18 Track B: Programmable Pro Color Engine (scene-referred Metal FP32) ----
+// Monotone cubic (Fritsch-Carlson) tone curves (+ periodic cubic hue curves),
+// Point Color / Color Slice with Subtractive Dye Density, 3D skin tone uniformity
+// and physical halation/bloom. Every op is a no-op at its default values.
+struct CurvesParams {
+  bool enabled = false;
+  // 9-knot monotone cubic spline over the perceptual tone domain [0..1].
+  float luma[9] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+  float red[9] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+  float green[9] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+  float blue[9] = {0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+  // 8-knot periodic cubic spline over Oklab hue [0..360) at 45 deg knot spacing.
+  float hue_vs_hue[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};   // deg [-60..60]
+  float hue_vs_sat[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};   // chroma multiplier [0..2]
+  float hue_vs_luma[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};  // EV [-1..1]
+  ModuleMask mask;
+};
+
+struct ColorSliceParams {
+  bool enabled = false;
+  float hue_center = 30.0f;   // Oklab hue deg [0..360]
+  float hue_range = 60.0f;    // deg [5..180]
+  float chroma_min = 0.02f;   // [0..0.5]
+  float luma_min = 0.0f;      // [0..1]
+  float luma_max = 1.0f;      // [0..1]
+  float falloff = 0.35f;      // window edge softness [0.05..1.0]
+  float hue_shift = 0.0f;     // deg [-90..90]
+  float sat_shift = 0.0f;     // [-1..1]
+  float luma_shift = 0.0f;    // [-1..1] EV in Oklab L
+  float density = 0.0f;       // Subtractive dye density [-1..1]
+  ModuleMask mask;
+};
+
+struct SkinUniformityParams {
+  bool enabled = false;
+  float anchor_hue = 42.0f;    // Oklab skin hue deg
+  float anchor_chroma = 0.085f;
+  float anchor_luma = 0.62f;
+  float hue_range = 32.0f;     // deg [5..90]
+  float hue_uniformity = 0.0f;    // [0..1]
+  float chroma_uniformity = 0.0f; // [0..1]
+  float luma_uniformity = 0.0f;   // [0..1]
+  float smoothness = 0.35f;    // [0.05..1.0]
+  ModuleMask mask;
+};
+
+struct HalationParams {
+  bool enabled = false;
+  float threshold = 0.85f;          // linear scene highlight threshold [0.1..4]
+  float halation_strength = 0.0f;   // [0..2]
+  float halation_radius = 12.0f;    // px at a 2400px long edge, resolution-scaled
+  float halation_hue = 12.0f;       // deg [-30..45] red-orange scatter tint
+  float bloom_strength = 0.0f;      // [0..2]
+  float bloom_radius = 24.0f;       // px at a 2400px long edge, resolution-scaled
+  ModuleMask mask;
 };
 
 struct DiagnosticIssue {
@@ -876,6 +959,7 @@ struct PipeState {
   AgXParams agx;
   AneAiParams ane;
   ColorOutParams colorout;
+  SoftProofParams soft_proof;  // P18 Track C — display/export soft-proof (never hashed)
 
   // v0.4.0 Complete Modern IOP Suite (5.7 parameter ABI)
   HotPixelsParams hotpixels;
@@ -919,6 +1003,11 @@ struct PipeState {
   LiquifyParams liquify;
   OverlayParams overlay;
   WatermarkParams watermark;
+  // P18 Track B: Programmable Pro Color Engine
+  CurvesParams curves;
+  ColorSliceParams colorslice;
+  SkinUniformityParams skinuniformity;
+  HalationParams halation;
 
   // `render --export-masks` support
   bool export_masks = false;
@@ -1035,6 +1124,25 @@ struct PipeStats {
   uint32_t out_width = 0;
   uint32_t out_height = 0;
   double peak_rss_mb = 0.0;
+// P18 Track C — ICC soft-proof telemetry of the last render.
+bool soft_proof_enabled = false;
+std::string soft_proof_profile;
+uint32_t soft_proof_out_of_gamut_pixels = 0;
+uint32_t soft_proof_total_pixels = 0;
+};
+
+// P18 Track C — Live GPU pro scope metrics (atomic GPU accumulation, no pixel readback).
+struct ScopeMetrics {
+  float vectorscope_skin_line_pct = 0.0f;
+  float vectorscope_mean_hue_deg = 0.0f;
+  float vectorscope_mean_chroma = 0.0f;
+  uint32_t gamut_out_of_gamut_pixels = 0;
+  uint32_t gamut_total_pixels = 0;
+  float gamut_out_of_gamut_pct = 0.0f;
+  float luma_min = 0.0f;
+  float luma_p50 = 0.0f;
+  float luma_max = 0.0f;
+  bool valid = false;
 };
 
 }  // namespace bt

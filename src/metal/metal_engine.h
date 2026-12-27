@@ -67,6 +67,11 @@ class MetalEngine {
   const float* linear_hdr_pixels() const;
   const uint8_t* hdr_gainmap_pixels() const;
   bool copy_scopes_histogram(uint32_t out_hist1024[1024]) const;
+  // P18 Track C — zero-copy borrowed live scope textures on this engine's MTLDevice.
+  // kind: 0 = vectorscope (256x256), 1 = luma waveform (256x128), 2 = RGB parade (384x128).
+  void* scope_texture(int32_t kind) const;
+  // Lightweight GPU-accumulated scope metrics of the most recent drawable render.
+  bool scope_metrics(ScopeMetrics& out) const;
   uint32_t output_width() const { return cur_w_; }
   uint32_t output_height() const { return cur_h_; }
 
@@ -134,6 +139,10 @@ class MetalEngine {
   void invalidate_cache_state();
   bool ensure_rasters(const PipeState& state, std::string& err);
   bool ensure_lut3d(const Lut3DParams& p, std::string& err);
+  // P18 Track C — live pro scopes (density buffers + scope textures) and ICC soft-proof LUT.
+  bool ensure_scope_resources();
+  bool ensure_softproof_lut(const SoftProofParams& sp, const ColorOutParams& co, bool soft_proof_active,
+                            std::string& err);
   struct RenderCtx {
     id<MTLCommandBuffer> __strong cb = nil;
     id<MTLComputeCommandEncoder> __strong enc = nil;
@@ -207,6 +216,10 @@ class MetalEngine {
                                 id<MTLBuffer> cb_mask,
                                 bool advance_after);
   bool encode_spatial_stages(RenderCtx& ctx, const PipeState& state);
+  // P18 Track A — retouch stage (runs inside encode_spatial_stages before the
+  // spatial cache swap, so color scrubs never pay for it).
+  bool encode_retouch_stage(RenderCtx& ctx, const PipeState& state,
+                            id<MTLBuffer> __strong& cur, id<MTLBuffer> __strong& nxt);
   void resolve_colorout_mats(const PipeState& state,
                              bool allow_hdr_pq,
                              OutputColorSpace& ocs,
@@ -227,6 +240,19 @@ class MetalEngine {
   uint32_t fill_creative_tail_stages(const PipeState& state, bool allow_tonemappers, FusedPointwiseUniforms& u) const;
   void fill_grain_dither_stage(const PipeState& state, bool pack_16bit, FusedPointwiseUniforms& u) const;
   void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u) const;
+
+  // P18 Track B — Programmable Pro Color Engine: curves / colorslice /
+  // skinuniformity join the fused pointwise pass as function-constant stages
+  // (scene-referred, right before the view transform); the halation / bloom
+  // quarter-resolution Gaussian pyramids run between the two fused segments.
+  bool upload_pro_color_lut(const PipeState& state);
+  bool prep_pro_color_stages(RenderCtx& ctx,
+                             const PipeState& state,
+                             id<MTLBuffer> img_buf,
+                             FusedPointwiseUniforms& u,
+                             uint32_t& sbits);
+  void fill_halation_stage(const PipeState& state, bool has_mask, FusedPointwiseUniforms& u) const;
+  bool encode_halation_pyramids(RenderCtx& ctx, const PipeState& state, id<MTLBuffer> img_buf);
 
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
@@ -286,6 +312,46 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_bilat_f4_ = nil;
   id<MTLComputePipelineState> pso_blurs_censor_f4_ = nil;
   id<MTLComputePipelineState> pso_borders_f4_ = nil;
+  // P18 Track A — non-destructive retouch (heal / clone / PatchMatch remove)
+  id<MTLComputePipelineState> pso_retouch_clone_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_heal_seed_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_heal_relax_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_heal_apply_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_pm_search_f4_ = nil;
+  id<MTLComputePipelineState> pso_retouch_pm_apply_f4_ = nil;
+
+  // P18 Track B — Programmable Pro Color Engine pipelines + unified-memory state
+  id<MTLComputePipelineState> pso_hal_extract_q4_f4_ = nil;
+  id<MTLComputePipelineState> pso_hal_blur_h_f4_ = nil;
+  id<MTLComputePipelineState> pso_hal_blur_v_f4_ = nil;
+  id<MTLComputePipelineState> pso_hal_composite_f4_ = nil;
+  id<MTLBuffer> buf_pro_color_lut_f32_ = nil;   // 7 x 256 FP32 spline LUT (shared unified memory)
+  uint64_t pro_color_lut_hash_ = 0;
+  bool pro_color_lut_valid_ = false;
+  id<MTLBuffer> buf_hal_q4_a_ = nil;            // halation pyramid (extract -> blur h -> blur v)
+  id<MTLBuffer> buf_hal_q4_b_ = nil;            // bloom pyramid
+  id<MTLBuffer> buf_hal_q4_c_ = nil;            // halation blur scratch
+  id<MTLBuffer> buf_hal_q4_d_ = nil;            // bloom blur scratch
+  uint32_t hal_q_w_ = 0, hal_q_h_ = 0;
+  id<MTLBuffer> buf_mask_curves_f32_ = nil;     // lazy per-op mask slots (allocated only when used)
+  id<MTLBuffer> buf_mask_slice_f32_ = nil;
+  id<MTLBuffer> buf_mask_skin_f32_ = nil;
+  // Bindings the fused pointwise kernel reads on buffers 9..15 (nil = dummy).
+  id<MTLBuffer> pc_bind_lut_ = nil;
+  id<MTLBuffer> pc_bind_mask_curves_ = nil;
+  id<MTLBuffer> pc_bind_mask_slice_ = nil;
+  id<MTLBuffer> pc_bind_mask_skin_ = nil;
+  id<MTLBuffer> pc_bind_hal_q4_ = nil;
+  id<MTLBuffer> pc_bind_bloom_q4_ = nil;
+  id<MTLBuffer> pc_bind_mask_hal_ = nil;
+
+  // P18 Track C — live GPU pro scopes + ICC soft-proof pipelines
+  id<MTLComputePipelineState> pso_clear_pro_scopes_ = nil;
+  id<MTLComputePipelineState> pso_compute_pro_scopes_ = nil;
+  id<MTLComputePipelineState> pso_render_pro_scopes_ = nil;
+  id<MTLComputePipelineState> pso_softproof_blit_ = nil;
+  id<MTLComputePipelineState> pso_softproof_pack16_ = nil;
+  id<MTLComputePipelineState> pso_softproof_pack8_ = nil;
 
   LoadedRaw raw_;
   std::string raster_root_override_;
@@ -311,6 +377,10 @@ class MetalEngine {
   id<MTLBuffer> buf_mask_exp_f32_ = nil;      // Cached exposure mask for fused path
   id<MTLBuffer> buf_mask_cb_f32_ = nil;       // Cached colorbalancergb mask for fused path
   id<MTLBuffer> buf_dummy_f32_ = nil;
+  // P18 Track A — retouch spot array (working-space pixels) + patch scratch
+  id<MTLBuffer> buf_retouch_spots_ = nil;
+  id<MTLBuffer> buf_retouch_a_f4_ = nil;
+  id<MTLBuffer> buf_retouch_b_f4_ = nil;
   // DNG 1.4 color profile GPU tables (ProPhoto 3D HSV LUTs + 257-knot ProfileToneCurve)
   id<MTLBuffer> buf_dng_hsm_f4_ = nil;
   id<MTLBuffer> buf_dng_look_f4_ = nil;
@@ -322,6 +392,20 @@ class MetalEngine {
   bool dng_has_tc_ = false;
   id<MTLBuffer> buf_audit_ = nil;
   id<MTLBuffer> buf_scopes_hist_ = nil;
+
+  // P18 Track C — live pro scope GPU density buffers, metrics and borrowed textures.
+  id<MTLBuffer> buf_vs_density_ = nil;    // 256x256 uint
+  id<MTLBuffer> buf_wf_density_ = nil;    // 256x128 uint
+  id<MTLBuffer> buf_pd_density_ = nil;    // 384x128 uint
+  id<MTLBuffer> buf_scope_metrics_ = nil; // 16 uints, unified memory (no pixel readback)
+  id<MTLTexture> tex_scope_vs_ = nil;     // 256x256 RGBA8Unorm
+  id<MTLTexture> tex_scope_wf_ = nil;     // 256x128 RGBA8Unorm
+  id<MTLTexture> tex_scope_pd_ = nil;     // 384x128 RGBA8Unorm
+  id<MTLTexture> tex_softproof_lut_ = nil;  // 33x33x33 RGBA32Float ColorSync 3D LUT
+  std::string softproof_lut_key_;
+  std::string softproof_profile_label_;
+  bool softproof_lut_gamut_valid_ = false;
+  bool scopes_rendered_ = false;
   id<MTLBuffer> buf_hdr_linear_f4_ = nil;
   id<MTLBuffer> buf_hdr_gainmap_u8_ = nil;
   id<MTLBuffer> buf_out_pack_ = nil;

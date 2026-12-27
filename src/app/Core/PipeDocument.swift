@@ -254,6 +254,24 @@ private struct BackgroundPhotoProbe: Sendable {
     let captureDate: Date?
 }
 
+// MARK: - P18 Track C — Live GPU Pro Scope Metrics Snapshot
+
+/// Lightweight colorimetric telemetry accumulated atomically on the GPU during the
+/// last drawable render (vectorscope skin-line %, mean hue/chroma, gamut out-of-gamut
+/// %, luma min/p50/max). No pixel is read back to the CPU to build it.
+public struct ScopeMetricsSnapshot: Sendable, Equatable {
+    public var vectorscopeSkinLinePct: Float = 0
+    public var vectorscopeMeanHueDeg: Float = 0
+    public var vectorscopeMeanChroma: Float = 0
+    public var gamutOutOfGamutPixels: UInt32 = 0
+    public var gamutTotalPixels: UInt32 = 0
+    public var gamutOutOfGamutPct: Float = 0
+    public var lumaMin: Float = 0
+    public var lumaP50: Float = 0
+    public var lumaMax: Float = 0
+    public var valid: Bool = false
+}
+
 // MARK: - PipeDocument (Unified Observable Darkroom State)
 
 @MainActor
@@ -276,6 +294,14 @@ public final class PipeDocument {
     public var clippingZebras: Bool = false
     public var softProofCS: Int32 = 1 // 0=sRGB, 1=DisplayP3, 2=AdobeRGB, 3=Rec2020
     public var autoLensEnabled: Bool = true
+
+    // P18 Track C — Display-only ICC soft-proofing, out-of-gamut overlay and live scopes
+    public var softProofEnabled: Bool = false
+    public var softProofProfile: SoftProofTarget = .sRGB
+    public var softProofICCPath: String? = nil
+    public var gamutWarningEnabled: Bool = false
+    public var scopeMetrics: ScopeMetricsSnapshot = ScopeMetricsSnapshot()
+    public var scopeLive: Bool = false
 
     // Canvas Interaction State
     public var compareMode: CompareMode = .off
@@ -881,6 +907,7 @@ public final class PipeDocument {
             lastError = nil
             // Re-apply display options because bt_apply_json rebuilds PipeState
             bt_set_display_options(eng, edrEnabled, hdrHeadroomEv, clippingZebras, softProofCS, autoLensEnabled)
+            pushSoftProofToEngine()  // P18 Track C — display-only soft proof survives every edit
             renderTick &+= 1
             if pendingKernelCommit && !isCoalescingEdit {
                 commitToKernel(message: "Desktop edit")
@@ -961,6 +988,88 @@ public final class PipeDocument {
         if ok {
             histogram = buf
         }
+        refreshScopeMetrics()
+    }
+
+    // MARK: - P18 Track C — Live GPU Scopes & ICC Soft-Proofing (display-only)
+
+    /// Zero-copy borrowed GPU scope texture (0=vectorscope, 1=waveform, 2=parade) on
+    /// the engine's own MTLDevice, ready for a MTKView blit with no CPU pixel readback.
+    public func scopeTexture(kind: Int32) -> MTLTexture? {
+        guard let eng = engine, let raw = bt_get_scope_texture(eng, kind) else { return nil }
+        return Unmanaged<MTLTexture>.fromOpaque(raw).takeUnretainedValue()
+    }
+
+    /// Reads the lightweight GPU-accumulated scope metrics of the last drawable render.
+    public func refreshScopeMetrics() {
+        guard let eng = engine else { return }
+        var m = bt_scope_metrics_c()
+        guard bt_get_scope_metrics(eng, &m), m.valid else { return }
+        scopeMetrics = ScopeMetricsSnapshot(
+            vectorscopeSkinLinePct: m.vectorscope_skin_line_pct,
+            vectorscopeMeanHueDeg: m.vectorscope_mean_hue_deg,
+            vectorscopeMeanChroma: m.vectorscope_mean_chroma,
+            gamutOutOfGamutPixels: m.gamut_out_of_gamut_pixels,
+            gamutTotalPixels: m.gamut_total_pixels,
+            gamutOutOfGamutPct: m.gamut_out_of_gamut_pct,
+            lumaMin: m.luma_min,
+            lumaP50: m.luma_p50,
+            lumaMax: m.luma_max,
+            valid: true
+        )
+        scopeLive = true
+    }
+
+    private func pushSoftProofToEngine() {
+        guard let eng = engine else { return }
+        let target: String
+        if softProofProfile == .custom, let p = softProofICCPath, !p.isEmpty {
+            target = p
+        } else {
+            target = softProofProfile.token
+        }
+        target.withCString { cpath in
+            bt_set_soft_proof(eng, softProofEnabled, cpath, gamutWarningEnabled, 1)
+        }
+    }
+
+    public func setSoftProofEnabled(_ on: Bool) {
+        softProofEnabled = on
+        pushSoftProofToEngine()
+    }
+
+    public func setGamutWarningEnabled(_ on: Bool) {
+        gamutWarningEnabled = on
+        pushSoftProofToEngine()
+    }
+
+    public func selectSoftProofProfile(_ target: SoftProofTarget) {
+        if target == .custom {
+            chooseCustomSoftProofProfile()
+            return
+        }
+        softProofProfile = target
+        softProofICCPath = nil
+        softProofEnabled = true
+        pushSoftProofToEngine()
+    }
+
+    /// NSOpenPanel picker for any ColorSync .icc/.icm profile on disk (display-only).
+    public func chooseCustomSoftProofProfile() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.title = "Choose an ICC Soft-Proof Profile"
+        var types: [UTType] = []
+        if let icc = UTType(filenameExtension: "icc") { types.append(icc) }
+        if let icm = UTType(filenameExtension: "icm") { types.append(icm) }
+        if !types.isEmpty { panel.allowedContentTypes = types }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        softProofICCPath = url.path
+        softProofProfile = .custom
+        softProofEnabled = true
+        pushSoftProofToEngine()
     }
 
     // MARK: - File, Folder & Culling Actions
@@ -1832,6 +1941,7 @@ public final class PipeDocument {
             hdrHeadroomEv = max(1.0, min(4.0, Float(log2(maxEdr))))
         }
         bt_set_display_options(eng, edrEnabled, hdrHeadroomEv, clippingZebras, softProofCS, autoLensEnabled)
+        pushSoftProofToEngine()  // P18 Track C
         renderTick &+= 1
     }
 

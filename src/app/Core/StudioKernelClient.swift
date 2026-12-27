@@ -181,20 +181,47 @@ public struct StudioViewOptions: Sendable, Equatable {
     /// 0=sRGB 1=DisplayP3 2=AdobeRGB 3=Rec2020
     public var softProofColorSpace: Int32
     public var zoom: Float
+    // P18 Track C — out-of-gamut warning overlay + custom ColorSync .icc profile
+    public var gamutWarning: Bool
+    public var softProofICCProfilePath: String?
 
     public init(edr: Bool = true, zebras: Bool = false, softProof: Bool = false,
-                softProofColorSpace: Int32 = 1, zoom: Float = 1.0) {
+                softProofColorSpace: Int32 = 1, zoom: Float = 1.0,
+                gamutWarning: Bool = false, softProofICCProfilePath: String? = nil) {
         self.edr = edr
         self.zebras = zebras
         self.softProof = softProof
         self.softProofColorSpace = softProofColorSpace
         self.zoom = zoom
+        self.gamutWarning = gamutWarning
+        self.softProofICCProfilePath = softProofICCProfilePath
     }
 
-    fileprivate var cValue: bt_studio_view_opts_c {
-        bt_studio_view_opts_c(edr: edr, zebras: zebras, soft_proof: softProof,
-                              soft_proof_color_space: softProofColorSpace, zoom: zoom)
+    /// Builds the C view-options struct, keeping the optional ICC path alive for the
+    /// duration of `body` so the pointer is never dangling.
+    fileprivate func withCValue<R>(_ body: (inout bt_studio_view_opts_c) -> R) -> R {
+        var opts = bt_studio_view_opts_c(edr: edr, zebras: zebras, soft_proof: softProof,
+                                         soft_proof_color_space: softProofColorSpace, zoom: zoom,
+                                         gamut_warning: gamutWarning, soft_proof_icc_path: nil)
+        guard let path = softProofICCProfilePath, !path.isEmpty else { return body(&opts) }
+        return path.withCString { cpath in
+            opts.soft_proof_icc_path = cpath
+            return body(&opts)
+        }
     }
+}
+
+/// P18 Track C — live GPU pro scope metrics of the most recent drawable render.
+public struct StudioScopeMetrics: Sendable, Equatable {
+    public var vectorscopeSkinLinePct: Float
+    public var vectorscopeMeanHueDeg: Float
+    public var vectorscopeMeanChroma: Float
+    public var gamutOutOfGamutPixels: UInt32
+    public var gamutTotalPixels: UInt32
+    public var gamutOutOfGamutPct: Float
+    public var lumaMin: Float
+    public var lumaP50: Float
+    public var lumaMax: Float
 }
 
 public struct StudioRenderStats: Sendable, Equatable {
@@ -282,10 +309,11 @@ public final class StudioKernelClient: @unchecked Sendable {
     public func renderToTexture(doc: String, ref: String = "HEAD", texture: MTLTexture,
                                 view: StudioViewOptions = StudioViewOptions()) throws -> StudioRenderStats {
         var stats = bt_studio_stats_c()
-        var opts = view.cValue
         var err = [CChar](repeating: 0, count: 512)
         let tex = Unmanaged.passUnretained(texture as AnyObject).toOpaque()
-        let ok = bt_studio_render_to_texture(handle, doc, ref, tex, &opts, &stats, &err, Int32(err.count))
+        let ok = view.withCValue { opts -> Bool in
+            bt_studio_render_to_texture(handle, doc, ref, tex, &opts, &stats, &err, Int32(err.count))
+        }
         guard ok else { throw StudioKernelError(code: 42204, type: "RENDER_FAILED", message: Self.decode(err)) }
         return StudioRenderStats(stats)
     }
@@ -295,10 +323,11 @@ public final class StudioKernelClient: @unchecked Sendable {
     public func renderOriginalToTexture(doc: String, texture: MTLTexture,
                                         view: StudioViewOptions = StudioViewOptions()) throws -> StudioRenderStats {
         var stats = bt_studio_stats_c()
-        var opts = view.cValue
         var err = [CChar](repeating: 0, count: 512)
         let tex = Unmanaged.passUnretained(texture as AnyObject).toOpaque()
-        let ok = bt_studio_render_original_to_texture(handle, doc, tex, &opts, &stats, &err, Int32(err.count))
+        let ok = view.withCValue { opts -> Bool in
+            bt_studio_render_original_to_texture(handle, doc, tex, &opts, &stats, &err, Int32(err.count))
+        }
         guard ok else { throw StudioKernelError(code: 42204, type: "RENDER_FAILED", message: Self.decode(err)) }
         return StudioRenderStats(stats)
     }
@@ -311,6 +340,30 @@ public final class StudioKernelClient: @unchecked Sendable {
             return bt_studio_get_scopes_histogram(handle, base)
         }
         return ok ? bins : nil
+    }
+
+    /// P18 Track C — zero-copy borrowed live GPU scope texture (0=vectorscope,
+    /// 1=waveform, 2=parade) on the kernel's own MTLDevice. Valid until the next render.
+    public func scopeTexture(kind: Int32) -> MTLTexture? {
+        guard let raw = bt_studio_get_scope_texture(handle, kind) else { return nil }
+        return Unmanaged<MTLTexture>.fromOpaque(raw).takeUnretainedValue()
+    }
+
+    /// P18 Track C — GPU-accumulated scope metrics of the most recent drawable render.
+    public func scopeMetrics() -> StudioScopeMetrics? {
+        var m = bt_studio_scope_metrics_c()
+        guard bt_studio_get_scope_metrics(handle, &m), m.valid else { return nil }
+        return StudioScopeMetrics(
+            vectorscopeSkinLinePct: m.vectorscope_skin_line_pct,
+            vectorscopeMeanHueDeg: m.vectorscope_mean_hue_deg,
+            vectorscopeMeanChroma: m.vectorscope_mean_chroma,
+            gamutOutOfGamutPixels: m.gamut_out_of_gamut_pixels,
+            gamutTotalPixels: m.gamut_total_pixels,
+            gamutOutOfGamutPct: m.gamut_out_of_gamut_pct,
+            lumaMin: m.luma_min,
+            lumaP50: m.luma_p50,
+            lumaMax: m.luma_max
+        )
     }
 
     public var decodeCount: UInt64 { bt_studio_decode_count(handle) }

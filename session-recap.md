@@ -8,7 +8,110 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `feat/p17-ai-quant-and-overlap` (`p17-ai-quant-and-overlap`, built on `d037535`).
+- **Branch/worktree for this package:** `feat/p18-pro-retouch-and-color` (`p18-u2-integrate`, built on
+  `main @ dd7aac1`), which merges the three P18 islands `feat/p18-track-a-retouch` (`a8b8aff`),
+  `feat/p18-track-b-color-engine` (`15ad981`) and `feat/p18-track-c-scopes-softproof` (`b987dfb`).
+
+## P18 Unified Integration (p18-u2-integrate)
+
+- **One pipeline, three islands.** `retouch` runs inside `encode_spatial_stages()` **before**
+  `buf_spatial_cache_f4_` (0.0 ms scrub cost); `curves`/`colorslice`/`skinuniformity` join the fused
+  scene-referred pointwise segment and `halation` builds its quarter-res pyramids between the two fused
+  segments, all before the view transform; `softproof` + `pro_scopes` run strictly in display space
+  (`render_to_drawable` and CLI `--soft-proof`/`--gamut-warning`), keeping `ViewOptions` display-only.
+  `retouch_fp32.air`, `pro_color_fp32.air` and `scopes_fp32.air` all link into the one
+  `spatial_kernels.metallib`.
+- **Defects found in the island audits and fixed here:**
+  `--no-fusion` halation rendered no tint (unfused `HalationUniforms` never set `hal_tint_{r,g,b}`) —
+  now one shared `halation_scatter_tint()` feeds both the fused uniform and the unfused extract, which
+  also averages the same per-pixel thresholded excess over the block's real in-bounds pixels.
+  `pc_hal_extract_blocks()` divided every 4x4 block by 16 (border blocks dimmed falsely) and the
+  per-render `pc_bind_*` slots were never cleared between frames; both fixed.
+  `pro_softproof_count()` skipped row 0 (so row-0 out-of-gamut pixels were never counted) and the
+  drawable soft-proof blit did not bind `buf_audit_`; both fixed (total pixel count is now the full frame).
+  `ProScopeMTKView.draw(in:)` rendered with `commandBuffer: nil` — now one explicit `MTLCommandBuffer`
+  (CoreImage draw + `present` + `commit`), the scope texture passed upright (row 0 top in both the
+  kernel and the drawable, no Y-flip) and letterboxed by aspect fit (`ProScopeBlit`).
+  `retouch_pm_cost()` scored reference taps inside the spot mask as valid texture; interior taps are now
+  skipped and the cost is normalized by the taps actually used.
+  The Studio Kernel `grade.apply` validator had no `spots` parameter type (every `retouch` commit over RPC
+  failed with `INVALID_PARAM`); it now validates and packs the same 9-float spot records as `.btgrade`.
+- **New unified oracle** `tests/test_p18_integrated.py` (wired into `PY_SUITES_FAST`): fused vs
+  `--no-fusion` halation glow parity (0 LSB max difference, R > G > B non-zero), row-0 out-of-gamut
+  counting through a real drawable `bt_render_to_texture` (64/64 top-row pixels, 2048 total), the whole
+  combined stack rendering with 0 NaN/Inf and an exact `.btgrade` replay, a combined Studio drawable with
+  ICC soft proof + gamut warning + Vectorscope/Waveform/Parade leaving the commit hash and master export
+  pixels bit-identical plus live `scopes.inspect`/`dust.detect` RPCs, and the full combined stack
+  scrubbing at 120 Hz on the real read-only 24 MP Sony A7 II `.ARW`.
+
+## P18 Track C — Live GPU Pro Scopes & ColorSync ICC Soft-Proofing
+
+1. **Real-time Metal-computed Pro Scopes, zero CPU pixel readback.** New
+   `src/metal/scopes_fp32.metal` (compiled to `scopes_fp32.air`, linked into
+   `spatial_kernels.metallib`): `clear_pro_scopes_f4`, `compute_pro_scopes_f4` (per-pixel
+   atomic scatter + strided metric accumulation), `render_pro_scopes_tex_f4` (256×256 RGBA8
+   Vectorscope with Rec.709 CbCr scatter, outer circle, 75% R/Mg/B/Cy/G/Yl targets and the
+   123° I-line skin axis; 256×128 Luma Waveform; 384×128 RGB Parade with IRE graticules).
+   The existing 1024-bin histogram (`compute_scopes_f4`) is untouched. Uniforms live in
+   `src/metal/gpu_uniforms.h` (layout-locked). `bt_studio_get_scope_texture` /
+   `bt_studio_get_scope_metrics` (`studio_capi`) and `bt_get_scope_texture` /
+   `bt_get_scope_metrics` (`bt_capi`) expose the borrowed textures (same `MTLDevice`, zero
+   copy) plus 8 unified-memory metrics; `scopes.inspect` is the Studio JSON-RPC twin.
+2. **Apple ColorSync ICC soft-proofing + out-of-gamut overlay.** New
+   `src/silicon/icc_softproof.{h,mm}` builds a cached 33×33×33 RGBA32Float 3D LUT with
+   `CGColorConversionInfoCreateFromList` + `vImageConvert_AnyToAny` (no lcms2, `-fno-fast-math`
+   pinned): `.rgb` = target-profile encoded RGB, `.a` = round-trip gamut clip distance in
+   linear Rec.2020. `softproof_colorout_{blit,pack16,pack8}_f4` apply it in Metal FP32 with an
+   optional magenta/cyan hatched out-of-gamut overlay on the Studio drawable and on
+   `blazingtable render --soft-proof <srgb|display-p3|adobe-rgb|rec2020|/path.icc> [--gamut-warning]`
+   (reported as `"soft_proof"` in `--log-json`, loud exit on a bad/unreadable .icc). View state
+   is display-only: `ViewOptions` gained `gamut_warning` + `soft_proof_icc_path` (appended at
+   the end of `bt_studio_view_opts_c`), never touching commit hashes or master pixels.
+3. **Native SwiftUI + MetalKit live scopes and soft-proof UI.** New
+   `src/app/Theme/ProScopesView.swift` (`ProScopeMode` Hist | Vector | Wave | Parade,
+   `ProScopeMTKView` blitting the borrowed GPU scope texture through CoreImage on the shared
+   device at 120 Hz, `SoftProofControlsView` with sRGB / Display P3 / AdobeRGB / Rec.2020 /
+   Custom .icc… via `NSOpenPanel` and the gamut warning toggle), wired into `PipeDocument`,
+   `StudioKernelClient` (`StudioScopeMetrics`), `FocusIntentPrototype` and
+   `VelocityShootPrototype`; the app still builds under Swift 6 with zero warnings.
+4. **Behavioral proof + 120 Hz zero-stall benchmark.** `tests/test_p18_track_c_scopes_softproof.py`
+   (wired into `Makefile` `PY_SUITES_FAST`): 65 checks green — skin patch on the I-line
+   (hue 125.5° vs 123°, 100% skin-line), red/green/blue at 102.9°/229.7°/352.9°, populated
+   GPU scope textures, ramp luma 0..1 with p50 0.494, wide-gamut sRGB proof 100% out-of-gamut /
+   Rec.2020 0%, system ColorSync `.icc` transform, invalid ICC loud failure, ViewOptions never
+   mutating `pixels_sha256`/commit, and `render_to_drawable` at 2560×1440 with Vectorscope +
+   Waveform + Parade + ICC soft proof + gamut warning active: **p50 4.90 ms** on a synthetic
+   4K DNG and **p50 2.04 ms** on a real 24 MP Sony A7 II `.ARW` (budget 8.33 ms, Apple M4).
+
+## P18 Track A — Non-Destructive Pro Retouch & Cross-Photo Dust Radar
+
+- **Non-destructive `retouch` op** (`src/metal/retouch_fp32.metal`, `src/core/types.h`,
+  `src/core/module_catalog.cpp`, `src/metal/metal_engine.{h,mm}`, `src/metal/gpu_uniforms.h`):
+  `RetouchSpot` + `RetouchParams` (`patchmatch_iters` + `spots[]`), `ParamKind::RetouchSpots`
+  (`type: "spots"`) with strict validation and canonical JSON round-trip, and six Metal 4 FP32
+  kernels — cosine-feathered `clone`, gradient-domain Poisson `heal` (Coons seed + damped Jacobi
+  relaxation on the correction field), and deterministic on-device PatchMatch `remove`
+  (geometry-hash seed, 0-LSB replay). The stage runs inside `encode_spatial_stages()` **before**
+  `buf_spatial_cache_f4_` and joins the spatial cache hash, so color scrubs stay at 120 Hz.
+  Sensor-space spots transform through `flip_mode` + the crop rect on the host (EXIF 1/3/6/8).
+- **Cross-photo sensor dust radar** (`src/core/dust_radar.{h,mm}`, `src/cli/dust_cli.mm`,
+  `dust.detect` in `src/studio/studio_kernel.mm`): `blazingtable dust-detect <dir|file...>
+  [--min-frames N] [--sensitivity F] [--write-grades <out-dir>] [--json]`; strictly read-only,
+  green-sublattice sensor-plane luminance grid, normalized local attenuation residual with
+  saturated/deep-shadow/busy-edge masking, robust median across compatible frames, connected-blob
+  extraction with ellipse/edge rejection, sensor-space heal spots with a nearby clean source point,
+  and non-destructive `.btgrade` writing/merging that never touches a source RAW folder.
+- **Behavioral oracle** `tests/test_p18_track_a_retouch.py` (wired in `Makefile` `PY_SUITES_FAST`,
+  62 checks): heal/clone/remove on synthetic DNGs, 0-LSB `.btgrade` + canonical JSON replay,
+  sensor-space alignment across EXIF 1/3/6/8 and crops, dust-radar precision/recall (1.0 recall,
+  0 false positives on the clean control shoot), valid sidecars, graded render removing the dust,
+  and `dust.detect` RPC parity with the CLI.
+- **Measured on real 24 MP Sony A7 II RAW** (read-only corpus, runtime-resolved): 5-spot retouch
+  stack (3 heal + clone + PatchMatch remove) — 2560 px scrub p50 0.77 ms vs 0.76 ms without
+  retouch (<= 8.33 ms 120 Hz budget, 0 NaN/Inf), 4K scrub p50 1.21 ms, full-res export
+  78.6 ms vs 36.4 ms (retouch cached once in the spatial stage, never on a scrub).
+  `dust-detect` across 6 A7 II frames: 334 ms wall, sensor 6024x4024 -> 1024x684 grid,
+  6/6 frames used, 5 sensor-space heal spots (confidence 0.19-0.26, attenuation -0.10 to -0.13).
 
 ## What this package changed (p17-ai-quant-and-overlap)
 
@@ -70,6 +173,52 @@ Updated at the end of every merged package. It is the one file a new agent reads
   (5× 2400 px Sony A7 II RAWs): EXIF 1/3/6/8 mask IoU `1.000000`, warm agent frames 2–5
   end-to-end / render-only medians Ansel `1447.4 / 1400.1 ms` (cold `1467.1 ms`) and SAM
   `2731.6 / 2689.0 ms` (cold `3210.3 ms`), 5/5 `0 LSB` / `IoU 1.0`.
+
+
+## P18 Track B — Programmable Pro Color Engine
+
+- **New host spline engine (`src/core/spline_lut.{h,cpp}`)**: Fritsch-Carlson monotone cubic
+  Hermite tangents for the four 9-knot tone curves (exact knot interpolation, C1, zero overshoot,
+  zero inversion on monotone input) + a C2 periodic cubic spline for the three 8-knot hue curves.
+  All seven are baked on the host into a compact `7 x 256` FP32 LUT (7168 bytes) uploaded once
+  into a `MTLResourceStorageModeShared` unified-memory buffer for O(1) branchless GPU sampling.
+  `src/core/spline_lut.cpp` is pinned `-fno-fast-math` in `CMakeLists.txt`.
+- **Four new ops, one op catalog** (`src/core/types.h`, `src/core/module_catalog.cpp`,
+  `src/metal/gpu_uniforms.h`, `src/metal/pointwise_math.h`, `src/metal/pro_color_fp32.metal`,
+  `src/metal/metal_engine.{h,mm}`), all scene-referred linear Rec.2020 and evaluated **before**
+  the view transform (`sigmoid`/`agx`/`filmicrgb`), each with its own `ModuleMask`:
+  - `curves`: `luma[9]`/`red[9]`/`green[9]`/`blue[9]` monotone tone curves (ratio-preserving
+    luma, exponent-2 perceptual tone domain, HDR shoulder above 1.0) + `hue_vs_hue[8]` (deg),
+    `hue_vs_sat[8]`, `hue_vs_luma[8]` (EV) periodic hue curves over OKLCH hue.
+  - `colorslice`: Point Color / Color Slice window (`hue_center`, `hue_range`, `chroma_min`,
+    `luma_min`, `luma_max`, `falloff`) with `hue_shift`, `sat_shift`, `luma_shift` and
+    **Subtractive Dye Density** (`density`: `L' = L * exp(-1.6 * density * C_norm)` while
+    enriching dye purity, so saturated colour never clips into neon).
+  - `skinuniformity`: 3D skin manifold contraction around an OKLCH anchor (`anchor_hue` 42,
+    `anchor_chroma` 0.085, `anchor_luma` 0.62) with a power-law lightness pull that preserves
+    multiplicative micro-contrast; non-skin hues stay untouched.
+  - `halation`: physical red-orange emulsion scatter (`halation_strength`, `halation_radius`,
+    `halation_hue` -30..45 deg, always `R > G > B`) plus neutral optical bloom
+    (`bloom_strength`, `bloom_radius`, exactly `R = G = B`) above a scene-linear `threshold`,
+    from quarter-resolution separable Gaussian pyramids with resolution-scaled radii
+    (`radius * max(w, h) / 2400`). The quarter-res extract is written as a side output of the
+    fused pass that ends just before the blur, so the pyramid costs no extra full-res read.
+- **120 Hz scrub proof** (`blazingtable bench`, full Track B stack + `agx`, frames=8,
+  `bench/stacks/p18_track_b_color.json`, Apple M4 / 16 GB):
+  | Light | retina 2560x1600 p50 | 4K viewport p50 | peak RSS |
+  |---|---:|---:|---:|
+  | synthetic 4K DNG | 3.27 ms | 7.60 ms | 53.7 MB |
+  | real 24 MP Sony A7 II `.ARW` | 2.03 ms | 3.62 ms | 115.1 MB |
+  Both viewports hold the 8.33 ms (120 Hz) budget; the same stack is single-dispatch when
+  `halation` is off.
+- **Tests**: `tests/test_p18_track_b_color.py` (11 cases, wired into `PY_SUITES_FAST`) proves
+  monotone spline knot exactness / zero overshoot / identity parity (0 LSB), S-curve contrast with
+  zero clipping, hue-curve and colour-slice window isolation, Subtractive Dye Density behaviour,
+  skin manifold spread + dE2000 cut >= 50% with blue/green controls < 0.5 dE2000, halation
+  R>G>B glow / neutral bloom / untouched dark regions / 0 NaN-Inf, `.btgrade` round trip and the
+  120 Hz benches. `python3 bench/edit_contract.py` reports `CONTRACT_RESULT failures=0` with
+  `bench/edit_contract.py` untouched; `skills/blazingtable/references/ops-and-grade.md` carries
+  the four new op rows plus a Pro Color Engine reference section.
 
 ## Open follow-ups (not in this package)
 

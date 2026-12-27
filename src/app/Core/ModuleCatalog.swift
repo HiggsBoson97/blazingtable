@@ -609,7 +609,49 @@ public enum ModuleCatalog {
            "Supply an external matte PNG/TIFF image as a mask producer in sensor or upright space.",
            ["raster", "matte", "mask file", "alpha", "png mask"],
            [("mode", .s("Blend Source Mode", 0, 4, "", 0)), ("path", .p("Mask Directory")),
-            ("file", .p("Mask Filename")), ("space", .p("Mask Space"))])
+            ("file", .p("Mask Filename")), ("space", .p("Mask Space"))]),
+         // P18 Track A — non-destructive pro retouch (heal / clone / PatchMatch remove)
+        ov("retouch", "Spot Retouch & Object Remove", .detailAI, 3,
+           "Non-destructive spot heal, clone stamps and on-device PatchMatch object removal.",
+           ["dust", "heal", "clone stamp", "object removal", "inpaint", "dust radar", "spots"],
+           [("patchmatch_iters", .s("PatchMatch Iterations", 1, 16, "", 0))]),
+        // P18 Track B — Programmable Pro Color Engine (scene-referred, pre-view-transform)
+        ov("curves", "Curves", tech: "curves (Monotone & Periodic Spline LUT)", .tone, 2,
+           "Monotone cubic luma / RGB tone curves plus periodic OKLCH hue-vs-hue / sat / luma curves, baked into one 7 x 256 FP32 LUT.",
+           ["spline", "tone curve", "hue curve", "oklab", "contrast", "s-curve", "hue shift"],
+           [("luma", .s("Luma Curve", 0, 1, "", 3)), ("red", .s("Red Curve", 0, 1, "", 3)),
+            ("green", .s("Green Curve", 0, 1, "", 3)), ("blue", .s("Blue Curve", 0, 1, "", 3)),
+            ("hue_vs_hue", .s("Hue vs Hue", -60, 60, " deg", 1)),
+            ("hue_vs_sat", .s("Hue vs Sat", 0, 2, "x", 2)),
+            ("hue_vs_luma", .s("Hue vs Luma", -1, 1, " EV", 2))]),
+        ov("colorslice", "Point Color", tech: "colorslice (Color Slice + Subtractive Dye Density)", .color, 2,
+           "Slice one hue window and shift or dye it: Subtractive Dye Density deepens saturated color filmically instead of clipping it neon.",
+           ["point color", "color slice", "color zones", "dye", "density", "hue selection"],
+           [("hue_shift", .s("Hue Shift", -90, 90, " deg", 1)), ("sat_shift", .s("Saturation", -1, 1, "", 2)),
+            ("luma_shift", .s("Lightness", -1, 1, " EV", 2)), ("density", .s("Dye Density", -1, 1, "", 2)),
+            ("hue_center", .s("Hue Center", 0, 360, " deg", 0)), ("hue_range", .s("Hue Range", 5, 180, " deg", 0)),
+            ("chroma_min", .s("Chroma Floor", 0, 0.5, "", 3)), ("luma_min", .s("Luma Min", 0, 1, "", 2)),
+            ("luma_max", .s("Luma Max", 0, 1, "", 2)), ("falloff", .s("Falloff", 0.05, 1, "", 2))]),
+        ov("skinuniformity", "Skin Uniformity", tech: "skinuniformity (3D Skin Tone Manifold)", .color, 2,
+           "Contract a 3D skin window toward one OKLCH anchor: even skin hue, chroma and lightness without plastic flattening.",
+           ["skin", "skin tone", "uniformity", "portrait", "manifold", "complexion"],
+           [("hue_uniformity", .s("Hue Uniformity", 0, 1, "", 2)),
+            ("chroma_uniformity", .s("Chroma Uniformity", 0, 1, "", 2)),
+            ("luma_uniformity", .s("Luma Uniformity", 0, 1, "", 2)),
+            ("smoothness", .s("Window Softness", 0.05, 1, "", 2)),
+            ("anchor_hue", .s("Anchor Hue", 0, 360, " deg", 0)),
+            ("anchor_chroma", .s("Anchor Chroma", 0, 0.3, "", 3)),
+            ("anchor_luma", .s("Anchor Luma", 0, 1, "", 2)),
+            ("hue_range", .s("Hue Range", 5, 90, " deg", 0))]),
+        ov("halation", "Halation & Bloom", tech: "halation (Physical Halation & Optical Bloom)", .optics, 2,
+           "Red-orange emulsion scatter plus neutral optical bloom from scene-linear highlights, rolled off by the view transform.",
+           ["halation", "bloom", "glow", "highlight bleed", "film", "red halo"],
+           [("halation_strength", .s("Halation", 0, 2, "", 2)),
+            ("bloom_strength", .s("Bloom", 0, 2, "", 2)),
+            ("threshold", .s("Threshold", 0.1, 4, " lin", 2)),
+            ("halation_radius", .s("Halation Radius", 1, 64, " px", 1)),
+            ("halation_hue", .s("Scatter Hue", -30, 45, " deg", 0)),
+            ("bloom_radius", .s("Bloom Radius", 1, 96, " px", 1))])
     ]
 
     private static func decodeNativeCatalog() -> [String: NativeOpSchema] {
@@ -671,6 +713,8 @@ public enum ModuleCatalog {
     private static func hydrateParam(op: String, native: NativeParamSchema, ui: ParamUI?) -> ParamSpec? {
         if native.aliasOf != nil || native.effect == "carried" || native.effect == "writes_file" { return nil }
         if native.type == "points" { return nil }
+        // P18 Track A — the retouch spot list is a structured array, not a slider.
+        if native.type == "spots" { return nil }
         if native.count > 1 {
             if op == "toneequal", native.key == "ev", native.count == 9 {
                 return ParamSpec(

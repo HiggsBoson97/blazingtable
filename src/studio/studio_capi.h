@@ -30,6 +30,10 @@ typedef struct bt_studio_view_opts_c {
   bool soft_proof;          // soft-proof against soft_proof_color_space
   int32_t soft_proof_color_space;  // 0=sRGB 1=DisplayP3 2=AdobeRGB 3=Rec2020
   float zoom;               // viewport-only zoom (1.0 = fit)
+  // P18 Track C — appended at the end so a zero-initialized caller stays 100%
+  // compatible (both fields default to off / built-in soft_proof_color_space).
+  bool gamut_warning;             // out-of-gamut magenta/cyan hatched warning overlay
+  const char* soft_proof_icc_path;  // custom .icc/.icm profile (NULL/"" = built-in)
 } bt_studio_view_opts_c;
 
 typedef struct bt_studio_stats_c {
@@ -82,6 +86,27 @@ bool bt_studio_render_original_to_texture(bt_studio_t* studio,
 
 // 1024-bin RGB/luma histogram of the most recent drawable render (live scopes).
 bool bt_studio_get_scopes_histogram(bt_studio_t* studio, uint32_t out_hist1024[1024]);
+
+// P18 Track C — live GPU pro scopes: borrowed MTLTexture (same MTLDevice as the
+// MTKView, zero copy). kind: 0=vectorscope 256x256, 1=waveform 256x128, 2=parade 384x128.
+// Valid until the next drawable render on this kernel.
+void* bt_studio_get_scope_texture(bt_studio_t* studio, int32_t kind);
+
+// P18 Track C — lightweight GPU-accumulated scope metrics of the most recent
+// drawable render (zero full-frame pixel readback in the UI).
+typedef struct bt_studio_scope_metrics_c {
+  float vectorscope_skin_line_pct;
+  float vectorscope_mean_hue_deg;
+  float vectorscope_mean_chroma;
+  uint32_t gamut_out_of_gamut_pixels;
+  uint32_t gamut_total_pixels;
+  float gamut_out_of_gamut_pct;
+  float luma_min;
+  float luma_p50;
+  float luma_max;
+  bool valid;
+} bt_studio_scope_metrics_c;
+bool bt_studio_get_scope_metrics(bt_studio_t* studio, bt_studio_scope_metrics_c* out);
 
 // The kernel's single shared MTLDevice (bridged void*), so the SwiftUI MTKView is
 // created on the exact same device the kernel renders with (no cross-device copy).

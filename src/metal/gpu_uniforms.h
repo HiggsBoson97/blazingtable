@@ -57,6 +57,27 @@ enum FusedStageBits : BT_UINT {
   STAGE_COLOROUT_PACK16  = 1u << 20,
   STAGE_COLOROUT_PACK8   = 1u << 21,
   STAGE_COLOROUT_BLIT    = 1u << 22,
+  // P18 Track B — Programmable Pro Color Engine: scene-referred stages fused
+  // into the single pointwise pass right before the view transform. One bit
+  // per sub-curve so an untouched curve family costs zero instructions.
+  STAGE_CURVES_LUMA      = 1u << 23,
+  STAGE_CURVES_RGB       = 1u << 24,
+  STAGE_CURVES_HUE       = 1u << 25,
+  STAGE_COLORSLICE       = 1u << 26,
+  STAGE_SKINUNIFORMITY   = 1u << 27,
+  STAGE_HALATION         = 1u << 28,
+  // Action bit (not a stage): makes the fused pass that runs just before the
+  // halation blur write the quarter-res highlight extraction as a side output,
+  // so the halation pyramid costs no extra full-resolution read.
+  STAGE_HAL_EXTRACT      = 1u << 29,
+};
+
+// P18 Track B — fused pointwise mask-slot bits (shader_fuser / FusedPointwiseUniforms.mask_flags)
+enum ProColorMaskBits : BT_UINT {
+  PC_MASK_CURVES = 1u << 2,
+  PC_MASK_SLICE  = 1u << 3,
+  PC_MASK_SKIN   = 1u << 4,
+  PC_MASK_HAL    = 1u << 5,
 };
 
 // -----------------------------------------------------------------------------
@@ -576,6 +597,42 @@ struct BordersUniforms {
 };
 
 // -----------------------------------------------------------------------------
+// P18 Track A — Non-Destructive Pro Retouch (heal / clone / PatchMatch remove)
+// -----------------------------------------------------------------------------
+// One retouch spot after the host has mapped it into upright working pixels
+// (sensor-space spots are transformed through flip_mode + crop on the host, so
+// the GPU never has to know about EXIF orientation or crop).
+struct RetouchSpotGPU {
+  BT_UINT kind;        // 0 = heal, 1 = clone, 2 = remove
+  BT_UINT _pad0;
+  float cx;            // working-space pixel centre x
+  float cy;            // working-space pixel centre y
+  float sx;            // working-space pixel source x (clone / heal sample)
+  float sy;            // working-space pixel source y
+  float radius_px;     // spot radius in working pixels
+  float feather;       // cosine feather width fraction [0..1]
+  float opacity;       // blend strength [0..1]
+  float _pad1;
+};
+
+struct RetouchUniforms {
+  BT_UINT width;       // working image width
+  BT_UINT height;      // working image height
+  BT_UINT kind;        // 0 = heal, 1 = clone, 2 = remove
+  BT_UINT flags;       // bit0 = mask buffer bound
+  BT_UINT spot_index;  // index into the RetouchSpotGPU array
+  BT_UINT iters;       // PatchMatch iteration index (remove)
+  BT_UINT patch_w;     // patch grid width (heal / remove scratch)
+  BT_UINT patch_h;     // patch grid height
+  BT_UINT hx;          // patch origin x in working pixels
+  BT_UINT hy;          // patch origin y in working pixels
+  BT_UINT patch_half;  // PatchMatch patch half-size (taps radius)
+  BT_UINT seed;        // deterministic PatchMatch seed (spot geometry hash)
+  float omega;         // Jacobi relaxation weight (heal)
+  float _pad0;
+};
+
+// -----------------------------------------------------------------------------
 // Fused Pointwise Graph Uniforms (Precompiled Function-Constant Pipeline)
 // -----------------------------------------------------------------------------
 struct FusedPointwiseUniforms {
@@ -676,6 +733,139 @@ struct FusedPointwiseUniforms {
   BT_UINT grain_en, dither_en;
   float grain_strength, grain_scale, midtones_bias, dither_amp;
   float _pad_gd0, _pad_gd1;
+
+  // P18 Track B — Programmable Pro Color Engine (curves / colorslice /
+  // skinuniformity / halation) evaluated inline in the fused pointwise kernel.
+  float pc_curve_slope_luma, pc_curve_slope_red, pc_curve_slope_green, pc_curve_slope_blue;
+  float pc_cs_hue_center_rad, pc_cs_hue_range_rad, pc_cs_chroma_min, pc_cs_luma_min;
+  float pc_cs_luma_max, pc_cs_falloff, pc_cs_hue_shift_rad, pc_cs_sat_shift;
+  float pc_cs_luma_shift, pc_cs_density, pc_cs_pad0, pc_cs_pad1;
+  float pc_sk_anchor_hue_rad, pc_sk_anchor_chroma, pc_sk_anchor_luma, pc_sk_hue_range_rad;
+  float pc_sk_hue_unif, pc_sk_chroma_unif, pc_sk_luma_unif, pc_sk_smoothness;
+  BT_FLOAT4 pc_hal_tint;
+  float pc_hal_strength, pc_bloom_strength, pc_hal_threshold, pc_hal_pad1;
+  BT_UINT pc_hal_q_w, pc_hal_q_h, pc_hal_has_mask, pc_hal_pad2;
+};
+
+// -----------------------------------------------------------------------------
+// P18 Track B — Programmable Pro Color Engine Uniforms (scene-referred FP32)
+// -----------------------------------------------------------------------------
+enum ProColorFlags : BT_UINT {
+  PC_FLAG_CURVES_TONAL   = 1u << 0,
+  PC_FLAG_CURVES_RGB     = 1u << 1,
+  PC_FLAG_CURVES_HUE     = 1u << 2,
+  PC_FLAG_COLORSLICE     = 1u << 3,
+  PC_FLAG_SKINUNIFORMITY = 1u << 4,
+  PC_FLAG_MASK_CURVES    = 1u << 5,
+  PC_FLAG_MASK_SLICE     = 1u << 6,
+  PC_FLAG_MASK_SKIN      = 1u << 7,
+};
+
+struct ProColorUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT flags;
+  BT_UINT lut_rev;            // monotone bake revision (diagnostic only)
+
+  float curve_slope_luma;     // d(monotone curve)/d(perceptual x) at x = 1 (HDR shoulder)
+  float curve_slope_red;
+  float curve_slope_green;
+  float curve_slope_blue;
+
+  float cs_hue_center_rad;
+  float cs_hue_range_rad;
+  float cs_chroma_min;
+  float cs_luma_min;
+
+  float cs_luma_max;
+  float cs_falloff;
+  float cs_hue_shift_rad;
+  float cs_sat_shift;
+
+  float cs_luma_shift;
+  float cs_density;
+  float cs_pad0;
+  float cs_pad1;
+
+  float sk_anchor_hue_rad;
+  float sk_anchor_chroma;
+  float sk_anchor_luma;
+  float sk_hue_range_rad;
+
+  float sk_hue_unif;
+  float sk_chroma_unif;
+  float sk_luma_unif;
+  float sk_smoothness;
+};
+
+struct HalationUniforms {
+  BT_UINT width;              // full working resolution
+  BT_UINT height;
+  BT_UINT q_w;                // quarter-resolution halation grid
+  BT_UINT q_h;
+
+  float threshold;
+  float hal_strength;
+  float hal_sigma;            // quarter-res texel sigma of the halation pyramid
+  float hal_tint_r;           // luma-normalized red-orange scatter tint (R > G > B)
+  float hal_tint_g;
+  float hal_tint_b;
+  float bloom_strength;
+  float bloom_sigma;          // quarter-res texel sigma of the bloom pyramid
+  BT_UINT has_mask;
+  BT_UINT _pad0;
+};
+
+struct HalationBlurUniforms {
+  BT_UINT q_w;
+  BT_UINT q_h;
+  float sigma;
+  BT_UINT _pad0;
+};
+
+
+// -----------------------------------------------------------------------------
+// P18 Track C — Live Pro Scopes & ICC Soft-Proofing Uniforms
+// -----------------------------------------------------------------------------
+
+// Per-pixel scatter + metric accumulation uniforms (compute_pro_scopes_f4).
+struct ProScopesUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT flags;          // bit0 soft-proof active, bit1 gamut warning, bit2 gamut LUT valid
+  BT_UINT sample_mask;    // (x + y*3) & sample_mask == 0 select metric samples
+  float gamut_threshold;
+  float scope_gain;       // vectorscope / waveform / parade density gain
+  float lut_scale;        // (N-1)/N 3D LUT coordinate scale
+  float lut_offset;       // 0.5/N    3D LUT texel-centre offset
+};
+
+// Scope texture renderer uniforms (render_pro_scopes_tex_f4).
+struct ProScopeRenderUniforms {
+  BT_UINT kind;           // 0=vectorscope 1=luma waveform 2=RGB parade
+  BT_UINT out_w;
+  BT_UINT out_h;
+  float gain;
+};
+
+// Density buffer clear uniforms (clear_pro_scopes_f4).
+struct ProScopeClearUniforms {
+  BT_UINT vs_n;
+  BT_UINT wf_n;
+  BT_UINT pd_n;
+  BT_UINT pad;
+};
+
+// ICC soft-proof colorout uniforms (softproof_colorout_*_f4).
+struct SoftProofUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT flags;          // bit0 gamut warning overlay, bit1 count out-of-gamut pixels
+  float gamut_threshold;
+  float lut_scale;        // (N-1)/N
+  float lut_offset;       // 0.5/N
+  float warn_strength;
+  float _pad0;
 };
 
 #ifndef __METAL_VERSION__
@@ -790,6 +980,16 @@ static_assert(sizeof(BlurCensorUniforms) == 32, "BlurCensorUniforms size mismatc
 static_assert(sizeof(GrainDitherUniforms) == 32, "GrainDitherUniforms size mismatch");
 static_assert(offsetof(BordersUniforms, fill_color) == 32 && sizeof(BordersUniforms) == 48, "BordersUniforms layout mismatch");
 
+// P18 Track A — retouch uniform layout locks (host array <-> device struct).
+static_assert(offsetof(RetouchSpotGPU, cx) == 8 &&
+              offsetof(RetouchSpotGPU, radius_px) == 24 &&
+              sizeof(RetouchSpotGPU) == 40,
+              "RetouchSpotGPU layout mismatch");
+static_assert(offsetof(RetouchUniforms, patch_w) == 24 &&
+              offsetof(RetouchUniforms, omega) == 48 &&
+              sizeof(RetouchUniforms) == 56,
+              "RetouchUniforms layout mismatch");
+
 static_assert(offsetof(FusedPointwiseUniforms, cam_r0) == 96 &&
               offsetof(FusedPointwiseUniforms, cm_r0) == 144 &&
               offsetof(FusedPointwiseUniforms, pr_r0) == 208 &&
@@ -808,8 +1008,35 @@ static_assert(offsetof(FusedPointwiseUniforms, cam_r0) == 96 &&
               offsetof(FusedPointwiseUniforms, dng_hsm_dims) == 1184 &&
               offsetof(FusedPointwiseUniforms, dng_has_tc) == 1216 &&
               offsetof(FusedPointwiseUniforms, grain_en) == 1232 &&
-              sizeof(FusedPointwiseUniforms) == 1264,
+              offsetof(FusedPointwiseUniforms, pc_curve_slope_luma) == 1264 &&
+              offsetof(FusedPointwiseUniforms, pc_hal_tint) == 1360 &&
+              offsetof(FusedPointwiseUniforms, pc_hal_strength) == 1376 &&
+              offsetof(FusedPointwiseUniforms, pc_hal_q_w) == 1392 &&
+              sizeof(FusedPointwiseUniforms) == 1408,
               "FusedPointwiseUniforms layout mismatch");
+
+// P18 Track B — Pro Color Engine layout locks (host/device drift = compile error)
+static_assert(offsetof(ProColorUniforms, curve_slope_luma) == 16 &&
+              offsetof(ProColorUniforms, cs_hue_center_rad) == 32 &&
+              offsetof(ProColorUniforms, sk_anchor_hue_rad) == 80 &&
+              sizeof(ProColorUniforms) == 112,
+              "ProColorUniforms layout mismatch");
+
+static_assert(offsetof(HalationUniforms, threshold) == 16 &&
+              offsetof(HalationUniforms, hal_tint_r) == 28 &&
+              offsetof(HalationUniforms, bloom_strength) == 40 &&
+              offsetof(HalationUniforms, has_mask) == 48 &&
+              sizeof(HalationUniforms) == 56,
+              "HalationUniforms layout mismatch");
+
+static_assert(offsetof(HalationBlurUniforms, sigma) == 8 && sizeof(HalationBlurUniforms) == 16,
+              "HalationBlurUniforms layout mismatch");
+
+// P18 Track C — live pro scopes & ICC soft-proof uniform layout locks
+static_assert(sizeof(ProScopesUniforms) == 32, "ProScopesUniforms size mismatch");
+static_assert(sizeof(ProScopeRenderUniforms) == 16, "ProScopeRenderUniforms size mismatch");
+static_assert(sizeof(ProScopeClearUniforms) == 16, "ProScopeClearUniforms size mismatch");
+static_assert(sizeof(SoftProofUniforms) == 32, "SoftProofUniforms size mismatch");
 
 }  // namespace bt
 #endif

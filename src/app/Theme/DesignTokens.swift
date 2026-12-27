@@ -37,6 +37,12 @@ public enum BTTheme {
     public static let pickGreen      = Color(red: 0.235, green: 0.780, blue: 0.480)
     public static let rejectRed      = Color(red: 0.910, green: 0.300, blue: 0.320)
 
+    // P18 Track C — live pro scopes & ICC soft-proof palette
+    public static let scopeWell      = Color(red: 0.030, green: 0.034, blue: 0.042)
+    public static let scopeGraticule = Color(red: 0.42, green: 0.46, blue: 0.52)
+    public static let skinLine       = Color(red: 1.0, green: 0.72, blue: 0.48)
+    public static let gamutWarning   = Color(red: 1.0, green: 0.16, blue: 0.82)
+
     public static let nsCanvasWell   = NSColor(srgbRed: 0.047, green: 0.047, blue: 0.055, alpha: 1.0)
     public static let nsChromeBase   = NSColor(srgbRed: 0.082, green: 0.082, blue: 0.090, alpha: 1.0)
     public static let nsHairline     = NSColor(white: 1.0, alpha: 0.09)

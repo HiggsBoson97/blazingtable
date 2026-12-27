@@ -47,6 +47,8 @@ static void preserve_display_options(const bt::PipeState& prev,
   next.colorout.clipping_zebras = prev.colorout.clipping_zebras;
   next.colorout.color_space = prev.colorout.color_space;
   next.colorout.display_p3 = prev.colorout.display_p3;
+  // P18 Track C — soft-proof + gamut warning are display-only viewport state.
+  next.soft_proof = prev.soft_proof;
   if (preserve_auto_lens) {
     next.lens.auto_lens = prev.lens.auto_lens;
   }
@@ -409,6 +411,48 @@ bool bt_get_scopes_histogram(bt_engine_t* eng, uint32_t out_hist1024[1024]) {
   if (!eng || !out_hist1024) return false;
   std::lock_guard<std::mutex> lk(eng->mu);
   return eng->engine.copy_scopes_histogram(out_hist1024);
+}
+
+// P18 Track C — zero-copy borrowed live scope textures + GPU scope metrics.
+void* bt_get_scope_texture(bt_engine_t* eng, int32_t kind) {
+  if (!eng) return nullptr;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  return eng->engine.scope_texture(kind);
+}
+
+bool bt_get_scope_metrics(bt_engine_t* eng, bt_scope_metrics_c* out) {
+  if (!eng || !out) return false;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  bt::ScopeMetrics m;
+  if (!eng->engine.scope_metrics(m) || !m.valid) return false;
+  out->vectorscope_skin_line_pct = m.vectorscope_skin_line_pct;
+  out->vectorscope_mean_hue_deg = m.vectorscope_mean_hue_deg;
+  out->vectorscope_mean_chroma = m.vectorscope_mean_chroma;
+  out->gamut_out_of_gamut_pixels = m.gamut_out_of_gamut_pixels;
+  out->gamut_total_pixels = m.gamut_total_pixels;
+  out->gamut_out_of_gamut_pct = m.gamut_out_of_gamut_pct;
+  out->luma_min = m.luma_min;
+  out->luma_p50 = m.luma_p50;
+  out->luma_max = m.luma_max;
+  out->valid = true;
+  return true;
+}
+
+void bt_set_soft_proof(bt_engine_t* eng, bool enabled, const char* profile_or_icc_path,
+                       bool gamut_warning, int32_t intent) {
+  if (!eng) return;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  const std::string target = profile_or_icc_path ? profile_or_icc_path : "";
+  eng->state.soft_proof.enabled = enabled;
+  eng->state.soft_proof.gamut_warning = gamut_warning;
+  eng->state.soft_proof.intent = intent;
+  const bool is_path = !target.empty() &&
+                       (target.find('/') != std::string::npos ||
+                        (target.size() > 4 &&
+                         (target.compare(target.size() - 4, 4, ".icc") == 0 ||
+                          target.compare(target.size() - 4, 4, ".icm") == 0)));
+  eng->state.soft_proof.profile = target;
+  eng->state.soft_proof.icc_path = is_path ? target : std::string();
 }
 
 bool bt_export_hdr_gainmap(bt_engine_t* eng,

@@ -28,6 +28,21 @@ id<MTLComputePipelineState> ShaderGraphFuser::compile_variant(uint32_t stage_bit
     bool mask_cb = (mask_bits & 2u) != 0u;
     [fcv setConstantValue:&mask_exp type:MTLDataTypeBool atIndex:20];
     [fcv setConstantValue:&mask_cb type:MTLDataTypeBool atIndex:21];
+    // P18 Track B — Programmable Pro Color Engine stages (bits 23..28) and their
+    // per-op ModuleMask slots (mask bits 2..5). Each bit is its own function
+    // constant so an untouched stage compiles out completely.
+    for (NSUInteger i = 0; i < 6; ++i) {
+      bool enabled = (stage_bits & (1u << (23u + i))) != 0u;
+      [fcv setConstantValue:&enabled type:MTLDataTypeBool atIndex:(22 + i)];
+    }
+    for (NSUInteger i = 0; i < 4; ++i) {
+      bool enabled = (mask_bits & (1u << (2u + i))) != 0u;
+      [fcv setConstantValue:&enabled type:MTLDataTypeBool atIndex:(28 + i)];
+    }
+    // Action bit (not a stage): the pass that precedes the halation blur also
+    // writes the quarter-res highlight extraction as a side output.
+    bool hal_extract = (stage_bits & (1u << 29u)) != 0u;
+    [fcv setConstantValue:&hal_extract type:MTLDataTypeBool atIndex:32];
 
     NSError* err = nil;
     id<MTLFunction> fn = [library_ newFunctionWithName:kernel_name constantValues:fcv error:&err];

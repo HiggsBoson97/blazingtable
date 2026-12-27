@@ -4,6 +4,8 @@
 //   blazingtable batch   <input...> <output_dir> [flags]
 //   blazingtable agent   --rpc '<json>' | --serve | --describe
 //   blazingtable cull    <dir|file...> [--json]
+//   blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F]
+//                            [--write-grades <out-dir>] [--json]
 //   blazingtable bench   [flags]
 //   blazingtable schema  [edit-spec|grade|masks|ops|all]
 //   blazingtable docs    [--skill|--reference <name>]
@@ -135,6 +137,7 @@ void print_usage(FILE* out) {
       "  blazingtable batch <input...> <output_dir> [flags]\n"
       "  blazingtable agent --rpc '<json>' | --rpc-file <path> | --serve | --describe\n"
       "  blazingtable cull <dir|file...> [--json]\n"
+      "  blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F] [--write-grades <out-dir>] [--json]\n"
       "  blazingtable bench [flags]\n"
       "  blazingtable schema [edit-spec|grade|masks|ops|all]\n"
       "  blazingtable docs [--skill|--reference <name>]\n"
@@ -182,6 +185,8 @@ void print_render_usage(FILE* out) {
       "  --ai-raw-denoise [str] --ai-denoise [str] --ai-detail --ai-upscale 2|4\n"
       "  --auto-lens                    Neural optics correction\n"
       "  --icc-type SRGB|DISPLAYP3|ADOBERGB|REC2020|LIN_REC2020 --icc-intent ...\n"
+      "  --soft-proof srgb|display-p3|adobe-rgb|rec2020|/path.icc   ColorSync ICC soft-proof render\n"
+      "  --gamut-warning                Out-of-gamut magenta/cyan overlay on the soft-proof\n"
       "  --bpp 8|16 --quality F --out-ext jpg|png|tif\n"
       "  --ai-cache-mb N                Warm-AI CoreML residency budget in MiB (default 2048, 0 = no budget)\n"
       "  --ai-idle-sec N                evict a resident CoreML model idle for N s (default 600, 0 = never)\n"
@@ -497,6 +502,7 @@ int main(int argc, char** argv) {
     if (cmd == "batch") return bt::cli::run_batch(sub_argc, sub_argv);
     if (cmd == "agent") return bt::cli::run_agent(sub_argc, sub_argv);
     if (cmd == "cull") return bt::cli::run_cull(sub_argc, sub_argv);
+  if (cmd == "dust-detect") return bt::cli::run_dust_detect(sub_argc, sub_argv);
     if (cmd == "bench") return bt::cli::run_bench(sub_argc, sub_argv);
     if (cmd == "schema") return bt::cli::run_schema(sub_argc, sub_argv);
     if (cmd == "docs") return bt::cli::run_docs(sub_argc, sub_argv);

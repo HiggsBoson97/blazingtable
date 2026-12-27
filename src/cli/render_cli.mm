@@ -24,6 +24,7 @@
 #include "silicon/ane_engine.h"
 #include "silicon/media_export.h"
 #include "silicon/model_manager.h"
+#include "silicon/icc_softproof.h"  // P18 Track C — ColorSync ICC soft-proof LUT
 #include "silicon/neural_denoise_sr.h"
 #include "studio/grade_graph.h"
 #import <Foundation/Foundation.h>
@@ -99,6 +100,9 @@ int run_render(int argc, char** argv) {
     std::string icc_type_str;
     std::string icc_file_path;
     std::string icc_intent_str;
+    // P18 Track C — ICC soft-proofing + out-of-gamut overlay verification
+    std::string cli_soft_proof;
+    bool cli_gamut_warning = false;
     std::string out_ext;
 
     uint32_t vp_w = 0, vp_h = 0;
@@ -236,6 +240,9 @@ int run_render(int argc, char** argv) {
         if (!next_val(icc_file_path)) return fail_fast(kExitUsage, "MISSING_ARG", "--icc-file requires a path");
       } else if (a == "--icc-intent") {
         next_val(icc_intent_str);
+      } else if (a == "--soft-proof") {
+        if (!next_val(cli_soft_proof)) return fail_fast(kExitUsage, "MISSING_ARG", "--soft-proof requires srgb|display-p3|adobe-rgb|rec2020|/path/to.icc");
+      } else if (a == "--gamut-warning") { cli_gamut_warning = true;
       } else if (a == "--out-ext") {
         next_val(out_ext);
         if (!out_ext.empty() && out_ext[0] == '.') out_ext.erase(out_ext.begin());
@@ -488,6 +495,14 @@ int run_render(int argc, char** argv) {
       return fail_fast(kExitUsage, "GRADE_NOT_FOUND", "Grade sidecar not found: " + explicit_grade);
     if (!edit_json_path.empty() && !fs::exists(edit_json_path)) return fail_fast(kExitUsage, "EDIT_JSON_NOT_FOUND", "Edit JSON not found: " + edit_json_path);
     if (!icc_file_path.empty() && !fs::exists(icc_file_path)) return fail_fast(kExitUsage, "ICC_NOT_FOUND", "ICC profile file not found: " + icc_file_path);
+    // P18 Track C — resolve/validate the soft-proof target before Metal init so an
+    // unreadable or unknown ICC profile fails loudly with zero work done.
+    if (!cli_soft_proof.empty()) {
+      std::string slabel, sicc, serr;
+      if (!bt::softproof_resolve_target(cli_soft_proof, std::string(), slabel, sicc, serr)) {
+        return fail_fast(kExitUsage, "SOFT_PROOF_PROFILE_INVALID", serr);
+      }
+    }
 
     // Pre-init: validate an explicit grade or --edit-json BEFORE Metal init
     // and BEFORE creating output directories, so rejected grades fail in
@@ -767,6 +782,27 @@ int run_render(int argc, char** argv) {
       }
       if (!icc_file_path.empty()) state.colorout.icc_file = icc_file_path;
       if (!icc_intent_str.empty()) state.colorout.intent = parse_icc_intent(icc_intent_str);
+      // P18 Track C — CLI soft-proof verification render + optional gamut warning.
+      if (!cli_soft_proof.empty() || cli_gamut_warning) {
+        state.soft_proof.enabled = !cli_soft_proof.empty();
+        state.soft_proof.gamut_warning = cli_gamut_warning;
+        std::string slabel, sicc, serr;
+        if (!cli_soft_proof.empty() &&
+            bt::softproof_resolve_target(cli_soft_proof, std::string(), slabel, sicc, serr)) {
+          state.soft_proof.profile = slabel;
+          state.soft_proof.icc_path = sicc;
+          state.soft_proof.intent = icc_intent_str.empty() ? 1 : parse_icc_intent(icc_intent_str);
+          if (slabel == "srgb") { state.colorout.color_space = bt::OutputColorSpace::SRGB; state.colorout.display_p3 = false; }
+          else if (slabel == "display-p3") { state.colorout.color_space = bt::OutputColorSpace::DisplayP3; state.colorout.display_p3 = true; }
+          else if (slabel == "adobe-rgb") { state.colorout.color_space = bt::OutputColorSpace::AdobeRGB; state.colorout.display_p3 = false; }
+          else if (slabel == "rec2020") { state.colorout.color_space = bt::OutputColorSpace::Rec2020; state.colorout.display_p3 = false; }
+          else {
+            state.colorout.icc_file = sicc;
+            state.colorout.color_space = bt::OutputColorSpace::CustomICC;
+            state.colorout.display_p3 = false;
+          }
+        }
+      }
       if (cli_hdr_gainmap) {
         state.colorout.hdr_gainmap = true;
         state.colorout.hdr_headroom_ev = cli_hdr_headroom;
@@ -940,6 +976,16 @@ int run_render(int argc, char** argv) {
            << ",\"exif_orientation\":" << info.exif_orientation
            << ",\"out_width\":" << stats.out_width << ",\"out_height\":" << stats.out_height << "}"
            << ",\"audit\":{\"nan_count\":" << stats.nan_count << ",\"inf_count\":" << stats.inf_count << "}"
+           << ",\"soft_proof\":{\"enabled\":" << (stats.soft_proof_enabled ? "true" : "false")
+           << ",\"profile\":\"" << bt::json_escape(cli_soft_proof) << "\""
+           << ",\"gamut_warning\":" << (cli_gamut_warning ? "true" : "false")
+           << ",\"out_of_gamut_pixels\":" << stats.soft_proof_out_of_gamut_pixels
+           << ",\"total_pixels\":" << stats.soft_proof_total_pixels
+           << ",\"out_of_gamut_pct\":"
+           << (stats.soft_proof_total_pixels
+                   ? (100.0 * double(stats.soft_proof_out_of_gamut_pixels) / double(stats.soft_proof_total_pixels))
+                   : 0.0)
+           << "}"
            << ",\"timing_ms\":{\"load\":" << info.load_ms << ",\"gpu\":" << stats.gpu_ms
            << ",\"export\":" << stats.export_ms << ",\"total\":" << total_ms << "}"
            << ",\"peak_rss_mb\":" << stats.peak_rss_mb

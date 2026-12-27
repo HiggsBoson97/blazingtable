@@ -135,6 +135,7 @@ class Contract:
         if p['type'] == 'boolean': return [not d]
         if p['type'] == 'string': return []
         if p['type'] == 'points': return [[{'x': 0.3, 'y': 0.4, 'label': 1}], [{'x': 0.7, 'y': 0.6, 'label': 1}]]
+        if p['type'] == 'spots': return [[{'kind': 'remove', 'x': 0.5, 'y': 0.5, 'src_x': 0.4, 'src_y': 0.4, 'radius': 0.08, 'feather': 0.3, 'opacity': 1.0, 'space': 'upright'}], [{'kind': 'heal', 'x': 0.4, 'y': 0.4, 'src_x': 0.6, 'src_y': 0.6, 'radius': 0.06, 'feather': 0.3, 'opacity': 1.0, 'space': 'upright'}]]
         if p['type'] == 'integer': return [v for v in (d + 1, d - 1, d + 2, d + 4, 2, 1, 3) if v != d]
         if d is None and p.get('count'): return [[0.1 + 0.2 * i for i in range(p['count'])], [0.3 + 0.15 * i for i in range(p['count'])]]
         if isinstance(d, list): return [[c[i] for c in map(number_candidates, d)] for i in range(3)]
@@ -289,7 +290,43 @@ class Contract:
         crc, recompiled, _ = self.render(json.loads(d.stdout)['ops']) if d.returncode == 0 else (1, None, '')
         self.check('C_all_ops_btgrade_replay_exact', rc == rrc == 0 and direct == replayed, out[-160:])
         self.check('C_all_ops_canonical_json_recompile_exact', crc == 0 and recompiled == direct)
+        self.check_patches_disable()
         self.check_reference()
+
+    def check_patches_disable(self):
+        # `patches` disable lowers every op through its own enabled flag: the op is
+        # present when set and absent (disabled) after the patch. A silently ignored
+        # patch leaves an enabled row.
+        names = ['retouch', 'curves', 'colorslice', 'skinuniformity', 'halation']
+        present = [op for op in names if op in self.ops]
+        self.check('C_patches_disable_ops_present', len(present) == len(names), repr(present))
+        ops = [{'op': op, 'params': {}} for op in present]
+        base_grade = self.tmp / 'pd_base.btgrade'
+        rc, _sig, out = self.render(ops, base_grade)
+        db = run([self.cli, '--dump-grade-json', base_grade]) if rc == 0 else None
+        base_ops = json.loads(db.stdout).get('ops', []) if db and db.returncode == 0 else None
+        self.check('C_patches_baseline_renders', rc == 0 and base_ops is not None, out[-160:])
+        if base_ops is None: return
+        for op in present:
+            rows = [o for o in base_ops if o['op'] == op]
+            self.check(f'C_patches_baseline_{op}_enabled',
+                       bool(rows) and all(o.get('enabled', True) for o in rows), repr(rows)[:200])
+        self.n += 1
+        out_png = self.tmp / f'pd{self.n}.png'
+        spec = self.tmp / f'pd{self.n}.json'
+        grade = self.tmp / f'pd{self.n}.btgrade'
+        spec.write_text(json.dumps({'ops': ops,
+                                    'patches': [{'action': 'disable', 'op': op} for op in present]}))
+        r = run([self.cli, self.image, out_png, '--edit-json', spec, '--overwrite',
+                 '--no-grade-autoload', '--write-grade', grade])
+        self.check('C_patches_disable_renders', r.returncode == 0, (r.stdout + r.stderr)[-160:])
+        if r.returncode != 0: return
+        d = json.loads(run([self.cli, '--dump-grade-json', grade]).stdout or '{}')
+        dumped = d.get('ops', [])
+        for op in present:
+            rows = [o for o in dumped if o['op'] == op]
+            self.check(f'C_patches_disable_{op}_disabled',
+                       all(not o.get('enabled', True) for o in rows), repr(rows)[:200])
 
 
 def main():

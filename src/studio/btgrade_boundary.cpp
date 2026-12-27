@@ -282,6 +282,30 @@ std::string points_value_json(const std::vector<float>& flat) {
   return os.str();
 }
 
+// P18 Track A — retouch spots are stored in the canonical graph as 9-float
+// records (see module_catalog.cpp flatten_retouch_spots); rebuild the contract's
+// [{kind, x, y, src_x, src_y, radius, feather, opacity, space}] objects here.
+std::string spots_value_json(const std::vector<float>& flat) {
+  static const char* kKinds[3] = {"heal", "clone", "remove"};
+  std::ostringstream os;
+  os << "[";
+  bool first = true;
+  for (size_t i = 0; i + 8 < flat.size(); i += 9) {
+    if (!first) os << ",";
+    first = false;
+    const int ki = std::clamp(int(std::lround(flat[i])), 0, 2);
+    const char* kind = kKinds[ki];
+    const char* space = (flat[i + 1] > 0.5f) ? "sensor" : "upright";
+    os << "{\"kind\":\"" << kind << "\",\"x\":" << fnum(flat[i + 2])
+       << ",\"y\":" << fnum(flat[i + 3]) << ",\"src_x\":" << fnum(flat[i + 4])
+       << ",\"src_y\":" << fnum(flat[i + 5]) << ",\"radius\":" << fnum(flat[i + 6])
+       << ",\"feather\":" << fnum(flat[i + 7]) << ",\"opacity\":" << fnum(flat[i + 8])
+       << ",\"space\":\"" << space << "\"}";
+  }
+  os << "]";
+  return os.str();
+}
+
 std::string mask_to_json(const GradeMask& m) { return bt::emit_mask_json_text(to_core_mask(m)); }
 
 }  // namespace
@@ -335,6 +359,9 @@ bool graph_to_edit_json(const GradeGraph& graph, std::string& out_json, std::str
       const EngineParamMeta* pm = meta ? find_engine_op_param(*meta, p.key) : nullptr;
       if (pm != nullptr && pm->type == "points" && p.kind == ParamKind::Float32) {
         os << points_value_json(p.floats);
+      } else if (pm != nullptr && pm->type == "spots" && p.kind == ParamKind::Float32) {
+        // P18 Track A
+        os << spots_value_json(p.floats);
       } else {
         os << param_value_json(p);
       }

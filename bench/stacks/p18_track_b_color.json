@@ -1,0 +1,29 @@
+{
+  "ops": [
+    {"op": "exposure", "params": {"exposure": 0.0, "black": 0.0}},
+    {"op": "colorbalancergb", "params": {"global_C": 0.05, "vibrance": 0.1, "contrast": 0.05}},
+    {"op": "curves", "params": {
+      "luma": [0.0, 0.055, 0.15, 0.315, 0.5, 0.685, 0.85, 0.945, 1.0],
+      "red": [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
+      "green": [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
+      "blue": [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
+      "hue_vs_hue": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "hue_vs_sat": [1.08, 1.08, 1.0, 1.0, 1.0, 1.0, 1.0, 1.05],
+      "hue_vs_luma": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    }},
+    {"op": "colorslice", "params": {
+      "hue_center": 30.0, "hue_range": 60.0, "chroma_min": 0.02,
+      "luma_min": 0.0, "luma_max": 1.0, "falloff": 0.35,
+      "hue_shift": 2.0, "sat_shift": 0.10, "luma_shift": 0.02, "density": 0.25
+    }},
+    {"op": "skinuniformity", "params": {
+      "anchor_hue": 42.0, "anchor_chroma": 0.085, "anchor_luma": 0.62, "hue_range": 32.0,
+      "hue_uniformity": 0.5, "chroma_uniformity": 0.4, "luma_uniformity": 0.25, "smoothness": 0.35
+    }},
+    {"op": "halation", "params": {
+      "threshold": 0.85, "halation_strength": 0.45, "halation_radius": 18.0, "halation_hue": 12.0,
+      "bloom_strength": 0.25, "bloom_radius": 28.0
+    }},
+    {"op": "agx", "params": {}}
+  ]
+}
