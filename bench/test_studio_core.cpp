@@ -20,6 +20,7 @@
 #include "studio/btgrade_boundary.h"
 #include "studio/edit_ledger.h"
 #include "studio/grade_graph.h"
+#include "studio/studio_kernel.h"
 #include "studio/studio_store.h"
 
 #include <cmath>
@@ -206,6 +207,25 @@ std::string read_text(const std::string& path) {
   std::ostringstream ss;
   ss << in.rdbuf();
   return ss.str();
+}
+
+/// ---- Studio Kernel JSON-RPC probe (boundary-hardening regressions) ---------
+/// One JSON-RPC 2.0 request through the real dispatcher; the raw response text is
+/// exactly what a client sees, so the assertions pin the wire contract.
+std::string kernel_rpc(StudioKernel& kernel, const std::string& method,
+                       const std::string& params_json) {
+  return kernel.dispatch_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method +
+                             "\",\"params\":" + params_json + "}");
+}
+
+bool rpc_error_is(const std::string& resp, const char* type) {
+  return resp.find("\"error\":{") != std::string::npos &&
+         resp.find(std::string("\"type\":\"") + type + "\"") != std::string::npos;
+}
+
+bool rpc_result_ok(const std::string& resp) {
+  return resp.find("\"result\":") != std::string::npos &&
+         resp.find("\"error\":{") == std::string::npos;
 }
 
 // Hashes of the fixed canonical graph, used for cross-process determinism.
@@ -1316,6 +1336,145 @@ int main(int argc, char** argv) {
                 merr.find("[MODEL_NOT_INSTALLED]") != std::string::npos &&
                 merr.find("blazingtable models install --model sam31") != std::string::npos,
             "ModelManager::resolve_compiled_model emits exact install command on missing model", merr);
+    }
+  }
+
+
+  std::cout << "\n[10] StudioKernel boundary hardening: strict JSON numbers, ai.cache_evict budget, output/ROI validation\n";
+  {
+    StudioKernel kernel;
+    const fs::path kstore = scratch / "kernel_boundary";
+    std::string kerr;
+    if (!kernel.init("", kstore.string(), kerr)) {
+      // WHY: every RPC is refused with INTERNAL "kernel not initialized" until a
+      /// Metal device exists, so the boundary fixes cannot be probed without one.
+      /// The proofs above are pure CPU; this section degrades instead of failing.
+      std::cout << "  SKIP  kernel not initialized: " << kerr << "\n";
+    } else {
+      /// A supported extension is all batch.apply needs before it validates the
+      /// output spec: no decode and no render happen on the rejection paths.
+      const std::string probe = write_temp(scratch / "kernel_boundary", "a2_probe.dng", "not a raw");
+      const std::string batch_head = "{\"paths\":[\"" + probe + "\"],\"ops\":[],\"output\":";
+      auto batch_output = [&](const char* output_json) {
+        return kernel_rpc(kernel, "batch.apply", batch_head + output_json + "}");
+      };
+
+      /// 10a. strict jv_num + output/ROI validation (booleans, stringified numbers,
+      /// non-finite/negative/fractional/oversized values, wrong-typed ROI elements)
+      struct BadOutput {
+        const char* what;
+        const char* output_json;
+      };
+      const BadOutput bad_output[] = {
+          {"output.bit_depth rejects JSON true", "{\"bit_depth\":true}"},
+          {"output.bit_depth rejects a stringified number", "{\"bit_depth\":\"16\"}"},
+          {"output.bit_depth rejects a value other than 8/16", "{\"bit_depth\":12}"},
+          {"output.bit_depth rejects a fractional value", "{\"bit_depth\":8.5}"},
+          {"output.width rejects JSON true", "{\"width\":true}"},
+          {"output.width rejects a stringified number", "{\"width\":\"128\"}"},
+          {"output.width rejects a negative dimension", "{\"width\":-1}"},
+          {"output.width rejects a fractional dimension", "{\"width\":1.5}"},
+          {"output.height rejects an oversized dimension", "{\"height\":4294967296}"},
+          {"output.quality rejects JSON true", "{\"quality\":true}"},
+          {"output.quality rejects an out-of-range value", "{\"quality\":0}"},
+          {"output.format rejects a non-string", "{\"format\":true}"},
+          {"output.color_space rejects a non-string", "{\"color_space\":5}"},
+          {"output.icc_path rejects a non-string", "{\"icc_path\":5}"},
+          {"output.roi rejects a non-array", "{\"roi\":\"0,0,1,1\"}"},
+          {"output.roi rejects a wrong-length array", "{\"roi\":[0,0,1]}"},
+          {"output.roi rejects a string element", "{\"roi\":[0,0,1,\"1\"]}"},
+          {"output.roi rejects a boolean element", "{\"roi\":[0,0,1,true]}"},
+      };
+      for (const auto& entry : bad_output) {
+        const std::string resp = batch_output(entry.output_json);
+        check(rpc_error_is(resp, "INVALID_PARAM"), entry.what, resp);
+      }
+      {
+        const std::string resp = batch_output(
+            "{\"bit_depth\":8,\"format\":\"png\",\"width\":64,\"height\":64,\"quality\":90,"
+            "\"roi\":[0.0,0.0,0.5,0.5]}");
+        check(rpc_result_ok(resp), "a fully valid output spec (incl. roi) passes validation", resp);
+        check(resp.find("\"ok_count\":0") != std::string::npos &&
+                  resp.find("\"fail_count\":1") != std::string::npos,
+              "the valid spec reaches doc.open and fails only on the bogus source", resp);
+      }
+
+      /// 10b. op specs: a JSON boolean or a non-object mask is a typed INVALID_PARAM
+      {
+        const std::string head = "{\"paths\":[\"" + probe + "\"],\"ops\":";
+        auto batch_ops = [&](const char* ops_json) {
+          return kernel_rpc(kernel, "batch.apply", head + ops_json + "}");
+        };
+        {
+          const std::string resp = batch_ops("5");
+          check(rpc_error_is(resp, "INVALID_PARAM"), "batch.apply rejects a non-array 'ops' payload", resp);
+        }
+        {
+          const std::string resp =
+              batch_ops("[{\"op\":\"exposure\",\"params\":{\"exposure\":true}}]");
+          check(rpc_error_is(resp, "INVALID_PARAM"),
+                "an op numeric parameter that is a JSON boolean is rejected", resp);
+        }
+        {
+          const std::string resp =
+              batch_ops("[{\"op\":\"exposure\",\"params\":{\"exposure\":\"0.5\"}}]");
+          check(rpc_error_is(resp, "INVALID_PARAM"),
+                "an op numeric parameter that is a stringified number is rejected", resp);
+        }
+        {
+          const std::string resp = batch_ops(
+              "[{\"op\":\"exposure\",\"params\":{\"exposure\":0.2},\"mask\":5}]");
+          check(rpc_error_is(resp, "INVALID_PARAM"),
+                "an op mask that is not an object is a typed INVALID_PARAM", resp);
+        }
+        {
+          const std::string resp = batch_ops(
+              "[{\"op\":\"exposure\",\"params\":{\"exposure\":0.2},\"mask\":true}]");
+          check(rpc_error_is(resp, "INVALID_PARAM"), "a boolean op mask is rejected", resp);
+        }
+        {
+          /// A mask object still lowers through the shared codec: the request gets
+          /// past graph lowering and fails only when the bogus source is decoded.
+          const std::string resp = batch_ops(
+              "[{\"op\":\"exposure\",\"params\":{\"exposure\":0.2},\"mask\":{\"enabled\":true}}]");
+          check(rpc_result_ok(resp), "a mask object still lowers and reaches doc.open", resp);
+        }
+      }
+
+      /// 10c. ai.cache_evict: a bad budget never falls back to the default eviction
+      struct BadEvict {
+        const char* what;
+        const char* params_json;
+      };
+      const BadEvict bad_evict[] = {
+          {"ai.cache_evict rejects a boolean budget_mb", "{\"budget_mb\":true}"},
+          {"ai.cache_evict rejects a stringified budget_mb", "{\"budget_mb\":\"512\"}"},
+          {"ai.cache_evict rejects a negative budget_mb", "{\"budget_mb\":-8}"},
+          {"ai.cache_evict rejects a zero budget_mb", "{\"budget_mb\":0}"},
+          {"ai.cache_evict rejects a non-boolean 'all'", "{\"all\":\"yes\"}"},
+      };
+      for (const auto& entry : bad_evict) {
+        const std::string resp = kernel_rpc(kernel, "ai.cache_evict", entry.params_json);
+        check(rpc_error_is(resp, "INVALID_PARAM"), entry.what, resp);
+      }
+
+      /// 10d. grade.solve_match validates its numeric arguments before any pixel work
+      {
+        const std::string head = "{\"source\":\"/nonexistent/a.dng\",\"reference\":\"/nonexistent/b.dng\",";
+        struct BadSolve {
+          const char* what;
+          const char* tail;
+        };
+        const BadSolve bad_solve[] = {
+            {"grade.solve_match rejects a boolean skin_weight", "\"skin_weight\":true}"},
+            {"grade.solve_match rejects a stringified max_dim", "\"max_dim\":\"256\"}"},
+            {"grade.solve_match rejects an out-of-range iters", "\"iters\":-3}"},
+        };
+        for (const auto& entry : bad_solve) {
+          const std::string resp = kernel_rpc(kernel, "grade.solve_match", head + entry.tail);
+          check(rpc_error_is(resp, "INVALID_PARAM"), entry.what, resp);
+        }
+      }
     }
   }
 

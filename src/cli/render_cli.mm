@@ -12,10 +12,10 @@
 // so there is exactly one op schema and one lowering (`core/module_catalog.h`).
 
 #include "cli/cli.h"
+#include "cli/cli_parse.h"
 #include "cli/stdout_guard.h"
 
 #include "core/btgrade_codec.h"
-#include "core/daemon.h"
 #include "core/module_catalog.h"
 #include "core/raw_loader.h"
 #include "core/scene_intel.h"
@@ -27,22 +27,28 @@
 #include "silicon/icc_softproof.h"  // P18 Track C — ColorSync ICC soft-proof LUT
 #include "silicon/neural_denoise_sr.h"
 #include "studio/grade_graph.h"
+#include "studio/session_host.h"
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <poll.h>
 #include <set>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -73,12 +79,32 @@ struct PrewarmGuard {
 
 namespace {
 
-// The warm-session listener is the only resident process; it must exit cleanly on
-// SIGTERM/SIGINT so the socket is unlinked and a stale socket never blocks a
-// respawn.
-bt::DaemonServer* g_warm_server = nullptr;
+// SAFETY: the warm-session listener is the only resident process and must exit
+// SAFETY: cleanly on SIGTERM/SIGINT, so the socket is unlinked and a stale socket
+// SAFETY: never blocks a respawn. The handler only flips a sig_atomic_t flag and
+// SAFETY: writes one byte to a non-blocking self-pipe: no stop(), no join, no lock
+// SAFETY: runs in signal context. The main thread does the shutdown work.
+volatile sig_atomic_t g_warm_signal_received = 0;
+int g_warm_signal_pipe[2] = {-1, -1};
+
 void on_warm_signal(int) {
-  if (g_warm_server) g_warm_server->stop();
+  g_warm_signal_received = 1;
+  const int wfd = g_warm_signal_pipe[1];
+  if (wfd >= 0) {
+    const char b = 1;
+    const ssize_t n = ::write(wfd, &b, 1);
+    (void)n;
+  }
+}
+
+/// Installs `handler` without SA_RESTART so a blocking poll() returns EINTR
+/// instead of being transparently restarted.
+bool install_warm_signal(int sig, void (*handler)(int)) {
+  struct sigaction sa {};
+  sa.sa_handler = handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  return ::sigaction(sig, &sa, nullptr) == 0;
 }
 
 }  // namespace
@@ -214,22 +240,32 @@ int run_render(int argc, char** argv) {
       } else if (a == "--width") {
         std::string v;
         if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--width requires an integer");
-        vp_w = uint32_t(std::max(0, std::atoi(v.c_str())));
+        if (!parse_strict_u32(v.c_str(), vp_w)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--width needs a non-negative integer");
+        }
       } else if (a == "--height") {
         std::string v;
         if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--height requires an integer");
-        vp_h = uint32_t(std::max(0, std::atoi(v.c_str())));
+        if (!parse_strict_u32(v.c_str(), vp_h)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--height needs a non-negative integer");
+        }
       } else if (a == "--vp") {
         std::string v;
-        if (next_val(v)) std::sscanf(v.c_str(), "%ux%u", &vp_w, &vp_h);
+        if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--vp requires WxH");
+        if (!parse_strict_viewport(v.c_str(), vp_w, vp_h)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--vp needs WxH (two non-negative integers)");
+        }
       } else if (a == "--hq" || a == "--apply-custom-presets") {
         std::string v; next_val(v);
       } else if (a == "--bpp") {
         std::string v;
-        if (next_val(v)) {
-          int b = std::atoi(v.c_str());
-          if (b == 8 || b == 16) { png_bpp = b; tiff_bpp = b; }
+        if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--bpp requires 8 or 16");
+        int64_t b = 0;
+        if (!parse_strict_i64(v.c_str(), b) || (b != 8 && b != 16)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--bpp must be 8 or 16");
         }
+        png_bpp = int(b);
+        tiff_bpp = int(b);
       } else if (a == "--upscale") {
         std::string v; if (next_val(v)) upscale = parse_bool_str(v, false);
       } else if (a == "--export_masks") {
@@ -263,32 +299,67 @@ int run_render(int argc, char** argv) {
         if (!next_val(cli_ai_mask_overlay)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-mask-overlay requires output JPG/PNG path");
       } else if (a == "--ai-raw-denoise") {
         cli_ai_raw_denoise = true;
-        if (i + 1 < argc && (std::isdigit(uint8_t(argv[i + 1][0])) || argv[i + 1][0] == '.'))
-          cli_ai_raw_denoise_str = std::clamp(float(std::atof(argv[++i])), 0.05f, 1.0f);
+        // WHY: the strength token is optional; a following flag never consumes it.
+        if (i + 1 < argc && argv[i + 1][0] != '-') {
+          double strength = 0.0;
+          if (!parse_strict_double_range(argv[++i], 0.05, 1.0, strength)) {
+            return fail_fast(kExitUsage, "INVALID_ARG",
+                             "--ai-raw-denoise strength needs a finite number in [0.05, 1.0]");
+          }
+          cli_ai_raw_denoise_str = float(strength);
+        }
       } else if (a == "--ai-raw-blend") {
-        std::string v; if (next_val(v)) cli_ai_raw_denoise_blend = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.0f);
+        std::string v;
+        if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-raw-blend requires a number in [0.0, 1.0]");
+        double blend = 0.0;
+        if (!parse_strict_double_range(v.c_str(), 0.0, 1.0, blend)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--ai-raw-blend needs a finite number in [0.0, 1.0]");
+        }
+        cli_ai_raw_denoise_blend = float(blend);
       } else if (a == "--ai-denoise") {
         cli_ai_rgb_denoise = true;
-        if (i + 1 < argc && (std::isdigit(uint8_t(argv[i + 1][0])) || argv[i + 1][0] == '.'))
-          cli_ai_rgb_denoise_str = std::clamp(float(std::atof(argv[++i])), 0.05f, 1.0f);
+        // WHY: the strength token is optional; a following flag never consumes it.
+        if (i + 1 < argc && argv[i + 1][0] != '-') {
+          double strength = 0.0;
+          if (!parse_strict_double_range(argv[++i], 0.05, 1.0, strength)) {
+            return fail_fast(kExitUsage, "INVALID_ARG",
+                             "--ai-denoise strength needs a finite number in [0.05, 1.0]");
+          }
+          cli_ai_rgb_denoise_str = float(strength);
+        }
       } else if (a == "--ai-detail") {
-        std::string v; if (next_val(v)) cli_ai_detail = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.0f);
+        std::string v;
+        if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-detail requires a number in [0.0, 1.0]");
+        double detail = 0.0;
+        if (!parse_strict_double_range(v.c_str(), 0.0, 1.0, detail)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--ai-detail needs a finite number in [0.0, 1.0]");
+        }
+        cli_ai_detail = float(detail);
       } else if (a == "--ai-upscale") {
         std::string v;
         if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--ai-upscale requires 2 or 4");
-        int sc = std::atoi(v.c_str());
-        if (sc != 2 && sc != 4) return fail_fast(kExitUsage, "INVALID_ARG", "--ai-upscale scale must be 2 or 4");
+        int64_t sc = 0;
+        if (!parse_strict_i64(v.c_str(), sc) || (sc != 2 && sc != 4)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--ai-upscale scale must be 2 or 4");
+        }
         cli_ai_upscale = uint32_t(sc);
       } else if (a == "--ai-upscale-sharpness") {
-        std::string v; if (next_val(v)) cli_ai_upscale_sharpness = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.0f);
+        std::string v;
+        if (!next_val(v)) {
+          return fail_fast(kExitUsage, "MISSING_ARG", "--ai-upscale-sharpness requires a number in [0.0, 1.0]");
+        }
+        double sharp = 0.0;
+        if (!parse_strict_double_range(v.c_str(), 0.0, 1.0, sharp)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--ai-upscale-sharpness needs a finite number in [0.0, 1.0]");
+        }
+        cli_ai_upscale_sharpness = float(sharp);
       } else if (a == "--ai-cache-mb" || a == "--ai-idle-sec") {
         std::string v;
         if (!next_val(v)) {
           return fail_fast(kExitUsage, "MISSING_ARG", a + " requires a non-negative integer");
         }
-        char* endp = nullptr;
-        const long long n = std::strtoll(v.c_str(), &endp, 10);
-        if (v.empty() || (endp && *endp) || n < 0) {
+        int64_t n = 0;
+        if (!parse_strict_i64_range(v.c_str(), 0, INT64_MAX, n)) {
           return fail_fast(kExitUsage, "INVALID_ARG", a + " needs a non-negative integer");
         }
         if (a == "--ai-cache-mb") cli_ai_cache_mb = n;
@@ -296,8 +367,8 @@ int run_render(int argc, char** argv) {
       } else if (a == "--session") {
         if (!next_val(session_name)) return fail_fast(kExitUsage, "MISSING_ARG", "--session requires a session name");
       } else if (a == "--serve-session") {
-        // Warm-session listener: this process becomes the resident Metal engine
-        // that `render --session <name>` talks to. Spawned by daemon_request().
+        // WHY: this process becomes the resident Metal engine that
+        // WHY: `render --session <name>` talks to. Spawned by session_request().
         if (!next_val(serve_session)) return fail_fast(kExitUsage, "MISSING_ARG", "--serve-session requires a session name");
       } else if (a == "--live-push") {
         live_push = true;
@@ -316,7 +387,13 @@ int run_render(int argc, char** argv) {
       } else if (a == "--auto-grade") {
         auto_grade = true;
       } else if (a == "--impact") {
-        std::string v; if (next_val(v)) look_impact = std::clamp(float(std::atof(v.c_str())), 0.0f, 1.25f);
+        std::string v;
+        if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--impact requires a number in [0.0, 1.25]");
+        double impact = 0.0;
+        if (!parse_strict_double_range(v.c_str(), 0.0, 1.25, impact)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--impact needs a finite number in [0.0, 1.25]");
+        }
+        look_impact = float(impact);
       } else if (a == "--write-grade") {
         if (!next_val(cli_write_grade)) return fail_fast(kExitUsage, "MISSING_ARG", "--write-grade requires an output .btgrade path");
       } else if (a == "--hdr-gainmap") {
@@ -324,12 +401,28 @@ int run_render(int argc, char** argv) {
       } else if (a == "--hdr-pq") {
         cli_hdr_pq = true;
       } else if (a == "--hdr-headroom") {
-        std::string v; if (next_val(v)) cli_hdr_headroom = std::clamp(float(std::atof(v.c_str())), 0.5f, 4.0f);
+        std::string v;
+        if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--hdr-headroom requires a number in [0.5, 4.0]");
+        double headroom = 0.0;
+        if (!parse_strict_double_range(v.c_str(), 0.5, 4.0, headroom)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--hdr-headroom needs a finite number in [0.5, 4.0]");
+        }
+        cli_hdr_headroom = float(headroom);
       } else if (a == "--auto-lens") {
         cli_auto_lens = true;
       } else if (a == "--no-fusion") { enable_fusion = false;
       } else if (a == "--quality") {
-        std::string v; if (next_val(v)) jpeg_quality = std::clamp(float(std::atof(v.c_str())), 0.01f, 1.0f);
+        std::string v;
+        if (!next_val(v)) {
+          return fail_fast(kExitUsage, "MISSING_ARG", "--quality requires a number in [0.01, 1.0] or [1, 100]");
+        }
+        double q = 0.0;
+        if (!parse_strict_double_range(v.c_str(), 0.01, 100.0, q)) {
+          return fail_fast(kExitUsage, "INVALID_ARG", "--quality needs a finite number in [0.01, 1.0] or [1, 100]");
+        }
+        // WHY: the flag has always accepted both a JPEG fraction (0.98) and a
+        // WHY: percentage (92); any value above 1 is a percentage.
+        jpeg_quality = float(q > 1.0 ? q / 100.0 : q);
       } else if (!a.empty() && a[0] != '-') {
         pos.push_back(a);
       } else if (!a.empty() && a[0] == '-') {
@@ -354,8 +447,8 @@ int run_render(int argc, char** argv) {
           cli_ai_idle_sec >= 0 ? uint64_t(cli_ai_idle_sec) : cur.idle_sec);
     }
 
-    // Warm-session listener: bind the socket, then serve forever. This is the
-    // ONLY resident process Blazingtable has; there is no separate daemon binary.
+    // WHY: the warm-session listener is the ONLY resident process Blazingtable
+    // WHY: has; there is no separate daemon binary.
     if (!serve_session.empty()) {
       bt::MetalEngine eng;
       std::string derr;
@@ -366,15 +459,38 @@ int run_render(int argc, char** argv) {
       shared_state.enable_fusion = true;
       std::string shared_raw_path;
       std::mutex shared_mutex;
-      bt::DaemonServer server(&eng, &shared_state, &shared_raw_path, &shared_mutex);
-      g_warm_server = &server;
-      std::signal(SIGINT, on_warm_signal);
-      std::signal(SIGTERM, on_warm_signal);
+      bt::SessionHost server(&eng, &shared_state, &shared_raw_path, &shared_mutex);
+      if (::pipe(g_warm_signal_pipe) != 0) {
+        return fail_fast(kExitFailure, "SIGNAL_PIPE_FAILED", std::strerror(errno));
+      }
+      ::fcntl(g_warm_signal_pipe[0], F_SETFD, FD_CLOEXEC);
+      ::fcntl(g_warm_signal_pipe[1], F_SETFD, FD_CLOEXEC);
+      ::fcntl(g_warm_signal_pipe[1], F_SETFL, O_NONBLOCK);
+      install_warm_signal(SIGINT, on_warm_signal);
+      install_warm_signal(SIGTERM, on_warm_signal);
       std::signal(SIGPIPE, SIG_IGN);
       if (!server.start(serve_session, derr)) {
         return fail_fast(kExitFailure, "SESSION_BIND_FAILED", derr);
       }
-      server.run_blocking();
+      // SAFETY: the main thread owns the shutdown: it sleeps in poll() on the
+      // SAFETY: self-pipe the handler writes to, then runs stop() here where
+      // SAFETY: joining the worker thread is safe. The handler itself only sets a
+      // SAFETY: sig_atomic_t flag, so it never touches the listener or its locks.
+      while (!g_warm_signal_received && server.is_running()) {
+        struct pollfd pfd { g_warm_signal_pipe[0], POLLIN, 0 };
+        const int pr = ::poll(&pfd, 1, 250);
+        if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+          char drained[64];
+          while (::read(g_warm_signal_pipe[0], drained, sizeof(drained)) > 0) {}
+          break;
+        }
+        if (pr < 0 && errno != EINTR) break;
+      }
+      server.stop();
+      ::close(g_warm_signal_pipe[0]);
+      ::close(g_warm_signal_pipe[1]);
+      g_warm_signal_pipe[0] = -1;
+      g_warm_signal_pipe[1] = -1;
       return kExitOk;
     }
 
@@ -386,7 +502,7 @@ int run_render(int argc, char** argv) {
     if (daemon_stop) {
       std::string sname = session_name.empty() ? "default" : session_name;
       std::string resp, derr;
-      if (!bt::daemon_request(sname, "{\"cmd\":\"shutdown\"}", resp, derr, false)) {
+      if (!bt::session_request(sname, "{\"cmd\":\"shutdown\"}", resp, derr, false)) {
         return fail_fast(kExitUsage, "SESSION_NOT_RUNNING", derr);
       }
       if (log_json) emit_json(resp + "\n");
@@ -412,7 +528,7 @@ int run_render(int argc, char** argv) {
           << ",\"base_dir\":\"" << bt::json_escape(base_dir) << "\""
           << ",\"edit_json_text\":\"" << bt::json_escape(edit_txt) << "\"}";
       std::string resp;
-      if (!bt::daemon_request(session_name, req.str(), resp, derr, false)) {
+      if (!bt::session_request(session_name, req.str(), resp, derr, false)) {
         return fail_fast(kExitUsage, "LIVE_PUSH_FAILED", derr);
       }
       std::cout << resp << "\n";
@@ -612,7 +728,7 @@ int run_render(int argc, char** argv) {
           << ",\"ai_mask_overlay\":\"" << bt::json_escape(cli_ai_mask_overlay) << "\""
           << "}";
       std::string resp;
-      if (!bt::daemon_request(session_name, req.str(), resp, derr, true)) {
+      if (!bt::session_request(session_name, req.str(), resp, derr, true)) {
         return fail_fast(kExitFailure, "DAEMON_ERROR", derr);
       }
       if (log_json) {

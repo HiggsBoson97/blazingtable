@@ -272,6 +272,42 @@ struct DarkroomToastBanner: View {
     }
 }
 
+/// Surfaces a recoverable launch failure (module catalogue, Studio Kernel) once instead of
+/// trapping. The affected feature is unavailable; the rest of the darkroom stays usable.
+struct StartupIssueBanner: View {
+    let issues: [String]
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: BTSpace.sm) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(BTTheme.accentAmber)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Startup issue")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(BTTheme.textPrimary)
+                ForEach(issues, id: \.self) { issue in
+                    Text(issue)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(BTTheme.textSecondary)
+                        .lineLimit(3)
+                }
+            }
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(BTTheme.textSecondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, BTSpace.lg)
+        .padding(.vertical, BTSpace.sm)
+        .btCapsule(fill: BTTheme.panelSurface.opacity(0.96))
+        .shadow(color: Color.black.opacity(0.35), radius: 12, y: 4)
+    }
+}
+
 // MARK: - Root SwiftUI Darkroom View
 
 struct BlazingtableRootView: View {
@@ -308,6 +344,14 @@ struct BlazingtableRootView: View {
                 ExportProofSheet(doc: doc)
                     .transition(.opacity)
                     .zIndex(50)
+            }
+
+            if !doc.startupIssues.isEmpty {
+                StartupIssueBanner(issues: doc.startupIssues) { doc.startupIssues.removeAll() }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, 84)
+                    .transition(.opacity)
+                    .zIndex(60)
             }
         }
         .animation(.easeOut(duration: 0.14), value: doc.showCommandPalette)

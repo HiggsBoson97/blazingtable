@@ -17,7 +17,7 @@ option(BLAZINGTABLE_NATIVE_CPU "Tune for host CPU (-mcpu=native)" OFF)
 # FP reassociation, which would silently delete NaN/Inf validation on the host side.
 # All heavy math runs in Metal 4 FP32 kernels, CoreML and Accelerate, so the host TUs
 # lose nothing. FP-sensitive TUs additionally pin -fno-fast-math below.
-set(COMMON_FLAGS -O3 -fno-fast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+set(COMMON_FLAGS -O3 -fno-fast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror=uninitialized)
 if(BLAZINGTABLE_NATIVE_CPU)
   list(APPEND COMMON_FLAGS -mcpu=native)
 else()
@@ -78,6 +78,8 @@ set(METAL_SCOPES_SRC       ${CMAKE_SOURCE_DIR}/src/metal/scopes_fp32.metal)
 set(METAL_LAYERDAG_SRC     ${CMAKE_SOURCE_DIR}/src/metal/layer_dag_fp32.metal)
 # P19 Track C: differentiable FP32 inverse-grading kernels (loss + grad + dE2000)
 set(METAL_DIFFGRADE_SRC    ${CMAKE_SOURCE_DIR}/src/metal/diff_grading_fp32.metal)
+# P20 Track B2: SAM 3.1 mask postprocess FP32 kernels (decode/union, edge band, JBF, guided, resize/rotate)
+set(METAL_SAM31_POST_SRC   ${CMAKE_SOURCE_DIR}/src/metal/sam31_postprocess_fp32.metal)
 set(METAL_P0_AIR           ${CMAKE_BINARY_DIR}/p0_fp32_kernels.air)
 set(METAL_AI_AIR           ${CMAKE_BINARY_DIR}/ai_fp32_kernels.air)
 set(METAL_MOD_AIR          ${CMAKE_BINARY_DIR}/modern_iops_fp32.air)
@@ -89,6 +91,7 @@ set(METAL_SCOPES_AIR       ${CMAKE_BINARY_DIR}/scopes_fp32.air)
 # P19 Track B & C
 set(METAL_LAYERDAG_AIR     ${CMAKE_BINARY_DIR}/layer_dag_fp32.air)
 set(METAL_DIFFGRADE_AIR    ${CMAKE_BINARY_DIR}/diff_grading_fp32.air)
+set(METAL_SAM31_POST_AIR   ${CMAKE_BINARY_DIR}/sam31_postprocess_fp32.air)
 set(METAL_LIB              ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
 
 set(METAL_INC_FLAGS -I ${CMAKE_SOURCE_DIR}/src -I ${CMAKE_SOURCE_DIR}/src/metal)
@@ -159,10 +162,18 @@ add_custom_command(
   COMMENT "Compiling Metal FP32 inverse-grading kernels (diff_grading_fp32.metal)"
 )
 
+# P20 Track B2 — SAM 3.1 postprocess FP32 kernels
+add_custom_command(
+  OUTPUT ${METAL_SAM31_POST_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_SAM31_POST_SRC} -o ${METAL_SAM31_POST_AIR}
+  DEPENDS ${METAL_SAM31_POST_SRC} ${METAL_GPU_UNIFORMS_HDR} ${METAL_POINTWISE_HDR}
+  COMMENT "Compiling Metal FP32 SAM 3.1 postprocess kernels (sam31_postprocess_fp32.metal)"
+)
+
 add_custom_command(
   OUTPUT ${METAL_LIB}
-  COMMAND xcrun metallib ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} ${METAL_LAYERDAG_AIR} ${METAL_DIFFGRADE_AIR} -o ${METAL_LIB}
-  DEPENDS ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} ${METAL_LAYERDAG_AIR} ${METAL_DIFFGRADE_AIR}
+  COMMAND xcrun metallib ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} ${METAL_LAYERDAG_AIR} ${METAL_DIFFGRADE_AIR} ${METAL_SAM31_POST_AIR} -o ${METAL_LIB}
+  DEPENDS ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} ${METAL_LAYERDAG_AIR} ${METAL_DIFFGRADE_AIR} ${METAL_SAM31_POST_AIR}
   COMMENT "Linking spatial_kernels.metallib"
 )
 
@@ -174,14 +185,19 @@ add_library(blazingtable_core STATIC
   src/core/camera_profiles.cpp
   src/core/raster_mask_loader.mm
   src/core/dng_color.cpp
-  src/core/module_catalog.cpp
+  src/core/module_catalog.cpp            # P20 W2: canonical registry entry point
+  src/core/module_catalog_ops.cpp        # P20 W2: canonical OpSpec table + per-op param helpers
+  src/core/module_catalog_codec.cpp      # P20 W2: numeric + mask/state serialization and parsing
+  src/core/module_catalog_validate.cpp   # P20 W2: type validation + declarative op parsing
+  src/core/module_catalog_lower.cpp      # P20 W2: coordinate transforms + edit-spec lowering
+  src/core/module_catalog_schema.cpp     # P20 W2: op/mask schema JSON emission
   src/core/layer_dag.cpp    # P19 Track B: unlimited multi-instance compiled layer DAG
   src/core/spline_lut.cpp   # P18 Track B: monotone + periodic spline LUT baker
   src/core/btgrade_codec.cpp
   src/core/diff_grader.cpp
   src/core/json.h
   src/core/lut_loader.cpp
-  src/core/daemon.mm
+  src/studio/session_host.mm
   src/core/scene_intel.mm
   # P18 Track A — cross-photo sensor dust radar
   src/core/dust_radar.mm
@@ -190,13 +206,30 @@ add_library(blazingtable_core STATIC
   src/studio/studio_store.cpp
   src/studio/btgrade_boundary.cpp
   src/studio/studio_kernel.mm
+  src/studio/studio_json.mm
+  src/studio/studio_source.mm
+  src/studio/studio_graph.mm
+  src/studio/studio_handlers_core.mm
+  src/studio/studio_handlers_media.mm
   src/studio/studio_capi.mm
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
+  # WHY: P20 W2 audit Medium #15 — the 3.6k-line engine monolith is split into cohesive units;
+  # WHY: every unit compiles under COMMON_FLAGS (-fno-fast-math) like the rest of the core lib.
+  src/metal/metal_engine_helpers.mm
+  src/metal/metal_engine_lifecycle.mm
+  src/metal/metal_engine_masks.mm
+  src/metal/metal_engine_dag.mm
+  src/metal/metal_engine_color.mm
+  src/metal/metal_engine_retouch.mm
+  src/metal/metal_engine_spatial.mm
   src/silicon/ai_residency.mm
   src/silicon/ane_engine.mm
   src/silicon/clip_bpe_tokenizer.cpp
   src/silicon/feature_cache.mm
+  src/silicon/sam31_tensor_utils.mm
+  src/silicon/sam31_cache_codec.mm
+  src/silicon/sam31_models.mm
   src/silicon/sam31_mask_engine.mm
   src/silicon/model_manager.mm
   src/silicon/neural_denoise_sr.mm

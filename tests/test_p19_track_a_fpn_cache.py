@@ -55,10 +55,17 @@ def run(cmd, timeout: int = 900, env=None):
     return p.returncode, p.stdout, p.stderr
 
 
-def json_or_empty(text: str):
+def json_strict(text: str, label: str):
+    """Strictly parses a CLI JSON payload; a malformed payload fails the suite.
+
+    Never degrades to `{}`: swallowing the exception would report the missing
+    field as "not implemented" instead of "the binary emitted non-JSON".
+    """
     try:
         return json.loads(text)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - the payload + exception ARE the detail
+        check(f"{label}_json_payload_parses", False,
+              f"{type(exc).__name__}: {exc} | payload={text[:200]!r}")
         return {}
 
 
@@ -106,7 +113,7 @@ def test_store_contract(tmp: Path) -> None:
                BLAZINGTABLE_BTCACHE_DIR=str(cache_dir),
                BLAZINGTABLE_BTCACHE_BUDGET_MB="2")
     rc, out, err = run([CLI, "cache", "selftest", "--json"], timeout=120, env=env)
-    doc = json_or_empty(out)
+    doc = json_strict(out, "cache_selftest")
     checks = doc.get("checks") or []
     failed = [c for c in checks if not c.get("ok")]
     check("store_selftest_passes_all_checks",
@@ -128,7 +135,7 @@ def test_store_contract(tmp: Path) -> None:
         check(f"store_selftest_covers_{required}", required in names)
 
     rc, out, err = run([CLI, "cache", "status", "--json"], env=env)
-    st = json_or_empty(out)
+    st = json_strict(out, "cache_status")
     fc = st.get("feature_cache") or {}
     check("cache_status_budget_env_override",
           rc == 0 and st.get("ok") is True and fc.get("budget_bytes") == 2 * 1024 * 1024,
@@ -141,24 +148,24 @@ def test_store_contract(tmp: Path) -> None:
 
     dis_env = dict(env, BLAZINGTABLE_FEATURE_CACHE="0")
     rc, out, err = run([CLI, "cache", "status", "--json"], env=dis_env)
-    fc_dis = (json_or_empty(out).get("feature_cache") or {})
+    fc_dis = (json_strict(out, "cache_status_disabled").get("feature_cache") or {})
     check("cache_disable_env_flag", rc == 0 and fc_dis.get("enabled") is False,
           out[:200])
 
     rc, out, err = run([CLI, "cache", "evict", "--all", "--json"], env=env)
-    ev = json_or_empty(out)
+    ev = json_strict(out, "cache_evict_all")
     check("cache_evict_all_cli", rc == 0 and ev.get("ok") is True and ev.get("evicted") == 0,
           out[:200])
 
     rc, out, err = run([CLI, "cache", "verify", "--json"], env=env)
-    vr = json_or_empty(out)
+    vr = json_strict(out, "cache_verify")
     check("cache_verify_cli", rc == 0 and vr.get("ok") is True and vr.get("corrupt_removed") == 0,
           out[:200])
 
 
 def test_describe_and_rpc_surface(tmp: Path) -> None:
     rc, out, err = run([CLI, "agent", "--describe"], timeout=60)
-    doc = json_or_empty(out)
+    doc = json_strict(out, "agent_describe")
     methods = {m.get("method"): m for m in doc.get("methods", [])}
     for name in ("ai.cache_precompute", "ai.cache_status", "ai.cache_evict"):
         check(f"describe_lists_{name.replace('.', '_')}", name in methods, f"rc={rc} {err[-160:]}")
@@ -179,14 +186,14 @@ def test_describe_and_rpc_surface(tmp: Path) -> None:
     rc, out, err = run([CLI, "agent", "--store", store, "--rpc",
                         '{"jsonrpc":"2.0","id":1,"method":"ai.cache_status","params":{}}'],
                        timeout=60, env=env)
-    res = (json_or_empty(out).get("result") or {})
+    res = (json_strict(out, "rpc_cache_status").get("result") or {})
     check("rpc_ai_cache_status_reports_feature_cache",
           rc == 0 and "feature_cache" in res and "ai_cache" in res,
           out[:240])
     rc, out, err = run([CLI, "agent", "--store", store, "--rpc",
                         '{"jsonrpc":"2.0","id":2,"method":"ai.cache_evict","params":{"all":true}}'],
                        timeout=60, env=env)
-    res = (json_or_empty(out).get("result") or {})
+    res = (json_strict(out, "rpc_cache_evict").get("result") or {})
     check("rpc_ai_cache_evict_all", rc == 0 and res.get("evicted") == 0 and "feature_cache" in res,
           out[:240])
 
@@ -200,7 +207,7 @@ def render_mask(src: Path, out_png: Path, mask_png: Path, cache_dir: Path,
                         "--no-grade-autoload", "--vp", f"{vp[0]}x{vp[1]}",
                         "--ai-mask", "subject", "--ai-mask-out", str(mask_png),
                         "--log-json"], timeout=900, env=env)
-    doc = json_or_empty(out)
+    doc = json_strict(out, "render_mask")
     return rc, doc, err
 
 
@@ -331,7 +338,7 @@ def test_real_feature_cache(tmp: Path) -> None:
 
     rc, out, err = run([CLI, "cache", "status", "--json"],
                        env=dict(os.environ, BLAZINGTABLE_BTCACHE_DIR=str(cache_dir)))
-    st = json_or_empty(out).get("feature_cache") or {}
+    st = json_strict(out, "cache_status_after").get("feature_cache") or {}
     check("cache_status_counts_entries_after_real_run",
           rc == 0 and st.get("entries", 0) >= 5
           and st.get("bytes", 0) > 108 * 1024 * 1024 and str(cache_dir) not in out,
@@ -339,7 +346,7 @@ def test_real_feature_cache(tmp: Path) -> None:
 
     rc, out, err = run([CLI, "cache", "verify", "--json"],
                        env=dict(os.environ, BLAZINGTABLE_BTCACHE_DIR=str(cache_dir)))
-    vr = json_or_empty(out)
+    vr = json_strict(out, "cache_verify_real_entries")
     check("cache_verify_real_entries_clean",
           rc == 0 and vr.get("ok") is True and vr.get("corrupt_removed") == 0,
           out[:200])
@@ -370,7 +377,7 @@ def test_rpc_precompute(tmp: Path) -> None:
         proc.stdin.write(json.dumps(req) + "\n")
         proc.stdin.flush()
         line = proc.stdout.readline()
-        return json_or_empty(line)
+        return json_strict(line, f"rpc_{method.replace('.', '_')}")
 
     try:
         r = rpc("doc.open", {"doc": "precomp", "path": str(frame)})
@@ -428,7 +435,7 @@ def test_exif_orientation_with_feature_cache(tmp: Path) -> None:
                                "--out-ext", "png", "--bpp", "8", "--ai-mask", "subject",
                                "--ai-mask-out", str(mask), "--overwrite", "--log-json"],
                               timeout=900, env=env)
-        return rc, json_or_empty(stdout), err
+        return rc, json_strict(stdout, f"render_orient_{uw}x{uh}"), err
 
     masks = {}
     for orient in (1, 3, 6, 8):

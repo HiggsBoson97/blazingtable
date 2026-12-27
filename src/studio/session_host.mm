@@ -1,4 +1,5 @@
-#import "core/daemon.h"
+#import "studio/session_host.h"
+
 #import "core/btgrade_codec.h"
 #import "core/module_catalog.h"
 #import "core/scene_intel.h"
@@ -14,21 +15,37 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <mach-o/dyld.h>
 #include <poll.h>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 
 namespace bt {
 
-static std::string sanitize_session(const std::string& s) {
+namespace {
+
+/// Bytes a single NDJSON frame (request or response) may carry before the link
+/// rejects it with a structured error instead of buffering unbounded memory.
+constexpr size_t kMaxFrameBytes = 16 * 1024 * 1024;
+constexpr int kRequestReadTimeoutMs = 15000;
+constexpr int kResponseReadTimeoutMs = 60000;
+constexpr int kSpawnWaitPolls = 400;
+constexpr useconds_t kSpawnWaitStepUs = 10000;
+
+enum class LineStatus { Ok, TooLarge, Closed };
+
+std::string sanitize_session(const std::string& s) {
   std::string out;
   for (char c : s) {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -41,12 +58,7 @@ static std::string sanitize_session(const std::string& s) {
   return out;
 }
 
-std::string daemon_socket_path(const std::string& session_name) {
-  return "/tmp/blazingtable_" + std::to_string(unsigned(getuid())) + "_" +
-         sanitize_session(session_name) + ".sock";
-}
-
-static bool write_all(int fd, const char* data, size_t len) {
+bool write_all(int fd, const char* data, size_t len) {
   size_t off = 0;
   while (off < len) {
     ssize_t n = ::send(fd, data + off, len - off, 0);
@@ -59,29 +71,40 @@ static bool write_all(int fd, const char* data, size_t len) {
   return true;
 }
 
-static bool read_line(int fd, std::string& out, int timeout_ms = 30000) {
+/// Reads one NDJSON line. With `partial_is_ok` a peer that closes or stalls
+/// mid-frame still hands back the bytes it sent, so the listener can answer with
+/// a structured parse error instead of dropping the connection silently.
+LineStatus read_line(int fd, std::string& out, int timeout_ms, bool partial_is_ok) {
   out.clear();
   char buf[4096];
   while (true) {
     struct pollfd pfd { fd, POLLIN, 0 };
-    int pr = ::poll(&pfd, 1, timeout_ms);
-    if (pr <= 0) return false;
-    ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) continue;
-      return !out.empty();
+    const int pr = ::poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) {
+      if (pr < 0 && errno == EINTR) continue;
+      return (partial_is_ok && !out.empty()) ? LineStatus::Ok : LineStatus::Closed;
+    }
+    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return (partial_is_ok && !out.empty()) ? LineStatus::Ok : LineStatus::Closed;
+    }
+    if (n == 0) {
+      return (partial_is_ok && !out.empty()) ? LineStatus::Ok : LineStatus::Closed;
     }
     for (ssize_t i = 0; i < n; ++i) {
-      if (buf[i] == '\n') return true;
+      if (buf[i] == '\n') return LineStatus::Ok;
       out.push_back(buf[i]);
     }
-    if (out.size() > 16 * 1024 * 1024) return false;
+    if (out.size() > kMaxFrameBytes) return LineStatus::TooLarge;
   }
 }
 
-static int connect_unix(const std::string& path) {
+int connect_unix(const std::string& path) {
   int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) return -1;
+  int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
   struct sockaddr_un addr {};
   addr.sun_family = AF_UNIX;
   if (path.size() >= sizeof(addr.sun_path)) {
@@ -96,9 +119,10 @@ static int connect_unix(const std::string& path) {
   return fd;
 }
 
-// A warm session is just `blazingtable agent --serve --session <name>`: the
-// binary re-executes ITSELF (no second executable exists on disk).
-static std::string locate_daemon_binary() {
+/// WHY: a warm session is this binary re-executed as
+/// `blazingtable render --serve-session` — there is no second executable
+/// (`blazingtabled`) to install, ship or keep in sync.
+std::string locate_runtime_binary() {
   uint32_t sz = 0;
   _NSGetExecutablePath(nullptr, &sz);
   std::string exe(sz, '\0');
@@ -106,37 +130,76 @@ static std::string locate_daemon_binary() {
   return "blazingtable";
 }
 
-bool daemon_request(const std::string& session_name,
-                    const std::string& request_json_line,
-                    std::string& response_json_line,
-                    std::string& err,
-                    bool auto_spawn) {
-  const std::string spath = daemon_socket_path(session_name);
+/// Typed field readers for the NDJSON request payload.
+std::string ns_str(NSDictionary* d, NSString* k, const std::string& def = "") {
+  id v = d[k];
+  if ([v isKindOfClass:[NSString class]]) return std::string([(NSString*)v UTF8String]);
+  return def;
+}
+int32_t ns_int(NSDictionary* d, NSString* k, int32_t def = 0) {
+  id v = d[k];
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v intValue];
+  return def;
+}
+float ns_float(NSDictionary* d, NSString* k, float def = 0.0f) {
+  id v = d[k];
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v floatValue];
+  return def;
+}
+bool ns_bool(NSDictionary* d, NSString* k, bool def = false) {
+  id v = d[k];
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v boolValue];
+  return def;
+}
+
+}  // namespace
+
+std::string session_socket_path(const std::string& session_name) {
+  return "/tmp/blazingtable_" + std::to_string(unsigned(getuid())) + "_" +
+         sanitize_session(session_name) + ".sock";
+}
+
+bool session_request(const std::string& session_name,
+                     const std::string& request_json_line,
+                     std::string& response_json_line,
+                     std::string& err,
+                     bool auto_spawn) {
+  const std::string spath = session_socket_path(session_name);
   int fd = connect_unix(spath);
   if (fd < 0 && auto_spawn) {
-    const std::string dbin = locate_daemon_binary();
-    pid_t pid = ::fork();
+    const std::string dbin = locate_runtime_binary();
+    const pid_t pid = ::fork();
     if (pid == 0) {
       ::setsid();
-      int devnull = ::open("/dev/null", O_RDWR);
+      const int devnull = ::open("/dev/null", O_RDWR);
       if (devnull >= 0) {
         ::dup2(devnull, STDIN_FILENO);
         ::dup2(devnull, STDOUT_FILENO);
         ::dup2(devnull, STDERR_FILENO);
         if (devnull > 2) ::close(devnull);
       }
-      // ONE binary: the warm session is `blazingtable render --serve-session`,
-      // which owns the resident MetalEngine + PipeState. There is no
-      // `blazingtabled` executable to install, ship or keep in sync.
       ::execlp(dbin.c_str(), dbin.c_str(), "render", "--serve-session",
                session_name.c_str(), nullptr);
       _exit(127);
     }
-    // Wait up to 4 seconds for the warm session to initialize Metal & bind socket
-    for (int i = 0; i < 400; ++i) {
-      usleep(10000);
+    // SAFETY: reap the spawned listener when it dies before binding, so the
+    // SAFETY: caller reports the real failure instead of a silent 4 s wait.
+    int child_status = 0;
+    bool child_exited = false;
+    for (int i = 0; i < kSpawnWaitPolls; ++i) {
+      usleep(kSpawnWaitStepUs);
       fd = connect_unix(spath);
       if (fd >= 0) break;
+      if (pid > 0 && ::waitpid(pid, &child_status, WNOHANG) == pid) {
+        child_exited = true;
+        break;
+      }
+    }
+    if (fd < 0) {
+      err = child_exited
+                ? "Warm session '" + session_name + "' exited before binding " + spath
+                : "Failed to connect to warm session '" + session_name + "' (" + spath + ")";
+      return false;
     }
   }
   if (fd < 0) {
@@ -153,102 +216,193 @@ bool daemon_request(const std::string& session_name,
     err = "Failed to write request to the warm session";
     return false;
   }
-  if (!read_line(fd, response_json_line, 60000)) {
-    ::close(fd);
+  const LineStatus ls = read_line(fd, response_json_line, kResponseReadTimeoutMs, false);
+  ::close(fd);
+  if (ls == LineStatus::TooLarge) {
+    err = "Response from the warm session exceeds the 16 MiB frame limit";
+    return false;
+  }
+  if (ls != LineStatus::Ok) {
     err = "Timeout or EOF reading response from the warm session";
     return false;
   }
-  ::close(fd);
   return true;
 }
 
-DaemonServer::DaemonServer(MetalEngine* engine,
-                           PipeState* shared_state,
-                           std::string* shared_raw_path,
-                           std::mutex* shared_mutex,
-                           std::function<void()> on_state_updated)
+SessionHost::SessionHost(MetalEngine* engine,
+                         PipeState* shared_state,
+                         std::string* shared_raw_path,
+                         std::mutex* shared_mutex,
+                         std::function<void()> on_state_updated)
     : engine_(engine),
       state_(shared_state),
       raw_path_(shared_raw_path),
       mu_(shared_mutex),
       on_updated_(std::move(on_state_updated)) {}
 
-DaemonServer::~DaemonServer() { stop(); }
+SessionHost::~SessionHost() { stop(); }
 
-bool DaemonServer::start(const std::string& session_name, std::string& err) {
-  if (running_.load()) return true;
-  sock_path_ = daemon_socket_path(session_name);
-  ::unlink(sock_path_.c_str());
-
-  listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
-  if (listen_fd_ < 0) {
-    err = "socket(AF_UNIX) failed";
+bool SessionHost::start(const std::string& session_name, std::string& err) {
+  std::lock_guard<std::mutex> lk(lifecycle_mu_);
+  if (phase_.load() == SessionState::Running) return true;
+  if (phase_.load() != SessionState::Stopped) {
+    err = "Session host is already starting or stopping";
     return false;
   }
+  phase_.store(SessionState::Starting);
+  sock_path_ = session_socket_path(session_name);
+
+  Listener listener;
+  listener.sock_path = sock_path_;
+
+  auto fail = [&](const std::string& msg) {
+    if (listener.listen_fd >= 0) {
+      ::close(listener.listen_fd);
+      listener.listen_fd = -1;
+    }
+    // SAFETY: only the flock owner ever unlinks the socket, and only inside this
+    // SAFETY: failure path, so a live listener's socket can never be disturbed.
+    if (listener.owns_socket && !listener.sock_path.empty()) {
+      ::unlink(listener.sock_path.c_str());
+    }
+    if (listener.lock_fd >= 0) {
+      ::close(listener.lock_fd);
+      listener.lock_fd = -1;
+    }
+    phase_.store(SessionState::Stopped);
+    err = msg;
+    return false;
+  };
+
+  const std::string lock_path = sock_path_ + ".lock";
+  listener.lock_fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (listener.lock_fd < 0) {
+    const int e = errno;
+    listener.lock_fd = -1;
+    phase_.store(SessionState::Stopped);
+    err = "open(" + lock_path + ") failed: " + std::strerror(e);
+    return false;
+  }
+  // SAFETY: exactly one flock-protected host per session name; a live host keeps
+  // SAFETY: its lock, so a second host fails loudly instead of stealing the socket.
+  if (::flock(listener.lock_fd, LOCK_EX | LOCK_NB) != 0) {
+    const int e = errno;
+    ::close(listener.lock_fd);
+    listener.lock_fd = -1;
+    phase_.store(SessionState::Stopped);
+    err = (e == EWOULDBLOCK || e == EAGAIN)
+              ? "Session '" + session_name + "' is already served on " + sock_path_
+              : "flock(" + lock_path + ") failed: " + std::strerror(e);
+    return false;
+  }
+
+  struct stat st {};
+  if (::stat(sock_path_.c_str(), &st) == 0) {
+    // SAFETY: a socket that still accepts a connection belongs to a live listener
+    // SAFETY: (possibly a pre-lock binary); refuse to unlink it and fail loudly.
+    const int probe = connect_unix(sock_path_);
+    if (probe >= 0) {
+      ::close(probe);
+      return fail("A live listener is already serving " + sock_path_);
+    }
+    if (::unlink(sock_path_.c_str()) != 0 && errno != ENOENT) {
+      return fail("unlink(" + sock_path_ + ") failed: " + std::strerror(errno));
+    }
+  }
+
+  listener.listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (listener.listen_fd < 0) return fail("socket(AF_UNIX) failed");
   struct sockaddr_un addr {};
   addr.sun_family = AF_UNIX;
+  if (sock_path_.size() >= sizeof(addr.sun_path)) {
+    return fail("Session socket path is too long: " + sock_path_);
+  }
   std::strncpy(addr.sun_path, sock_path_.c_str(), sizeof(addr.sun_path) - 1);
-  if (::bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-    err = "bind(" + sock_path_ + ") failed: " + std::strerror(errno);
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-    return false;
+  if (::bind(listener.listen_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+    return fail("bind(" + sock_path_ + ") failed: " + std::strerror(errno));
   }
-  ::chmod(sock_path_.c_str(), 0600);
-  if (::listen(listen_fd_, 32) != 0) {
-    err = "listen failed";
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-    return false;
+  listener.owns_socket = true;
+  if (::chmod(sock_path_.c_str(), 0600) != 0) {
+    return fail("chmod(" + sock_path_ + ") failed: " + std::strerror(errno));
   }
-  running_.store(true);
-  thread_ = std::thread([this]() { accept_loop(); });
+  if (::listen(listener.listen_fd, 32) != 0) {
+    return fail(std::string("listen failed: ") + std::strerror(errno));
+  }
+
+  int wake[2] = {-1, -1};
+  if (::pipe(wake) != 0) return fail(std::string("pipe failed: ") + std::strerror(errno));
+  ::fcntl(wake[0], F_SETFD, FD_CLOEXEC);
+  ::fcntl(wake[1], F_SETFD, FD_CLOEXEC);
+  ::fcntl(wake[1], F_SETFL, O_NONBLOCK);
+  listener.wake_read_fd = wake[0];
+  wake_write_fd_ = wake[1];
+
+  phase_.store(SessionState::Running);
+  try {
+    thread_ = std::thread([this, listener]() mutable { worker_loop(listener); });
+  } catch (const std::exception& e) {
+    wake_write_fd_ = -1;
+    ::close(wake[1]);
+    ::close(wake[0]);
+    listener.wake_read_fd = -1;
+    return fail(std::string("failed to start session worker: ") + e.what());
+  }
   return true;
 }
 
-void DaemonServer::run_blocking() {
-  if (thread_.joinable()) thread_.join();
+void SessionHost::run_blocking() {
+  std::lock_guard<std::mutex> lk(lifecycle_mu_);
+  if (thread_.joinable() && std::this_thread::get_id() != thread_.get_id()) {
+    thread_.join();
+  }
 }
 
-void DaemonServer::stop() {
-  if (!running_.exchange(false)) return;
-  if (listen_fd_ >= 0) {
-    ::shutdown(listen_fd_, SHUT_RDWR);
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+void SessionHost::stop() {
+  std::lock_guard<std::mutex> lk(lifecycle_mu_);
+  const SessionState cur = phase_.load();
+  if (cur == SessionState::Running || cur == SessionState::Starting) {
+    phase_.store(SessionState::Stopping);
   }
+  // SAFETY: wake the worker through the self-pipe; the listener fd is owned by the
+  // SAFETY: worker thread and is never closed or reset from this side.
+  if (wake_write_fd_ >= 0) {
+    const char b = 1;
+    const ssize_t n = ::write(wake_write_fd_, &b, 1);
+    (void)n;
+  }
+  // SAFETY: the worker is joined unconditionally — a remote shutdown may already
+  // SAFETY: have ended its loop, and a joinable std::thread left unjoined would
+  // SAFETY: call std::terminate from its destructor.
   if (thread_.joinable()) {
-    if (std::this_thread::get_id() != thread_.get_id()) {
-      thread_.join();
-    } else {
+    if (std::this_thread::get_id() == thread_.get_id()) {
+      // impossible/ stop() is never invoked by the worker thread; detaching is the
+      // impossible/ only non-self-joining fallback if that ever changes.
       thread_.detach();
+    } else {
+      thread_.join();
     }
   }
-  if (!sock_path_.empty()) ::unlink(sock_path_.c_str());
+  if (wake_write_fd_ >= 0) {
+    ::close(wake_write_fd_);
+    wake_write_fd_ = -1;
+  }
+  phase_.store(SessionState::Stopped);
 }
 
-static std::string ns_str(NSDictionary* d, NSString* k, const std::string& def = "") {
-  id v = d[k];
-  if ([v isKindOfClass:[NSString class]]) return std::string([(NSString*)v UTF8String]);
-  return def;
-}
-static int32_t ns_int(NSDictionary* d, NSString* k, int32_t def = 0) {
-  id v = d[k];
-  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v intValue];
-  return def;
-}
-static float ns_float(NSDictionary* d, NSString* k, float def = 0.0f) {
-  id v = d[k];
-  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v floatValue];
-  return def;
-}
-static bool ns_bool(NSDictionary* d, NSString* k, bool def = false) {
-  id v = d[k];
-  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v boolValue];
-  return def;
+bool SessionHost::is_running() const {
+  return phase_.load() == SessionState::Running;
 }
 
-std::string DaemonServer::handle_request(const std::string& line, bool& out_should_shutdown) {
+SessionState SessionHost::state() const {
+  return phase_.load();
+}
+
+std::string SessionHost::socket_path() const {
+  std::lock_guard<std::mutex> lk(lifecycle_mu_);
+  return sock_path_;
+}
+
+std::string SessionHost::handle_request(const std::string& line, bool& out_should_shutdown) {
   @autoreleasepool {
     const double t0 = now_ms();
     NSData* data = [NSData dataWithBytes:line.data() length:line.size()];
@@ -260,7 +414,7 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
     NSDictionary* req = (NSDictionary*)parsed;
     const std::string cmd = ns_str(req, @"cmd");
 
-    std::lock_guard<std::mutex> lk(*mu_);
+    std::unique_lock<std::mutex> lk(*mu_);
 
     if (cmd == "ping") {
       std::ostringstream os;
@@ -278,7 +432,7 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
 
     if (cmd == "get_state") {
       std::string st_json = serialize_pipestate_to_json(*state_);
-      // Strip newlines for NDJSON framing
+      // WHY: strip newlines so the state stays one NDJSON frame
       for (char& c : st_json) if (c == '\n' || c == '\r') c = ' ';
       std::ostringstream os;
       os << "{\"ok\":true,\"raw_path\":\"" << json_escape(*raw_path_)
@@ -306,7 +460,12 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         }
         *state_ = std::move(next);
       }
-      if (on_updated_) on_updated_();
+      // SAFETY: the state-update callback runs with eng->mu released so a
+      // SAFETY: callback that reads engine state cannot deadlock this request.
+      if (on_updated_) {
+        lk.unlock();
+        on_updated_();
+      }
       const double wall_ms = now_ms() - t0;
       std::ostringstream os;
       os << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION
@@ -364,8 +523,8 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         st = PipeState{};
       }
 
-      // Render requests are self-contained: per-request flags never leak into
-      // the next photo or request.
+      // WHY: render requests are self-contained; per-request flags never leak
+      // WHY: into the next photo or request.
       st.upscale = ns_bool(req, @"upscale", false);
       st.enable_fusion = !ns_bool(req, @"no_fusion", false);
 
@@ -483,20 +642,20 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         *state_ = st;
       }
 
-      // Geometry and packing are derived exactly like the cold CLI path
-      // (src/cli/main.mm). The requested viewport is handed straight to the
-      // engine, which applies rawprepare crop + EXIF flip and only clamps the
-      // scale to 1:1 when `state.upscale` is false. Re-deriving an
-      // aspect-preserving bounding box here unconditionally clamped the scale
-      // to <= 1.0, so a requested 1280x960 upscale of a 640x480 frame came out
-      // 640x480 and the session output diverged from cold CLI output.
+      // WHY: geometry and packing are derived exactly like the cold CLI path
+      // WHY: (src/cli/render_cli.mm). The requested viewport is handed straight
+      // WHY: to the engine, which applies rawprepare crop + EXIF flip and only
+      // WHY: clamps the scale to 1:1 when `state.upscale` is false. Re-deriving
+      // WHY: an aspect-preserving bounding box here unconditionally clamped the
+      // WHY: scale to <= 1.0, so a requested 1280x960 upscale of a 640x480 frame
+      // WHY: came out 640x480 and diverged from cold CLI output.
       const std::string fmt_probe_path = output.empty() ? std::string("out.png") : output;
       const ExportFormat fmt = detect_export_format(fmt_probe_path, pack_16bit ? 16 : 8);
-      // HDR-PQ HEIC reads its source pixels as native uint16 PQ samples, so the
-      // pack stage must emit 16-bit even when the requested container is HEIC
-      // and `pack_16bit` was derived from png/tiff bpp alone. Packing 8-bit here
-      // fed byte-garbage into the PQ writer and the decoded HDR output differed
-      // from cold CLI output, which ORs in `state.colorout.hdr_pq`.
+      // WHY: HDR-PQ HEIC reads its source pixels as native uint16 PQ samples, so
+      // WHY: the pack stage must emit 16-bit even when the requested container is
+      // WHY: HEIC and `pack_16bit` came from png/tiff bpp alone. Packing 8-bit
+      // WHY: here fed byte-garbage into the PQ writer and the decoded HDR output
+      // WHY: diverged from cold CLI output, which ORs in `state.colorout.hdr_pq`.
       const bool pack16 = st.colorout.hdr_pq || pack_16bit ||
                           fmt == ExportFormat::PNG16 || fmt == ExportFormat::TIFF16;
 
@@ -559,18 +718,26 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
         }
       }
 
-      if (on_updated_ && live_sync) on_updated_();
+      // SAFETY: capture engine geometry before releasing eng->mu so the state
+      // SAFETY: update callback runs lock-free and the reply stays coherent.
+      const uint32_t final_out_w = engine_->output_width();
+      const uint32_t final_out_h = engine_->output_height();
+      const std::string final_raw_path = *raw_path_;
+      if (on_updated_ && live_sync) {
+        lk.unlock();
+        on_updated_();
+      }
 
       const double wall_ms = now_ms() - t0;
       std::ostringstream os;
       os << "{\"ok\":true,\"version\":\"" << BLAZINGTABLE_VERSION << "\""
          << ",\"session_warm\":true,\"raw_cache_hit\":" << (raw_cache_hit ? "true" : "false")
-         << ",\"input\":\"" << json_escape(*raw_path_) << "\""
+         << ",\"input\":\"" << json_escape(final_raw_path) << "\""
          << ",\"output\":\"" << json_escape(output) << "\""
          << ",\"fp32_pipeline\":true"
          << ",\"pack_16bit\":" << (pack16 ? "true" : "false")
-         << ",\"geometry\":{\"out_width\":" << engine_->output_width()
-         << ",\"out_height\":" << engine_->output_height() << "}"
+         << ",\"geometry\":{\"out_width\":" << final_out_w
+         << ",\"out_height\":" << final_out_h << "}"
          << ",\"audit\":{\"nan_count\":" << stats.nan_count
          << ",\"inf_count\":" << stats.inf_count << "}"
          << ",\"timing_ms\":{\"load\":" << t_load
@@ -580,8 +747,8 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
          << ",\"dispatches\":" << stats.dispatch_count
          << ",\"fused_ops\":" << stats.fused_ops_count
          << ",\"mask_passes\":" << stats.mask_passes
-           // The warm session shares the ONE process-wide Warm-AI residency
-         // cache, so the caller can see model hits/loads/evictions per frame.
+           // WHY: the warm session shares the ONE process-wide Warm-AI residency
+           // WHY: cache, so the caller sees model hits/loads/evictions per frame.
          << ",\"ai\":{\"mask_ms\":" << stats.ai_mask_ms
          << ",\"mask_image_encoder_ms\":" << stats.ai_mask_image_encoder_ms
          << ",\"mask_prompt_ms\":" << stats.ai_mask_prompt_ms
@@ -599,35 +766,61 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
     return "{\"ok\":false,\"code\":\"UNKNOWN_CMD\",\"error\":\"Unknown daemon cmd: " + json_escape(cmd) + "\"}";
   }
 }
-
-void DaemonServer::accept_loop() {
-  while (running_.load()) {
-    struct pollfd pfd { listen_fd_, POLLIN, 0 };
-    int pr = ::poll(&pfd, 1, 250);
-    if (pr <= 0) continue;
-    int cfd = ::accept(listen_fd_, nullptr, nullptr);
+void SessionHost::worker_loop(Listener listener) {
+  // SAFETY: every descriptor in `listener` (listener, self-pipe read end and the
+  // SAFETY: per-session lock) plus the socket file are owned by this thread only
+  // SAFETY: from here on: they are closed and the socket unlinked here, never in stop().
+  while (phase_.load() != SessionState::Stopping &&
+         phase_.load() != SessionState::Stopped) {
+    struct pollfd pfds[2] = {};
+    pfds[0].fd = listener.wake_read_fd;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = listener.listen_fd;
+    pfds[1].events = POLLIN;
+    const int pr = ::poll(pfds, 2, 250);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) continue;
+    // WHY: any readable/hangup event on the self-pipe is an orderly stop request.
+    if (pfds[0].revents != 0) break;
+    if ((pfds[1].revents & POLLIN) == 0) continue;
+    const int cfd = ::accept(listener.listen_fd, nullptr, nullptr);
     if (cfd < 0) continue;
+    int one = 1;
+    // WHY: a client that vanishes mid-reply must fail the send, not raise SIGPIPE
+    // WHY: in an embedded listener that never installs SIG_IGN for it.
+    ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 
     std::string req_line;
-    if (read_line(cfd, req_line, 15000)) {
-      bool should_shutdown = false;
-      std::string resp = handle_request(req_line, should_shutdown);
+    const LineStatus ls = read_line(cfd, req_line, kRequestReadTimeoutMs, true);
+    bool should_shutdown = false;
+    std::string resp;
+    if (ls == LineStatus::Ok) {
+      resp = handle_request(req_line, should_shutdown);
+    } else if (ls == LineStatus::TooLarge) {
+      resp = "{\"ok\":false,\"code\":\"BAD_FRAME\","
+             "\"error\":\"Request line exceeds the 16 MiB session frame limit\"}";
+    }
+    if (!resp.empty()) {
       resp.push_back('\n');
       write_all(cfd, resp.data(), resp.size());
-      ::close(cfd);
-      if (should_shutdown) {
-        running_.store(false);
-        break;
-      }
-    } else {
-      ::close(cfd);
     }
+    ::close(cfd);
+    if (should_shutdown) break;
   }
-  if (listen_fd_ >= 0) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+
+  phase_.store(SessionState::Stopping);
+  if (listener.listen_fd >= 0) ::close(listener.listen_fd);
+  if (listener.wake_read_fd >= 0) ::close(listener.wake_read_fd);
+  // SAFETY: the socket file is unlinked here only, while this host still holds the
+  // SAFETY: per-session flock, so no other host can own the path yet.
+  if (listener.owns_socket && !listener.sock_path.empty()) {
+    ::unlink(listener.sock_path.c_str());
   }
-  if (!sock_path_.empty()) ::unlink(sock_path_.c_str());
+  if (listener.lock_fd >= 0) ::close(listener.lock_fd);
+  phase_.store(SessionState::Stopped);
 }
 
 }  // namespace bt

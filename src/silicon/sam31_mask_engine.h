@@ -50,6 +50,28 @@ struct Sam31MaskResult {
   double disk_load_ms = 0.0;            // total warm .btcache read + verify + unpack time
   int32_t detection_count = 0;
   float max_score = 0.0f;
+  // ABI: additive sub-stage telemetry (appended, existing offsets unchanged).
+  double disk_reconstruct_ms = 0.0;     // MLMultiArray rebuild after .btcache bytes load
+  double text_enc_ms = 0.0;             // TextEncoder disk-cache lookup or live encode
+  double text_disk_cache_ms = 0.0;      // disk text-cache lookup + unpack time
+  double text_live_ms = 0.0;            // live TextEncoder acquire + inference + save
+  bool text_disk_cache_hit = false;
+  bool text_mem_cache_hit = false;
+  double detector_ms = 0.0;             // CoreML Detector predictionFromFeatures time
+  double decode_union_ms = 0.0;         // [1,200,288,288] FP16 logit sigmoid + union
+  double work_mask_ms = 0.0;            // prompt-stage work matte construction (BiRefNet union)
+  bool work_mask_gpu = false;
+  double refine_resize_ms = 0.0;        // total postprocess (refine + feather + resize/rotate)
+  double edge_band_ms = 0.0;            // 288^2 separable min/max edge band + active map
+  double refine_ms = 0.0;               // refine block (coarse blur + JBF / guided filter)
+  double guide_build_ms = 0.0;          // RGB guide downsample
+  double coarse_blur_ms = 0.0;          // resample + coarse support blur
+  double jbf_ms = 0.0;                  // joint bilateral band passes + gate
+  double guided_ms = 0.0;               // RGB guided filter
+  double feather_ms = 0.0;              // box feather
+  double resize_rotate_ms = 0.0;        // invert/clamp + bilinear resize + EXIF rotate
+  double gpu_upload_ms = 0.0;           // CPU->Unified-Memory buffer copies
+  bool metal_postprocess = false;       // postprocess ran on Metal 4 FP32 kernels
 };
 
 struct Sam31FeaturePrecomputeResult {
@@ -60,6 +82,7 @@ struct Sam31FeaturePrecomputeResult {
   double birefnet_ms = 0.0;
   double disk_load_ms = 0.0;
   double total_ms = 0.0;
+  double disk_reconstruct_ms = 0.0;  // ABI: additive
 };
 
 // 100% native Apple Silicon CoreML (MLComputeUnitsCPUAndGPU) SAM 3.1 + BiRefNet v2
