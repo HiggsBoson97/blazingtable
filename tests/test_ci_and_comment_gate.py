@@ -71,7 +71,9 @@ class TierClassifierTests(unittest.TestCase):
     def test_tier1_python_tooling_only(self):
         self.assertEqual(self.tier_of(["scripts/check_comment_gate.py"]), 1)
         self.assertEqual(self.tier_of(["tests/test_ci_and_comment_gate.py"]), 1)
-        self.assertEqual(self.tier_of(["tools/convert_v090_models.py"]), 1)
+        self.assertEqual(self.tier_of(["tools/convert_v090_models.py"]), 2)
+        self.assertEqual(self.tier_of(["tests/test_p18_integrated.py"]), 2)
+        self.assertEqual(self.tier_of(["scripts/check_repo_parity.py"]), 2)
         self.assertEqual(self.tier_of(["README.md", "scripts/check_ci_tier.py"]), 1)
 
     def test_tier2_native_build_workflow_and_unknown_paths(self):
@@ -164,6 +166,10 @@ class CommentGateRuleTests(unittest.TestCase):
             violations = check_comment_gate.evaluate_file("scripts/x.py", line + "\n", {1})
             self.assertEqual(len(violations), 1, line)
 
+    def test_python_triple_quotes_inside_strings_do_not_hide_comments(self):
+        for text in ("x = \"a'''b\"\n# increment counter\n", "pat = '\"\"\"'\n# increment counter\n"):
+            self.assertEqual(check_comment_gate.evaluate_file("scripts/x.py", text, {2}), [(2, "increment counter")])
+
     def test_shell_comment_rules(self):
         clean = "#!/bin/bash\n# SAFETY: rm only the temp dir\n"
         self.assertEqual(check_comment_gate.evaluate_file("scripts/x.sh", clean, {1, 2}), [])
@@ -203,7 +209,7 @@ class EndToEndCliTests(unittest.TestCase):
             self.assertIn("CI_TIER=0", proc.stdout)
             self.assertIn("tier=0", out_file.read_text())
 
-            commit(repo, {"scripts/tool.py": "print('ok')\n"}, "tooling only")
+            commit(repo, {"scripts/check_ci_tier.py": "print('ok')\n"}, "tooling only")
             proc = run_cli(repo, "scripts/check_ci_tier.py", "--base", "main", "--event", "pull_request")
             self.assertIn("CI_TIER=1", proc.stdout)
 
@@ -216,6 +222,14 @@ class EndToEndCliTests(unittest.TestCase):
 
             proc = run_cli(repo, "scripts/check_ci_tier.py", "--base", "no-such-ref", "--event", "pull_request")
             self.assertIn("CI_TIER=2", proc.stdout)
+
+    def test_comment_gate_unresolvable_base_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_repo(Path(tmp))
+            commit(repo, {"x.py": "x = 1\n"}, "initial")
+            proc = run_cli(repo, "scripts/check_comment_gate.py", "--base", "nonexistent-ref-xyz")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("COMMENT_GATE FAIL", proc.stdout)
 
     def test_comment_gate_cli_passes_tagged_diff_and_fails_narrating_diff(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -2,7 +2,7 @@
 """Fail-closed change-tier classifier for the Smart Adaptive Hybrid CI gate.
 
 Tier 0 — docs/metadata only: Markdown, LICENSE, .gitignore, design_system/**.
-Tier 1 — Python tooling only: scripts/**, tests/**, tools/** (.py/.md/.txt).
+Tier 1 — build-independent Python allowlist and tooling text files.
 Tier 2 — fail-closed default: everything else (src/**, third_party/**,
          bench/**, Formula/**, install.sh, Makefile, CMakeLists.txt,
          .github/workflows/**, unknown or ambiguous paths, an empty diff,
@@ -25,7 +25,8 @@ import sys
 TIER0_NAMES = {"LICENSE", ".gitignore"}
 TIER0_PREFIXES = ("design_system/",)
 TIER1_PREFIXES = ("scripts/", "tests/", "tools/")
-TIER1_SUFFIXES = (".py", ".md", ".txt")
+TIER1_PY_ALLOWLIST = {"scripts/check_ci_tier.py", "scripts/check_comment_gate.py",
+                      "tests/test_ci_and_comment_gate.py"}
 
 TIER0, TIER1, TIER2 = 0, 1, 2
 
@@ -39,7 +40,7 @@ def classify_path(path: str) -> int:
         return TIER2
     if p.endswith(".md") or p in TIER0_NAMES or p.startswith(TIER0_PREFIXES):
         return TIER0
-    if p.startswith(TIER1_PREFIXES) and p.endswith(TIER1_SUFFIXES):
+    if p in TIER1_PY_ALLOWLIST or (p.startswith(TIER1_PREFIXES) and p.endswith(".txt")):
         return TIER1
     return TIER2
 

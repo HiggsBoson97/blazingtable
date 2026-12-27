@@ -21,6 +21,9 @@ tests included.
 from __future__ import annotations
 
 import argparse
+import ast
+import io
+import tokenize
 import re
 import subprocess
 import sys
@@ -85,27 +88,24 @@ def scan_c_like(lines: list[str]):
 
 def scan_py(lines: list[str]):
     """Yield (line_no, kind, body) for `#` comments and docstring lines in Python."""
-    triple = None
-    for lineno, line in enumerate(lines, 1):
-        if triple is not None:
+    text = "\n".join(lines) + "\n"
+    tree = ast.parse(text)
+    doc_spans = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                doc_spans.append((first.lineno, first.end_lineno))
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type != tokenize.COMMENT:
+            continue
+        lineno, col = token.start
+        if lines[lineno - 1][:col].strip():
+            continue
+        if token.string.startswith("#!") or any(start <= lineno <= end for start, end in doc_spans):
             yield lineno, "doc", ""
-            if line.count(triple) % 2 == 1:
-                triple = None
-            continue
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("#!"):
-            yield lineno, "doc", ""
-            continue
-        opened = next((q for q in ('"""', "'''") if q in line), None)
-        if opened is not None:
-            yield lineno, "doc", ""
-            if line.count(opened) % 2 == 1:
-                triple = opened
-            continue
-        if stripped.startswith("#"):
-            yield lineno, "comment", stripped.lstrip("#")
+        else:
+            yield lineno, "comment", token.string.lstrip("#")
 
 
 def scan_sh(lines: list[str]):
@@ -199,17 +199,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head", default="HEAD", help="head ref")
     args = parser.parse_args(argv)
 
-    base = args.base
-    diff = added_lines(base, args.head)
-    if diff is None and base != "HEAD~1":
-        print(f"COMMENT_GATE NOTE base {base!r} unresolvable — falling back to HEAD~1")
-        base = "HEAD~1"
-        diff = added_lines(base, args.head)
+    diff = added_lines(args.base, args.head)
     if diff is None:
-        print(f"COMMENT_GATE SKIP no diff for base {base!r}")
-        return 0
+        print(f"COMMENT_GATE FAIL unresolvable base ref or diff: {args.base!r}")
+        return 1
 
-    files, scanned, violations = collect(diff)
+    try:
+        files, scanned, violations = collect(diff)
+    except (SyntaxError, tokenize.TokenError, IndentationError) as exc:
+        print(f"COMMENT_GATE FAIL Python parsing error: {exc}")
+        return 1
     for path, lineno, body in violations:
         print(f"{path}:{lineno}: untagged narrating comment: {body}")
     if violations:

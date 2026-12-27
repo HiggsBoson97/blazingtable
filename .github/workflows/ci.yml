@@ -39,7 +39,6 @@ jobs:
         run: python3 scripts/check_ci_tier.py --base "${DIFF_BASE}" --event "${GITHUB_EVENT_NAME}"
 
       - name: Diff-level comment gate ($0)
-        if: steps.base.outputs.ref != ''
         env:
           DIFF_BASE: ${{ steps.base.outputs.ref }}
         run: python3 scripts/check_comment_gate.py --base "${DIFF_BASE}"
