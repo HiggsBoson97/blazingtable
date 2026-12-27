@@ -18,6 +18,10 @@ enum class CacheCodec : uint32_t {
   /// recorded as `payload_offset` in the v2 header, so `mmap` + offset lands on
   /// a page-aligned address a zero-copy consumer can point at directly.
   RawAligned = 2u,
+  /// Write-only policy, never stored in a header: resolves per payload to `Lz4` when
+  /// LZ4 removes at least 1/8 of the bytes, otherwise to `RawAligned` at or above
+  /// `FeatureCache::kAutoAlignedMinBytes` and to `Raw` below it.
+  Auto = 3u,
 };
 
 /// How thoroughly `FeatureCache::get_mapped` re-reads an entry's payload bytes.
@@ -48,16 +52,20 @@ struct FeatureCacheOptions {
   bool enabled = true;
   /// Codec used for NEW entries; every codec stays readable regardless of it.
   CacheCodec codec = CacheCodec::Lz4;
+  /// True when `BLAZINGTABLE_BTCACHE_CODEC` carried a valid token: the operator override
+  /// pins every new entry to `codec` and beats a per-call `CacheCodec::Auto` request.
+  bool codec_env_override = false;
 };
 
-/// Stable lowercase token for a codec: `"raw"`, `"lz4"` or `"raw_aligned"`.
+/// Stable lowercase token for a codec: `"raw"`, `"lz4"`, `"raw_aligned"` or the
+/// `"auto"` write policy.
 const char* feature_cache_codec_name(CacheCodec codec);
 
 /// Resolves the store root, byte budget, codec and enable flag from the environment:
 ///   BLAZINGTABLE_BTCACHE_DIR          override the `.btcache` directory
 ///   BLAZINGTABLE_BTCACHE_BUDGET_MB    LRU byte budget in MiB (default 10240 = 10 GiB)
 ///   BLAZINGTABLE_BTCACHE_BUDGET_BYTES LRU byte budget in bytes (takes precedence)
-///   BLAZINGTABLE_BTCACHE_CODEC        `lz4` (default) or `raw_aligned`
+///   BLAZINGTABLE_BTCACHE_CODEC        `lz4` (default), `raw_aligned` or `auto`
 ///   BLAZINGTABLE_FEATURE_CACHE=0      disable disk feature caching for this process
 FeatureCacheOptions feature_cache_options_from_env();
 
@@ -114,11 +122,16 @@ class MappedEntry {
 /// `verify_and_repair`), auto-delete corrupt files, and stay inside a bounded LRU
 /// byte budget. Payloads are stored `COMPRESSION_LZ4` (default, v1 header) or
 /// uncompressed at a 16 KiB page-aligned offset (`CacheCodec::RawAligned`, v2 header),
-/// which `get_mapped()` serves as a zero-copy read-only view.
+/// which `get_mapped()` serves as a zero-copy read-only view; `CacheCodec::Auto` picks
+/// between the two per payload.
 class FeatureCache {
  public:
   /// Alignment of `raw_aligned` payloads inside a `.btcache` file (16 KiB page).
   static constexpr uint64_t kPayloadAlignment = 16384ull;
+
+  /// Payloads at or above 1 MiB are written `raw_aligned` by `CacheCodec::Auto` unless
+  /// LZ4 removes at least 1/8 of the bytes.
+  static constexpr size_t kAutoAlignedMinBytes = 1024u * 1024u;
 
   explicit FeatureCache(const FeatureCacheOptions& opts = feature_cache_options_from_env());
 
@@ -143,11 +156,23 @@ class FeatureCache {
                   double* out_load_ms = nullptr,
                   CacheVerify verify = CacheVerify::Full);
 
-  /// Atomically stores `payload` under `key`: `CacheCodec::RawAligned` writes a
-  /// page-aligned uncompressed payload, `CacheCodec::Lz4` compresses with LZ4 when it
-  /// shrinks the payload (falling back to unaligned raw when it does not), then the LRU
+  /// Atomically stores `payload` under `key` with `FeatureCacheOptions::codec`:
+  /// `RawAligned` writes a page-aligned uncompressed payload, `Lz4` compresses with LZ4
+  /// when it shrinks the payload (falling back to unaligned raw when it does not),
+  /// `Raw` writes it unaligned uncompressed, `Auto` chooses per payload, then the LRU
   /// byte budget is enforced.
   bool put(const std::string& key, const uint8_t* payload, size_t len, double* out_store_ms = nullptr);
+
+  /// Same as `put()`, but `codec` overrides the configured write codec for this entry.
+  /// `Auto` keeps LZ4 only when it removes at least 1/8 of the payload, so the large
+  /// incompressible tensors stay page-aligned and zero-copy readable while the small
+  /// compressible ones keep their 0.02x-0.5x disk footprint. A valid
+  /// `BLAZINGTABLE_BTCACHE_CODEC` token still wins over a per-call `Auto`.
+  bool put_with_codec(const std::string& key,
+                      const uint8_t* payload,
+                      size_t len,
+                      CacheCodec codec,
+                      double* out_store_ms = nullptr);
 
   /// Removes one entry.
   bool erase(const std::string& key);

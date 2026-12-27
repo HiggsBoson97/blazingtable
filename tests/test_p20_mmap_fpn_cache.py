@@ -1,23 +1,45 @@
-#!/usr/bin/env python3
-"""P20 B3 — 16 KiB page-aligned mmap FPN feature cache (raw_aligned codec + get_mapped).
+"""P20 W2 B3 — hybrid write codec, zero-copy mmap FPN consumer and non-owning records.
 
-CI-safe proofs (no model weights required). A focus probe is compiled from the real
-src/silicon/feature_cache.mm into a throwaway temp dir (zero repo artifacts) and asserts:
-  * byte-identical (0 LSB) round trip for lz4 and raw_aligned entries through BOTH
-    get() and get_mapped();
-  * cross-compatibility: an lz4 entry is readable via get_mapped() (owned copy, never a
-    fake mapped view) and a raw_aligned entry via get();
-  * every mapped pointer is 16 KiB page aligned and is_mapped()/codec()/checksum_verified()
-    describe the backing store honestly;
-  * fail-closed rejection (and no crash) for corrupt payload, truncated/short files,
-    trailing bytes, bad key, misaligned or overflowing payload_offset, v1 headers claiming
-    the aligned codec, raw/stored size mismatch and unknown version/codec;
-  * LRU byte-budget eviction with padded raw_aligned entries, over-budget refusal,
-    verify_and_repair on a mixed-codec store, MappedEntry move/reset/reuse lifetime;
-  * cache status JSON keeps codec and adds storage_codec / raw_aligned_entries /
-    mapped_hits / mapped_fallbacks while staying free of absolute paths;
-  * the locked CLI store contract (cache selftest), the strict A1 env budget validation
-    and the new env codec token validation still pass.
+CI-safe proofs (no model weights required). Two focus probes are compiled into a throwaway
+temp dir (zero repo artifacts):
+
+1. feature_cache probe (src/silicon/feature_cache.mm) asserts:
+   * byte-identical (0 LSB) round trip for lz4 and raw_aligned entries through BOTH
+     get() and get_mapped();
+   * the hybrid CacheCodec::Auto write policy: a >= 1 MiB incompressible payload is written
+     16 KiB page-aligned (raw_aligned, zero-copy mmap readable), a compressible payload
+     stays 0.02x-0.5x LZ4, a small incompressible one stays v1 raw, and a payload LZ4 only
+     shrinks by ~7% keeps the page-aligned view;
+   * a valid BLAZINGTABLE_BTCACHE_CODEC token (raw_aligned|lz4|auto) still beats a
+     per-call Auto request, and every codec/version stays readable;
+   * cross-compatibility: an lz4 entry is readable via get_mapped() (owned copy, never a
+     fake mapped view) and a raw_aligned entry via get();
+   * every mapped pointer is 16 KiB page aligned and is_mapped()/codec()/checksum_verified()
+     describe the backing store honestly;
+   * fail-closed rejection (and no crash) for corrupt payload, truncated/short files,
+     trailing bytes, bad key, misaligned or overflowing payload_offset, v1 headers claiming
+     the aligned codec, raw/stored size mismatch and unknown version/codec;
+   * LRU byte-budget eviction with padded raw_aligned entries, over-budget refusal,
+     verify_and_repair on a mixed-codec store, MappedEntry move/reset/reuse lifetime;
+   * cache status JSON keeps codec and adds storage_codec / raw_aligned_entries /
+     mapped_hits / mapped_fallbacks while staying free of absolute paths;
+   * the locked CLI store contract (cache selftest), the strict A1 env budget validation
+     and the env codec token validation (lz4|raw_aligned|auto) still pass.
+
+2. cache-codec probe (src/silicon/sam31_cache_codec.mm) asserts the BTFTNS1 record views:
+   * parse_tensor_record_views() returns non-owning views pointing straight into the
+     payload (8 magic + 4 count + 64 header = offset 76), element-aligned, with no copy;
+   * a fail-closed reject for bad magic, count 0 / >16, truncation, trailing byte, unknown
+     dtype, byte_len/shape mismatch, zero or overflowing byte_len, empty name, rank 0 / >8
+     and a misaligned record data pointer;
+   * multiarray_from_record_view() yields an MLMultiArray whose dataPointer IS the mapped
+     payload address (zero copies), whose backing pages are PROT_READ (vm_region), whose
+     values are bit-exact after the owner reference is dropped, and whose deallocator
+     releases the owner (mmap / decoded vector) exactly when the array is deallocated;
+   * the same contract for the LZ4 owned fallback (compressible payload);
+   * live on an M4 when the SAM 3.1 Detector weights are installed: predictionFromFeatures
+     over PROT_READ mmap-backed FPN arrays succeeds, and the mask output proves the read-only
+     pages were really consumed (all-1.0 vs all-0.0 fills give different mask sums).
 
 Live M4 microbenchmark (58.4 MB FP16 FPN slab: fpn_feat0[1,256,288,288],
 fpn_feat1[1,256,144,144], fpn_feat2[1,256,72,72], vis_pos[1,256,72,72]):
@@ -176,6 +198,14 @@ std::vector<uint8_t> compressible_payload(size_t n, uint32_t seed) {
   return out;
 }
 
+// Random bytes with one zeroed 64-byte block in twelve: LZ4 shrinks it by only ~7%,
+// i.e. inside the marginal band the Auto policy refuses to trade zero-copy for.
+std::vector<uint8_t> marginal_payload(size_t n, uint32_t seed) {
+  std::vector<uint8_t> out = random_bytes(n, seed ? seed : 0x51F15EEDu);
+  for (size_t i = 0; i + 64 <= n; i += 64 * 12) std::memset(out.data() + i, 0, 64);
+  return out;
+}
+
 double median(std::vector<double> v) {
   if (v.empty()) return 0.0;
   std::sort(v.begin(), v.end());
@@ -214,6 +244,15 @@ uint32_t read_header_version(const fs::path& p) {
   return version;
 }
 
+uint64_t read_header_stored(const fs::path& p) {
+  std::ifstream ifs(p, std::ios::binary);
+  char head[40] = {0};
+  ifs.read(head, sizeof(head));
+  uint64_t v = 0;
+  std::memcpy(&v, head + 32, 8);
+  return v;
+}
+
 uint64_t read_header_u64(const fs::path& p, size_t off) {
   std::ifstream ifs(p, std::ios::binary);
   char head[120] = {0};
@@ -221,6 +260,11 @@ uint64_t read_header_u64(const fs::path& p, size_t off) {
   uint64_t v = 0;
   std::memcpy(&v, head + off, 8);
   return v;
+}
+
+// The header's resolved payload offset for either on-disk version.
+uint64_t read_header_offset_v1(const fs::path& p) {
+  return read_header_version(p) == 2u ? read_header_u64(p, 108) : 108ull;
 }
 
 void write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
@@ -410,6 +454,116 @@ int main(int argc, char** argv) {
             std::memcmp(cl.data(), c.payload.data(), c.payload.size()) == 0);
     check("cross_raw_aligned_entry_readable_by_get_" + c.label,
         raw.get(kc, got_r) && got_r == c.payload);
+  }
+
+  // ------------------------------------------------------- hybrid write codec (Auto)
+  {
+    FeatureCacheOptions auto_opts;
+    auto_opts.root = (tmp / "store_auto").string();
+    auto_opts.codec = CacheCodec::Auto;
+    FeatureCache autofc(auto_opts);
+
+    FeatureCacheOptions ovr_raw_opts = auto_opts;
+    ovr_raw_opts.root = (tmp / "store_auto_ovr_raw").string();
+    ovr_raw_opts.codec = CacheCodec::RawAligned;
+    ovr_raw_opts.codec_env_override = true;
+    FeatureCache ovr_raw(ovr_raw_opts);
+
+    FeatureCacheOptions ovr_lz4_opts = auto_opts;
+    ovr_lz4_opts.root = (tmp / "store_auto_ovr_lz4").string();
+    ovr_lz4_opts.codec = CacheCodec::Lz4;
+    ovr_lz4_opts.codec_env_override = true;
+    FeatureCache ovr_lz4(ovr_lz4_opts);
+
+    // 4 MiB of noisy FP16: the byte texture real SAM FPN activations have, which LZ4
+    // cannot shrink, so Auto has to keep it page-aligned for the zero-copy mmap view.
+    const std::vector<uint8_t> big_fpn = smooth_fp16(128, 128, 128, 0xF00Du, 0.35f);
+    const std::string k_big = key_hex("auto_big_incompressible");
+    double put_big_ms = 0.0;
+    const bool put_big = autofc.put(k_big, big_fpn.data(), big_fpn.size(), &put_big_ms);
+    const fs::path p_big = tmp / "store_auto" / (k_big + ".btf");
+    MappedEntry mb;
+    const bool gm_big = autofc.get_mapped(k_big, mb);
+    check("auto_big_incompressible_is_raw_aligned",
+          put_big && read_header_version(p_big) == 2u && read_header_codec(p_big) == 2u &&
+              read_header_u64(p_big, 108) == kAlign && gm_big && mb.is_mapped() &&
+              mb.codec() == CacheCodec::RawAligned &&
+              (reinterpret_cast<uintptr_t>(mb.data()) % kAlign) == 0 &&
+              std::memcmp(mb.data(), big_fpn.data(), big_fpn.size()) == 0,
+          "ver=" + std::to_string(read_header_version(p_big)) + " codec=" +
+              std::to_string(read_header_codec(p_big)) + " offset=" +
+              std::to_string(read_header_u64(p_big, 108)) + " put_ms=" + std::to_string(put_big_ms));
+
+    const std::string k_cmp = key_hex("auto_compressible_1m");
+    const bool put_cmp = autofc.put_with_codec(k_cmp, medium_compressible.data(),
+                                               medium_compressible.size(), CacheCodec::Auto);
+    const fs::path p_cmp = tmp / "store_auto" / (k_cmp + ".btf");
+    MappedEntry mc;
+    const bool gm_cmp = autofc.get_mapped(k_cmp, mc);
+    check("auto_compressible_1m_stays_lz4",
+          put_cmp && read_header_version(p_cmp) == 1u && read_header_codec(p_cmp) == 1u &&
+              read_header_stored(p_cmp) < uint64_t(medium_compressible.size()) &&
+              read_header_offset_v1(p_cmp) == 108u,
+          "ver=" + std::to_string(read_header_version(p_cmp)) + " codec=" +
+              std::to_string(read_header_codec(p_cmp)) + " stored=" +
+              std::to_string(read_header_stored(p_cmp)));
+    check("auto_compressible_1m_reads_back_owned_byte_identical",
+          gm_cmp && mc.valid() && !mc.is_mapped() && mc.codec() == CacheCodec::Lz4 &&
+              mc.size() == medium_compressible.size() &&
+              std::memcmp(mc.data(), medium_compressible.data(), medium_compressible.size()) == 0);
+
+    const std::vector<uint8_t> small_rand = random_bytes(4096, 13u);
+    const std::string k_small = key_hex("auto_small_incompressible");
+    const bool put_small = autofc.put_with_codec(k_small, small_rand.data(), small_rand.size(),
+                                                 CacheCodec::Auto);
+    const fs::path p_small = tmp / "store_auto" / (k_small + ".btf");
+    check("auto_small_incompressible_is_v1_raw",
+          put_small && read_header_version(p_small) == 1u && read_header_codec(p_small) == 0u &&
+              uint64_t(fs::file_size(p_small)) == 108ull + small_rand.size(),
+          "ver=" + std::to_string(read_header_version(p_small)) + " codec=" +
+              std::to_string(read_header_codec(p_small)));
+
+    const std::vector<uint8_t> marginal = marginal_payload(1u << 20, 17u);
+    double marginal_ratio = 0.0;
+    {
+      std::vector<uint8_t> comp(marginal.size() + marginal.size() / 8 + 65536);
+      const size_t enc = compression_encode_buffer(comp.data(), comp.size(), marginal.data(),
+                                                   marginal.size(), nullptr, COMPRESSION_LZ4);
+      marginal_ratio = enc ? double(enc) / double(marginal.size()) : 1.0;
+    }
+    const std::string k_marg = key_hex("auto_marginal_shrink");
+    const bool put_marg = autofc.put_with_codec(k_marg, marginal.data(), marginal.size(),
+                                                CacheCodec::Auto);
+    const fs::path p_marg = tmp / "store_auto" / (k_marg + ".btf");
+    check("auto_marginal_shrink_prefers_raw_aligned",
+          put_marg && marginal_ratio > 0.875 && marginal_ratio < 0.995 &&
+              read_header_version(p_marg) == 2u && read_header_codec(p_marg) == 2u,
+          "lz4_ratio=" + std::to_string(marginal_ratio) + " codec=" +
+              std::to_string(read_header_codec(p_marg)));
+
+    const std::string k_ovr_raw = key_hex("auto_env_override_raw");
+    const bool put_ovr_raw = ovr_raw.put_with_codec(k_ovr_raw, medium_compressible.data(),
+                                                    medium_compressible.size(), CacheCodec::Auto);
+    const fs::path p_ovr_raw = tmp / "store_auto_ovr_raw" / (k_ovr_raw + ".btf");
+    check("env_override_raw_aligned_beats_auto_per_call",
+          put_ovr_raw && read_header_version(p_ovr_raw) == 2u && read_header_codec(p_ovr_raw) == 2u &&
+              read_header_stored(p_ovr_raw) == uint64_t(medium_compressible.size()),
+          "ver=" + std::to_string(read_header_version(p_ovr_raw)) + " codec=" +
+              std::to_string(read_header_codec(p_ovr_raw)));
+
+    const std::string k_ovr_lz4 = key_hex("auto_env_override_lz4");
+    const bool put_ovr_lz4 = ovr_lz4.put_with_codec(k_ovr_lz4, big_fpn.data(), big_fpn.size(),
+                                                    CacheCodec::Auto);
+    const fs::path p_ovr_lz4 = tmp / "store_auto_ovr_lz4" / (k_ovr_lz4 + ".btf");
+    check("env_override_lz4_beats_auto_per_call",
+          put_ovr_lz4 && read_header_version(p_ovr_lz4) == 1u && read_header_codec(p_ovr_lz4) == 0u &&
+              uint64_t(fs::file_size(p_ovr_lz4)) == 108ull + big_fpn.size(),
+          "ver=" + std::to_string(read_header_version(p_ovr_lz4)) + " codec=" +
+              std::to_string(read_header_codec(p_ovr_lz4)));
+
+    check("codec_name_auto_policy",
+          std::string(bt::feature_cache_codec_name(CacheCodec::Auto)) == "auto" &&
+              std::string(bt::feature_cache_codec_name(CacheCodec::RawAligned)) == "raw_aligned");
   }
 
   // ------------------------------------------------------------- fail-closed set
@@ -886,6 +1040,572 @@ int main(int argc, char** argv) {
 }
 """
 
+CODEC_PROBE_SRC = r"""#import <CoreML/CoreML.h>
+#import <Foundation/Foundation.h>
+
+#include "silicon/sam31_internal.h"
+
+#include <mach/mach.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace bt {
+namespace sam31_detail {
+// HW: the cache-codec TU references exactly one tensor-utils symbol; the probe stubs it
+// HW: so the record-view / zero-copy contract is provable without Metal or weights.
+void vectorized_fast_sigmoid_inplace(float* data, size_t n, std::vector<float>& scratch_neg,
+                                     std::vector<float>& scratch_exp) {
+  (void)data;
+  (void)n;
+  (void)scratch_neg;
+  (void)scratch_exp;
+}
+}  // namespace sam31_detail
+}  // namespace bt
+
+namespace fs = std::filesystem;
+using namespace bt::sam31_detail;
+using bt::CacheCodec;
+using bt::FeatureCache;
+using bt::FeatureCacheOptions;
+using bt::MappedEntry;
+
+namespace {
+
+struct Check {
+  std::string name;
+  bool ok = false;
+  std::string detail;
+};
+std::vector<Check> g_checks;
+
+void check(const std::string& name, bool ok, const std::string& detail = "") {
+  g_checks.push_back({name, ok, detail});
+}
+
+std::string json_escape(const std::string& s) {
+  std::string out;
+  for (char c : s) {
+    if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
+    else if (c == '\n') out += "\\n";
+    else if (c == '\t') out += "\\t";
+    else out.push_back(c);
+  }
+  return out;
+}
+
+double now_ms() {
+  using clk = std::chrono::steady_clock;
+  static const clk::time_point t0 = clk::now();
+  return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+size_t elem_size_of(MLMultiArrayDataType dt) {
+  switch (dt) {
+    case MLMultiArrayDataTypeFloat16: return 2;
+    case MLMultiArrayDataTypeFloat32: return 4;
+    case MLMultiArrayDataTypeInt32: return 4;
+    default: return 0;
+  }
+}
+
+MLMultiArray* make_f16(const std::vector<int>& dims, uint32_t seed, bool noise) {
+  NSMutableArray<NSNumber*>* shape = [NSMutableArray arrayWithCapacity:dims.size()];
+  size_t total = 1;
+  for (int d : dims) {
+    [shape addObject:@(d)];
+    total *= size_t(d);
+  }
+  NSError* err = nil;
+  MLMultiArray* a = [[MLMultiArray alloc] initWithShape:shape
+                                               dataType:MLMultiArrayDataTypeFloat16
+                                                  error:&err];
+  if (!a || err) return nil;
+  uint16_t* p = static_cast<uint16_t*>(a.dataPointer);
+  uint32_t x = seed ? seed : 0x1234567u;
+  for (size_t i = 0; i < total; ++i) {
+    if (noise) {
+      x ^= x << 13;
+      x ^= x >> 17;
+      x ^= x << 5;
+      p[i] = uint16_t(x & 0xFFFF);
+    } else {
+      p[i] = 0x3C00u;  // fp16 1.0
+    }
+  }
+  return a;
+}
+
+MLMultiArray* make_f32(const std::vector<int>& dims) {
+  NSMutableArray<NSNumber*>* shape = [NSMutableArray arrayWithCapacity:dims.size()];
+  size_t total = 1;
+  for (int d : dims) {
+    [shape addObject:@(d)];
+    total *= size_t(d);
+  }
+  NSError* err = nil;
+  MLMultiArray* a = [[MLMultiArray alloc] initWithShape:shape
+                                               dataType:MLMultiArrayDataTypeFloat32
+                                                  error:&err];
+  if (!a || err) return nil;
+  float* p = static_cast<float*>(a.dataPointer);
+  for (size_t i = 0; i < total; ++i) p[i] = 0.25f + float(i) * 0.5f;
+  return a;
+}
+
+std::vector<uint8_t> bytes_of(MLMultiArray* a) {
+  size_t total = 1;
+  for (NSUInteger i = 0; i < a.shape.count; ++i) total *= size_t(a.shape[i].integerValue);
+  const size_t sz = total * elem_size_of(a.dataType);
+  std::vector<uint8_t> out(sz);
+  if (sz) std::memcpy(out.data(), a.dataPointer, sz);
+  return out;
+}
+
+bool region_is_read_only(const void* addr) {
+  vm_address_t a = vm_address_t(reinterpret_cast<uintptr_t>(addr) & ~uintptr_t(16383));
+  vm_size_t sz = 0;
+  vm_region_basic_info_data_64_t info{};
+  mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t obj = MACH_PORT_NULL;
+  const kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                                        reinterpret_cast<vm_region_info_t>(&info), &cnt, &obj);
+  if (kr != KERN_SUCCESS) return false;
+  return (info.protection & VM_PROT_WRITE) == 0 && (info.protection & VM_PROT_READ) != 0;
+}
+
+/// Deliberately lets the caller's owner reference die before handing the array back, so
+/// a view that did not keep the mapping alive would be caught as a poisoned read.
+MLMultiArray* build_array_dropping_owner(const CachedTensorRecordView& rec,
+                                         std::shared_ptr<MappedEntry> owner) {
+  return multiarray_from_record_view(rec, std::move(owner));
+}
+
+void append_u32(std::vector<uint8_t>& out, uint32_t v) {
+  for (int i = 0; i < 4; ++i) out.push_back(uint8_t((v >> (i * 8)) & 0xFF));
+}
+
+void append_u64(std::vector<uint8_t>& out, uint64_t v) {
+  for (int i = 0; i < 8; ++i) out.push_back(uint8_t((v >> (i * 8)) & 0xFF));
+}
+
+void put_u32(std::vector<uint8_t>& out, size_t off, uint32_t v) {
+  for (int i = 0; i < 4; ++i) out[off + size_t(i)] = uint8_t((v >> (i * 8)) & 0xFF);
+}
+
+void put_u64(std::vector<uint8_t>& out, size_t off, uint64_t v) {
+  for (int i = 0; i < 8; ++i) out[off + size_t(i)] = uint8_t((v >> (i * 8)) & 0xFF);
+}
+
+/// Hand-built single-record container, byte-identical to serialize_tensor_records().
+std::vector<uint8_t> craft_record(const std::string& name, const std::vector<int>& dims,
+                                  int32_t dtype, size_t data_bytes, bool pad_one_byte) {
+  std::vector<uint8_t> out = {'B', 'T', 'F', 'T', 'N', 'S', '1', '\0'};
+  append_u32(out, 1u);
+  char nb[16]{};
+  std::memcpy(nb, name.data(), name.size() < 16 ? name.size() : 15);
+  out.insert(out.end(), nb, nb + 16);
+  append_u32(out, uint32_t(dims.size()));
+  for (int d = 0; d < 8; ++d) append_u32(out, d < int(dims.size()) ? uint32_t(dims[d]) : 0u);
+  append_u32(out, uint32_t(dtype));
+  append_u64(out, uint64_t(data_bytes));
+  if (pad_one_byte) out.push_back(0);
+  out.insert(out.end(), data_bytes, 0);
+  return out;
+}
+
+/// BTFTNS1 container with the four SAM 3.1 FPN records the mask engine stores.
+std::vector<uint8_t> craft_fpn_container(uint8_t fp16_hi_byte) {
+  struct Spec {
+    const char* name;
+    uint32_t c, h, w;
+  };
+  const Spec specs[4] = {{"x_495", 256, 288, 288}, {"x_497", 256, 144, 144},
+                         {"x_499", 256, 72, 72}, {"const_762", 256, 72, 72}};
+  size_t total = 0;
+  for (const Spec& s : specs) total += size_t(s.c) * size_t(s.h) * size_t(s.w) * 2;
+  std::vector<uint8_t> out;
+  out.reserve(12 + 4 * 64 + total);
+  out.insert(out.end(), {'B', 'T', 'F', 'T', 'N', 'S', '1', '\0'});
+  append_u32(out, 4u);
+  for (const Spec& s : specs) {
+    char nb[16]{};
+    std::memcpy(nb, s.name, std::strlen(s.name));
+    out.insert(out.end(), nb, nb + 16);
+    const size_t elems = size_t(s.c) * size_t(s.h) * size_t(s.w);
+    append_u32(out, 4u);
+    append_u32(out, 1u);
+    append_u32(out, s.c);
+    append_u32(out, s.h);
+    append_u32(out, s.w);
+    for (int d = 4; d < 8; ++d) append_u32(out, 0u);
+    append_u32(out, uint32_t(MLMultiArrayDataTypeFloat16));
+    append_u64(out, uint64_t(elems * 2));
+    const size_t start = out.size();
+    out.resize(start + elems * 2);
+    for (size_t i = 0; i < elems; ++i) out[start + i * 2 + 1] = fp16_hi_byte;
+  }
+  return out;
+}
+
+const CachedTensorRecordView* find_view(const std::vector<CachedTensorRecordView>& recs,
+                                        const char* name) {
+  for (const auto& r : recs) {
+    if (r.name == name) return &r;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  @autoreleasepool {
+    const fs::path tmp = argc > 1 ? fs::path(argv[1]) : fs::temp_directory_path();
+    const char* detector_path = argc > 2 ? argv[2] : "";
+
+    // ------------------------------------------------ container + non-owning views
+    MLMultiArray* t0 = make_f16({1, 2, 3}, 21u, true);   // 12 bytes fp16
+    MLMultiArray* t1 = make_f16({2, 2}, 31u, true);      // 8 bytes fp16
+    if (!t0 || !t1) {
+      check("probe_tensor_setup", false, "MLMultiArray allocation failed");
+    } else {
+      std::vector<uint8_t> expect0 = bytes_of(t0);
+      std::vector<uint8_t> payload;
+      std::vector<std::pair<std::string, MLMultiArray*>> tensors;
+      tensors.emplace_back("x_495", t0);
+      tensors.emplace_back("const_762", t1);
+      const bool ser = serialize_tensor_records(tensors, payload);
+      check("serialize_two_records", ser && payload.size() == 12 + 2 * 64 + 12 + 8,
+            "bytes=" + std::to_string(payload.size()));
+
+      std::vector<CachedTensorRecordView> recs;
+      const bool parsed = parse_tensor_record_views(payload.data(), payload.size(), recs);
+      check("parse_views_ok", parsed && recs.size() == 2,
+            "recs=" + std::to_string(recs.size()));
+      check("parse_views_names_and_shapes",
+            parsed && recs[0].name == "x_495" && recs[1].name == "const_762" &&
+                recs[0].rank == 3 && recs[0].dims[0] == 1 && recs[0].dims[1] == 2 &&
+                recs[0].dims[2] == 3 && recs[1].rank == 2 && recs[1].dims[0] == 2 &&
+                recs[1].dims[1] == 2 &&
+                recs[0].dtype == int32_t(MLMultiArrayDataTypeFloat16) &&
+                recs[1].dtype == int32_t(MLMultiArrayDataTypeFloat16));
+      // WHAT: 8 magic + 4 count + 64 record header = 76 bytes, the first record data.
+      check("views_point_into_the_payload_without_copying",
+            parsed && recs[0].data == payload.data() + 76 && recs[0].byte_len == 12 &&
+                recs[1].data == payload.data() + 76 + 12 + 64 && recs[1].byte_len == 8,
+            parsed ? ("off0=" + std::to_string(recs[0].data - payload.data()) + " off1=" +
+                      std::to_string(recs[1].data - payload.data()))
+                   : "");
+      check("views_are_element_aligned",
+            parsed && (reinterpret_cast<uintptr_t>(recs[0].data) % 2) == 0 &&
+                (reinterpret_cast<uintptr_t>(recs[1].data) % 2) == 0);
+
+      // --------------------------------------------- corrupt record containers
+      std::vector<CachedTensorRecordView> junk;
+      {
+        std::vector<uint8_t> v = payload;
+        v[0] ^= 0xFF;
+        check("reject_record_bad_magic", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        put_u32(v, 8, 0u);
+        check("reject_record_count_zero", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        put_u32(v, 8, 17u);
+        check("reject_record_count_over_16", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        v.pop_back();
+        check("reject_record_truncated", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        v.push_back(0);
+        check("reject_record_trailing_byte", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        put_u32(v, 64, 12345u);  // record 0 dtype sits at 12+16+4+32 = 64
+        check("reject_record_unknown_dtype", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        put_u64(v, 68, 10ull);  // byte_len shorter than the fp16 shape demands
+        check("reject_record_shape_byte_len_mismatch",
+              !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        put_u64(v, 68, 0ull);
+        check("reject_record_zero_byte_len", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        put_u64(v, 68, 1ull << 60);
+        check("reject_record_byte_len_overflow",
+              !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        std::memset(v.data() + 12, 0, 16);
+        check("reject_record_empty_name", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        put_u32(v, 28, 0u);
+        check("reject_record_rank_zero", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> v = payload;
+        put_u32(v, 28, 9u);
+        check("reject_record_rank_over_8", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        const std::vector<uint8_t> v =
+            craft_record("x_495", {1, 2, 3}, int32_t(MLMultiArrayDataTypeFloat16), 12, false);
+        check("craft_record_valid_parses", parse_tensor_record_views(v.data(), v.size(), junk) &&
+                                               junk.size() == 1);
+      }
+      {
+        const std::vector<uint8_t> v =
+            craft_record("x_495", {1, 2, 3}, int32_t(MLMultiArrayDataTypeFloat16), 12, true);
+        check("reject_record_misaligned_data_pointer",
+              !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        const std::vector<uint8_t> v =
+            craft_record("x_495", {1, 2, 4}, int32_t(MLMultiArrayDataTypeFloat16), 12, false);
+        check("reject_record_shape_mismatch", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        const std::vector<uint8_t> v =
+            craft_record("x_495", {0, 2, 3}, int32_t(MLMultiArrayDataTypeFloat16), 0, false);
+        check("reject_record_zero_dim", !parse_tensor_record_views(v.data(), v.size(), junk));
+      }
+      {
+        std::vector<uint8_t> fp32_payload;
+        MLMultiArray* tf = make_f32({4});
+        std::vector<std::pair<std::string, MLMultiArray*>> tt;
+        tt.emplace_back("mask", tf);
+        const bool s2 = serialize_tensor_records(tt, fp32_payload);
+        std::vector<CachedTensorRecordView> r32;
+        check("fp32_record_survives_parse",
+              s2 && parse_tensor_record_views(fp32_payload.data(), fp32_payload.size(), r32) &&
+                  r32.size() == 1 && r32[0].dtype == int32_t(MLMultiArrayDataTypeFloat32) &&
+                  r32[0].byte_len == 16 && (reinterpret_cast<uintptr_t>(r32[0].data) % 4) == 0);
+      }
+
+      // ------------------------- end-to-end store -> mmap -> non-owning MLMultiArray
+      FeatureCacheOptions opts;
+      opts.root = (tmp / "codec_store").string();
+      opts.codec = CacheCodec::Auto;
+      FeatureCache store(opts);
+
+      MLMultiArray* big = make_f16({1, 64, 128, 128}, 0xBEEF01u, true);  // 2 MiB noisy fp16
+      const std::vector<uint8_t> big_expect = bytes_of(big);
+      std::vector<uint8_t> big_payload;
+      std::vector<std::pair<std::string, MLMultiArray*>> big_tensors;
+      big_tensors.emplace_back("x_495", big);
+      const bool big_ser = serialize_tensor_records(big_tensors, big_payload);
+      const std::string kbig = FeatureCache::sha256_hex("codec_probe_big", 15);
+      const bool big_put = store.put_with_codec(kbig, big_payload.data(), big_payload.size(),
+                                                CacheCodec::Auto);
+      auto entry = std::make_shared<MappedEntry>();
+      double load_ms = 0.0;
+      const bool big_gm = store.get_mapped(kbig, *entry, &load_ms);
+      check("big_incompressible_store_is_zero_copy_mapped",
+            big_ser && big_put && big_gm && entry->is_mapped() &&
+                entry->codec() == CacheCodec::RawAligned &&
+                (reinterpret_cast<uintptr_t>(entry->data()) % FeatureCache::kPayloadAlignment) == 0,
+            "mapped=" + std::to_string(int(entry->is_mapped())) + " load_ms=" +
+                std::to_string(load_ms));
+
+      std::vector<CachedTensorRecordView> brecs;
+      const bool big_parsed =
+          entry->valid() && parse_tensor_record_views(entry->data(), entry->size(), brecs) &&
+          brecs.size() == 1 && brecs[0].name == "x_495";
+      check("big_views_point_into_the_mapping",
+            big_parsed && brecs[0].data == entry->data() + 76 &&
+                brecs[0].byte_len == big_expect.size());
+
+      if (big_parsed) {
+        std::weak_ptr<MappedEntry> weak;
+        @autoreleasepool {
+          weak = entry;
+          MLMultiArray* arr = build_array_dropping_owner(brecs[0], std::move(entry));
+          check("view_array_is_zero_copy_into_the_mapping",
+                arr != nil && arr.dataPointer == brecs[0].data &&
+                    arr.dataType == MLMultiArrayDataTypeFloat16 && arr.shape.count == 4 &&
+                    arr.shape[0].integerValue == 1 && arr.shape[1].integerValue == 64 &&
+                    arr.shape[2].integerValue == 128 && arr.shape[3].integerValue == 128,
+                arr ? "ptr_match=" + std::to_string(int(arr.dataPointer == brecs[0].data)) : "nil");
+          check("mapped_backing_pages_are_read_only",
+                arr != nil && region_is_read_only(arr.dataPointer));
+          check("view_array_values_bit_exact_after_owner_dropped",
+                arr != nil && bytes_of(arr) == big_expect);
+          check("mapping_alive_while_view_array_alive", !weak.expired());
+          arr = nil;
+        }
+        // WHAT: the owner is released when the array dies (or its autorelease pool drains).
+        check("mapping_released_when_view_array_deallocated", weak.expired());
+      }
+
+      // LZ4 owned fallback: the payload vector, not an mmap, backs the arrays.
+      MLMultiArray* comp = make_f16({1, 64, 128, 128}, 7u, false);  // 2 MiB of fp16 1.0
+      const std::vector<uint8_t> comp_expect = bytes_of(comp);
+      std::vector<uint8_t> comp_payload;
+      std::vector<std::pair<std::string, MLMultiArray*>> comp_tensors;
+      comp_tensors.emplace_back("mask", comp);
+      const bool comp_ser = serialize_tensor_records(comp_tensors, comp_payload);
+      const std::string kcomp = FeatureCache::sha256_hex("codec_probe_comp", 16);
+      const bool comp_put = store.put_with_codec(kcomp, comp_payload.data(), comp_payload.size(),
+                                                 CacheCodec::Auto);
+      auto centry = std::make_shared<MappedEntry>();
+      const bool comp_gm = store.get_mapped(kcomp, *centry);
+      check("compressible_store_stays_lz4_owned",
+            comp_ser && comp_put && comp_gm && !centry->is_mapped() &&
+                centry->codec() == CacheCodec::Lz4 &&
+                centry->size() == comp_payload.size() &&
+                std::memcmp(centry->data(), comp_payload.data(), comp_payload.size()) == 0,
+            "mapped=" + std::to_string(int(centry->is_mapped())) + " codec=" +
+                std::string(bt::feature_cache_codec_name(centry->codec())));
+      std::vector<CachedTensorRecordView> crecs;
+      const bool comp_parsed =
+          centry->valid() && parse_tensor_record_views(centry->data(), centry->size(), crecs) &&
+          crecs.size() == 1 && crecs[0].name == "mask";
+      check("owned_views_point_into_the_decoded_payload",
+            comp_parsed && crecs[0].data == centry->data() + 76 &&
+                crecs[0].byte_len == comp_expect.size());
+      if (comp_parsed) {
+        std::weak_ptr<MappedEntry> cweak;
+        @autoreleasepool {
+          cweak = centry;
+          MLMultiArray* carr = build_array_dropping_owner(crecs[0], std::move(centry));
+          check("owned_view_array_values_bit_exact_after_owner_dropped",
+                carr != nil && bytes_of(carr) == comp_expect);
+          check("owned_payload_alive_while_view_array_alive", !cweak.expired());
+          carr = nil;
+        }
+        check("owned_payload_released_when_view_array_deallocated", cweak.expired());
+      }
+    }
+
+    // ---------------------------- CoreML over a PROT_READ mmap (live when weights exist)
+    if (!detector_path || detector_path[0] == '\0') {
+      check("coreml_detector_prot_read_skipped_no_weights", true,
+            "SAM3.1_Detector_FP16.mlmodelc not installed");
+    } else {
+      NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:detector_path]];
+      NSError* merr = nil;
+      MLModelConfiguration* cfg = [[MLModelConfiguration alloc] init];
+      cfg.computeUnits = MLComputeUnitsCPUAndGPU;
+      MLModel* model = [MLModel modelWithContentsOfURL:url configuration:cfg error:&merr];
+      if (!model) {
+        check("coreml_detector_prot_read_ok", false,
+              merr ? merr.localizedDescription.UTF8String : "model load failed");
+      } else {
+        FeatureCacheOptions ropts;
+        ropts.root = (tmp / "codec_store").string();
+        ropts.codec = CacheCodec::Auto;
+        FeatureCache rostore(ropts);
+        auto run_fill = [&](uint8_t hi_byte, const char* key_label, double& out_ms,
+                            double& out_sum, bool& out_readonly) -> bool {
+          std::vector<uint8_t> payload = craft_fpn_container(hi_byte);
+          const std::string key =
+              FeatureCache::sha256_hex(key_label, std::strlen(key_label));
+          if (!rostore.put_with_codec(key, payload.data(), payload.size(), CacheCodec::RawAligned)) {
+            return false;
+          }
+          auto entry = std::make_shared<MappedEntry>();
+          if (!rostore.get_mapped(key, *entry) || !entry->is_mapped()) return false;
+          std::vector<CachedTensorRecordView> recs;
+          if (!parse_tensor_record_views(entry->data(), entry->size(), recs) || recs.size() != 4) {
+            return false;
+          }
+          const CachedTensorRecordView* r0 = find_view(recs, "x_495");
+          const CachedTensorRecordView* r1 = find_view(recs, "x_497");
+          const CachedTensorRecordView* r2 = find_view(recs, "x_499");
+          const CachedTensorRecordView* rv = find_view(recs, "const_762");
+          if (!r0 || !r1 || !r2 || !rv) return false;
+          MLMultiArray* f0 = multiarray_from_record_view(*r0, entry);
+          MLMultiArray* f1 = multiarray_from_record_view(*r1, entry);
+          MLMultiArray* f2 = multiarray_from_record_view(*r2, entry);
+          MLMultiArray* vp = multiarray_from_record_view(*rv, entry);
+          if (!f0 || !f1 || !f2 || !vp) return false;
+          out_readonly = region_is_read_only(f0.dataPointer) && f0.dataPointer == r0->data;
+          MLMultiArray* tf = make_f16({32, 1, 256}, 5u, false);
+          MLMultiArray* tm = make_f16({1, 32}, 5u, false);
+          NSDictionary* dict = @{
+            @"fpn_feat0" : [MLFeatureValue featureValueWithMultiArray:f0],
+            @"fpn_feat1" : [MLFeatureValue featureValueWithMultiArray:f1],
+            @"fpn_feat2" : [MLFeatureValue featureValueWithMultiArray:f2],
+            @"vis_pos" : [MLFeatureValue featureValueWithMultiArray:vp],
+            @"text_features" : [MLFeatureValue featureValueWithMultiArray:tf],
+            @"text_mask" : [MLFeatureValue featureValueWithMultiArray:tm],
+          };
+          NSError* ierr = nil;
+          MLDictionaryFeatureProvider* inp =
+              [[MLDictionaryFeatureProvider alloc] initWithDictionary:dict error:&ierr];
+          if (!inp || ierr) return false;
+          const double t0 = now_ms();
+          NSError* perr = nil;
+          id<MLFeatureProvider> out = [model predictionFromFeatures:inp error:&perr];
+          out_ms = now_ms() - t0;
+          if (!out || perr) return false;
+          MLMultiArray* om = [out featureValueForName:@"var_5020"].multiArrayValue;
+          if (!om || om.dataType != MLMultiArrayDataTypeFloat16) return false;
+          const __fp16* od = static_cast<const __fp16*>(om.dataPointer);
+          double s = 0.0;
+          for (size_t i = 0; i < 200u * 288u * 288u; ++i) {
+            const double v = double(od[i]);
+            if (!(v == v)) return false;
+            s += v;
+          }
+          out_sum = s;
+          return true;
+        };
+        double ms1 = 0.0, ms0 = 0.0, sum1 = 0.0, sum0 = 0.0;
+        bool ro1 = false, ro0 = false;
+        const bool ok1 = run_fill(0x3C, "prot_read_fill_one", ms1, sum1, ro1);
+        const bool ok0 = run_fill(0x00, "prot_read_fill_zero", ms0, sum0, ro0);
+        const bool differs = ok1 && ok0 && std::fabs(sum1 - sum0) > 1.0;
+        check("coreml_detector_prot_read_ok",
+              ok1 && ok0 && ro1 && ro0 && differs,
+              "ms_fill1=" + std::to_string(ms1) + " ms_fill0=" + std::to_string(ms0) +
+                  " mask_sum_fill1=" + std::to_string(sum1) +
+                  " mask_sum_fill0=" + std::to_string(sum0) + " mmap_read_only=" +
+                  std::to_string(int(ro1 && ro0)));
+      }
+    }
+
+    std::printf("{\"checks\":[");
+    for (size_t i = 0; i < g_checks.size(); ++i) {
+      if (i) std::printf(",");
+      std::printf("{\"name\":\"%s\",\"ok\":%s,\"detail\":\"%s\"}",
+                  json_escape(g_checks[i].name).c_str(), g_checks[i].ok ? "true" : "false",
+                  json_escape(g_checks[i].detail).c_str());
+    }
+    std::printf("]}\n");
+    return 0;
+  }
+}
+"""
+
 
 def check(name: str, ok: bool, detail: str = "") -> None:
     global PASS, FAIL
@@ -977,6 +1697,51 @@ REQUIRED_PROBE_CHECKS = (
     "status_json_codec_fields",
     "status_json_has_no_absolute_path",
     "lz4_compressible_roundtrip_is_exact",
+    "auto_big_incompressible_is_raw_aligned",
+    "auto_compressible_1m_stays_lz4",
+    "auto_compressible_1m_reads_back_owned_byte_identical",
+    "auto_small_incompressible_is_v1_raw",
+    "auto_marginal_shrink_prefers_raw_aligned",
+    "env_override_raw_aligned_beats_auto_per_call",
+    "env_override_lz4_beats_auto_per_call",
+    "codec_name_auto_policy",
+)
+
+REQUIRED_CODEC_CHECKS = (
+    "serialize_two_records",
+    "parse_views_ok",
+    "parse_views_names_and_shapes",
+    "views_point_into_the_payload_without_copying",
+    "views_are_element_aligned",
+    "reject_record_bad_magic",
+    "reject_record_count_zero",
+    "reject_record_count_over_16",
+    "reject_record_truncated",
+    "reject_record_trailing_byte",
+    "reject_record_unknown_dtype",
+    "reject_record_shape_byte_len_mismatch",
+    "reject_record_zero_byte_len",
+    "reject_record_byte_len_overflow",
+    "reject_record_empty_name",
+    "reject_record_rank_zero",
+    "reject_record_rank_over_8",
+    "craft_record_valid_parses",
+    "reject_record_misaligned_data_pointer",
+    "reject_record_shape_mismatch",
+    "reject_record_zero_dim",
+    "fp32_record_survives_parse",
+    "big_incompressible_store_is_zero_copy_mapped",
+    "big_views_point_into_the_mapping",
+    "view_array_is_zero_copy_into_the_mapping",
+    "mapped_backing_pages_are_read_only",
+    "view_array_values_bit_exact_after_owner_dropped",
+    "mapping_alive_while_view_array_alive",
+    "mapping_released_when_view_array_deallocated",
+    "compressible_store_stays_lz4_owned",
+    "owned_views_point_into_the_decoded_payload",
+    "owned_view_array_values_bit_exact_after_owner_dropped",
+    "owned_payload_alive_while_view_array_alive",
+    "owned_payload_released_when_view_array_deallocated",
 )
 
 
@@ -1054,6 +1819,84 @@ def test_probe(tmp: Path) -> None:
           f"{totals['speedup_full_vs_lz4_get']:.2f}x after touching every mapped page")
 
 
+def detector_model_path() -> Path | None:
+    root = Path(os.environ.get("BLAZINGTABLE_MODELS") or
+                (Path.home() / ".local" / "share" / "blazingtable" / "models"))
+    p = root / "sam31" / "SAM3.1_Detector_FP16.mlmodelc"
+    return p if p.is_dir() else None
+
+
+def build_codec_probe(tmp: Path) -> Path | None:
+    """Compiles the real cache-codec TU plus a stub of its one tensor-utils symbol so the
+    BTFTNS1 record-view contract, the non-owning MLMultiArray lifetime and CoreML's
+    PROT_READ handling are provable without Metal or model weights."""
+    clang = shutil.which("clang++")
+    if not clang:
+        check("codec_probe_clangxx_available", False, "clang++ not on PATH")
+        return None
+    probe_mm = tmp / "p20_w2b3_codec_probe.mm"
+    probe_mm.write_text(CODEC_PROBE_SRC)
+    inc = f"-I{ROOT / 'src'}"
+    common = ["-std=c++20", "-O3", "-fno-fast-math", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+    objs = []
+    for name, src in (("sam31_cache_codec", ROOT / "src" / "silicon" / "sam31_cache_codec.mm"),
+                      ("feature_cache", ROOT / "src" / "silicon" / "feature_cache.mm")):
+        obj = tmp / f"codec_probe_{name}.o"
+        rc, out, err = run([clang, *common, "-fobjc-arc", inc, "-c", str(src), "-o", str(obj)],
+                           timeout=300)
+        check(f"codec_probe_{name}_compiles_clean", rc == 0 and "warning:" not in err,
+              (err or out)[-400:] or "no warnings")
+        if rc != 0:
+            return None
+        objs.append(obj)
+    binary = tmp / "p20_w2b3_codec_probe"
+    rc, out, err = run([clang, *common, "-fobjc-arc", inc, str(probe_mm), *[str(o) for o in objs],
+                        "-framework", "CoreML", "-framework", "Foundation", "-framework", "Metal",
+                        "-framework", "CoreVideo", "-lcompression", "-lz", "-o", str(binary)],
+                       timeout=300)
+    check("codec_probe_links_clean", rc == 0 and "warning:" not in err,
+          (err or out)[-400:] or "no warnings")
+    return binary if rc == 0 else None
+
+
+def test_codec_probe(tmp: Path) -> None:
+    binary = build_codec_probe(tmp)
+    if not binary:
+        return
+    run_dir = tmp / "codec_run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    det = detector_model_path()
+    cmd = ["nice", "-n", "10", str(binary), str(run_dir)]
+    if det:
+        cmd.append(str(det))
+    rc, out, err = run(cmd, timeout=900)
+    check("codec_probe_exit_zero", rc == 0, (err or out)[-300:] or "rc=0")
+    doc = json_strict(out, "codec_probe")
+    if not doc:
+        return
+    checks = doc.get("checks") or []
+    failed = [c for c in checks if not c.get("ok")]
+    check("codec_probe_all_contract_checks_pass",
+          len(checks) >= len(REQUIRED_CODEC_CHECKS) and not failed,
+          f"passed={len(checks) - len(failed)} failed={len(failed)} "
+          f"{[(c.get('name'), c.get('detail')) for c in failed][:3]}")
+    names = {c.get("name") for c in checks}
+    for required in REQUIRED_CODEC_CHECKS:
+        check(f"codec_probe_covers_{required}", required in names)
+    live = next((c for c in checks if c.get("name") == "coreml_detector_prot_read_ok"), None)
+    skipped = next((c for c in checks if c.get("name") == "coreml_detector_prot_read_skipped_no_weights"),
+                   None)
+    if det:
+        check("codec_probe_live_coreml_detector_over_prot_read_mmap", live is not None,
+              (live or {}).get("detail") or "no live detector check emitted")
+        if live:
+            print(f"[BENCH] live SAM3.1 Detector over PROT_READ mmap: {live.get('detail')}",
+                  flush=True)
+    else:
+        check("codec_probe_live_coreml_skipped_no_weights", skipped is not None,
+              "detector weights not installed under the models root")
+
+
 def test_cli_surface(tmp: Path) -> None:
     check("cli_binary_present", Path(CLI).is_file(), CLI)
     cache_dir = tmp / "cli_cache"
@@ -1087,6 +1930,13 @@ def test_cli_surface(tmp: Path) -> None:
           and fc_raw.get("storage_codec") == "raw_aligned",
           json.dumps({k: fc_raw.get(k) for k in ("codec", "storage_codec")}))
 
+    env_auto = dict(env, BLAZINGTABLE_BTCACHE_CODEC="auto")
+    rc, out, err = run([CLI, "cache", "status", "--json"], env=env_auto)
+    fc_auto = (json_strict(out, "cache_status_auto").get("feature_cache") or {})
+    check("status_honours_auto_env_policy",
+          rc == 0 and fc_auto.get("codec") == "auto" and fc_auto.get("storage_codec") == "auto",
+          json.dumps({k: fc_auto.get(k) for k in ("codec", "storage_codec")}))
+
     env_bad = dict(env, BLAZINGTABLE_BTCACHE_CODEC="snappy")
     rc, out, err = run([CLI, "cache", "status", "--json"], env=env_bad)
     fc_bad = (json_strict(out, "cache_status_bad_codec").get("feature_cache") or {})
@@ -1114,6 +1964,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="p20_b3_"))
     try:
         test_probe(tmp)
+        test_codec_probe(tmp)
         test_cli_surface(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

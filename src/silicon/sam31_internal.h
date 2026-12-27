@@ -11,6 +11,7 @@
 
 #include "silicon/ai_residency.h"
 #include "silicon/clip_bpe_tokenizer.h"
+#include "silicon/feature_cache.h"
 #include "silicon/sam31_mask_engine.h"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -57,6 +59,9 @@ inline float fast_sigmoid(float x) {
 /// Sub-stage timings of one mask computation (ms), filled under the engine lock.
 struct Sam31Timings {
   double disk_reconstruct_ms = 0.0;
+  /// True when the frame's FPN container came back from the disk cache as a zero-copy
+  /// `mmap` view instead of an owned decode.
+  bool fpn_disk_mapped = false;
   double text_disk_cache_ms = 0.0;
   double text_live_ms = 0.0;
   bool text_disk_cache_hit = false;
@@ -154,12 +159,16 @@ struct Sam31ModelLease {
   }
 };
 
-struct CachedTensorRecord {
+/// Non-owning view of one validated record inside a `BTFTNS1` payload. `data` points
+/// straight at the payload bytes (16 KiB page-aligned for a mapped entry), so the
+/// owning `FeatureCache::MappedEntry` must outlive every use of the view.
+struct CachedTensorRecordView {
   std::string name;
   uint32_t rank = 0;
   uint32_t dims[8]{};
   int32_t dtype = 0;
-  std::vector<uint8_t> bytes;
+  const uint8_t* data = nullptr;
+  size_t byte_len = 0;
 };
 
 /// --- sam31_tensor_utils.mm ---
@@ -193,8 +202,16 @@ void ensure_text_encoder_sig(const Sam31ModelPaths& paths, Sam31TextSigCache& ca
 std::string compute_feature_encoder_version(const std::string& mlmodelc_path, const char* tag);
 bool serialize_tensor_records(const std::vector<std::pair<std::string, MLMultiArray*>>& tensors,
                               std::vector<uint8_t>& out);
-bool parse_tensor_records(const std::vector<uint8_t>& payload, std::vector<CachedTensorRecord>& recs);
-MLMultiArray* multiarray_from_record(const CachedTensorRecord& rec);
+/// Parses one `BTFTNS1` payload into checked record views without copying a byte of
+/// tensor data; a bad magic, unknown dtype, shape/byte_len mismatch or record data that
+/// is not aligned to its element size fails closed.
+bool parse_tensor_record_views(const uint8_t* payload, size_t payload_len,
+                               std::vector<CachedTensorRecordView>& recs);
+/// Wraps one record view in a non-owning `MLMultiArray`: `owner` backs the pointer and
+/// is released by the array's deallocator, so the mapped or owned payload outlives
+/// every read of the array and is unmapped the moment the array is deallocated.
+MLMultiArray* multiarray_from_record_view(const CachedTensorRecordView& rec,
+                                          std::shared_ptr<MappedEntry> owner);
 bool apply_birefnet_mask_array(MLMultiArray* mask_arr, std::vector<float>& out_1024, PostProcScratch& scratch,
                                std::string& err);
 bool try_load_cached_text_from_disk(const Sam31ModelPaths& paths, const std::string& prompt, CachedText& out_ct,

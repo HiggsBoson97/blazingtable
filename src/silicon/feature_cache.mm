@@ -506,20 +506,33 @@ uint64_t count_raw_aligned_entries(const std::vector<EntryStat>& entries) {
 
 }  // namespace
 
-static CacheCodec parse_env_codec(const char* name, CacheCodec def) {
+/// Parses one codec token; `valid_out` tells the caller whether the env var carried a
+/// value that was accepted (which is what arms the operator override).
+static CacheCodec parse_env_codec(const char* name, CacheCodec def, bool* valid_out) {
+  if (valid_out) *valid_out = false;
   const char* v = std::getenv(name);
   if (!v || v[0] == '\0') return def;
   std::string s(v);
   for (char& c : s) {
     if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
   }
-  if (s == "lz4") return CacheCodec::Lz4;
-  if (s == "raw_aligned") return CacheCodec::RawAligned;
+  if (s == "lz4") {
+    if (valid_out) *valid_out = true;
+    return CacheCodec::Lz4;
+  }
+  if (s == "raw_aligned") {
+    if (valid_out) *valid_out = true;
+    return CacheCodec::RawAligned;
+  }
+  if (s == "auto") {
+    if (valid_out) *valid_out = true;
+    return CacheCodec::Auto;
+  }
   // WHY: an unknown token is rejected loudly instead of silently picking a codec,
   // WHY: matching the strict budget-token validation in this same function.
   std::fprintf(stderr,
-               "[FEATURE_CACHE_INVALID_CODEC] %s='%s' is not lz4|raw_aligned; keeping the "
-               "default codec lz4\n",
+               "[FEATURE_CACHE_INVALID_CODEC] %s='%s' is not lz4|raw_aligned|auto; keeping "
+               "the default codec lz4\n",
                name, v);
   return def;
 }
@@ -527,7 +540,11 @@ static CacheCodec parse_env_codec(const char* name, CacheCodec def) {
 FeatureCacheOptions feature_cache_options_from_env() {
   FeatureCacheOptions opts;
   opts.enabled = parse_env_bool("BLAZINGTABLE_FEATURE_CACHE", true);
-  opts.codec = parse_env_codec("BLAZINGTABLE_BTCACHE_CODEC", CacheCodec::Lz4);
+  bool codec_env_valid = false;
+  opts.codec = parse_env_codec("BLAZINGTABLE_BTCACHE_CODEC", CacheCodec::Lz4, &codec_env_valid);
+  // WHY: only an accepted token is an operator override; an absent or rejected one leaves
+  // WHY: the per-call codec (including CacheCodec::Auto) in charge of new entries.
+  opts.codec_env_override = codec_env_valid;
   const char* dir = std::getenv("BLAZINGTABLE_BTCACHE_DIR");
   opts.root = (dir && dir[0] != '\0') ? std::string(dir) : default_root();
   // WHY: bytes take precedence over MiB (see feature_cache.h); an omitted or zero
@@ -569,6 +586,7 @@ const char* feature_cache_codec_name(CacheCodec codec) {
     case CacheCodec::Raw: return "raw";
     case CacheCodec::Lz4: return "lz4";
     case CacheCodec::RawAligned: return "raw_aligned";
+      case CacheCodec::Auto: return "auto";
   }
   return "lz4";
 }
@@ -807,6 +825,14 @@ bool FeatureCache::get_mapped(const std::string& key,
 }
 
 bool FeatureCache::put(const std::string& key, const uint8_t* payload, size_t len, double* out_store_ms) {
+  return put_with_codec(key, payload, len, opts_.codec, out_store_ms);
+}
+
+bool FeatureCache::put_with_codec(const std::string& key,
+                                  const uint8_t* payload,
+                                  size_t len,
+                                  CacheCodec write_codec,
+                                  double* out_store_ms) {
   if (!opts_.enabled || opts_.root.empty() || !payload || len == 0 || len > kMaxEntryBytes) {
     return false;
   }
@@ -815,24 +841,34 @@ bool FeatureCache::put(const std::string& key, const uint8_t* payload, size_t le
   if (!key_to_bytes(norm, key_bytes)) return false;
   const double t0 = now_ms();
 
+  // WHY: an accepted BLAZINGTABLE_BTCACHE_CODEC token is the operator escape hatch and
+  // WHY: pins every new entry to one codec, so it beats a per-call Auto request.
+  const CacheCodec requested = opts_.codec_env_override ? opts_.codec : write_codec;
+
   std::vector<uint8_t> compressed;
   const uint8_t* stored_ptr = payload;
   size_t stored_bytes = len;
   uint32_t codec = kCodecRaw;
   uint32_t header_version = kVersionV1;
   uint64_t payload_offset = uint64_t(sizeof(BtcacheHeader));
-  if (opts_.codec == CacheCodec::RawAligned) {
+  if (requested == CacheCodec::RawAligned) {
     // WHY: the payload starts on the next 16 KiB page boundary so mmap plus
     // WHY: payload_offset is directly usable as a zero-copy tensor view.
     codec = kCodecRawAligned;
     header_version = kVersionV2;
     payload_offset = align_up_u64(uint64_t(sizeof(BtcacheHeaderV2)), kPayloadAlign);
-  } else if (len >= 64) {
+  } else if ((requested == CacheCodec::Lz4 || requested == CacheCodec::Auto) && len >= 64) {
     const size_t cap = len + len / 8 + 65536;
     compressed.resize(cap);
     const size_t enc = compression_encode_buffer(compressed.data(), cap, payload, len, nullptr,
                                                 COMPRESSION_LZ4);
-    if (enc > 0 && enc < len) {
+    // WHY: Auto keeps LZ4 only when it removes at least 1/8 of the payload; a marginal
+    // WHY: compressor win is not worth giving up the zero-copy mmap view of a big entry
+    // WHY: (the 0.51x matte and 0.025x const_762 qualify, the 55.7 MB FPN container does
+    // WHY: not compress at all and becomes page-aligned raw instead).
+    const bool shrinks = enc > 0 && enc < len &&
+                         (requested != CacheCodec::Auto || (len - enc) * 8 >= len);
+    if (shrinks) {
       codec = kCodecLz4;
       stored_bytes = enc;
       compressed.resize(enc);
@@ -841,6 +877,11 @@ bool FeatureCache::put(const std::string& key, const uint8_t* payload, size_t le
       compressed.clear();
       compressed.shrink_to_fit();
     }
+  }
+  if (requested == CacheCodec::Auto && codec != kCodecLz4 && len >= kAutoAlignedMinBytes) {
+    codec = kCodecRawAligned;
+    header_version = kVersionV2;
+    payload_offset = align_up_u64(uint64_t(sizeof(BtcacheHeaderV2)), kPayloadAlign);
   }
 
   const uint64_t entry_bytes = payload_offset + uint64_t(stored_bytes);

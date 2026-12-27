@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -323,39 +324,88 @@ bool serialize_tensor_records(const std::vector<std::pair<std::string, MLMultiAr
   return true;
 }
 
-bool parse_tensor_records(const std::vector<uint8_t>& payload, std::vector<CachedTensorRecord>& recs) {
+bool parse_tensor_record_views(const uint8_t* payload,
+                               size_t payload_len,
+                               std::vector<CachedTensorRecordView>& recs) {
   recs.clear();
-  const uint8_t* p = payload.data();
-  const size_t n = payload.size();
-  if (n < 12 || std::memcmp(p, "BTFTNS1\0", 8) != 0) return false;
+  if (!payload || payload_len < 12 || std::memcmp(payload, "BTFTNS1\0", 8) != 0) return false;
   size_t off = 8;
   uint32_t count = 0;
-  if (!read_le_u32(p, n, off, count) || count == 0 || count > 16) return false;
+  if (!read_le_u32(payload, payload_len, off, count) || count == 0 || count > 16) return false;
   recs.resize(count);
   for (auto& rec : recs) {
-    if (n < off + 16 + 4 + 32 + 4 + 8) return false;
+    if (payload_len - off < 64) return false;
     char namebuf[16]{};
-    std::memcpy(namebuf, p + off, 16);
+    std::memcpy(namebuf, payload + off, 16);
     off += 16;
     rec.name.assign(namebuf, strnlen(namebuf, 16));
     if (rec.name.empty()) return false;
-    if (!read_le_u32(p, n, off, rec.rank) || rec.rank == 0 || rec.rank > 8) return false;
+    if (!read_le_u32(payload, payload_len, off, rec.rank) || rec.rank == 0 || rec.rank > 8) return false;
     for (uint32_t d = 0; d < 8; ++d) {
-      if (!read_le_u32(p, n, off, rec.dims[d])) return false;
+      if (!read_le_u32(payload, payload_len, off, rec.dims[d])) return false;
     }
     uint32_t dtype_u32 = 0;
-    if (!read_le_u32(p, n, off, dtype_u32)) return false;
+    if (!read_le_u32(payload, payload_len, off, dtype_u32)) return false;
     rec.dtype = int32_t(dtype_u32);
     uint64_t len = 0;
-    if (!read_le_u64(p, n, off, len) || len == 0 || len > n - off) return false;
-    rec.bytes.assign(p + off, p + off + size_t(len));
+    if (!read_le_u64(payload, payload_len, off, len) || len == 0 || len > payload_len - off) return false;
+    // SAFETY: the shape and dtype must agree with byte_len and the record data must be
+    // SAFETY: element-aligned, so CoreML only ever receives a pointer this parser proved
+    // SAFETY: to be fully inside the payload; anything else fails closed here.
+    const size_t elem_sz = ml_dtype_elem_size(static_cast<MLMultiArrayDataType>(rec.dtype));
+    if (elem_sz == 0) return false;
+    size_t total_elems = 1;
+    for (uint32_t d = 0; d < rec.rank; ++d) {
+      if (rec.dims[d] == 0 || total_elems > SIZE_MAX / size_t(rec.dims[d])) return false;
+      total_elems *= size_t(rec.dims[d]);
+    }
+    if (total_elems > SIZE_MAX / elem_sz || total_elems * elem_sz != size_t(len)) return false;
+    const uint8_t* data = payload + off;
+    if (reinterpret_cast<uintptr_t>(data) % elem_sz != 0) return false;
+    rec.data = data;
+    rec.byte_len = size_t(len);
     off += size_t(len);
   }
-  return off == n;
+  return off == payload_len;
 }
 
-MLMultiArray* multiarray_from_record(const CachedTensorRecord& rec) {
-  return unpack_multiarray_from_bytes(rec.rank, rec.dims, rec.dtype, rec.bytes.data(), rec.bytes.size());
+MLMultiArray* multiarray_from_record_view(const CachedTensorRecordView& rec,
+                                          std::shared_ptr<MappedEntry> owner) {
+  if (rec.rank == 0 || rec.rank > 8 || rec.data == nullptr || rec.byte_len == 0) return nil;
+  const auto dt = static_cast<MLMultiArrayDataType>(rec.dtype);
+  const size_t elem_sz = ml_dtype_elem_size(dt);
+  if (elem_sz == 0) return nil;
+
+  uint64_t strides_elems[8]{};
+  uint64_t total_elems = 1;
+  for (int d = int(rec.rank) - 1; d >= 0; --d) {
+    if (rec.dims[d] == 0) return nil;
+    strides_elems[d] = total_elems;
+    total_elems *= uint64_t(rec.dims[d]);
+  }
+  if (total_elems > SIZE_MAX / elem_sz || size_t(total_elems) * elem_sz != rec.byte_len) return nil;
+
+  NSMutableArray<NSNumber*>* shape = [NSMutableArray arrayWithCapacity:rec.rank];
+  NSMutableArray<NSNumber*>* strides = [NSMutableArray arrayWithCapacity:rec.rank];
+  for (uint32_t d = 0; d < rec.rank; ++d) {
+    [shape addObject:@(rec.dims[d])];
+    [strides addObject:@(strides_elems[d])];
+  }
+  NSError* nserr = nil;
+  // SAFETY: the array points straight at the payload bytes and the block captures the
+  // SAFETY: payload owner by value, so the page-aligned mmap (or the owned decode) stays
+  // SAFETY: alive for the exact lifetime of the MLMultiArray and is unmapped with it.
+  MLMultiArray* arr = [[MLMultiArray alloc] initWithDataPointer:const_cast<uint8_t*>(rec.data)
+                                                           shape:shape
+                                                        dataType:dt
+                                                         strides:strides
+                                                     deallocator:^(void* bytes) {
+                                                       (void)bytes;
+                                                       (void)owner;
+                                                     }
+                                                           error:&nserr];
+  if (!arr || nserr) return nil;
+  return arr;
 }
 
 bool apply_birefnet_mask_array(MLMultiArray* mask_arr,

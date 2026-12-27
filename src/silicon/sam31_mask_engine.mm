@@ -170,7 +170,8 @@ void s31_log_timings(const char* phase, const char* mode, const Sam31Timings& tm
   const double text_enc_ms = tm.text_disk_cache_ms + tm.text_live_ms;
   std::fprintf(stderr,
                "[sam31_timing] {\"phase\":\"%s\",\"mode\":\"%s\","
-               "\"disk_reconstruct_ms\":%.3f,\"text_disk_cache_hit\":%s,\"text_mem_cache_hit\":%s,"
+               "\"disk_reconstruct_ms\":%.3f,\"disk_mapped\":%s,"
+               "\"text_disk_cache_hit\":%s,\"text_mem_cache_hit\":%s,"
                "\"text_disk_cache_ms\":%.3f,\"text_live_ms\":%.3f,\"text_enc_ms\":%.3f,"
                "\"detector_ms\":%.3f,\"decode_union_ms\":%.3f,\"work_mask_ms\":%.3f,"
                "\"work_mask_gpu\":%s,\"edge_band_ms\":%.3f,\"refine_ms\":%.3f,"
@@ -182,6 +183,7 @@ void s31_log_timings(const char* phase, const char* mode, const Sam31Timings& tm
                "\"prompt_ms\":%.3f,\"total_ms\":%.3f,\"detection_count\":%d,\"max_score\":%.4f,"
                "\"rss_mb\":%.1f,\"phys_footprint_mb\":%.1f}\n",
                phase, mode ? mode : "", tm.disk_reconstruct_ms,
+               tm.fpn_disk_mapped ? "true" : "false",
                tm.text_disk_cache_hit ? "true" : "false", tm.text_mem_cache_hit ? "true" : "false",
                tm.text_disk_cache_ms, tm.text_live_ms, text_enc_ms,
                tm.detector_ms, tm.decode_union_ms, tm.work_mask_ms,
@@ -1170,34 +1172,38 @@ struct Sam31MaskEngine::Impl {
         nullptr, 0, 0, 0, 0, false, 0, "sam31_image_encoder_const_762", encoder_version);
 
     if (feature_cache.enabled()) {
-      std::vector<uint8_t> frame_payload;
+      // WHY: get_mapped() + non-owning record views serve the 55.7 MB FPN container as a
+      // WHY: page-aligned read-only mmap with its MLMultiArrays pointing straight at it,
+      // WHY: so a warm read costs mmap + CRC32 and never copies or reallocates 55 MB.
+      auto frame_entry = std::make_shared<bt::MappedEntry>();
       double frame_load_ms = 0.0;
-      if (feature_cache.get(frame_key_str, frame_payload, &frame_load_ms)) {
+      if (feature_cache.get_mapped(frame_key_str, *frame_entry, &frame_load_ms)) {
         const double t_rec0 = now_ms();
-        std::vector<CachedTensorRecord> recs;
-        std::vector<uint8_t> const_payload;
-        std::vector<CachedTensorRecord> crecs;
+        std::vector<CachedTensorRecordView> recs;
+        auto const_entry = std::make_shared<bt::MappedEntry>();
+        std::vector<CachedTensorRecordView> crecs;
         double const_load_ms = 0.0;
-        auto find_rec = [](const std::vector<CachedTensorRecord>& rs,
-                           const char* name) -> const CachedTensorRecord* {
+        auto find_rec = [](const std::vector<CachedTensorRecordView>& rs,
+                           const char* name) -> const CachedTensorRecordView* {
           for (const auto& r : rs) {
             if (r.name == name) return &r;
           }
           return nullptr;
         };
-        if (parse_tensor_records(frame_payload, recs)) {
-          const CachedTensorRecord* r0 = find_rec(recs, "x_495");
-          const CachedTensorRecord* r1 = find_rec(recs, "x_497");
-          const CachedTensorRecord* r2 = find_rec(recs, "x_499");
-          const bool const_hit = feature_cache.get(const_key_str, const_payload, &const_load_ms) &&
-                                 parse_tensor_records(const_payload, crecs);
-          const CachedTensorRecord* rv = const_hit ? find_rec(crecs, "const_762") : nullptr;
-          if (!const_hit && !const_payload.empty()) feature_cache.erase(const_key_str);
+        if (parse_tensor_record_views(frame_entry->data(), frame_entry->size(), recs)) {
+          const CachedTensorRecordView* r0 = find_rec(recs, "x_495");
+          const CachedTensorRecordView* r1 = find_rec(recs, "x_497");
+          const CachedTensorRecordView* r2 = find_rec(recs, "x_499");
+          const bool const_hit =
+              feature_cache.get_mapped(const_key_str, *const_entry, &const_load_ms) &&
+              parse_tensor_record_views(const_entry->data(), const_entry->size(), crecs);
+          const CachedTensorRecordView* rv = const_hit ? find_rec(crecs, "const_762") : nullptr;
+          if (!const_hit && const_entry->valid()) feature_cache.erase(const_key_str);
           if (r0 && r1 && r2 && rv) {
-            MLMultiArray* f0 = multiarray_from_record(*r0);
-            MLMultiArray* f1 = multiarray_from_record(*r1);
-            MLMultiArray* f2 = multiarray_from_record(*r2);
-            MLMultiArray* vp = multiarray_from_record(*rv);
+            MLMultiArray* f0 = multiarray_from_record_view(*r0, frame_entry);
+            MLMultiArray* f1 = multiarray_from_record_view(*r1, frame_entry);
+            MLMultiArray* f2 = multiarray_from_record_view(*r2, frame_entry);
+            MLMultiArray* vp = multiarray_from_record_view(*rv, const_entry);
             if (f0 && f1 && f2 && vp) {
               reset_frame_cache_keep_capacity(frame_cache);
               frame_cache.valid = true;
@@ -1208,6 +1214,7 @@ struct Sam31MaskEngine::Impl {
               frame_cache.fpn1 = f1;
               frame_cache.fpn2 = f2;
               frame_cache.vis_pos = vp;
+              tm.fpn_disk_mapped = frame_entry->is_mapped();
               tm.disk_reconstruct_ms += now_ms() - t_rec0;
               out_img_ms = 0.0;
               out_cache_hit = true;
@@ -1265,13 +1272,17 @@ struct Sam31MaskEngine::Impl {
         tensors.emplace_back("x_499", frame_cache.fpn2);
         std::vector<uint8_t> payload;
         if (serialize_tensor_records(tensors, payload)) {
-          feature_cache.put(frame_key_str, payload.data(), payload.size());
+          // WHY: CacheCodec::Auto keeps the 55.7 MB incompressible FPN container
+          // WHY: page-aligned (zero-copy mmap) while const_762 stays 0.025x LZ4 on disk.
+          feature_cache.put_with_codec(frame_key_str, payload.data(), payload.size(),
+                                       CacheCodec::Auto);
         }
         std::vector<std::pair<std::string, MLMultiArray*>> const_tensor;
         const_tensor.emplace_back("const_762", frame_cache.vis_pos);
         std::vector<uint8_t> const_payload;
         if (serialize_tensor_records(const_tensor, const_payload)) {
-          feature_cache.put(const_key_str, const_payload.data(), const_payload.size());
+          feature_cache.put_with_codec(const_key_str, const_payload.data(), const_payload.size(),
+                                       CacheCodec::Auto);
         }
       }
     }
@@ -1301,18 +1312,18 @@ struct Sam31MaskEngine::Impl {
         "birefnet_v2", encoder_version);
 
     if (feature_cache.enabled()) {
-      std::vector<uint8_t> payload;
+      auto mask_entry = std::make_shared<bt::MappedEntry>();
       double load_ms = 0.0;
-      if (feature_cache.get(key_str, payload, &load_ms)) {
+      if (feature_cache.get_mapped(key_str, *mask_entry, &load_ms)) {
         const double t_rec0 = now_ms();
-        std::vector<CachedTensorRecord> recs;
-        const CachedTensorRecord* rm = nullptr;
-        if (parse_tensor_records(payload, recs)) {
+        std::vector<CachedTensorRecordView> recs;
+        const CachedTensorRecordView* rm = nullptr;
+        if (parse_tensor_record_views(mask_entry->data(), mask_entry->size(), recs)) {
           for (const auto& r : recs) {
             if (r.name == "mask") { rm = &r; break; }
           }
         }
-        MLMultiArray* mask_arr = rm ? multiarray_from_record(*rm) : nil;
+        MLMultiArray* mask_arr = rm ? multiarray_from_record_view(*rm, mask_entry) : nil;
         std::string cache_err;
         if (mask_arr && apply_birefnet_mask_array(mask_arr, frame_cache.birefnet_1024, scratch, cache_err)) {
           tm.disk_reconstruct_ms += now_ms() - t_rec0;
@@ -1361,8 +1372,9 @@ struct Sam31MaskEngine::Impl {
         tensors.emplace_back("mask", mask_arr);
         std::vector<uint8_t> payload;
         if (serialize_tensor_records(tensors, payload)) {
-          feature_cache.put(key_str, payload.data(), payload.size());
-        }
+          // WHY: the matte compresses to ~0.51x, so Auto keeps it LZ4 (1.07 MB vs 2.11 MB).
+            feature_cache.put_with_codec(key_str, payload.data(), payload.size(), CacheCodec::Auto);
+          }
       }
     }
     out_biref_ms = now_ms() - t0;
