@@ -78,6 +78,8 @@ set(METAL_SCOPES_SRC       ${CMAKE_SOURCE_DIR}/src/metal/scopes_fp32.metal)
 set(METAL_LAYERDAG_SRC     ${CMAKE_SOURCE_DIR}/src/metal/layer_dag_fp32.metal)
 # P19 Track C: differentiable FP32 inverse-grading kernels (loss + grad + dE2000)
 set(METAL_DIFFGRADE_SRC    ${CMAKE_SOURCE_DIR}/src/metal/diff_grading_fp32.metal)
+# P20 Track B2: SAM 3.1 mask postprocess FP32 kernels (decode/union, edge band, JBF, guided, resize/rotate)
+set(METAL_SAM31_POST_SRC   ${CMAKE_SOURCE_DIR}/src/metal/sam31_postprocess_fp32.metal)
 set(METAL_P0_AIR           ${CMAKE_BINARY_DIR}/p0_fp32_kernels.air)
 set(METAL_AI_AIR           ${CMAKE_BINARY_DIR}/ai_fp32_kernels.air)
 set(METAL_MOD_AIR          ${CMAKE_BINARY_DIR}/modern_iops_fp32.air)
@@ -89,6 +91,7 @@ set(METAL_SCOPES_AIR       ${CMAKE_BINARY_DIR}/scopes_fp32.air)
 # P19 Track B & C
 set(METAL_LAYERDAG_AIR     ${CMAKE_BINARY_DIR}/layer_dag_fp32.air)
 set(METAL_DIFFGRADE_AIR    ${CMAKE_BINARY_DIR}/diff_grading_fp32.air)
+set(METAL_SAM31_POST_AIR   ${CMAKE_BINARY_DIR}/sam31_postprocess_fp32.air)
 set(METAL_LIB              ${CMAKE_BINARY_DIR}/spatial_kernels.metallib)
 
 set(METAL_INC_FLAGS -I ${CMAKE_SOURCE_DIR}/src -I ${CMAKE_SOURCE_DIR}/src/metal)
@@ -159,10 +162,18 @@ add_custom_command(
   COMMENT "Compiling Metal FP32 inverse-grading kernels (diff_grading_fp32.metal)"
 )
 
+# P20 Track B2 — SAM 3.1 postprocess FP32 kernels
+add_custom_command(
+  OUTPUT ${METAL_SAM31_POST_AIR}
+  COMMAND xcrun metal -O3 -std=metal3.2 ${METAL_INC_FLAGS} -c ${METAL_SAM31_POST_SRC} -o ${METAL_SAM31_POST_AIR}
+  DEPENDS ${METAL_SAM31_POST_SRC} ${METAL_GPU_UNIFORMS_HDR} ${METAL_POINTWISE_HDR}
+  COMMENT "Compiling Metal FP32 SAM 3.1 postprocess kernels (sam31_postprocess_fp32.metal)"
+)
+
 add_custom_command(
   OUTPUT ${METAL_LIB}
-  COMMAND xcrun metallib ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} ${METAL_LAYERDAG_AIR} ${METAL_DIFFGRADE_AIR} -o ${METAL_LIB}
-  DEPENDS ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} ${METAL_LAYERDAG_AIR} ${METAL_DIFFGRADE_AIR}
+  COMMAND xcrun metallib ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} ${METAL_LAYERDAG_AIR} ${METAL_DIFFGRADE_AIR} ${METAL_SAM31_POST_AIR} -o ${METAL_LIB}
+  DEPENDS ${METAL_P0_AIR} ${METAL_AI_AIR} ${METAL_MOD_AIR} ${METAL_XTRANS_AIR} ${METAL_RETOUCH_AIR} ${METAL_PROCOLOR_AIR} ${METAL_SCOPES_AIR} ${METAL_LAYERDAG_AIR} ${METAL_DIFFGRADE_AIR} ${METAL_SAM31_POST_AIR}
   COMMENT "Linking spatial_kernels.metallib"
 )
 
@@ -216,6 +227,9 @@ add_library(blazingtable_core STATIC
   src/silicon/ane_engine.mm
   src/silicon/clip_bpe_tokenizer.cpp
   src/silicon/feature_cache.mm
+  src/silicon/sam31_tensor_utils.mm
+  src/silicon/sam31_cache_codec.mm
+  src/silicon/sam31_models.mm
   src/silicon/sam31_mask_engine.mm
   src/silicon/model_manager.mm
   src/silicon/neural_denoise_sr.mm
