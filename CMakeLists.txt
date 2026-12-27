@@ -197,6 +197,9 @@ add_library(blazingtable_core STATIC
   src/silicon/ane_engine.mm
   src/silicon/clip_bpe_tokenizer.cpp
   src/silicon/feature_cache.mm
+  src/silicon/sam31_tensor_utils.mm
+  src/silicon/sam31_cache_codec.mm
+  src/silicon/sam31_models.mm
   src/silicon/sam31_mask_engine.mm
   src/silicon/model_manager.mm
   src/silicon/neural_denoise_sr.mm
