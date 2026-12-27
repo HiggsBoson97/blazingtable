@@ -448,6 +448,161 @@ class TrackBLayerDagTest(unittest.TestCase):
                          "single-dispatch finish drifted from the multi-pass tail path")
 
 
+    def pixel_diff_stats(self, a, b):
+        self.assertEqual((a[0], a[1], a[2]), (b[0], b[1], b[2]), "frame geometry drifted")
+        sa, sb = a[3], b[3]
+        self.assertEqual(len(sa), len(sb), "pixel sample count drifted")
+        diffs = sorted(abs(x - y) for x, y in zip(sa, sb))
+        worst = diffs[-1] if diffs else 0
+        total = sum(diffs)
+        p99 = diffs[min(len(diffs) - 1, int(len(diffs) * 0.99))] if diffs else 0
+        return worst, total / max(1, len(diffs)), p99
+
+    def blurred_ellipse(self, cx, cy, rx, ry, blur=2.0):
+        return {"opacity": 100.0,
+                "shapes": [{"kind": 0, "cx": cx, "cy": cy, "rx": rx, "ry": ry,
+                            "feather": 0.04, "opacity": 1.0, "state": 3}],
+                "blend": {"blur_radius": blur}}
+
+    def test_11_multi_group_18_and_19_layers_match_single_exposure(self):
+        ref_img, lr, _ = self.render(
+            [{"op": "exposure", "instance": 0, "params": {"exposure": 1.6}}], tag="mg_ref")
+        self.assertEqual(lr["audit"]["nan_count"], 0)
+        self.assertEqual(lr["audit"]["inf_count"], 0)
+
+        ops18 = [{"op": "exposure", "instance": i, "params": {"exposure": 0.1}}
+                 for i in range(16)]
+        ops18 += [
+            {"op": "curves", "instance": 0, "params": {}},
+            {"op": "exposure", "instance": 16, "params": {"exposure": 0.0}},
+        ]
+        self.assertEqual(len(ops18), 18)
+        img18, log18, _ = self.render(ops18, tag="mg_18")
+        self.assertEqual(log18["audit"]["nan_count"], 0)
+        self.assertEqual(log18["audit"]["inf_count"], 0)
+        self.assertGreaterEqual(log18["dispatches"], 2,
+                                "18-layer stack did not paginate into multiple groups")
+        worst18, mean18, p99_18 = self.pixel_diff_stats(ref_img, img18)
+        print(f"\n[P19 Track B multi-group 18] worst={worst18} p99={p99_18} mean={mean18:.4f} "
+              f"dispatches={log18['dispatches']} fused_ops={log18['fused_ops']}")
+        # WHY: 16 chained FP32 +0.10 EV multiplies differ from one +1.60 EV multiply only
+        # WHY: by rounding, which amplifies to a few LSB at the clipped highlight ceiling.
+        self.assertLessEqual(p99_18, 2, f"18-layer DAG drifted from +1.60 EV: p99={p99_18}")
+        self.assertLessEqual(worst18, 16, f"18-layer DAG highlight drift too high: worst={worst18}")
+        self.assertLess(mean18, 0.1, f"18-layer DAG mean drift too high: mean={mean18}")
+
+        ops19 = [{"op": "curves", "instance": 0, "params": {}}]
+        ops19 += [{"op": "exposure", "instance": i, "params": {"exposure": 0.1}}
+                  for i in range(16)]
+        ops19 += [
+            {"op": "exposure", "instance": 16, "params": {"exposure": 0.0}},
+            {"op": "exposure", "instance": 17, "params": {"exposure": 0.0}},
+        ]
+        self.assertEqual(len(ops19), 19)
+        img19, log19, _ = self.render(ops19, tag="mg_19")
+        self.assertEqual(log19["audit"]["nan_count"], 0)
+        self.assertEqual(log19["audit"]["inf_count"], 0)
+        self.assertGreaterEqual(log19["dispatches"], 2,
+                                "19-layer stack did not paginate into multiple groups")
+        worst19, mean19, p99_19 = self.pixel_diff_stats(ref_img, img19)
+        print(f"\n[P19 Track B multi-group 19] worst={worst19} p99={p99_19} mean={mean19:.4f} "
+              f"dispatches={log19['dispatches']} fused_ops={log19['fused_ops']}")
+        self.assertLessEqual(p99_19, 2, f"19-layer DAG drifted from +1.60 EV: p99={p99_19}")
+        self.assertLessEqual(worst19, 16, f"19-layer DAG highlight drift too high: worst={worst19}")
+        self.assertLess(mean19, 0.1, f"19-layer DAG mean drift too high: mean={mean19}")
+
+    def test_12_mid_stack_lut3d_preserves_surrounding_layers(self):
+        ref_ops = [
+            {"op": "exposure", "instance": 0, "params": {"exposure": 1.5}},
+            {"op": "lut3d", "instance": 0,
+             "params": {"filepath": str(self.cube_a), "colorspace": 0}},
+        ]
+        with_tail = ref_ops + [
+            {"op": "exposure", "instance": 1, "params": {"exposure": 0.0}},
+        ]
+        ref_img, log_r, _ = self.render(ref_ops, tag="lut_mid_ref")
+        img, log_t, _ = self.render(with_tail, tag="lut_mid_tail")
+        self.assertEqual(log_r["audit"]["nan_count"], 0)
+        self.assertEqual(log_t["audit"]["nan_count"], 0)
+        self.assertEqual(log_t["audit"]["inf_count"], 0)
+        worst, mean, _p99 = self.pixel_diff_stats(ref_img, img)
+        print(f"\n[P19 Track B mid-stack lut3d] worst={worst} mean={mean:.4f}")
+        self.assertLessEqual(worst, 2,
+                             "mid-stack lut3d lost the +1.5 EV layers before it")
+        neutral, _ln, _ = self.render(
+            [{"op": "exposure", "instance": 0, "params": {"exposure": 0.0}}], tag="lut_mid_neutral")
+        self.assertNotEqual(neutral[3], img[3], "mid-stack lut3d stack had no pixel effect")
+
+    def test_13_multi_group_buffered_mask_slots_stay_isolated(self):
+        mask_a = self.blurred_ellipse(0.22, 0.35, 0.14, 0.16, 2.0)
+        mask_b = self.blurred_ellipse(0.78, 0.62, 0.14, 0.16, 2.0)
+        mask_zero = self.blurred_ellipse(0.50, 0.50, 0.20, 0.20, 2.0)
+        ops = [
+            {"op": "curves", "instance": 0, "params": {}},
+            {"op": "exposure", "instance": 0, "params": {"exposure": 1.0}, "mask": mask_a},
+        ]
+        for i in range(1, 8):
+            ops.append({"op": "exposure", "instance": i, "params": {"exposure": 0.0},
+                        "mask": mask_zero})
+        ops.append({"op": "exposure", "instance": 8, "params": {"exposure": 0.5}, "mask": mask_b})
+        self.assertEqual(len(ops), 10)
+        img, log, _ = self.render(ops, tag="mask_groups")
+        self.assertEqual(log["audit"]["nan_count"], 0)
+        self.assertEqual(log["audit"]["inf_count"], 0)
+        self.assertGreaterEqual(log["dispatches"], 2,
+                                "9 buffered masks did not paginate into multiple groups")
+
+        ref_ops = [
+            {"op": "curves", "instance": 0, "params": {}},
+            {"op": "exposure", "instance": 0, "params": {"exposure": 1.0}, "mask": mask_a},
+            {"op": "exposure", "instance": 1, "params": {"exposure": 0.5}, "mask": mask_b},
+        ]
+        ref_img, log_r, _ = self.render(ref_ops, tag="mask_groups_ref")
+        self.assertEqual(log_r["audit"]["nan_count"], 0)
+        worst, mean, _p99 = self.pixel_diff_stats(ref_img, img)
+        print(f"\n[P19 Track B multi-group buffered masks] worst={worst} mean={mean:.4f}")
+        self.assertLessEqual(worst, 2,
+                             f"buffered mask slots leaked across groups: worst={worst}")
+        self.assertLess(mean, 0.25, f"buffered mask slot drift too high: mean={mean}")
+
+        base_img, _lb, _ = self.render(
+            [{"op": "curves", "instance": 0, "params": {}}], tag="mask_groups_base")
+        w, h = img[0], img[1]
+        self.assertNotEqual(self.px(base_img, int(0.22 * w), int(0.35 * h)),
+                            self.px(img, int(0.22 * w), int(0.35 * h)),
+                            "group 0 slot 0 (+1.0 EV) mask had no effect")
+        self.assertNotEqual(self.px(base_img, int(0.78 * w), int(0.62 * h)),
+                            self.px(img, int(0.78 * w), int(0.62 * h)),
+                            "group 1 slot 0 (+0.5 EV) mask had no effect")
+        self.assertNotEqual(self.px(img, int(0.22 * w), int(0.35 * h)),
+                            self.px(img, int(0.78 * w), int(0.62 * h)),
+                            "asymmetric +1.0 EV / +0.5 EV masked layers collapsed to one value")
+
+    def test_14_patch_add_instance_stacks_layers(self):
+        spec = self.tmp / "patch_stack.json"
+        spec.write_text(json.dumps({
+            "ops": [{"op": "curves", "instance": 0, "params": {}}],
+            "patches": [{"action": "add_instance", "op": "curves", "instance": 1,
+                         "params": {"luma": LUMAS["a"]}}],
+        }))
+        out = self.tmp / "out_patch_stack.png"
+        rc, so, se, _ = btio.run([BT, "render", str(self.dng), str(out), "--edit-json", str(spec),
+                                  "--overwrite", "--no-grade-autoload", "--log-json"], timeout=300)
+        self.assertEqual(rc, 0, se[-600:])
+        log = json.loads(so)
+        self.assertEqual(log["audit"]["nan_count"], 0)
+        patched = btio.png_pixels16(out)
+        direct, _ld, _ = self.render([
+            {"op": "curves", "instance": 0, "params": {}},
+            {"op": "curves", "instance": 1, "params": {"luma": LUMAS["a"]}},
+        ], tag="patch_stack_ref")
+        id_only, _li, _ = self.render(
+            [{"op": "curves", "instance": 0, "params": {}}], tag="patch_stack_id")
+        self.assertNotEqual(id_only[3], patched[3],
+                            "patch add_instance curves was silently overwritten")
+        self.assertEqual(direct[3], patched[3],
+                         "patch add_instance did not stack identically to two ops[] layers")
+
     def bench(self, image, grade, tag, stack_path=None):
         if stack_path is not None and not pathlib.Path(stack_path).is_file():
             (self.tmp / f"{tag}_stack.json").write_text(

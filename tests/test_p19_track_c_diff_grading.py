@@ -394,6 +394,28 @@ class TrackCDiffGradingTest(unittest.TestCase):
             self.assert_finite_doc(doc)
             self.assertTrue(doc["ops"])
 
+    def test_09_invalid_numeric_flags_are_rejected_loudly(self):
+        bad_cases = (
+            ("--skin-weight", "nan"),
+            ("--skin-weight", "-1"),
+            ("--skin-weight", "inf"),
+            ("--skin-weight", "1.5"),
+            ("--skin-weight", "abc"),
+            ("--max-dim", "10"),
+            ("--iters", "0"),
+            ("--max-dim", "abc"),
+            ("--iters", "xyz"),
+        )
+        for flag, value in bad_cases:
+            with self.subTest(flag=flag, value=value):
+                proc, stdout = self.match(self.dng, self.look_ref, flag, value)
+                self.assertNotEqual(proc.returncode, 0,
+                                    f"{flag} {value} was silently accepted: {stdout[:300]}")
+                doc = json.loads(stdout)
+                self.assertIs(doc.get("ok"), False,
+                              f"{flag} {value} emitted ok!=false: {stdout[:300]}")
+                self.assertIn("error", doc, stdout[:300])
+
     def test_08_studio_rpc_grade_solve_match_matches_cli(self):
         cli_doc = self.match_json(self.dng, self.look_ref, "--max-dim", "128", "--iters", "16")
         store = self.tmp / "studio-store"

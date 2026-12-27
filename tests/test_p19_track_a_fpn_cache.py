@@ -396,6 +396,108 @@ def test_rpc_precompute(tmp: Path) -> None:
     check("precompute_session_clean_exit", proc.returncode == 0, f"rc={proc.returncode}")
 
 
+def test_exif_orientation_with_feature_cache(tmp: Path) -> None:
+    """EXIF 1/3/6/8 upright alignment with .btcache/ left ON (default-ON cache path)."""
+    import math
+    import struct
+    from test_p16_wave2_oracles import write_tiff_rgb16
+
+    cache_dir = tmp / "exif_cache"
+    out_dir = tmp / "exif_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    uw, uh = 640, 480
+    upright = []
+    for y in range(uh):
+        for x in range(uw):
+            dx, dy = (x - 0.27 * uw) / 77, (y - 0.30 * uh) / 77
+            r2 = dx * dx + dy * dy
+            if r2 <= 1:
+                z = math.sqrt(1 - r2)
+                light = max(0, -0.35 * dx - 0.45 * dy + 0.82 * z)
+                shine = math.exp(-((dx + 0.35) ** 2 + (dy + 0.4) ** 2) / 0.035)
+                upright.append(tuple(min(65535, int(base + scale * light + 14000 * shine))
+                                     for base, scale in ((22000, 38000), (8500, 26000), (4000, 16000))))
+            else:
+                gradient = int(1200 * x / uw + 800 * y / uh)
+                upright.append((5000 + gradient, 7000 + gradient, 9500 + gradient))
+
+    def render_orient(src: Path, out: Path, mask: Path):
+        env = dict(os.environ, BLAZINGTABLE_BTCACHE_DIR=str(cache_dir))
+        env.pop("BLAZINGTABLE_FEATURE_CACHE", None)  # default-ON cache path under test
+        rc, stdout, err = run([CLI, "render", str(src), str(out), "--width", str(uw),
+                               "--out-ext", "png", "--bpp", "8", "--ai-mask", "subject",
+                               "--ai-mask-out", str(mask), "--overwrite", "--log-json"],
+                              timeout=900, env=env)
+        return rc, json_or_empty(stdout), err
+
+    masks = {}
+    for orient in (1, 3, 6, 8):
+        sw, sh = (uw, uh) if orient in (1, 3) else (uh, uw)
+
+        def scene(sx, sy, orient=orient):
+            if orient == 1:
+                x, y = sx, sy
+            elif orient == 3:
+                x, y = uw - 1 - sx, uh - 1 - sy
+            elif orient == 6:
+                x, y = uw - 1 - sy, sx
+            else:
+                x, y = sy, uh - 1 - sx
+            return upright[y * uw + x]
+
+        src = write_tiff_rgb16(tmp / f"exif_cache_{orient}.tif", sw, sh, scene, orient)
+        out = out_dir / f"exif_cache_{orient}.png"
+        mask = out_dir / f"exif_cache_mask_{orient}.png"
+        rc, doc, err = render_orient(src, out, mask)
+        ok = rc == 0 and out.is_file() and mask.is_file()
+        check(f"exif_cache_{orient}_renders", ok, f"rc={rc} {err[-200:]}")
+        if not ok:
+            continue
+        ow, oh = struct.unpack(">II", out.read_bytes()[16:24])
+        mw, mh, ch, pixels = btio.png_pixels16(mask)
+        check(f"exif_cache_{orient}_dimensions", (ow, oh) == (uw, uh) and (mw, mh) == (uw, uh),
+              f"rgb={ow}x{oh} mask={mw}x{mh}")
+        if (mw, mh) != (uw, uh):
+            continue
+        fg = {i for i in range(mw * mh) if pixels[i * ch] > 32767}
+        frac = len(fg) / (mw * mh)
+        cx = sum(i % mw for i in fg) / len(fg) / (mw - 1) if fg else 0.0
+        cy = sum(i // mw for i in fg) / len(fg) / (mh - 1) if fg else 0.0
+        masks[orient] = (fg, cx, cy)
+        iou = len(fg & masks[1][0]) / len(fg | masks[1][0]) if 1 in masks and fg | masks[1][0] else 0.0
+        detail = (f"fg_frac={frac:.6f} centroid=({cx:.6f},{cy:.6f}) IoU={iou:.6f} "
+                  f"cache_hit={(doc.get('ai') or {}).get('mask_disk_cache_hit')}")
+        check(f"exif_cache_{orient}_localized",
+              0.01 <= frac <= 0.50 and 0.08 <= cx <= 0.48 and 0.08 <= cy <= 0.52, detail)
+        if orient != 1:
+            base = masks.get(1)
+            check(f"exif_cache_{orient}_alignment_with_cache_on",
+                  base is not None and iou >= 0.85
+                  and abs(cx - base[1]) < 0.04 and abs(cy - base[2]) < 0.04, detail)
+
+        out2 = out_dir / f"exif_cache_{orient}_warm.png"
+        mask2 = out_dir / f"exif_cache_mask_{orient}_warm.png"
+        rc2, doc2, err2 = render_orient(src, out2, mask2)
+        ai2 = doc2.get("ai") or {}
+        check(f"exif_cache_{orient}_warm_hits_disk_cache",
+              rc2 == 0 and doc2.get("ok") is True
+              and ai2.get("mask_disk_cache_hit") is True
+              and ai2.get("mask_birefnet_disk_cache_hit") is True
+              and float(ai2.get("mask_image_encoder_ms", 1.0)) == 0.0
+              and float(ai2.get("mask_birefnet_ms", 1.0)) == 0.0,
+              f"rc={rc2} hit={ai2.get('mask_disk_cache_hit')} "
+              f"biref_hit={ai2.get('mask_birefnet_disk_cache_hit')} "
+              f"enc={ai2.get('mask_image_encoder_ms')} biref={ai2.get('mask_birefnet_ms')} {err2[-160:]}")
+        if mask2.is_file():
+            _, _, ch2, pixels2 = btio.png_pixels16(mask2)
+            iou2, diff2 = mask_iou(pixels, pixels2)
+            check(f"exif_cache_{orient}_warm_matte_identical",
+                  ch2 == ch and iou2 >= 0.999 and diff2 == 0,
+                  f"IoU={iou2:.6f} diff_pixels={diff2}")
+    check("exif_cache_entries_written", len(cache_entries(cache_dir)) >= 3,
+          f"entries={len(cache_entries(cache_dir))}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bt_p19_track_a_") as td:
         tmp = Path(td)
@@ -404,6 +506,7 @@ def main() -> int:
         if sam_weights_installed():
             test_real_feature_cache(tmp)
             test_rpc_precompute(tmp)
+            test_exif_orientation_with_feature_cache(tmp)
         else:
             print("[SKIP] sam31/birefnet_v2 weights not installed: real cache latency/IoU proofs skipped",
                   flush=True)

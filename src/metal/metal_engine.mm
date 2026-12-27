@@ -1331,10 +1331,88 @@ bool MetalEngine::encode_layer_dag(RenderCtx& ctx, const PipeState& state,
   };
   constexpr size_t kMaxGroup = 16u;
   constexpr uint32_t kMaxSlots = 8u;
-  size_t i = 0;
-  while (i < packed.layers.size()) {
-    if (packed.layers[i].op == uint32_t(LAYER_OP_LUT3D)) {
-      const LayerInstance& li = state.layers[size_t(packed.source_index[i])];
+  constexpr size_t kAlign = 256u;
+  struct LayerGroup {
+    size_t start = 0;
+    size_t count = 0;
+    bool is_lut3d = false;
+    size_t layer_offset = 0;
+    size_t mask_offset = 0;
+  };
+  std::vector<LayerGroup> groups;
+  groups.reserve(packed.layers.size());
+  size_t total_layer_bytes = 0u;
+  size_t total_mask_bytes = 0u;
+  {
+    auto align_up = [](size_t v) { return (v + kAlign - 1u) & ~(kAlign - 1u); };
+    auto push_group = [&](size_t start, size_t count, bool is_lut3d) {
+      LayerGroup g;
+      g.start = start;
+      g.count = count;
+      g.is_lut3d = is_lut3d;
+      g.layer_offset = align_up(total_layer_bytes);
+      total_layer_bytes = g.layer_offset + count * sizeof(LayerGpuLayer);
+      g.mask_offset = align_up(total_mask_bytes);
+      total_mask_bytes = g.mask_offset + count * sizeof(MaskEvalUniforms);
+      groups.push_back(g);
+    };
+    size_t i = 0;
+    while (i < packed.layers.size()) {
+      if (packed.layers[i].op == uint32_t(LAYER_OP_LUT3D)) {
+        push_group(i, 1u, true);
+        ++i;
+        continue;
+      }
+      size_t j = i;
+      uint32_t buffered = 0u;
+      while (j < packed.layers.size() && (j - i) < kMaxGroup) {
+        if (packed.layers[j].op == uint32_t(LAYER_OP_LUT3D)) break;
+        const bool needs_buf = (packed.layers[j].flags & LAYER_FLAG_MASK_BUFFER) != 0u;
+        if (needs_buf && buffered >= kMaxSlots) break;
+        if (needs_buf) packed.layers[j].mask_slot = buffered++;
+        ++j;
+      }
+      push_group(i, j - i, false);
+      i = j;
+    }
+  }
+  // SAFETY: full aligned slabs are allocated once before any dispatch so ensure_buf_opts
+  // SAFETY: never reallocates a buffer an earlier group in this command buffer still binds.
+  ensure_buf_opts(device_, buf_layer_dag_layers_, total_layer_bytes, MTLResourceStorageModeShared);
+  ensure_buf_opts(device_, buf_layer_dag_masks_, total_mask_bytes, MTLResourceStorageModeShared);
+  if (total_layer_bytes > 0u && !buf_layer_dag_layers_) {
+    ctx.err = "Failed to allocate layer DAG uniforms";
+    return false;
+  }
+  if (total_mask_bytes > 0u && !buf_layer_dag_masks_) {
+    ctx.err = "Failed to allocate layer DAG uniforms";
+    return false;
+  }
+  // HW: shared shape/vertex/curve-LUT/shape-aux arrays use global offsets from LayerGpuLayer,
+  // HW: so they are uploaded exactly once for the whole stack.
+  if (!packed.shapes.empty() &&
+      !upload(buf_layer_dag_shapes_, packed.shapes.data(), packed.shapes.size() * sizeof(MaskShapeF32))) {
+    ctx.err = "Failed to upload layer DAG mask shapes";
+    return false;
+  }
+  if (!packed.vertices.empty() &&
+      !upload(buf_layer_dag_verts_, packed.vertices.data(), packed.vertices.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG mask vertices";
+    return false;
+  }
+  if (!packed.curve_luts.empty() &&
+      !upload(buf_layer_dag_lut_, packed.curve_luts.data(), packed.curve_luts.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG curve LUT";
+    return false;
+  }
+  if (!packed.shape_aux.empty() &&
+      !upload(buf_layer_dag_shape_aux_, packed.shape_aux.data(), packed.shape_aux.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG mask shape aux";
+    return false;
+  }
+  for (const LayerGroup& g : groups) {
+    if (g.is_lut3d) {
+      const LayerInstance& li = state.layers[size_t(packed.source_index[g.start])];
       Lut3DParams lp = li.lut3d;
       lp.enabled = true;
       if (!ensure_lut3d(lp, ctx.err)) return false;
@@ -1352,19 +1430,13 @@ bool MetalEngine::encode_layer_dag(RenderCtx& ctx, const PipeState& state,
                       {cur, nxt, lm ? buf_mask_f32_ : buf_dummy_f32_}, &lu, sizeof(lu), {lut3d_cache_.tex});
         advance();
       }
-      ++i;
       continue;
     }
-    size_t j = i;
-    uint32_t buffered = 0u;
-    while (j < packed.layers.size() && (j - i) < kMaxGroup) {
-      if (packed.layers[j].op == uint32_t(LAYER_OP_LUT3D)) break;
-      const bool needs_buf = (packed.layers[j].flags & LAYER_FLAG_MASK_BUFFER) != 0u;
-      if (needs_buf && buffered >= kMaxSlots) break;
-      if (needs_buf) packed.layers[j].mask_slot = buffered++;
-      ++j;
-    }
-    for (size_t k = i; k < j; ++k) {
+    // SAFETY: buf_layer_dag_mask_slots_[0..7] and the shared mask intermediates are written
+    // SAFETY: only by GPU compute dispatches inside this single serial compute encoder, so
+    // SAFETY: slot reuse across groups keeps each mask encode -> layer_dag pair ordered.
+    // SAFETY: no CPU memcpy targets those buffers between dispatches in this command buffer.
+    for (size_t k = g.start; k < g.start + g.count; ++k) {
       if ((packed.layers[k].flags & LAYER_FLAG_MASK_BUFFER) == 0u) continue;
       const uint32_t slot = packed.layers[k].mask_slot;
       ensure_buf_opts(device_, buf_layer_dag_mask_slots_[slot], npix * sizeof(float), MTLResourceStorageModeShared);
@@ -1379,39 +1451,20 @@ bool MetalEngine::encode_layer_dag(RenderCtx& ctx, const PipeState& state,
         return false;
       if (!needs) packed.layers[k].flags &= ~uint32_t(LAYER_FLAG_MASKED);
     }
-    const size_t nlayer = j - i;
-    if (!upload(buf_layer_dag_layers_, packed.layers.data() + i, nlayer * sizeof(LayerGpuLayer)) ||
-        !upload(buf_layer_dag_masks_, packed.masks.data() + i, nlayer * sizeof(MaskEvalUniforms))) {
-      ctx.err = "Failed to upload layer DAG uniforms";
-      return false;
-    }
-    if (!packed.shapes.empty() &&
-        !upload(buf_layer_dag_shapes_, packed.shapes.data(), packed.shapes.size() * sizeof(MaskShapeF32))) {
-      ctx.err = "Failed to upload layer DAG mask shapes";
-      return false;
-    }
-    if (!packed.vertices.empty() &&
-        !upload(buf_layer_dag_verts_, packed.vertices.data(), packed.vertices.size() * sizeof(float))) {
-      ctx.err = "Failed to upload layer DAG mask vertices";
-      return false;
-    }
-    if (!packed.curve_luts.empty() &&
-        !upload(buf_layer_dag_lut_, packed.curve_luts.data(), packed.curve_luts.size() * sizeof(float))) {
-      ctx.err = "Failed to upload layer DAG curve LUT";
-      return false;
-    }
-    if (!packed.shape_aux.empty() &&
-        !upload(buf_layer_dag_shape_aux_, packed.shape_aux.data(), packed.shape_aux.size() * sizeof(float))) {
-      ctx.err = "Failed to upload layer DAG mask shape aux";
-      return false;
-    }
-    LayerDagUniforms h{uint32_t(ctx.work_w), uint32_t(ctx.work_h), uint32_t(nlayer), ctx.flip_mode,
-                       pctx.crop_cx, pctx.crop_cy, pctx.crop_cw, pctx.crop_ch};
+    // SAFETY: [cb commit] defers GPU reads until later, so a CPU memcpy into a shared
+    // SAFETY: MTLBuffer must never overwrite bytes an earlier group still binds; each group
+    // SAFETY: writes only its own disjoint 256-byte-aligned slice once before its dispatch.
+    std::memcpy(static_cast<uint8_t*>(buf_layer_dag_layers_.contents) + g.layer_offset,
+                packed.layers.data() + g.start, g.count * sizeof(LayerGpuLayer));
+    std::memcpy(static_cast<uint8_t*>(buf_layer_dag_masks_.contents) + g.mask_offset,
+                packed.masks.data() + g.start, g.count * sizeof(MaskEvalUniforms));
+    LayerDagUniforms h{uint32_t(ctx.work_w), uint32_t(ctx.work_h), uint32_t(g.count), ctx.flip_mode,
+                       pctx.crop_cx, pctx.crop_cy, pctx.crop_cw, pctx.crop_ch, 0u, 0u, 0u, 0u};
     [ctx.enc setBuffer:cur offset:0 atIndex:0];
     [ctx.enc setBuffer:nxt offset:0 atIndex:1];
     [ctx.enc setBytes:&h length:sizeof(h) atIndex:2];
-    [ctx.enc setBuffer:buf_layer_dag_layers_ offset:0 atIndex:3];
-    [ctx.enc setBuffer:buf_layer_dag_masks_ offset:0 atIndex:4];
+    [ctx.enc setBuffer:buf_layer_dag_layers_ offset:g.layer_offset atIndex:3];
+    [ctx.enc setBuffer:buf_layer_dag_masks_ offset:g.mask_offset atIndex:4];
     [ctx.enc setBuffer:(packed.shapes.empty() ? buf_dummy_f32_ : buf_layer_dag_shapes_) offset:0 atIndex:5];
     [ctx.enc setBuffer:(packed.vertices.empty() ? buf_dummy_f32_ : buf_layer_dag_verts_) offset:0 atIndex:6];
     [ctx.enc setBuffer:(packed.curve_luts.empty() ? buf_dummy_f32_ : buf_layer_dag_lut_) offset:0 atIndex:7];
@@ -1423,9 +1476,8 @@ bool MetalEngine::encode_layer_dag(RenderCtx& ctx, const PipeState& state,
     dispatch_2d(ctx.enc, pso_layer_dag_f4_, ctx.work_w, ctx.work_h);
     ctx.cb_has_work = true;
     ctx.stats.dispatch_count += 1u;
-    if (ctx.fusion_allowed) ctx.stats.fused_ops_count += uint32_t(nlayer);
+    if (ctx.fusion_allowed) ctx.stats.fused_ops_count += uint32_t(g.count);
     advance();
-    i = j;
   }
   return true;
 }
@@ -2643,6 +2695,8 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                             !has_hdr_or_edr && !soft_proof_path && !state.borders.enabled &&
                             !state.enlargecanvas.enabled && !state.ane.upscale.enabled &&
                             drawable_tex == nil && !state.export_masks;
+      // SAFETY: layered_single_pass selects exactly one of encode_layer_dag_finish (finish)
+      // SAFETY: or encode_layer_dag (multi-pass), so they never share a command buffer.
       if (layered_single_pass) {
         const uint32_t pending_sbits = seg_sbits;
         uint32_t tail_bits = fill_creative_tail_stages(state, !(state.colorout.hdr_pq || state.colorout.edr_linear), seg_u);

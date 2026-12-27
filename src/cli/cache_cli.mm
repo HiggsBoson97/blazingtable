@@ -311,7 +311,14 @@ int run_cache_cli(int argc, char** argv) {
   }
   if (sub == "evict") {
     FeatureCache cache;
-    const uint64_t target = budget_mb > 0.0 ? uint64_t(budget_mb * 1024.0 * 1024.0) : 0;
+    uint64_t target = 0;
+    if (std::isfinite(budget_mb) && budget_mb > 0.0) {
+      const double bytes = budget_mb * 1024.0 * 1024.0;
+      const double kMaxBudgetBytes = double(1ull << 50);  // 1 PiB ceiling keeps the cast in range
+      target = (!std::isfinite(bytes) || bytes >= kMaxBudgetBytes)
+                   ? uint64_t(1ull << 50)
+                   : uint64_t(bytes);
+    }
     const uint64_t evicted = all ? cache.evict_all() : cache.evict_to_budget(target);
     const std::string stats = cache.stats_json(false);
     if (json) {

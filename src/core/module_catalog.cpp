@@ -2815,17 +2815,29 @@ bool lower_edit_spec(const std::string& json_text,
     return -1;
   };
   bool layered_mode = false;
-  if (const auto* ops0 = root.get("ops"); ops0 && ops0->is_arr()) {
+  {
     int last_rank = -1;
     std::map<std::string, int32_t> layer_counts;
-    for (const auto& jo : ops0->arr) {
-      if (!jo.is_obj()) continue;
+    auto scan_layer_record = [&](const JsonVal& jo) {
+      if (!jo.is_obj()) return;
       const std::string lo = jo.get_s("op", "");
       const int rank = layer_rank(lo);
-      if (rank < 0) continue;
+      if (rank < 0) return;
       ++layer_counts[lo];
       if (rank < last_rank) layered_mode = true;
       else last_rank = rank;
+    };
+    if (const auto* ops0 = root.get("ops"); ops0 && ops0->is_arr()) {
+      for (const auto& jo : ops0->arr) scan_layer_record(jo);
+    }
+    // WHY: patches adding an explicit layer instance join ordered-layer detection, so a
+    // WHY: second curves (etc.) stacks instead of silently overwriting.
+    if (const auto* patches0 = root.get("patches"); patches0 && patches0->is_arr()) {
+      for (const auto& jp : patches0->arr) {
+        if (!jp.is_obj()) continue;
+        if (jp.get_s("action", "set") != "add_instance") continue;
+        scan_layer_record(jp);
+      }
     }
     for (const auto& kv : layer_counts) {
       if (kv.second > 1 && kv.first != "exposure" && kv.first != "toneequal" &&

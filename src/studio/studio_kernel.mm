@@ -2529,7 +2529,14 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     double budget_mb = 0;
     jv_num(p, "budget_mb", budget_mb);
     bt::FeatureCache fc;
-    const uint64_t target_bytes = budget_mb > 0.0 ? uint64_t(budget_mb * 1024.0 * 1024.0) : 0;
+    uint64_t target_bytes = 0;
+    if (std::isfinite(budget_mb) && budget_mb > 0.0) {
+      const double bytes = budget_mb * 1024.0 * 1024.0;
+      const double kMaxBudgetBytes = double(1ull << 50);  // 1 PiB ceiling keeps the cast in range
+      target_bytes = (!std::isfinite(bytes) || bytes >= kMaxBudgetBytes)
+                         ? uint64_t(1ull << 50)
+                         : uint64_t(bytes);
+    }
     const uint64_t removed = evict_all ? fc.evict_all() : fc.evict_to_budget(target_bytes);
     std::ostringstream os;
     os << "{\"evicted\":" << removed
@@ -3149,7 +3156,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
       return fail(RpcError::RenderFailed, "INVERSE_GRADE_FAILED: " + gerr);
     }
     const std::string ops_array =
-        (res.ops_json.size() >= 9 && res.ops_json[0] == '{' && res.ops_json.back() == '}')
+        (res.ops_json.size() >= 9 && res.ops_json.rfind("{\"ops\":[", 0) == 0 &&
+         res.ops_json.back() == '}')
             ? res.ops_json.substr(7, res.ops_json.size() - 8)
             : std::string("[]");
     const float before = std::isfinite(res.before_de00) ? res.before_de00 : 0.0f;
@@ -3165,7 +3173,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"skin_de00\":" << (std::isfinite(res.skin_de00) ? res.skin_de00 : 0.0f)
        << ",\"skin_pixels\":" << res.skin_pixels
        << ",\"de00_reduction_pct\":" << reduction
-       << ",\"solve_ms\":" << res.solve_ms
+       << ",\"solve_ms\":" << (std::isfinite(res.solve_ms) ? res.solve_ms : 0.0)
        << ",\"iters\":" << res.iters
        << ",\"temperature_solved\":" << (res.temperature_solved ? "true" : "false");
     if (!res.note.empty()) os << ",\"note\":" << q(res.note);

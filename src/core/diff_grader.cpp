@@ -382,6 +382,18 @@ bool solve_inverse_grade(const InverseGradeOptions& opts,
       return false;
     }
   }
+  if (!(std::isfinite(opts.skin_weight) && opts.skin_weight >= 0.0f && opts.skin_weight <= 1.0f)) {
+    err = "INVERSE_GRADE_INVALID_PARAM: skin_weight must be finite and within [0, 1]";
+    return false;
+  }
+  if (opts.analysis_long_edge < 128u || opts.analysis_long_edge > 512u) {
+    err = "INVERSE_GRADE_INVALID_PARAM: max_dim must be within [128, 512]";
+    return false;
+  }
+  if (opts.max_iters < 1 || opts.max_iters > 128) {
+    err = "INVERSE_GRADE_INVALID_PARAM: iters must be within [1, 128]";
+    return false;
+  }
 
   const std::string mlib = resolve_metallib_path();
   MetalEngine eng;
@@ -879,10 +891,9 @@ bool solve_inverse_grade(const InverseGradeOptions& opts,
     err = "INVERSE_GRADE_OPS_LOWERING: " + lerr;
     return false;
   }
-  if (!out.solved_state.diagnostics.empty()) {
-    const auto& d0 = out.solved_state.diagnostics.front();
-    if (d0.severity == "error") {
-      err = "INVERSE_GRADE_OPS_VALIDATION: " + d0.code + ": " + d0.message;
+  for (const auto& d : out.solved_state.diagnostics) {
+    if (d.severity == "error") {
+      err = "INVERSE_GRADE_OPS_VALIDATION: " + d.code + ": " + d.message;
       return false;
     }
   }

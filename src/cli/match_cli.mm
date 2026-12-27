@@ -3,7 +3,10 @@
 #include "core/btgrade_codec.h"
 #include "core/diff_grader.h"
 
+#include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -71,12 +74,36 @@ std::string json_string(const std::string& s) {
 
 float fmt_finite(float v) { return std::isfinite(v) ? v : 0.0f; }
 
+bool parse_strict_double(const char* s, double& out) {
+  if (!s || !*s || std::isspace(static_cast<unsigned char>(*s))) return false;
+  errno = 0;
+  char* end = nullptr;
+  const double v = std::strtod(s, &end);
+  if (end == s || *end != '\0' || errno == ERANGE || !std::isfinite(v)) return false;
+  out = v;
+  return true;
+}
+
+bool parse_strict_long(const char* s, long& out) {
+  if (!s || !*s || std::isspace(static_cast<unsigned char>(*s))) return false;
+  errno = 0;
+  char* end = nullptr;
+  const long v = std::strtol(s, &end, 10);
+  if (end == s || *end != '\0' || errno == ERANGE) return false;
+  out = v;
+  return true;
+}
+
 }  // namespace
 
 int run_match(int argc, char** argv) {
   bt::InverseGradeOptions opts;
   std::string out_grade;
   bool json_out = false;
+  for (int i = 1; i < argc; ++i) {
+    // WHY: pre-scan so a later --json still turns usage errors into JSON reports.
+    if (std::string(argv[i]) == "--json") json_out = true;
+  }
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto need = [&](const char* flag) -> const char* {
@@ -100,7 +127,16 @@ int run_match(int argc, char** argv) {
     } else if (a == "--skin-weight") {
       const char* v = need("--skin-weight");
       if (!v) return kExitUsage;
-      opts.skin_weight = float(std::atof(v));
+      double d = 0.0;
+      if (!parse_strict_double(v, d) || !std::isfinite(float(d))) {
+        const std::string msg = "--skin-weight requires a finite number";
+        std::fprintf(stderr, "blazingtable match: %s\n", msg.c_str());
+        if (json_out) {
+          std::printf("{\"ok\":false,\"code\":\"USAGE\",\"error\":%s}\n", json_string(msg).c_str());
+        }
+        return kExitUsage;
+      }
+      opts.skin_weight = float(d);
     } else if (a == "--out-grade") {
       const char* v = need("--out-grade");
       if (!v) return kExitUsage;
@@ -110,11 +146,29 @@ int run_match(int argc, char** argv) {
     } else if (a == "--max-dim") {
       const char* v = need("--max-dim");
       if (!v) return kExitUsage;
-      opts.analysis_long_edge = uint32_t(std::atoi(v));
+      long l = 0;
+      if (!parse_strict_long(v, l) || l < 0 || l > 4294967295L) {
+        const std::string msg = "--max-dim requires a non-negative integer";
+        std::fprintf(stderr, "blazingtable match: %s\n", msg.c_str());
+        if (json_out) {
+          std::printf("{\"ok\":false,\"code\":\"USAGE\",\"error\":%s}\n", json_string(msg).c_str());
+        }
+        return kExitUsage;
+      }
+      opts.analysis_long_edge = uint32_t(l);
     } else if (a == "--iters") {
       const char* v = need("--iters");
       if (!v) return kExitUsage;
-      opts.max_iters = std::atoi(v);
+      long l = 0;
+      if (!parse_strict_long(v, l) || l < -2147483647L - 1L || l > 2147483647L) {
+        const std::string msg = "--iters requires an integer";
+        std::fprintf(stderr, "blazingtable match: %s\n", msg.c_str());
+        if (json_out) {
+          std::printf("{\"ok\":false,\"code\":\"USAGE\",\"error\":%s}\n", json_string(msg).c_str());
+        }
+        return kExitUsage;
+      }
+      opts.max_iters = int32_t(l);
     } else if (a == "--no-temperature") {
       opts.solve_temperature = false;
     } else if (a == "--no-curves") {
@@ -157,9 +211,13 @@ int run_match(int argc, char** argv) {
   if (!bt::solve_inverse_grade(opts, res, err)) {
     int code = kExitFailure;
     if (err.rfind("INVERSE_GRADE_OPS_", 0) == 0) code = kExitGradeRejected;
+    const bool bad_param = err.rfind("INVERSE_GRADE_INVALID_PARAM", 0) == 0;
+    if (bad_param) code = kExitUsage;
     if (json_out) {
+      const std::string code_name = bad_param ? std::string("USAGE")
+                                              : err.substr(0, err.find(':'));
       std::printf("{\"ok\":false,\"code\":%s,\"error\":%s}\n",
-                  json_string(err.substr(0, err.find(':'))).c_str(), json_string(err).c_str());
+                  json_string(code_name).c_str(), json_string(err).c_str());
     } else {
       std::fprintf(stderr, "error[INVERSE_GRADE]: %s\n", err.c_str());
     }
@@ -189,9 +247,11 @@ int run_match(int argc, char** argv) {
   const float after = fmt_finite(res.after_de00);
   const float reduction = (before > 1e-4f) ? (before - after) / before * 100.0f : 0.0f;
   const std::string ops_array =
-      (res.ops_json.size() >= 9 && res.ops_json[0] == '{' && res.ops_json.back() == '}')
+      (res.ops_json.size() >= 9 && res.ops_json.rfind("{\"ops\":[", 0) == 0 &&
+       res.ops_json.back() == '}')
           ? res.ops_json.substr(7, res.ops_json.size() - 8)
           : std::string("[]");
+  const double solve_ms = std::isfinite(res.solve_ms) ? res.solve_ms : 0.0;
 
   if (json_out) {
     std::string o;
@@ -214,7 +274,7 @@ int run_match(int argc, char** argv) {
                   "\"skin_de00\":%.4f,\"skin_pixels\":%u,\"de00_reduction_pct\":%.2f,"
                   "\"solve_ms\":%.3f,\"iters\":%d,\"temperature_solved\":%s",
                   double(before), double(after), double(fmt_finite(res.before_skin_de00)),
-                  double(fmt_finite(res.skin_de00)), res.skin_pixels, double(reduction), res.solve_ms,
+                  double(fmt_finite(res.skin_de00)), res.skin_pixels, double(reduction), solve_ms,
                   int(res.iters), res.temperature_solved ? "true" : "false");
     o += buf;
     if (!res.note.empty()) o += ",\"note\":" + json_string(res.note);
@@ -230,7 +290,7 @@ int run_match(int argc, char** argv) {
                 double(reduction));
     std::printf("  skin dE2000 before %.3f -> after %.3f\n", double(fmt_finite(res.before_skin_de00)),
                 double(fmt_finite(res.skin_de00)));
-    std::printf("  iters %d, solve %.1f ms\n", int(res.iters), res.solve_ms);
+    std::printf("  iters %d, solve %.1f ms\n", int(res.iters), solve_ms);
     std::printf("  ops %s\n", ops_array.c_str());
     if (!res.note.empty()) std::printf("  note %s\n", res.note.c_str());
     if (wrote_grade) std::printf("  wrote grade %s\n", out_grade.c_str());
