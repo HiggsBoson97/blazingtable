@@ -1,4 +1,5 @@
 #include "cli/cli.h"
+#include "cli/cli_parse.h"
 
 #include "silicon/feature_cache.h"
 
@@ -245,25 +246,41 @@ bool run_selftest(std::string& json_out) {
   return failed == 0;
 }
 
-int parse_cache_flags(int argc, char** argv, bool& json, bool& all, double& budget_mb,
-                      std::string& mask_arg, uint32_t& width, uint32_t& height,
+int parse_cache_flags(int argc, char** argv, bool& json, bool& all, uint64_t& budget_bytes,
+                      bool& budget_set, std::string& mask_arg, uint32_t& width, uint32_t& height,
                       std::vector<std::string>& positional) {
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--json" || a == "--log-json") { json = true; }
     else if (a == "--all") { all = true; }
     else if (a == "--budget-mb") {
-      if (i + 1 >= argc) return kExitUsage;
-      budget_mb = std::atof(argv[++i]);
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "blazingtable cache: --budget-mb requires a value\n");
+        return kExitUsage;
+      }
+      uint64_t bytes = 0;
+      if (!parse_mebibytes_to_bytes(argv[++i], bytes)) {
+        std::fprintf(stderr,
+                     "blazingtable cache: --budget-mb must be a finite number of MiB in "
+                     "(0, %llu]\n",
+                     static_cast<unsigned long long>(kMaxBudgetMb));
+        return kExitUsage;
+      }
+      budget_bytes = bytes;
+      budget_set = true;
     } else if (a == "--mask") {
       if (i + 1 >= argc) return kExitUsage;
       mask_arg = argv[++i];
     } else if (a == "--width") {
-      if (i + 1 >= argc) return kExitUsage;
-      width = uint32_t(std::max(0, std::atoi(argv[++i])));
+      if (i + 1 >= argc || !parse_strict_u32(argv[++i], width)) {
+        std::fprintf(stderr, "blazingtable cache: --width requires a non-negative integer\n");
+        return kExitUsage;
+      }
     } else if (a == "--height") {
-      if (i + 1 >= argc) return kExitUsage;
-      height = uint32_t(std::max(0, std::atoi(argv[++i])));
+      if (i + 1 >= argc || !parse_strict_u32(argv[++i], height)) {
+        std::fprintf(stderr, "blazingtable cache: --height requires a non-negative integer\n");
+        return kExitUsage;
+      }
     } else if (!a.empty() && a[0] == '-') {
       std::fprintf(stderr, "blazingtable cache: unknown flag '%s'\n", a.c_str());
       return kExitUsage;
@@ -292,11 +309,13 @@ int run_cache_cli(int argc, char** argv) {
     return kExitOk;
   }
   bool json = false, all = false;
-  double budget_mb = 0.0;
+  uint64_t budget_bytes = 0;
+  bool budget_set = false;
   std::string mask_arg;
   uint32_t width = 0, height = 0;
   std::vector<std::string> positional;
-  const int parse_rc = parse_cache_flags(argc, argv, json, all, budget_mb, mask_arg, width, height, positional);
+  const int parse_rc = parse_cache_flags(argc, argv, json, all, budget_bytes, budget_set, mask_arg,
+                                         width, height, positional);
   if (parse_rc != kExitOk) return parse_rc;
 
   if (sub == "status") {
@@ -311,15 +330,10 @@ int run_cache_cli(int argc, char** argv) {
   }
   if (sub == "evict") {
     FeatureCache cache;
-    uint64_t target = 0;
-    if (std::isfinite(budget_mb) && budget_mb > 0.0) {
-      const double bytes = budget_mb * 1024.0 * 1024.0;
-      const double kMaxBudgetBytes = double(1ull << 50);  // 1 PiB ceiling keeps the cast in range
-      target = (!std::isfinite(bytes) || bytes >= kMaxBudgetBytes)
-                   ? uint64_t(1ull << 50)
-                   : uint64_t(bytes);
-    }
-    const uint64_t evicted = all ? cache.evict_all() : cache.evict_to_budget(target);
+    // WHY: 0 keeps the configured budget; --budget-mb is parsed strictly, so a
+    // WHY: malformed value can never reach this fallback.
+    const uint64_t evicted = all ? cache.evict_all()
+                                 : cache.evict_to_budget(budget_set ? budget_bytes : 0);
     const std::string stats = cache.stats_json(false);
     if (json) {
       std::printf("{\"ok\":true,\"evicted\":%llu,\"feature_cache\":%s}\n",

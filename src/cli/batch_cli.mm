@@ -13,6 +13,7 @@
 // never writes a partially correct set of outputs.
 
 #include "cli/cli.h"
+#include "cli/cli_parse.h"
 #include "cli/stdout_guard.h"
 
 #include "core/btgrade_codec.h"
@@ -314,31 +315,63 @@ int run_batch(int argc, char** argv) {
         return kExitOk;
       }
       if (a == "--out-ext") { ext = next("--out-ext"); continue; }
-      if (a == "--parallel") { parallel_workers = std::max(1, std::atoi(next("--parallel"))); continue; }
-      if (a == "--width") { vp_w = uint32_t(std::max(0, std::atoi(next("--width")))); continue; }
-      if (a == "--height") { vp_h = uint32_t(std::max(0, std::atoi(next("--height")))); continue; }
-      if (a == "--vp") { std::sscanf(next("--vp"), "%ux%u", &vp_w, &vp_h); continue; }
-      if (a == "--quality") { quality = std::clamp(std::atoi(next("--quality")), 1, 100); continue; }
+      if (a == "--parallel") {
+        int64_t n = 0;
+        if (!parse_strict_i64_range(next("--parallel"), 1, 0x7FFFFFFFLL, n)) {
+          std::fprintf(stderr, "blazingtable batch: --parallel needs a positive integer\n");
+          return kExitUsage;
+        }
+        parallel_workers = int(n);
+        continue;
+      }
+      if (a == "--width") {
+        if (!parse_strict_u32(next("--width"), vp_w)) {
+          std::fprintf(stderr, "blazingtable batch: --width needs a non-negative integer\n");
+          return kExitUsage;
+        }
+        continue;
+      }
+      if (a == "--height") {
+        if (!parse_strict_u32(next("--height"), vp_h)) {
+          std::fprintf(stderr, "blazingtable batch: --height needs a non-negative integer\n");
+          return kExitUsage;
+        }
+        continue;
+      }
+      if (a == "--vp") {
+        if (!parse_strict_viewport(next("--vp"), vp_w, vp_h)) {
+          std::fprintf(stderr, "blazingtable batch: --vp needs WxH (two non-negative integers)\n");
+          return kExitUsage;
+        }
+        continue;
+      }
+      if (a == "--quality") {
+        int64_t q = 0;
+        if (!parse_strict_i64_range(next("--quality"), 1, 100, q)) {
+          std::fprintf(stderr, "blazingtable batch: --quality needs an integer in [1, 100]\n");
+          return kExitUsage;
+        }
+        quality = int(q);
+        continue;
+      }
       if (a == "--bpp") {
-        const int b = std::atoi(next("--bpp"));
-        if (b != 8 && b != 16) {
+        int64_t b = 0;
+        if (!parse_strict_i64(next("--bpp"), b) || (b != 8 && b != 16)) {
           std::fprintf(stderr, "blazingtable batch: --bpp must be 8 or 16\n");
           return kExitUsage;
         }
-        bpp = b;
+        bpp = int(b);
         continue;
       }
       if (a == "--ai-cache-mb" || a == "--ai-idle-sec" || a == "--budget-mb") {
-        const char* v = next(a.c_str());
-        char* endp = nullptr;
-        const long long n = std::strtoll(v, &endp, 10);
-        if (!v || !*v || (endp && *endp) || n < 0) {
+        uint64_t n = 0;
+        if (!parse_strict_u64(next(a.c_str()), n) || n > 0x7FFFFFFFull) {
           std::fprintf(stderr, "blazingtable batch: %s needs a non-negative integer\n", a.c_str());
           return kExitUsage;
         }
-        if (a == "--ai-cache-mb") ai_cache_mb = n;
-        else if (a == "--ai-idle-sec") ai_idle_sec = n;
-        else budget_mb_override = size_t(n);
+        if (a == "--ai-cache-mb") ai_cache_mb = static_cast<long long>(n);
+        else if (a == "--ai-idle-sec") ai_idle_sec = static_cast<long long>(n);
+        else budget_mb_override = static_cast<size_t>(n);
         continue;
       }
       if (a == "--no-grade-autoload") { autoload = false; continue; }

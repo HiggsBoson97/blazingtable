@@ -118,10 +118,15 @@ def main():
     else:
         skip("app_forbidden_libraries", "app binary missing")
     source_checks()
-    if not GEN.exists():
-        skip("metal_abi_probe", "synthetic RAW generator missing")
-        skip("app_screenshot", "synthetic RAW generator missing")
+    if not GEN.is_file():
+        # WHY: gen_torture_dng is an ALL-target build product (`make build`, and the
+        # WHY: first step of `make check-fast`). Its absence means the Metal ABI probe
+        # WHY: and the screenshot path were never exercised, which must not read as "OK".
+        check("fixture_generator_built", False, f"missing {GEN} - run make build")
+        check("metal_abi_probe", False, "synthetic RAW generator missing")
+        check("app_screenshot", False, "synthetic RAW generator missing")
     else:
+        check("fixture_generator_built", True)
         with tempfile.TemporaryDirectory(prefix="p3-test-", dir=SCRATCH) as tmp:
             td = Path(tmp)
             raw = td / "fixture.dng"
@@ -149,7 +154,7 @@ def main():
                     check("metal_abi_probe", result.returncode == 0, f"exit={result.returncode} " + (result.stdout + result.stderr)[-500:])
                 else:
                     skip("metal_abi_probe", "probe did not compile")
-                if APP.exists():
+                if APP.is_file():
                     shot = td / "app.png"
                     try:
                         result = run([APP, raw, "--screenshot", shot], timeout=45)
@@ -157,9 +162,10 @@ def main():
                     except subprocess.TimeoutExpired:
                         check("app_screenshot", False, "app did not exit within 45 seconds")
                 else:
-                    skip("app_screenshot", "app binary missing")
+                    check("app_screenshot", False, f"app binary missing: {APP} - run make build")
     print(f"P3: {len(FAILURES)} failed, {len(SKIPS)} skipped")
-    return 1 if FAILURES else 0
+    # WHY: a skipped contract check is an unverified claim, never a pass.
+    return 1 if (FAILURES or SKIPS) else 0
 
 
 if __name__ == "__main__":

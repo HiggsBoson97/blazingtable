@@ -112,14 +112,37 @@ uint32_t crc32_bytes(const uint8_t* data, size_t len) {
   return uint32_t(crc);
 }
 
-uint64_t parse_env_u64(const char* name) {
+/// Parsed env budget token: `present` separates "genuinely omitted" (keep the
+/// configured default) from "present but malformed" (rejected loudly).
+struct EnvU64 {
+  bool present = false;
+  bool valid = false;
+  uint64_t value = 0;
+};
+
+EnvU64 parse_env_u64(const char* name) {
+  EnvU64 out;
   const char* v = std::getenv(name);
-  if (!v || v[0] == '\0') return 0;
+  if (!v || v[0] == '\0') return out;
+  out.present = true;
+  // WHY: strtoull silently wraps a leading '-' into a huge value and stops at the
+  // WHY: first non-digit ("2GB" -> 2), so the whole token has to be validated here.
+  if (v[0] == '-' || v[0] == ' ' || v[0] == '\t' || v[0] == '\n') return out;
   char* end = nullptr;
   errno = 0;
   const unsigned long long parsed = std::strtoull(v, &end, 10);
-  if (errno != 0 || end == v || *end != '\0') return 0;
-  return uint64_t(parsed);
+  if (errno != 0 || end == v || *end != '\0') return out;
+  if (v[0] == '+') return out;
+  out.value = uint64_t(parsed);
+  out.valid = true;
+  return out;
+}
+
+void warn_invalid_budget(const char* name, const char* raw, const char* why, uint64_t kept) {
+  std::fprintf(stderr,
+               "[FEATURE_CACHE_INVALID_BUDGET] %s='%s' %s; keeping the default budget of %llu "
+               "bytes\n",
+               name, raw ? raw : "", why, static_cast<unsigned long long>(kept));
 }
 
 bool parse_env_bool(const char* name, bool def) {
@@ -270,12 +293,37 @@ FeatureCacheOptions feature_cache_options_from_env() {
   opts.enabled = parse_env_bool("BLAZINGTABLE_FEATURE_CACHE", true);
   const char* dir = std::getenv("BLAZINGTABLE_BTCACHE_DIR");
   opts.root = (dir && dir[0] != '\0') ? std::string(dir) : default_root();
-  uint64_t bytes = parse_env_u64("BLAZINGTABLE_BTCACHE_BUDGET_BYTES");
-  if (bytes == 0) {
-    const uint64_t mb = parse_env_u64("BLAZINGTABLE_BTCACHE_BUDGET_MB");
-    if (mb > 0) bytes = mb * 1024ull * 1024ull;
+  // WHY: bytes take precedence over MiB (see feature_cache.h); an omitted or zero
+  // WHY: token keeps the configured default, a malformed one is rejected loudly
+  // WHY: and never silently becomes a different budget.
+  const EnvU64 bytes_env = parse_env_u64("BLAZINGTABLE_BTCACHE_BUDGET_BYTES");
+  const EnvU64 mb_env = parse_env_u64("BLAZINGTABLE_BTCACHE_BUDGET_MB");
+  if (bytes_env.present && !bytes_env.valid) {
+    warn_invalid_budget("BLAZINGTABLE_BTCACHE_BUDGET_BYTES",
+                        std::getenv("BLAZINGTABLE_BTCACHE_BUDGET_BYTES"),
+                        "is not a non-negative integer byte count", opts.budget_bytes);
+    return opts;
   }
-  if (bytes > 0) opts.budget_bytes = bytes;
+  if (bytes_env.valid && bytes_env.value > 0) {
+    opts.budget_bytes = bytes_env.value;
+    return opts;
+  }
+  if (mb_env.present && !mb_env.valid) {
+    warn_invalid_budget("BLAZINGTABLE_BTCACHE_BUDGET_MB",
+                        std::getenv("BLAZINGTABLE_BTCACHE_BUDGET_MB"),
+                        "is not a non-negative integer MiB count", opts.budget_bytes);
+    return opts;
+  }
+  if (mb_env.valid && mb_env.value > 0) {
+    constexpr uint64_t kMaxBudgetMb = (1ull << 50) / (1024ull * 1024ull);
+    if (mb_env.value > kMaxBudgetMb) {
+      warn_invalid_budget("BLAZINGTABLE_BTCACHE_BUDGET_MB",
+                          std::getenv("BLAZINGTABLE_BTCACHE_BUDGET_MB"),
+                          "exceeds the 1 PiB budget ceiling", opts.budget_bytes);
+      return opts;
+    }
+    opts.budget_bytes = mb_env.value * 1024ull * 1024ull;
+  }
   return opts;
 }
 

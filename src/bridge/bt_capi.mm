@@ -1,5 +1,5 @@
 #import "bridge/bt_capi.h"
-#import "core/daemon.h"
+#import "studio/session_host.h"
 #import "core/raw_loader.h"
 #import "core/scene_intel.h"
 #include "core/btgrade_codec.h"
@@ -22,7 +22,10 @@ struct bt_engine_t {
   bt::PipeState state;
   std::string raw_path;
   std::mutex mu;
-  std::unique_ptr<bt::DaemonServer> live_server;
+  // SAFETY: guards live_server creation, replacement and teardown only, so a
+  // SAFETY: listener stop/join never runs while eng->mu is held.
+  std::mutex live_mu;
+  std::unique_ptr<bt::SessionHost> live_server;
 };
 
 static void set_err(char* buf, int len, const std::string& msg) {
@@ -117,7 +120,17 @@ bt_engine_t* bt_create(const char* metallib_path) {
 
 void bt_destroy(bt_engine_t* eng) {
   if (!eng) return;
-  if (eng->live_server) eng->live_server->stop();
+  std::unique_ptr<bt::SessionHost> server;
+  {
+    std::lock_guard<std::mutex> lk(eng->live_mu);
+    server = std::move(eng->live_server);
+  }
+  // SAFETY: stop/join the listener without eng->mu held, and destroy it before
+  // SAFETY: the engine it borrows is freed.
+  if (server) {
+    server->stop();
+    server.reset();
+  }
   delete eng;
 }
 
@@ -314,6 +327,7 @@ bool bt_extract_preview_rgba(const char* raw_path,
   return true;
 }
 
+// ABI: signature and error-buffer contract are frozen for the Swift app.
 bool bt_start_live_server(bt_engine_t* eng,
                           const char* session_name,
                           void (*on_remote_update)(void* ctx),
@@ -321,24 +335,53 @@ bool bt_start_live_server(bt_engine_t* eng,
                           char* err_buf,
                           int err_len) {
   if (!eng || !session_name || !session_name[0]) return false;
-  eng->live_server = std::make_unique<bt::DaemonServer>(
+  std::unique_ptr<bt::SessionHost> previous;
+  {
+    std::lock_guard<std::mutex> lk(eng->live_mu);
+    previous = std::move(eng->live_server);
+  }
+  // SAFETY: the previous listener is stopped and joined outside eng->mu and
+  // SAFETY: outside live_mu, so a state-update callback can never deadlock it.
+  if (previous) {
+    previous->stop();
+    previous.reset();
+  }
+  auto server = std::make_unique<bt::SessionHost>(
       &eng->engine, &eng->state, &eng->raw_path, &eng->mu,
       [on_remote_update, ctx]() {
         if (on_remote_update) on_remote_update(ctx);
       });
   std::string err;
-  if (!eng->live_server->start(session_name, err)) {
+  if (!server->start(session_name, err)) {
     set_err(err_buf, err_len, err);
-    eng->live_server.reset();
+    server->stop();
     return false;
+  }
+  std::unique_ptr<bt::SessionHost> stale;
+  {
+    std::lock_guard<std::mutex> lk(eng->live_mu);
+    stale = std::move(eng->live_server);
+    eng->live_server = std::move(server);
+  }
+  if (stale) {
+    stale->stop();
+    stale.reset();
   }
   return true;
 }
 
 void bt_stop_live_server(bt_engine_t* eng) {
-  if (eng && eng->live_server) {
-    eng->live_server->stop();
-    eng->live_server.reset();
+  if (!eng) return;
+  std::unique_ptr<bt::SessionHost> server;
+  {
+    std::lock_guard<std::mutex> lk(eng->live_mu);
+    server = std::move(eng->live_server);
+  }
+  // SAFETY: stop/join outside every lock so the worker can finish its current
+  // SAFETY: request while holding eng->mu without deadlocking this caller.
+  if (server) {
+    server->stop();
+    server.reset();
   }
 }
 
