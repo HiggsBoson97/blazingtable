@@ -301,9 +301,23 @@ struct CachedStandardIcc {
   bool valid = false;
 };
 
-static const CachedStandardIcc* get_cached_standard_icc(OutputColorSpace cs) {
-  static std::array<CachedStandardIcc, 4> cache;
-  static std::array<std::once_flag, 4> once;
+// WHY: the standard-profile chunks used to be built inside a std::call_once slot,
+// WHY: which cannot be re-entered — one transient load or chunk-encode failure was
+// WHY: memoized as a permanent nullptr for the rest of the process. An explicit
+// WHY: mutex-guarded state machine keeps the fast path (Ready) and makes Failed
+// WHY: retryable while still propagating the concrete reason to the caller.
+enum class IccCacheState { Uninitialized, Ready, Failed };
+
+struct IccCacheSlot {
+  IccCacheState state = IccCacheState::Uninitialized;
+  CachedStandardIcc icc;
+  std::string error;
+};
+
+/// Returns the cached standard ICC payload for `cs`, or nullptr with `err` set
+/// to the concrete load/encode failure. Never caches a failure as permanent: the
+/// next call retries from Uninitialized/Failed.
+static const CachedStandardIcc* get_cached_standard_icc(OutputColorSpace cs, std::string& err) {
   size_t idx = 0;
   switch (cs) {
     case OutputColorSpace::DisplayP3: idx = 1; break;
@@ -312,15 +326,39 @@ static const CachedStandardIcc* get_cached_standard_icc(OutputColorSpace cs) {
     case OutputColorSpace::SRGB:
     default: idx = 0; cs = OutputColorSpace::SRGB; break;
   }
-  std::call_once(once[idx], [idx, cs]() {
-    std::string err;
-    CachedStandardIcc& c = cache[idx];
-    if (!load_target_icc(cs, std::string(), c.raw_icc, err)) return;
-    if (!build_png_iccp_chunk(c.raw_icc, c.png_iccp_chunk)) return;
-    append_jpeg_icc_segments(c.jpeg_app2_segs, c.raw_icc);
-    c.valid = !c.raw_icc.empty() && !c.png_iccp_chunk.empty() && !c.jpeg_app2_segs.empty();
-  });
-  return cache[idx].valid ? &cache[idx] : nullptr;
+  // SAFETY: function-local statics are initialized once under the C++11 guard;
+  // SAFETY: `slots` is fixed-size and never reallocated, so the returned pointer
+  // SAFETY: stays valid for the process lifetime after the lock is released.
+  static std::mutex mu;
+  static std::array<IccCacheSlot, 4> slots;
+  std::lock_guard<std::mutex> lock(mu);
+  IccCacheSlot& slot = slots[idx];
+  if (slot.state == IccCacheState::Ready) return &slot.icc;
+
+  CachedStandardIcc loaded;
+  std::string lerr;
+  const char* why = nullptr;
+  if (!load_target_icc(cs, std::string(), loaded.raw_icc, lerr) || loaded.raw_icc.empty()) {
+    why = lerr.empty() ? "standard ICC profile came back empty" : lerr.c_str();
+  } else if (!build_png_iccp_chunk(loaded.raw_icc, loaded.png_iccp_chunk)) {
+    why = "PNG iCCP chunk encode failed";
+  } else {
+    append_jpeg_icc_segments(loaded.jpeg_app2_segs, loaded.raw_icc);
+    if (loaded.png_iccp_chunk.empty() || loaded.jpeg_app2_segs.empty()) {
+      why = "JPEG APP2 ICC segment encode failed";
+    }
+  }
+  if (why) {
+    slot.state = IccCacheState::Failed;
+    slot.error = why;
+    err = slot.error;
+    return nullptr;
+  }
+  loaded.valid = true;
+  slot.icc = std::move(loaded);
+  slot.error.clear();
+  slot.state = IccCacheState::Ready;
+  return &slot.icc;
 }
 
 // Builds a standard little-endian TIFF EXIF blob (IFD0 + ExifIFD) shared
@@ -861,9 +899,11 @@ static bool write_png_direct_fast(const std::string& out_path,
     err = "Invalid pixel buffer for PNG export";
     return false;
   }
-  const CachedStandardIcc* icc = get_cached_standard_icc(cs);
+  std::string icc_err;
+  const CachedStandardIcc* icc = get_cached_standard_icc(cs, icc_err);
   if (!icc) {
-    err = "Failed to load standard ICC profile for PNG";
+    err = "Failed to load standard ICC profile for PNG" +
+          (icc_err.empty() ? std::string() : ": " + icc_err);
     return false;
   }
 
@@ -1076,9 +1116,11 @@ static bool write_jpeg_turbo_fast(const std::string& out_path,
     err = "Invalid pixel buffer for JPEG export";
     return false;
   }
-  const CachedStandardIcc* icc = get_cached_standard_icc(cs);
+  std::string icc_err;
+  const CachedStandardIcc* icc = get_cached_standard_icc(cs, icc_err);
   if (!icc) {
-    err = "Failed to load standard ICC profile for JPEG";
+    err = "Failed to load standard ICC profile for JPEG" +
+          (icc_err.empty() ? std::string() : ": " + icc_err);
     return false;
   }
   thread_local tjhandle tj = tjInitCompress();
