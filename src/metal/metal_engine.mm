@@ -1916,20 +1916,24 @@ bool MetalEngine::prep_pro_color_stages(RenderCtx& ctx, const PipeState& state,
   return true;
 }
 
+// Emulsion scatter tint shared by the fused halation stage and the unfused
+// quarter-res extract: halation_hue spans deep crimson (-30 deg) to amber
+// (+45 deg), always luma-normalized R > G > B.
+static simd_float4 halation_scatter_tint(float halation_hue) {
+  const float t = std::clamp((halation_hue + 30.0f) / 75.0f, 0.0f, 1.0f);
+  const float tr = 1.0f;
+  const float tg = 0.08f + (0.50f - 0.08f) * t;
+  const float tb = 0.035f + (0.12f - 0.035f) * t;
+  const float tl = std::max(0.2627f * tr + 0.6780f * tg + 0.0593f * tb, 1e-4f);
+  return simd_float4{tr / tl, tg / tl, tb / tl, 0.0f};
+}
+
 void MetalEngine::fill_halation_stage(const PipeState& state, bool has_mask,
                                       FusedPointwiseUniforms& u) const {
   const HalationParams& hp = state.halation;
   const float hs = std::max(hp.halation_strength, 0.0f);
   const float bs = std::max(hp.bloom_strength, 0.0f);
-  // Emulsion scatter tint: halation_hue spans deep crimson (-30 deg) to amber
-  // (+45 deg), always luma-normalized R > G > B.
-  const float t = std::clamp((hp.halation_hue + 30.0f) / 75.0f, 0.0f, 1.0f);
-  float tr = 1.0f;
-  float tg = 0.08f + (0.50f - 0.08f) * t;
-  float tb = 0.035f + (0.12f - 0.035f) * t;
-  const float tl = std::max(0.2627f * tr + 0.6780f * tg + 0.0593f * tb, 1e-4f);
-  tr /= tl; tg /= tl; tb /= tl;
-  u.pc_hal_tint = simd_float4{tr, tg, tb, 0.0f};
+  u.pc_hal_tint = halation_scatter_tint(hp.halation_hue);
   u.pc_hal_strength = hs;
   u.pc_bloom_strength = bs;
   u.pc_hal_threshold = hp.threshold;
@@ -1962,6 +1966,10 @@ bool MetalEngine::encode_halation_pyramids(RenderCtx& ctx, const PipeState& stat
     hu.height = ctx.work_h;
     hu.q_w = hal_q_w_;
     hu.q_h = hal_q_h_;
+    const simd_float4 tint = halation_scatter_tint(hp.halation_hue);
+    hu.hal_tint_r = tint.x;
+    hu.hal_tint_g = tint.y;
+    hu.hal_tint_b = tint.z;
     hu.threshold = hp.threshold;
     hu.hal_strength = hs;
     hu.hal_sigma = hal_sigma;
@@ -2201,6 +2209,17 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
   const double t_wall0 = now_ms();
   RenderCtx ctx(stats, err);
   mask_pool_.cursor = 0;
+  // P18 Track B/C: every per-render binding is re-established by this frame, so
+  // clear them up front — a stage that ends up compiled out can never read a
+  // buffer (or report scopes) left over from a previous render.
+  pc_bind_lut_ = nil;
+  pc_bind_mask_curves_ = nil;
+  pc_bind_mask_slice_ = nil;
+  pc_bind_mask_skin_ = nil;
+  pc_bind_hal_q4_ = nil;
+  pc_bind_bloom_q4_ = nil;
+  pc_bind_mask_hal_ = nil;
+  scopes_rendered_ = false;
   auto abort_render = [&](const std::string& msg) { invalidate_cache_state(); err = msg; return false; };
 
   if (!has_raw()) return abort_render("No image loaded");
@@ -2727,8 +2746,8 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
         if (soft_proof_on) {
           spu.flags |= 2u;
           bind_dispatch(ctx.enc, pso_softproof_blit_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
-                        ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_scope_metrics_}, &spu, sizeof(spu),
-                        {drawable_tex, tex_softproof_lut_});
+                        ctx.cb_has_work, stats.dispatch_count, {final_f4, buf_scope_metrics_, buf_audit_}, &spu,
+                        sizeof(spu), {drawable_tex, tex_softproof_lut_});
           stats.soft_proof_enabled = true;
           stats.soft_proof_profile = state.soft_proof.icc_path.empty()
                                          ? softproof_profile_label_

@@ -98,6 +98,7 @@ public final class ProScopeMTKView: MTKView, MTKViewDelegate {
     public var scopeKind: Int32 = 0
 
     private var ciContext: CIContext?
+    private var commandQueue: MTLCommandQueue?
 
     public override init(frame frameRect: NSRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device)
@@ -111,6 +112,7 @@ public final class ProScopeMTKView: MTKView, MTKViewDelegate {
         (self.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         if let dev = device {
             ciContext = CIContext(mtlDevice: dev, options: [.cacheIntermediates: false])
+            commandQueue = dev.makeCommandQueue()
         }
     }
 
@@ -124,29 +126,46 @@ public final class ProScopeMTKView: MTKView, MTKViewDelegate {
     public func draw(in view: MTKView) {
         guard let drawable = currentDrawable,
               let source = textureProvider?(scopeKind),
-              let ctx = ciContext
+              let ctx = ciContext,
+              let queue = commandQueue
         else { return }
         let dst = drawable.texture
         let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        guard let image = CIImage(mtlTexture: source, options: [CIImageOption.colorSpace: srgb]) else { return }
+        guard let raw = CIImage(mtlTexture: source, options: [CIImageOption.colorSpace: srgb]) else { return }
 
-        // Letterbox the scope texture inside the drawable so its aspect stays honest.
-        let dstW = CGFloat(dst.width)
-        let dstH = CGFloat(dst.height)
+        // Metal textures address row 0 at the top, Core Image at the bottom: flip
+        // through the image extent so the graticule reads upright on screen.
         let srcW = CGFloat(max(1, source.width))
         let srcH = CGFloat(max(1, source.height))
+        let flip = CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -srcH)
+        let upright = raw.transformed(by: flip)
+
+        // Letterbox the scope texture inside the drawable so its aspect stays honest.
+        // render(_:to:bounds:) maps `bounds` of the *image* onto the whole texture, so
+        // the fit has to live in the image transform and bounds is the drawable extent;
+        // passing the letterbox rect as bounds cropped and stretched the scope instead.
+        let dstW = CGFloat(max(1, dst.width))
+        let dstH = CGFloat(max(1, dst.height))
         let scale = min(dstW / srcW, dstH / srcH)
-        let fitW = (srcW * scale).rounded()
-        let fitH = (srcH * scale).rounded()
-        let fit = CGRect(x: ((dstW - fitW) * 0.5).rounded(),
-                         y: ((dstH - fitH) * 0.5).rounded(),
-                         width: fitW, height: fitH)
-        ctx.render(image,
+        let fitX = ((dstW - srcW * scale) * 0.5).rounded()
+        let fitY = ((dstH - srcH * scale) * 0.5).rounded()
+        let dstExtent = CGRect(x: 0, y: 0, width: dstW, height: dstH)
+        let placed = upright
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .transformed(by: CGAffineTransform(translationX: fitX, y: fitY))
+        let matte = CIImage(color: CIColor(red: 0.030, green: 0.034, blue: 0.042)).cropped(to: dstExtent)
+        let framed = placed.composited(over: matte)
+
+        // One explicit command buffer: CIImage draws into the drawable texture and
+        // the same buffer presents it, so the blit can never race the presentation.
+        guard let cmdBuf = queue.makeCommandBuffer() else { return }
+        ctx.render(framed,
                    to: dst,
-                   commandBuffer: nil,
-                   bounds: fit,
+                   commandBuffer: cmdBuf,
+                   bounds: dstExtent,
                    colorSpace: srgb)
-        drawable.present()
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
     }
 }
 

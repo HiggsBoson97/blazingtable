@@ -210,10 +210,16 @@ static inline bool retouch_pm_legal(float bx, float by, float cx, float cy,
 
 static inline float retouch_pm_cost(device const float4* src, uint w, uint h,
                                     float ax, float ay, float dx, float dy,
-                                    int ph, float tap_count) {
+                                    int ph, float cx, float cy, float radius_px) {
   float cost = 0.0f;
+  float used = 0.0f;
   for (int ty = -ph; ty <= ph; ++ty) {
     for (int tx = -ph; tx <= ph; ++tx) {
+      // A reference tap inside the spot disc is the object being removed, not
+      // texture: score only the known surroundings, never the masked interior.
+      const float rx = ax + float(tx) + 0.5f - cx;
+      const float ry = ay + float(ty) + 0.5f - cy;
+      if (rx * rx + ry * ry < radius_px * radius_px) continue;
       const float sx = clamp(ax + float(tx), 0.0f, float(w - 1u));
       const float sy = clamp(ay + float(ty), 0.0f, float(h - 1u));
       const float txp = clamp(ax + float(tx) + dx, 0.0f, float(w - 1u));
@@ -222,9 +228,10 @@ static inline float retouch_pm_cost(device const float4* src, uint w, uint h,
       const float4 b = src[uint(typ) * w + uint(txp)];
       const float3 diff = a.rgb - b.rgb;
       cost += diff.r * diff.r + diff.g * diff.g + diff.b * diff.b;
+      used += 1.0f;
     }
   }
-  return cost / max(tap_count, 1.0f);
+  return cost / max(used, 1.0f);
 }
 
 kernel void retouch_pm_search_f4(device const float4* src [[buffer(0)]],
@@ -240,7 +247,6 @@ kernel void retouch_pm_search_f4(device const float4* src [[buffer(0)]],
   const float ax = float(u.hx + gid.x), ay = float(u.hy + gid.y);
   const float phf = float(u.patch_half);
   const int ph = int(u.patch_half);
-  const float tap_count = float((2 * ph + 1) * (2 * ph + 1));
   const bool first_pass = (u.flags & 2u) != 0u;
   const bool even = (u.iters & 1u) == 0u;
 
@@ -254,7 +260,7 @@ kernel void retouch_pm_search_f4(device const float4* src [[buffer(0)]],
     if (prev.w > 0.5f && retouch_pm_legal(ax + prev.x, ay + prev.y, sp.cx, sp.cy,
                                           sp.radius_px, phf, wf, hf)) {
       best_dx = prev.x; best_dy = prev.y;
-      best_cost = retouch_pm_cost(src, u.width, u.height, ax, ay, prev.x, prev.y, ph, tap_count);
+      best_cost = retouch_pm_cost(src, u.width, u.height, ax, ay, prev.x, prev.y, ph, sp.cx, sp.cy, sp.radius_px);
       found = true;
     }
     // Candidate 1: propagation from a neighbouring pixel (alternating axis).
@@ -269,7 +275,7 @@ kernel void retouch_pm_search_f4(device const float4* src [[buffer(0)]],
     }
     if (has_prop && (pdx != 0.0f || pdy != 0.0f) &&
         retouch_pm_legal(ax + pdx, ay + pdy, sp.cx, sp.cy, sp.radius_px, phf, wf, hf)) {
-      const float c = retouch_pm_cost(src, u.width, u.height, ax, ay, pdx, pdy, ph, tap_count);
+      const float c = retouch_pm_cost(src, u.width, u.height, ax, ay, pdx, pdy, ph, sp.cx, sp.cy, sp.radius_px);
       if (!found || c < best_cost) { best_cost = c; best_dx = pdx; best_dy = pdy; found = true; }
     }
   }
@@ -286,7 +292,7 @@ kernel void retouch_pm_search_f4(device const float4* src [[buffer(0)]],
     const float cdx = rx - ax, cdy = ry - ay;
     if ((cdx == 0.0f && cdy == 0.0f) ||
         !retouch_pm_legal(rx, ry, sp.cx, sp.cy, sp.radius_px, phf, wf, hf)) continue;
-    const float c = retouch_pm_cost(src, u.width, u.height, ax, ay, cdx, cdy, ph, tap_count);
+    const float c = retouch_pm_cost(src, u.width, u.height, ax, ay, cdx, cdy, ph, sp.cx, sp.cy, sp.radius_px);
     if (!found || c < best_cost) { best_cost = c; best_dx = cdx; best_dy = cdy; found = true; }
   }
 

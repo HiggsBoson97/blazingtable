@@ -1446,6 +1446,7 @@ static void emit_param_value(std::ostringstream& os, const ParamSpec& p, const v
     case ParamKind::Bool: os << (static_cast<const bool*>(src)[idx] ? "true" : "false"); break;
     case ParamKind::String: os << "\"" << json_escape(*static_cast<const std::string*>(src)) << "\""; break;
     case ParamKind::Points: break;
+    case ParamKind::RetouchSpots: break;
   }
 }
 

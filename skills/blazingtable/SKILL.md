@@ -17,6 +17,7 @@ blazingtable render  <input> [<grade.btgrade>] <output> [flags]
 blazingtable batch   <input...> <output_dir> [flags]
 blazingtable agent   --rpc '<json>' | --rpc-file <path> | --serve | --describe
 blazingtable cull    <dir|file...> [--json]
+blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F] [--write-grades <dir>] [--json]
 blazingtable bench   [--frames N] [--json] [--out-dir DIR]
 blazingtable schema  [edit-spec|grade|masks|ops|all]
 blazingtable docs    [--skill] [--reference <name>]
@@ -134,7 +135,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"doc.open","params":{"doc":"a","path":"sh
   | blazingtable agent --store ./store --rpc-file -
 ```
 
-Methods: `studio.describe|status`, `ai.cache_status|prewarm|evict`,
+Methods: `studio.describe|status`, `ai.cache_status|prewarm|evict`, `dust.detect`, `scopes.inspect`,
 `doc.open|close|get|log|diff|inspect`,
 `branch.create|list|checkout|delete`, `grade.apply|patch|validate|undo|redo|import|export`,
 `batch.apply`, `shoot.cull`, `render`, `render.compare`, `ledger.list|verify`.
@@ -160,6 +161,37 @@ Rules an agent must respect:
   `output.<field>` (e.g. pass `width` as `{"output": {"width": 2048}}`).
 - `doc.close` releases the doc and its unreferenced decoded source.
 - `--max-cached-sources N` (0 = unlimited) and `--cache-mb N` bound memory for big shoots.
+
+## Pro retouch, Pro Color Engine and live scopes (P18)
+
+Five ops, one catalog, one scene-referred Metal FP32 pipeline (`blazingtable schema ops` is the truth;
+full parameter/default contract in `references/ops-and-grade.md`):
+
+- `retouch` — non-destructive spot editing: `spots[]` of `{kind, x, y, src_x, src_y, radius, feather,
+  opacity, space}` with `kind` `heal` (Poisson gradient-domain blend), `clone` (feathered offset
+  stamp) or `remove` (deterministic on-device PatchMatch, `patchmatch_iters` `1..16`), and `space`
+  `upright`|`sensor` (sensor spots follow the EXIF flip and crop). It runs in the spatial stage
+  **before** the spatial cache, so color scrubs never re-pay it; a `.btgrade` replay is 0-LSB.
+  `blazingtable dust-detect <dir|file...>` (and the `dust.detect` RPC) cross-correlates static
+  attenuation spots across a shoot strictly read-only and emits sensor-space `heal` spots
+  (`--write-grades <out-dir>` writes/merges `.btgrade` sidecars; sources are never touched).
+- `curves` — monotone Fritsch-Carlson `luma`/`red`/`green`/`blue` curves plus periodic
+  `hue_vs_hue`/`hue_vs_sat`/`hue_vs_luma` hue curves (baked once into a 7 x 256 FP32 LUT).
+- `colorslice` — Point Color / Color Slice window with **Subtractive Dye Density** (`density`
+  deepens lightness with chroma instead of clipping neon).
+- `skinuniformity` — 3D skin manifold pull toward an OKLCH anchor (hue/chroma/luma uniformity).
+- `halation` — physical red-orange highlight scatter (`R > G > B`) plus neutral bloom from
+  quarter-resolution Gaussian pyramids; radii scale with the working resolution.
+
+All four color ops run in linear Rec.2020 **before** the view transform (`agx`/`sigmoid`/`filmicrgb`),
+honor their own `mask`, and are bit-identical no-ops at their defaults.
+
+Display-side (never part of a commit): `--soft-proof <srgb|display-p3|adobe-rgb|rec2020|/path.icc>`
+with `--gamut-warning` (ColorSync ICC 3D-LUT proof + out-of-gamut overlay, reported as `soft_proof`
+in `--log-json`), and the live GPU Pro Scopes — Vectorscope (123 deg I-line), Luma Waveform and RGB
+Parade — exposed as borrowed Metal textures (`bt_studio_get_scope_texture`,
+`bt_get_scope_texture`) plus atomic metrics (`bt_studio_get_scope_metrics`, `scopes.inspect` RPC).
+`ViewOptions` is display-only: it never alters a commit hash or an exported master pixel.
 
 ## Batch and cull
 

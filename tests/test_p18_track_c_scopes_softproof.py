@@ -786,7 +786,10 @@ def main():
                     check("bench_4k_no_nan_inf", b["nan"] == 0 and b["inf"] == 0)
 
         # ---- 6. 120 Hz zero-stall benchmark: real read-only 24 MP Sony A7 II ARW ---
-        corpus = ROOT.parent.parent / "blazingtable" / "bench" / "corpus" / "sony-a7ii-random-100"
+        corpus = next((p for p in (
+            ROOT / "bench" / "corpus" / "sony-a7ii-random-100",
+            ROOT.parent.parent / "blazingtable" / "bench" / "corpus" / "sony-a7ii-random-100",
+        ) if p.is_dir()), ROOT / "bench" / "corpus" / "sony-a7ii-random-100")
         arw = sorted(corpus.glob("*.ARW"))[:1] if corpus.is_dir() else []
         if ok_b and arw:
             r = run([bench, arw[0], METALLIB, "41", "2560", "1440"], timeout=420)

@@ -219,6 +219,33 @@ one is a strict no-op at its default values (bit-identical to the op disabled).
   neutral `R = G = B` glow. Radii are authored at a 2400 px long edge and scale
   with the working resolution; dark regions stay untouched (zero add).
 
+### ICC soft-proofing and live GPU pro scopes (display-only)
+
+Both run strictly in display space — in the Studio drawable and on the CLI verification
+export — and never change a `.btgrade` commit hash, a `pixels_sha256` or an exported
+master pixel (`ViewOptions` is display-only).
+
+* **ICC soft-proofing** — `blazingtable render ... --soft-proof
+  <srgb|display-p3|adobe-rgb|rec2020|/path.icc> [--gamut-warning]` builds a cached
+  33x33x33 RGBA32Float 3D LUT through Apple ColorSync / vImage
+  (`src/silicon/icc_softproof.mm`, no external library): `.rgb` is the target-profile
+  encoded colour, `.a` the round-trip gamut clip distance. The Metal kernels
+  `softproof_colorout_{blit,pack16,pack8}_f4` apply it in FP32, optionally painting the
+  hatched out-of-gamut warning overlay, and count out-of-gamut pixels across the **whole**
+  frame (row 0 included). `--log-json` reports
+  `"soft_proof": {"enabled", "profile", "out_of_gamut_pixels", "out_of_gamut_pct"}`;
+  a missing or malformed `.icc` fails loudly with a `SOFT_PROOF*` diagnostic.
+* **Live GPU pro scopes** — `clear_pro_scopes_f4` / `compute_pro_scopes_f4` /
+  `render_pro_scopes_tex_f4` (`src/metal/scopes_fp32.metal`) accumulate per-pixel atomics
+  and render three GPU textures on the kernel's own `MTLDevice`:
+  a 256x256 **Vectorscope** (Rec.709 CbCr scatter, 75% target boxes, 123 deg I-line skin
+  axis), a 256x128 **Luma Waveform** and a 384x128 **RGB Parade** (IRE graticules). The
+  1024-bin histogram is unchanged. Zero CPU readback: the app borrows the textures through
+  `bt_studio_get_scope_texture` / `bt_get_scope_texture` (0 vectorscope, 1 waveform,
+  2 parade) and reads the atomic metrics through `bt_studio_get_scope_metrics` /
+  `bt_get_scope_metrics` (skin-line %, mean hue/chroma, out-of-gamut pixels/%, luma
+  min/p50/max). The `scopes.inspect` Studio RPC returns the same metrics as JSON.
+
 ## The `.btgrade` document
 
 ```json

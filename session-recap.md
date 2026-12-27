@@ -8,11 +8,42 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `feat/p17-ai-quant-and-overlap` (`p17-ai-quant-and-overlap`, built on `d037535`).
-  P18 is split across the sibling worktrees `feat/p18-track-a-retouch`, `feat/p18-track-b-color-engine`
-  and `feat/p18-track-c-scopes-softproof` (all based on `main @ dd7aac1`).
+- **Branch/worktree for this package:** `feat/p18-pro-retouch-and-color` (`p18-u2-integrate`, built on
+  `main @ dd7aac1`), which merges the three P18 islands `feat/p18-track-a-retouch` (`a8b8aff`),
+  `feat/p18-track-b-color-engine` (`15ad981`) and `feat/p18-track-c-scopes-softproof` (`b987dfb`).
 
-## What this package changed (p18-track-c-scopes-softproof — P18 Track C)
+## P18 Unified Integration (p18-u2-integrate)
+
+- **One pipeline, three islands.** `retouch` runs inside `encode_spatial_stages()` **before**
+  `buf_spatial_cache_f4_` (0.0 ms scrub cost); `curves`/`colorslice`/`skinuniformity` join the fused
+  scene-referred pointwise segment and `halation` builds its quarter-res pyramids between the two fused
+  segments, all before the view transform; `softproof` + `pro_scopes` run strictly in display space
+  (`render_to_drawable` and CLI `--soft-proof`/`--gamut-warning`), keeping `ViewOptions` display-only.
+  `retouch_fp32.air`, `pro_color_fp32.air` and `scopes_fp32.air` all link into the one
+  `spatial_kernels.metallib`.
+- **Defects found in the island audits and fixed here:**
+  `--no-fusion` halation rendered no tint (unfused `HalationUniforms` never set `hal_tint_{r,g,b}`) —
+  now one shared `halation_scatter_tint()` feeds both the fused uniform and the unfused extract, which
+  also averages the same per-pixel thresholded excess over the block's real in-bounds pixels.
+  `pc_hal_extract_blocks()` divided every 4x4 block by 16 (border blocks dimmed falsely) and the
+  per-render `pc_bind_*` slots were never cleared between frames; both fixed.
+  `pro_softproof_count()` skipped row 0 (so row-0 out-of-gamut pixels were never counted) and the
+  drawable soft-proof blit did not bind `buf_audit_`; both fixed (total pixel count is now the full frame).
+  `ProScopeMTKView.draw(in:)` rendered with `commandBuffer: nil` and no vertical flip — now one explicit
+  `MTLCommandBuffer` (CoreImage draw + `present` + `commit`) with the texture flipped through its extent
+  and letterboxed by aspect fit. `retouch_pm_cost()` scored reference taps inside the spot mask as valid
+  texture; interior taps are now skipped and the cost is normalized by the taps actually used.
+  The Studio Kernel `grade.apply` validator had no `spots` parameter type (every `retouch` commit over RPC
+  failed with `INVALID_PARAM`); it now validates and packs the same 9-float spot records as `.btgrade`.
+- **New unified oracle** `tests/test_p18_integrated.py` (wired into `PY_SUITES_FAST`): fused vs
+  `--no-fusion` halation glow parity (0 LSB max difference, R > G > B non-zero), row-0 out-of-gamut
+  counting through a real drawable `bt_render_to_texture` (64/64 top-row pixels, 2048 total), the whole
+  combined stack rendering with 0 NaN/Inf and an exact `.btgrade` replay, a combined Studio drawable with
+  ICC soft proof + gamut warning + Vectorscope/Waveform/Parade leaving the commit hash and master export
+  pixels bit-identical plus live `scopes.inspect`/`dust.detect` RPCs, and the full combined stack
+  scrubbing at 120 Hz on the real read-only 24 MP Sony A7 II `.ARW`.
+
+## P18 Track C — Live GPU Pro Scopes & ColorSync ICC Soft-Proofing
 
 1. **Real-time Metal-computed Pro Scopes, zero CPU pixel readback.** New
    `src/metal/scopes_fp32.metal` (compiled to `scopes_fp32.air`, linked into
@@ -51,7 +82,7 @@ Updated at the end of every merged package. It is the one file a new agent reads
    Waveform + Parade + ICC soft proof + gamut warning active: **p50 4.90 ms** on a synthetic
    4K DNG and **p50 2.04 ms** on a real 24 MP Sony A7 II `.ARW` (budget 8.33 ms, Apple M4).
 
-## What this package changed (p18-track-a-retouch)
+## P18 Track A — Non-Destructive Pro Retouch & Cross-Photo Dust Radar
 
 - **Non-destructive `retouch` op** (`src/metal/retouch_fp32.metal`, `src/core/types.h`,
   `src/core/module_catalog.cpp`, `src/metal/metal_engine.{h,mm}`, `src/metal/gpu_uniforms.h`):
@@ -143,9 +174,7 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `2731.6 / 2689.0 ms` (cold `3210.3 ms`), 5/5 `0 LSB` / `IoU 1.0`.
 
 
-## P18 Track B — Programmable Pro Color Engine (worktree `feat/p18-track-b-color-engine`)
-
-Unmerged track branch on top of `main @ dd7aac1`; reconcile with Track A/C at merge time.
+## P18 Track B — Programmable Pro Color Engine
 
 - **New host spline engine (`src/core/spline_lut.{h,cpp}`)**: Fritsch-Carlson monotone cubic
   Hermite tangents for the four 9-knot tone curves (exact knot interpolation, C1, zero overshoot,

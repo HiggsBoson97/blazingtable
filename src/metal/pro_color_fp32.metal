@@ -24,20 +24,21 @@ kernel void halation_extract_q4_f4(device const float4* src [[buffer(0)]],
                                    constant HalationUniforms& u [[buffer(3)]],
                                    uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= u.q_w || gid.y >= u.q_h) return;
-  // Center 2x2 box average over the 4x4 working-pixel footprint of this q4
-  // texel: enough anti-aliasing for a soft scatter pyramid at a quarter of the
-  // memory traffic of a full 16-tap box.
-  const uint x0 = min(gid.x * 4u + 1u, u.width - 1u);
-  const uint y0 = min(gid.y * 4u + 1u, u.height - 1u);
-  const uint x1 = min(x0 + 1u, u.width - 1u);
-  const uint y1 = min(y0 + 1u, u.height - 1u);
-  float3 sum = max(src[y0 * u.width + x0].rgb, 0.0f);
-  sum += max(src[y0 * u.width + x1].rgb, 0.0f);
-  sum += max(src[y1 * u.width + x0].rgb, 0.0f);
-  sum += max(src[y1 * u.width + x1].rgb, 0.0f);
-  const float3 avg = sum * 0.25f;
-  const float Y = dot(avg, float3(0.2627f, 0.6780f, 0.0593f));
-  const float excess = max(Y - u.threshold, 0.0f);
+  // Full 4x4 box average of the per-pixel thresholded excess — the exact same
+  // statistic pc_hal_extract_blocks() forms inside the fused pass, averaged over
+  // the block's real in-bounds pixels only, so --no-fusion matches fused output.
+  const uint x0 = gid.x * 4u;
+  const uint y0 = gid.y * 4u;
+  const uint bw = min(4u, u.width > x0 ? u.width - x0 : 0u);
+  const uint bh = min(4u, u.height > y0 ? u.height - y0 : 0u);
+  float acc = 0.0f;
+  for (uint dy = 0u; dy < bh; ++dy) {
+    for (uint dx = 0u; dx < bw; ++dx) {
+      const float3 c = max(src[(y0 + dy) * u.width + (x0 + dx)].rgb, 0.0f);
+      acc += max(dot(c, float3(0.2627f, 0.6780f, 0.0593f)) - u.threshold, 0.0f);
+    }
+  }
+  const float excess = max(acc / max(float(bw * bh), 1.0f), 0.0f);
   const uint qi = gid.y * u.q_w + gid.x;
   out_hal[qi] = float4(excess * float3(u.hal_tint_r, u.hal_tint_g, u.hal_tint_b), 1.0f);
   out_bloom[qi] = float4(excess, excess, excess, 1.0f);

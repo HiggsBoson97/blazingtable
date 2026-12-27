@@ -248,24 +248,33 @@ static inline float3 pro_softproof_final(float4 l, uint2 gid, constant SoftProof
   return l.rgb;
 }
 
-static inline void pro_softproof_count(float4 l, uint2 gid, device atomic_uint* counters,
+static inline void pro_softproof_count(float4 l, device atomic_uint* counters,
                                        constant SoftProofUniforms& sp) {
   if (counters == nullptr || (sp.flags & 2u) == 0u) return;
-  if (gid.y == 0u) return;  // never happens; keeps the compiler from hoisting the branch
   atomic_fetch_add_explicit(&counters[9], 1u, memory_order_relaxed);
   if (l.a > sp.gamut_threshold) atomic_fetch_add_explicit(&counters[8], 1u, memory_order_relaxed);
 }
 
 kernel void softproof_colorout_blit_f4(device const float4* src [[buffer(0)]],
                                        device atomic_uint* counters [[buffer(1)]],
-                                       constant SoftProofUniforms& sp [[buffer(2)]],
+                                       device atomic_uint* audit [[buffer(2)]],
+                                       constant SoftProofUniforms& sp [[buffer(3)]],
                                        texture2d<float, access::write> dst [[texture(0)]],
                                        texture3d<float, access::sample> lut [[texture(1)]],
-                                       uint2 gid [[thread_position_in_grid]]) {
+                                        uint2 gid [[thread_position_in_grid]]) {
   const uint dw = dst.get_width(), dh = dst.get_height();
   if (gid.x >= dw || gid.y >= dh) return;
+  // The drawable is a fitted copy of the full-res frame, so audit the source
+  // texel behind each drawable pixel: soft-proofing must never hide a NaN/Inf.
+  if (audit != nullptr) {
+    const uint sx = min(uint((float(gid.x) + 0.5f) * float(sp.width) / float(dw)), sp.width - 1u);
+    const uint sy = min(uint((float(gid.y) + 0.5f) * float(sp.height) / float(dh)), sp.height - 1u);
+    const float3 a = src[sy * sp.width + sx].rgb;
+    if (any(isnan(a))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
+    if (any(isinf(a))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  }
   const float4 l = pro_softproof_sample(src, dw, dh, gid, sp.width, sp.height, lut, sp);
-  pro_softproof_count(l, gid, counters, sp);
+  pro_softproof_count(l, counters, sp);
   dst.write(float4(pro_softproof_final(l, gid, sp), 1.0f), gid);
 }
 

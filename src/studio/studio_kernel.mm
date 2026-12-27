@@ -1188,6 +1188,69 @@ int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, int32_t 
       out.params.push_back(GradeParamValue::f32(pm.key, std::move(flat)));
       continue;
     }
+    if (pm.type == "spots") {
+      if (![v isKindOfClass:[NSArray class]]) {
+        err = "INVALID_PARAM: " + where +
+              " must be an array of {kind, x, y, src_x, src_y, radius, feather, opacity, space} objects";
+        return static_cast<int>(RpcError::InvalidParam);
+      }
+      // P18 Track A — the canonical graph stores each spot as the same 9-float
+      // record the catalog's flatten_retouch_spots() writes into a .btgrade, so a
+      // Studio commit and a CLI grade hash the spots identically.
+      std::vector<float> flat;
+      for (id e in (NSArray*)v) {
+        if (![e isKindOfClass:[NSDictionary class]]) {
+          err = "INVALID_PARAM: " + where + " entries must be spot objects";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        NSDictionary* d = (NSDictionary*)e;
+        std::string kind = "heal", space = "upright";
+        jv_str(d, "kind", kind);
+        jv_str(d, "space", space);
+        double x = 0.5, y = 0.5, sx = 0.5, sy = 0.5;
+        double radius = 0.015, feather = 0.35, opacity = 1.0;
+        jv_num(d, "x", x);
+        jv_num(d, "y", y);
+        jv_num(d, "src_x", sx);
+        jv_num(d, "src_y", sy);
+        jv_num(d, "radius", radius);
+        jv_num(d, "feather", feather);
+        jv_num(d, "opacity", opacity);
+        if (kind != "heal" && kind != "clone" && kind != "remove") {
+          err = "INVALID_PARAM: " + where + ".kind must be 'heal', 'clone' or 'remove'";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        if (space != "upright" && space != "sensor") {
+          err = "INVALID_PARAM: " + where + ".space must be 'upright' or 'sensor'";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(sx) || !std::isfinite(sy) ||
+            x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 || sx < 0.0 || sx > 1.0 || sy < 0.0 || sy > 1.0) {
+          err = "INVALID_PARAM: " + where + ".x/y/src_x/src_y must be finite in [0, 1]";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        if (!std::isfinite(radius) || radius <= 0.0 || radius > 0.5) {
+          err = "INVALID_PARAM: " + where + ".radius must be in (0, 0.5]";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        if (!std::isfinite(feather) || feather < 0.0 || feather > 1.0 ||
+            !std::isfinite(opacity) || opacity < 0.0 || opacity > 1.0) {
+          err = "INVALID_PARAM: " + where + ".feather and .opacity must be in [0, 1]";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
+        flat.push_back(kind == "clone" ? 1.0f : (kind == "remove" ? 2.0f : 0.0f));
+        flat.push_back(space == "sensor" ? 1.0f : 0.0f);
+        flat.push_back(static_cast<float>(x));
+        flat.push_back(static_cast<float>(y));
+        flat.push_back(static_cast<float>(sx));
+        flat.push_back(static_cast<float>(sy));
+        flat.push_back(static_cast<float>(radius));
+        flat.push_back(static_cast<float>(feather));
+        flat.push_back(static_cast<float>(opacity));
+      }
+      out.params.push_back(GradeParamValue::f32(pm.key, std::move(flat)));
+      continue;
+    }
     const bool wants_int = (pm.type == "integer");
     if (pm.count > 1) {
       if (![v isKindOfClass:[NSArray class]] || (int32_t)[(NSArray*)v count] != pm.count) {

@@ -30,9 +30,10 @@ PY_SUITES_FAST := \
 	tests/test_v094_mask_validation_and_perf.py \
 	tests/test_p16_warm_ai.py \
 	tests/test_p16_wave2_oracles.py \
-	tests/test_p18_track_a_retouch.py
-	tests/test_p18_track_b_color.py
-	tests/test_p18_track_c_scopes_softproof.py
+	tests/test_p18_track_a_retouch.py \
+	tests/test_p18_track_b_color.py \
+	tests/test_p18_track_c_scopes_softproof.py \
+	tests/test_p18_integrated.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \

@@ -761,7 +761,13 @@ static inline void pc_hal_extract_blocks(threadgroup float* ex, uint2 tid, uint2
   const uint qx = (tg.x * 16u + tid.x) / 4u;
   const uint qy = (tg.y * 16u + tid.y) / 4u;
   if (qx >= u.pc_hal_q_w || qy >= u.pc_hal_q_h) return;
-  const float e = max(acc * 0.0625f, 0.0f);
+  // Average over the block's real in-bounds pixels only: a border block that
+  // covers 2 valid columns must not be dimmed by the two out-of-frame zeros.
+  const uint bx = qx * 4u, by = qy * 4u;
+  const uint bw = min(4u, u.width > bx ? u.width - bx : 0u);
+  const uint bh = min(4u, u.height > by ? u.height - by : 0u);
+  const float inv = 1.0f / max(float(bw * bh), 1.0f);
+  const float e = max(acc * inv, 0.0f);
   const uint qi = qy * u.pc_hal_q_w + qx;
   hal_q4[qi] = float4(e * u.pc_hal_tint.xyz, 1.0f);
   bloom_q4[qi] = float4(e, e, e, 1.0f);

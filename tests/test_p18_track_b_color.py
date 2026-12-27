@@ -555,7 +555,10 @@ class TrackBColorEngineTest(unittest.TestCase):
               f"4K p50={p50_4k:.2f} ms dispatches={bench['retina_4k_fused']['dispatches']}")
         self.assertLessEqual(p50_retina, 8.33, "Retina scrub missed the 120 Hz budget")
         self.assertLessEqual(p50_4k, 9.5, "4K scrub missed the 120 Hz budget")
-        corpus = ROOT.parent.parent / "blazingtable" / "bench" / "corpus" / "sony-a7ii-random-100"
+        corpus = next((p for p in (
+            ROOT / "bench" / "corpus" / "sony-a7ii-random-100",
+            ROOT.parent.parent / "blazingtable" / "bench" / "corpus" / "sony-a7ii-random-100",
+        ) if p.is_dir()), ROOT / "bench" / "corpus" / "sony-a7ii-random-100")
         frames = sorted(corpus.glob("*.ARW")) if corpus.is_dir() else []
         if not frames:
             print("[P18 Track B bench] real ARW corpus not present locally - skipped")
