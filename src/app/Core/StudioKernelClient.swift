@@ -264,16 +264,30 @@ public final class StudioKernelClient: @unchecked Sendable {
     public let storeDirectory: String
 
     /// Creates a kernel. `storeDirectory` defaults to the per-user Application Support store.
-    public init?(metallibPath: String? = nil, storeDirectory: String? = nil) {
+    /// Throws a typed `StudioKernelError` when the store directory cannot be created or the kernel
+    /// cannot start, so a missing store is surfaced instead of silently running without one.
+    public init(metallibPath: String? = nil, storeDirectory: String? = nil) throws {
         let store = storeDirectory ?? Self.defaultStoreDirectory()
-        try? FileManager.default.createDirectory(atPath: store, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(atPath: store, withIntermediateDirectories: true)
+        } catch {
+            throw StudioKernelError(
+                code: 42210, type: "STORE_UNAVAILABLE",
+                message: "Studio store directory '\(store)' could not be created: \(error.localizedDescription)"
+            )
+        }
         let created: OpaquePointer? = store.withCString { storeC in
             if let metallibPath {
                 return metallibPath.withCString { bt_studio_create($0, storeC) }
             }
             return bt_studio_create(nil, storeC)
         }
-        guard let created else { return nil }
+        guard let created else {
+            throw StudioKernelError(
+                code: 42211, type: "KERNEL_UNAVAILABLE",
+                message: "Studio Kernel could not be created on store '\(store)'"
+            )
+        }
         self.handle = created
         self.storeDirectory = store
     }

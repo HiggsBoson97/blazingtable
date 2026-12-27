@@ -389,14 +389,14 @@ public struct VelocityShootPrototype: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: BTSpace.lg) {
-                            ForEach(burstGroups, id: \.first!.url) { group in
-                                if isBurst(group) {
-                                    Text("BURST · \(group.count) PHOTOS")
+                            ForEach(burstGroups) { section in
+                                if section.isBurst {
+                                    Text("BURST · \(section.photos.count) PHOTOS")
                                         .font(BTTheme.fontSection)
                                         .foregroundStyle(BTTheme.textSecondary)
                                 }
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: CGFloat(thumbSize)), spacing: BTSpace.md)], spacing: BTSpace.md) {
-                                    ForEach(group) { photo in
+                                    ForEach(section.photos) { photo in
                                         VelocityCullCard(
                                             photo: photo,
                                             isCurrent: photo.url == doc.currentPhotoURL,
@@ -422,7 +422,7 @@ public struct VelocityShootPrototype: View {
         }
     }
 
-    private var burstGroups: [[CullPhotoItem]] {
+    private var burstGroups: [CullGridSection] {
         let sorted = doc.filteredPhotos.sorted {
             switch ($0.captureDate, $1.captureDate) {
             case let (a?, b?): return a == b ? $0.filename < $1.filename : a < b
@@ -440,26 +440,26 @@ public struct VelocityShootPrototype: View {
                 groups.append([photo])
             }
         }
-        var sections: [[CullPhotoItem]] = []
+        var sections: [CullGridSection] = []
         var singles: [CullPhotoItem] = []
+
+        func flushSingles() {
+            // WHY: a singles run is keyed by its leading photo; no section is ever keyed by nothing.
+            guard let lead = singles.first else { return }
+            sections.append(CullGridSection(id: lead.url, photos: singles))
+            singles = []
+        }
+
         for group in groups {
             if group.count == 1 {
                 singles.append(contentsOf: group)
-            } else {
-                if !singles.isEmpty { sections.append(singles); singles = [] }
-                sections.append(group)
+            } else if let lead = group.first {
+                flushSingles()
+                sections.append(CullGridSection(id: lead.url, photos: group))
             }
         }
-        if !singles.isEmpty { sections.append(singles) }
+        flushSingles()
         return sections
-    }
-
-    private func isBurst(_ group: [CullPhotoItem]) -> Bool {
-        guard group.count > 1 else { return false }
-        return zip(group, group.dropFirst()).allSatisfy { first, second in
-            guard let a = first.captureDate, let b = second.captureDate else { return false }
-            return b.timeIntervalSince(a) <= 2
-        }
     }
 
     private func toggleCompare(_ url: URL) {
@@ -1026,6 +1026,22 @@ public struct VelocityShootPrototype: View {
 
 // MARK: - Culling Card
 
+/// One cull-grid section: a burst, or a contiguous run of single shots.
+/// `id` is the first photo's URL — always a real, non-empty file URL, unique across the grid.
+private struct CullGridSection: Identifiable {
+    let id: URL
+    let photos: [CullPhotoItem]
+
+    /// True when every photo in the section sits within 2 s of its neighbour.
+    var isBurst: Bool {
+        guard photos.count > 1 else { return false }
+        return zip(photos, photos.dropFirst()).allSatisfy { first, second in
+            guard let a = first.captureDate, let b = second.captureDate else { return false }
+            return b.timeIntervalSince(a) <= 2
+        }
+    }
+}
+
 private struct VelocityCullCard: View {
     let photo: CullPhotoItem
     let isCurrent: Bool
@@ -1435,6 +1451,33 @@ private struct VelocityScrubChrome: View {
     }
 }
 
+/// Full-resolution 1:1 loupe decode. Bounded to `maxPixel` on the long edge and cancellation-aware,
+/// so flicking through frames cannot stack unbounded 60 MP decodes behind the scroll.
+private enum FullResolutionDecode {
+    static let maxPixel = 8192
+
+    static func decode(url: URL, maxPixel: Int = FullResolutionDecode.maxPixel) async -> CGImage? {
+        let worker = Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard !Task.isCancelled else { return nil }
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            // SAFETY: re-checked between opening the source and starting the bounded decode.
+            guard !Task.isCancelled else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+}
+
 private struct VelocityFocusComparePhoto: View {
     let photo: CullPhotoItem
     private var url: URL { photo.url }
@@ -1475,11 +1518,7 @@ private struct VelocityFocusComparePhoto: View {
         .task(id: url) {
             image = nil
             failed = false
-            let imageURL = url
-            let decoded = await Task.detached(priority: .userInitiated) { () -> CGImage? in
-                guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil) else { return nil }
-                return CGImageSourceCreateImageAtIndex(source, 0, nil)
-            }.value
+            let decoded = await FullResolutionDecode.decode(url: url)
             guard !Task.isCancelled else { return }
             image = decoded
             failed = decoded == nil

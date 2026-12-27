@@ -654,9 +654,9 @@ public enum ModuleCatalog {
             ("bloom_radius", .s("Bloom Radius", 1, 96, " px", 1))])
     ]
 
-    private static func decodeNativeCatalog() -> [String: NativeOpSchema] {
+    private static func decodeNativeCatalog() throws -> [String: NativeOpSchema] {
         guard let ptr = bt_get_op_catalog_json() else {
-            fatalError("[ModuleCatalog] bt_get_op_catalog_json() returned NULL")
+            throw ModuleCatalogStartupError.catalogUnavailable
         }
         let jsonString: String
         do {
@@ -666,21 +666,21 @@ public enum ModuleCatalog {
         guard let data = jsonString.data(using: .utf8),
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]],
               !raw.isEmpty else {
-            fatalError("[ModuleCatalog] Failed to decode native op catalog JSON from bt_get_op_catalog_json()")
+            throw ModuleCatalogStartupError.catalogDecodeFailed
         }
         var result: [String: NativeOpSchema] = [:]
         result.reserveCapacity(raw.count)
         for (op, opDict) in raw {
             guard let supportsMask = opDict["mask"] as? Bool,
                   let paramDict = opDict["params"] as? [String: [String: Any]] else {
-                fatalError("[ModuleCatalog] Malformed native catalog entry for op '\(op)'")
+                throw ModuleCatalogStartupError.malformedEntry(op: op)
             }
             let supportsMulti = (opDict["multi_instance"] as? Bool) ?? false
             var params: [NativeParamSchema] = []
             params.reserveCapacity(paramDict.count)
             for (key, p) in paramDict {
                 guard let type = p["type"] as? String else {
-                    fatalError("[ModuleCatalog] Missing type for '\(op).\(key)' in native op catalog")
+                    throw ModuleCatalogStartupError.missingParamType(op: op, key: key)
                 }
                 let count = (p["count"] as? Int) ?? 1
                 let enumVals = (p["enum"] as? [Int]) ?? []
@@ -710,7 +710,7 @@ public enum ModuleCatalog {
         key.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
     }
 
-    private static func hydrateParam(op: String, native: NativeParamSchema, ui: ParamUI?) -> ParamSpec? {
+    private static func hydrateParam(op: String, native: NativeParamSchema, ui: ParamUI?) throws -> ParamSpec? {
         if native.aliasOf != nil || native.effect == "carried" || native.effect == "writes_file" { return nil }
         if native.type == "points" { return nil }
         // P18 Track A — the retouch spot list is a structured array, not a slider.
@@ -739,7 +739,7 @@ public enum ModuleCatalog {
                 ? choices
                 : choices.filter { native.enumValues.contains($0.1) }
             if filtered.isEmpty {
-                fatalError("[ModuleCatalog] Choice overlay for '\(op).\(native.key)' has zero overlap with native enum \(native.enumValues)")
+                throw ModuleCatalogStartupError.emptyChoiceOverlap(op: op, key: native.key)
             }
             kind = .choice(filtered)
         } else if !native.enumValues.isEmpty {
@@ -763,32 +763,100 @@ public enum ModuleCatalog {
         )
     }
 
-    public static let all: [ModuleSpec] = {
-        let native = decodeNativeCatalog()
+    /// Recoverable startup failure of the native catalogue. The app surfaces it in the UI and keeps
+    /// launching: a catalogue mismatch is a debug assertion and a typed error, never a release crash.
+    public enum ModuleCatalogStartupError: Error, Sendable, Equatable, CustomStringConvertible {
+        case catalogUnavailable
+        case catalogDecodeFailed
+        case malformedEntry(op: String)
+        case missingParamType(op: String, key: String)
+        case emptyChoiceOverlap(op: String, key: String)
+        case duplicateOverlay
+        case missingOverlay(op: String)
+        case unknownOverlay(op: String)
+        case missingNativeOp(op: String)
+        case unknownOverlayParam(op: String, key: String)
+        case unknownPresetParam(op: String, preset: String, key: String)
+        case missingColorequalBand(op: String, key: String)
+
+        public var description: String {
+            switch self {
+            case .catalogUnavailable:
+                return "bt_get_op_catalog_json() returned NULL"
+            case .catalogDecodeFailed:
+                return "Failed to decode native op catalog JSON from bt_get_op_catalog_json()"
+            case .malformedEntry(let op):
+                return "Malformed native catalog entry for op '\(op)'"
+            case .missingParamType(let op, let key):
+                return "Missing type for '\(op).\(key)' in native op catalog"
+            case .emptyChoiceOverlap(let op, let key):
+                return "Choice overlay for '\(op).\(key)' has zero overlap with the native enum"
+            case .duplicateOverlay:
+                return "Duplicate op key in UI presentation overlays"
+            case .missingOverlay(let op):
+                return "Native op '\(op)' missing UI presentation overlay in ModuleCatalog"
+            case .unknownOverlay(let op):
+                return "UI overlay op '\(op)' missing from native C++ catalog"
+            case .missingNativeOp(let op):
+                return "Missing native op '\(op)'"
+            case .unknownOverlayParam(let op, let key):
+                return "UI param overlay '\(op).\(key)' does not exist in native C++ catalog"
+            case .unknownPresetParam(let op, let preset, let key):
+                return "Preset '\(op).\(preset)' references unknown C++ param '\(key)'"
+            case .missingColorequalBand(let op, let key):
+                return "colorequal missing 8-band canonical array '\(key)' for op '\(op)'"
+            }
+        }
+    }
+
+    /// One-time catalogue build. `.failure` replaces the old `fatalError` launch traps: the UI shows
+    /// the diagnostic once and every module lookup simply resolves to `nil`.
+    public static let startup: Result<[ModuleSpec], ModuleCatalogStartupError> = {
+        do {
+            return .success(try buildCatalog())
+        } catch let error as ModuleCatalogStartupError {
+            assertionFailure("[ModuleCatalog] \(error.description)")
+            return .failure(error)
+        } catch {
+            assertionFailure("[ModuleCatalog] \(error.localizedDescription)")
+            return .failure(.catalogDecodeFailed)
+        }
+    }()
+
+    /// The recoverable startup failure, or `nil` when the catalogue hydrated cleanly.
+    public static var startupError: ModuleCatalogStartupError? {
+        if case .failure(let error) = startup { return error }
+        return nil
+    }
+
+    public static let all: [ModuleSpec] = (try? startup.get()) ?? []
+
+    private static func buildCatalog() throws -> [ModuleSpec] {
+        let native = try decodeNativeCatalog()
         let overlayMap = Dictionary(uniqueKeysWithValues: uiOverlaysList.map { ($0.op, $0) })
         if overlayMap.count != uiOverlaysList.count {
-            fatalError("[ModuleCatalog] Duplicate op key in UI presentation overlays")
+            throw ModuleCatalogStartupError.duplicateOverlay
         }
         for op in native.keys where overlayMap[op] == nil {
-            fatalError("[ModuleCatalog] Native op '\(op)' missing UI presentation overlay in ModuleCatalog")
+            throw ModuleCatalogStartupError.missingOverlay(op: op)
         }
         for op in overlayMap.keys where native[op] == nil {
-            fatalError("[ModuleCatalog] UI overlay op '\(op)' missing from native C++ catalog")
+            throw ModuleCatalogStartupError.unknownOverlay(op: op)
         }
 
-        return uiOverlaysList.map { overlay in
+        return try uiOverlaysList.map { overlay in
             let op = overlay.op
             guard let n = native[op] else {
-                fatalError("[ModuleCatalog] Missing native op '\(op)'")
+                throw ModuleCatalogStartupError.missingNativeOp(op: op)
             }
             let byKey = Dictionary(uniqueKeysWithValues: n.params.map { ($0.key, $0) })
             let paramMap = overlay.paramMap
             for overlayKey in paramMap.keys where byKey[overlayKey] == nil {
-                fatalError("[ModuleCatalog] UI param overlay '\(op).\(overlayKey)' does not exist in native C++ catalog")
+                throw ModuleCatalogStartupError.unknownOverlayParam(op: op, key: overlayKey)
             }
             for preset in overlay.presets {
                 for pKey in preset.params.keys where byKey[pKey] == nil {
-                    fatalError("[ModuleCatalog] Preset '\(op).\(preset.id)' references unknown C++ param '\(pKey)'")
+                    throw ModuleCatalogStartupError.unknownPresetParam(op: op, preset: preset.id, key: pKey)
                 }
             }
 
@@ -805,7 +873,7 @@ public enum ModuleCatalog {
 
             var uiParams: [ParamSpec] = []
             for p in orderedNative {
-                if let spec = hydrateParam(op: op, native: p, ui: paramMap[p.key]) {
+                if let spec = try hydrateParam(op: op, native: p, ui: paramMap[p.key]) {
                     uiParams.append(spec)
                 }
             }
@@ -813,7 +881,7 @@ public enum ModuleCatalog {
             if op == "colorequal" {
                 for bandArr in ["sat", "hue", "bright"] {
                     guard let b = byKey[bandArr], b.type == "number", b.count == 8 else {
-                        fatalError("[ModuleCatalog] colorequal missing 8-band canonical array '\(bandArr)'")
+                        throw ModuleCatalogStartupError.missingColorequalBand(op: op, key: bandArr)
                     }
                 }
                 uiParams.insert(
@@ -836,7 +904,7 @@ public enum ModuleCatalog {
                 presets: overlay.presets
             )
         }
-    }()
+    }
 
     public static let byOp: [String: ModuleSpec] = {
         Dictionary(uniqueKeysWithValues: all.map { ($0.op, $0) })

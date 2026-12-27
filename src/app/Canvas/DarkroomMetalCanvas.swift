@@ -12,8 +12,9 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public var compareMode: CompareMode = .off
     public var isHoldingOriginal: Bool = false
     public var splitPosition: CGFloat = 0.5
-    public var aiMaskPickMode: Bool = false
-    public var directCanvasScrubMode: Bool = false
+    /// Mutually exclusive canvas gesture owner. `isHoldingOriginal`, `compareMode`,
+    /// `splitPosition`, `isSpeedEditing` and zoom/pan are orthogonal display toggles.
+    public var interactionMode: CanvasInteractionMode = .none
     public var needsRender: Bool = true
     public var lastRenderTick: UInt64 = 0
 
@@ -149,16 +150,18 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             lastSpeedDragY = pt.y
             return
         }
-        if aiMaskPickMode {
+        switch interactionMode {
+        case .maskPick:
             let nx = Float(max(0.0, min(1.0, pt.x / max(1.0, bounds.width))))
             let ny = Float(max(0.0, min(1.0, 1.0 - pt.y / max(1.0, bounds.height))))
             let label = event.modifierFlags.contains(.option) ? 0 : 1
             onCanvasClickMask?(nx, ny, label)
             return
-        }
-        if directCanvasScrubMode {
+        case .directScrub:
             lastScrubPoint = pt
             return
+        case .crop, .none:
+            break  // pan, double-click fit / 1:1
         }
         if event.clickCount == 2 {
             if zoomScale > 1.05 {
@@ -184,7 +187,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             onSpeedEditDelta?(Double(pt.y - prevY) / 420.0, event.modifierFlags.contains(.option))
             return
         }
-        if directCanvasScrubMode, let prev = lastScrubPoint {
+        if interactionMode == .directScrub, let prev = lastScrubPoint {
             let pt = convert(event.locationInWindow, from: nil)
             let dx = (pt.x - prev.x) / max(1.0, bounds.width)
             let dy = (pt.y - prev.y) / max(1.0, bounds.height)
@@ -207,7 +210,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             onSpeedEditGesture?(false)
             return
         }
-        if directCanvasScrubMode && lastScrubPoint != nil {
+        if interactionMode == .directScrub && lastScrubPoint != nil {
             lastScrubPoint = nil
             onDirectScrub?(0, 0, true)
         }
@@ -440,8 +443,7 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         view.renderOriginalOnly = renderOriginalOnly
         view.rawPixelWidth = doc.uprightWidth
         view.rawPixelHeight = doc.uprightHeight
-        view.aiMaskPickMode = !renderOriginalOnly && doc.aiMaskPickMode
-        view.directCanvasScrubMode = !renderOriginalOnly && doc.directCanvasScrubMode
+        view.interactionMode = renderOriginalOnly ? .none : doc.canvasInteraction
         view.isSpeedEditing = !renderOriginalOnly && doc.speedEditKey != nil
 
         var triggerRender = false
