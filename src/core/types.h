@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/dng_color.h"
+#include "metal/gpu_uniforms.h"
 
 #include <array>
 #include <cstddef>
@@ -939,6 +940,9 @@ struct DiagnosticIssue {
   std::string message;
 };
 
+/// P19 Track B: typed layer-DAG instance list lives in core/layer_dag.h.
+#include "core/layer_dag.h"
+
 struct PipeState {
   RawPrepareParams rawprepare;
   TemperatureParams temperature;
@@ -1018,6 +1022,10 @@ struct PipeState {
   std::vector<ExposureParams> exposure_instances;
   std::vector<ColorBalanceRGBParams> colorbalancergb_instances;
   std::vector<ToneEqualParams> toneequal_instances;
+  /// P19 Track B — unlimited ordered masked layer stack over the 9 grading ops.
+  /// When non-empty it supersedes the per-op singleton / instance-vector stages
+  /// for those ops and executes in authored order before the view transform.
+  std::vector<LayerInstance> layers;
 
   // Op order is the declarative array order (see module_catalog.h); there is no
   // separate order table and no verbatim pass-through rows, so nothing here can

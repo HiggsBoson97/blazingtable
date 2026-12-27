@@ -30,6 +30,9 @@ namespace studio {
 // previously stored object hashes.
 // v2 adds the parametric mask `feather` / `blur` radii to the wire encoding.
 // v3 adds `mask.space` ("upright"|"sensor") and `mask.ai.prompt` to the wire encoding.
+/// P19 Track B adds no wire fields: multi-instance layer nodes are already canonical
+/// (op + instance + multi_name + sorted params + mask), so kGradeSchemaVersion stays 3
+/// and every previously stored graph hash remains valid.
 // The wire format is length-free, so the version MUST be bumped whenever fields change.
 constexpr int32_t kGradeSchemaVersion = 3;
 constexpr int32_t kCommitSchemaVersion = 1;
@@ -268,6 +271,10 @@ GradeGraph normalize_graph(GradeGraph graph);
 // `.btgrade`), so hashing a graph never depends on the order parameters were
 // pushed in and a document round-trip is byte-stable.
 std::vector<const GradeParamValue*> canonical_params(const GradeNode& node);
+
+/// Canonical identity key of a node instance ("op#instance"): the unique identity
+/// multi-instance layer stacks rely on for change reporting and validation.
+std::string node_instance_key(const GradeNode& node);
 
 // Sorted list of changed operation names between two graphs ("exposure#0" form).
 std::vector<std::string> changed_ops(const GradeGraph& before, const GradeGraph& after);

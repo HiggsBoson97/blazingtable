@@ -34,6 +34,7 @@ PY_SUITES_FAST := \
 	tests/test_p18_track_b_color.py \
 	tests/test_p18_track_c_scopes_softproof.py \
 	tests/test_p18_integrated.py \
+	tests/test_p19_track_b_layer_dag.py \
 	tests/test_ci_and_comment_gate.py
 
 PY_SUITES_AI := \
