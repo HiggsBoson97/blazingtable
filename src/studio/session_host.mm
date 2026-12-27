@@ -721,7 +721,7 @@ std::string SessionHost::handle_request(const std::string& line, bool& out_shoul
       // SAFETY: capture engine geometry before releasing eng->mu so the state
       // SAFETY: update callback runs lock-free and the reply stays coherent.
       const uint32_t final_out_w = engine_->output_width();
-      const uint32_t final_out_h = final_out_h;
+      const uint32_t final_out_h = engine_->output_height();
       const std::string final_raw_path = *raw_path_;
       if (on_updated_ && live_sync) {
         lk.unlock();

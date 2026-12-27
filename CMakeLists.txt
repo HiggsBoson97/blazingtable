@@ -17,7 +17,7 @@ option(BLAZINGTABLE_NATIVE_CPU "Tune for host CPU (-mcpu=native)" OFF)
 # FP reassociation, which would silently delete NaN/Inf validation on the host side.
 # All heavy math runs in Metal 4 FP32 kernels, CoreML and Accelerate, so the host TUs
 # lose nothing. FP-sensitive TUs additionally pin -fno-fast-math below.
-set(COMMON_FLAGS -O3 -fno-fast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+set(COMMON_FLAGS -O3 -fno-fast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror=uninitialized)
 if(BLAZINGTABLE_NATIVE_CPU)
   list(APPEND COMMON_FLAGS -mcpu=native)
 else()

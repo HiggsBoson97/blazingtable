@@ -15,7 +15,9 @@ weights, synthetic DNG fixture only):
   * a stale socket file is reaped under the per-session lock, while a live one
     is refused;
   * render numeric flags reject nan/inf/trailing-garbage/out-of-range values with
-    exit 2 and create no output.
+    exit 2 and create no output;
+  * warm-session render geometry.out_width/out_height match the encoded image
+    pixel dimensions on CLI and raw-socket renders.
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ import os
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,6 +48,37 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     else:
         FAIL += 1
         print(f"[FAIL] {name}" + (f": {detail}" if detail else ""), flush=True)
+
+
+def png_dims(path: Path) -> tuple[int, int]:
+    try:
+        head = path.read_bytes()[:24]
+    except OSError:
+        return 0, 0
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n":
+        return 0, 0
+    w, h = struct.unpack(">II", head[16:24])
+    return w, h
+
+
+def jpeg_dims(path: Path) -> tuple[int, int]:
+    r = subprocess.run(
+        ["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(path)],
+        capture_output=True, text=True)
+    w = h = 0
+    for line in r.stdout.splitlines():
+        if "pixelWidth:" in line:
+            w = int(line.split(":", 1)[1].strip())
+        elif "pixelHeight:" in line:
+            h = int(line.split(":", 1)[1].strip())
+    return w, h
+
+
+def geometry_matches(wj: dict, w: int, h: int) -> bool:
+    g = wj.get("geometry", {})
+    gw, gh = g.get("out_width"), g.get("out_height")
+    return (isinstance(gw, int) and isinstance(gh, int)
+            and gw > 0 and gh > 0 and gw == w and gh == h)
 
 
 def sanitize(name: str) -> str:
@@ -219,6 +253,10 @@ def test_warm_session_round_trip(tmp: Path, dng: Path) -> None:
               f"rc={rc} {out[:160]} {err[-160:]}")
         check("session_render_zero_nan", wj.get("audit", {}).get("nan_count") == 0
               and wj.get("audit", {}).get("inf_count") == 0, json.dumps(wj.get("audit")))
+        ww, wh = png_dims(warm)
+        check("session_render_geometry_matches_png",
+              ww > 0 and wh > 0 and geometry_matches(wj, ww, wh),
+              f"geometry={json.dumps(wj.get('geometry'))} png={ww}x{wh}")
 
         cold = tmp / "cold.png"
         rc_c, _, err_c, _ = btio.run(
@@ -234,6 +272,10 @@ def test_warm_session_round_trip(tmp: Path, dng: Path) -> None:
         wj2 = json.loads(out2) if out2.strip().startswith("{") else {}
         check("session_reuses_loaded_raw", rc2 == 0 and wj2.get("raw_cache_hit") is True,
               f"rc={rc2} {out2[:140]} {err2[-120:]}")
+        jw, jh = jpeg_dims(warm2)
+        check("session_reuse_geometry_matches_jpeg",
+              jw > 0 and jh > 0 and geometry_matches(wj2, jw, jh),
+              f"geometry={json.dumps(wj2.get('geometry'))} jpeg={jw}x{jh}")
 
         rc_s, out_s, err_s, _ = btio.run(
             [btio.CLI, "render", "--daemon-stop", "--session", session, "--log-json"], timeout=60)
@@ -456,6 +498,38 @@ def test_strict_numeric_flags(tmp: Path, dng: Path) -> None:
     check("render_accepts_fractional_quality", rc2 == 0 and frac.is_file(), err2[-180:])
 
 
+def test_warm_render_geometry_sockets(tmp: Path, dng: Path) -> None:
+    session = f"p20w2-geo-{os.getpid()}"
+    spath = sock_path(session)
+    proc = spawn_listener(session, tmp / "geo.log")
+    try:
+        if not wait_for_socket(spath, proc):
+            check("socket_geometry_listener_up", False, "socket never bound")
+            return
+        spec_text = json.dumps({"ops": [
+            {"op": "exposure", "instance": 0, "params": {"exposure": 0.4}},
+            {"op": "agx", "params": {"curve_contrast_around_pivot": 2.6}},
+        ]})
+        for w, h, up in ((320, 240, True), (160, 120, False)):
+            out = tmp / f"geo_{w}x{h}.png"
+            resp = rpc_line(spath, {
+                "cmd": "render", "input": str(dng), "output": str(out),
+                "edit_json_text": spec_text, "width": w, "height": h,
+                "quality": 95, "pack_16bit": False, "upscale": up,
+            }, timeout=120.0)
+            pw, ph = png_dims(out)
+            check(f"socket_render_geometry_matches_png_{w}x{h}",
+                  resp.get("ok") is True and out.is_file() and pw == w and ph == h
+                  and geometry_matches(resp, pw, ph),
+                  f"geometry={json.dumps(resp.get('geometry'))} png={pw}x{ph} "
+                  f"resp={json.dumps(resp)[:120]}")
+    finally:
+        stop_listener(proc)
+        for p in (spath, lock_path(session)):
+            if p.exists():
+                p.unlink()
+
+
 def main() -> int:
     assert btio.CLI.exists() and btio.GEN.exists(), "Build blazingtable first"
     with tempfile.TemporaryDirectory(prefix="bt_p20_sh_") as td:
@@ -465,6 +539,7 @@ def main() -> int:
         check("fixture_generated", r.returncode == 0 and dng.is_file(), r.stderr[-160:])
         test_strict_numeric_flags(tmp, dng)
         test_warm_session_round_trip(tmp, dng)
+        test_warm_render_geometry_sockets(tmp, dng)
         test_remote_shutdown_raw_socket(tmp)
         test_signal_shutdown(tmp, signal.SIGTERM, "sigterm")
         test_signal_shutdown(tmp, signal.SIGINT, "sigint")
