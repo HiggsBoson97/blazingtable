@@ -174,7 +174,12 @@ add_library(blazingtable_core STATIC
   src/core/camera_profiles.cpp
   src/core/raster_mask_loader.mm
   src/core/dng_color.cpp
-  src/core/module_catalog.cpp
+  src/core/module_catalog.cpp            # P20 W2: canonical registry entry point
+  src/core/module_catalog_ops.cpp        # P20 W2: canonical OpSpec table + per-op param helpers
+  src/core/module_catalog_codec.cpp      # P20 W2: numeric + mask/state serialization and parsing
+  src/core/module_catalog_validate.cpp   # P20 W2: type validation + declarative op parsing
+  src/core/module_catalog_lower.cpp      # P20 W2: coordinate transforms + edit-spec lowering
+  src/core/module_catalog_schema.cpp     # P20 W2: op/mask schema JSON emission
   src/core/layer_dag.cpp    # P19 Track B: unlimited multi-instance compiled layer DAG
   src/core/spline_lut.cpp   # P18 Track B: monotone + periodic spline LUT baker
   src/core/btgrade_codec.cpp
