@@ -2,12 +2,10 @@ name: CI (Apple Silicon macOS)
 
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -18,12 +16,88 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - name: Install native dependencies
+      - name: Resolve diff base ref
+        id: base
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && git rev-parse --verify --quiet "origin/${GITHUB_BASE_REF}" > /dev/null; then
+            echo "ref=origin/${GITHUB_BASE_REF}" >> "$GITHUB_OUTPUT"
+          elif git rev-parse --verify --quiet origin/main > /dev/null; then
+            echo "ref=origin/main" >> "$GITHUB_OUTPUT"
+          elif git rev-parse --verify --quiet HEAD~1 > /dev/null; then
+            echo "ref=HEAD~1" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Classify change tier (fail-closed)
+        id: tier
+        env:
+          DIFF_BASE: ${{ steps.base.outputs.ref }}
+        run: python3 scripts/check_ci_tier.py --base "${DIFF_BASE}" --event "${GITHUB_EVENT_NAME}"
+
+      - name: Diff-level comment gate ($0)
+        if: steps.base.outputs.ref != ''
+        env:
+          DIFF_BASE: ${{ steps.base.outputs.ref }}
+        run: python3 scripts/check_comment_gate.py --base "${DIFF_BASE}"
+
+      - name: Tier 0/1 — repo parity (build-independent checks)
+        if: steps.tier.outputs.tier == '0' || steps.tier.outputs.tier == '1'
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "scripts")
+          import check_repo_parity as parity
+          failures = []
+          for name in (
+              "check_agents_md",
+              "check_session_recap",
+              "check_markdown_links",
+              "check_gitignore",
+              "check_no_fast_math",
+              "check_version_parity",
+              "check_formula_and_ci",
+              "check_license",
+              "check_test_wiring",
+          ):
+              getattr(parity, name)(failures)
+          print(f"REPO_PARITY(no-binary) failures={len(failures)}")
+          sys.exit(1 if failures else 0)
+          PY
+
+      - name: Tier 1 — Python syntax check
+        if: steps.tier.outputs.tier == '1'
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib
+          bad = []
+          for root in ("scripts", "tests", "tools"):
+              for path in sorted(pathlib.Path(root).rglob("*.py")):
+                  try:
+                      ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                  except SyntaxError as exc:
+                      bad.append(f"{path}:{exc}")
+          for item in bad:
+              print(item)
+          print(f"PY_SYNTAX failures={len(bad)}")
+          raise SystemExit(1 if bad else 0)
+          PY
+
+      - name: Tier 1 — fast Python suite
+        if: steps.tier.outputs.tier == '1'
+        run: python3 tests/test_ci_and_comment_gate.py
+
+      - name: Tier 2 — Install native dependencies
+        if: steps.tier.outputs.tier == '2'
         run: brew install cmake ninja jpeg-turbo
 
-      - name: Build
+      - name: Tier 2 — Build
+        if: steps.tier.outputs.tier == '2'
         run: make build NATIVE=OFF
 
-      - name: Fast contract gate
+      - name: Tier 2 — Fast contract gate
+        if: steps.tier.outputs.tier == '2'
         run: make check-fast NATIVE=OFF
