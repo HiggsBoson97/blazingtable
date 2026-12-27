@@ -20,6 +20,9 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace bt {
@@ -29,11 +32,17 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char kMagic[8] = {'B', 'T', 'C', 'A', 'C', 'H', 'E', '1'};
-constexpr uint32_t kVersion = 1u;
+// WHY: v1 stays byte-identical for every entry already on disk; v2 only appends
+// WHY: payload_offset and is written for 16 KiB page-aligned uncompressed entries.
+constexpr uint32_t kVersionV1 = 1u;
+constexpr uint32_t kVersionV2 = 2u;
 constexpr uint32_t kCodecRaw = 0u;
 constexpr uint32_t kCodecLz4 = 1u;
+constexpr uint32_t kCodecRawAligned = 2u;
+constexpr uint64_t kPayloadAlign = 16384ull;
 constexpr size_t kShaHotVerifyLimit = 8u * 1024u * 1024u;
 constexpr uint64_t kMaxEntryBytes = 512ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxPayloadOffset = kMaxEntryBytes + kPayloadAlign;
 
 #pragma pack(push, 1)
 struct BtcacheHeader {
@@ -48,11 +57,104 @@ struct BtcacheHeader {
   uint8_t sha256[32];
   uint8_t key[32];
 };
+
+struct BtcacheHeaderV2 {
+  BtcacheHeader v1;
+  uint64_t payload_offset;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(BtcacheHeader) == 108, "BtcacheHeader must stay packed");
+static_assert(sizeof(BtcacheHeaderV2) == 116, "BtcacheHeaderV2 must extend v1 by payload_offset");
+static_assert(FeatureCache::kPayloadAlignment == kPayloadAlign,
+              "header contract and store must agree on the 16 KiB payload alignment");
 
 std::atomic<uint64_t> g_tmp_counter{0};
+
+uint64_t align_up_u64(uint64_t value, uint64_t alignment) {
+  return ((value + alignment - 1u) / alignment) * alignment;
+}
+
+CacheCodec codec_from_header(uint32_t codec) {
+  if (codec == kCodecRaw) return CacheCodec::Raw;
+  if (codec == kCodecLz4) return CacheCodec::Lz4;
+  return CacheCodec::RawAligned;
+}
+
+/// Version-agnostic view of a validated entry header: byte offset, sizes and hashes,
+/// with `payload_offset` already resolved for the on-disk version.
+struct ParsedHeader {
+  uint32_t version = 0;
+  uint32_t codec = 0;
+  uint64_t raw_bytes = 0;
+  uint64_t stored_bytes = 0;
+  uint64_t payload_offset = 0;
+  uint32_t crc32 = 0;
+  uint8_t sha256[32] = {0};
+  uint8_t key[32] = {0};
+};
+
+/// Fail-closed header and length validation. Unknown version/codec, a misaligned or
+/// out-of-range payload offset, a payload size mismatch, or a file that is short or
+/// carries trailing bytes all reject the entry before a single payload byte is trusted.
+bool parse_entry_header(const uint8_t* bytes,
+                        size_t have,
+                        uint64_t file_size,
+                        ParsedHeader& out,
+                        std::string* err) {
+  const auto fail = [&](const char* token) {
+    if (err) *err = token;
+    return false;
+  };
+  if (have < sizeof(BtcacheHeader)) return fail("bad_size");
+  BtcacheHeader v1{};
+  std::memcpy(&v1, bytes, sizeof(v1));
+  if (std::memcmp(v1.magic, kMagic, 8) != 0 || v1.reserved != 0u) return fail("bad_header");
+  if (v1.version != kVersionV1 && v1.version != kVersionV2) return fail("bad_header");
+  const bool aligned_codec = v1.codec == kCodecRawAligned;
+  if (v1.codec != kCodecRaw && v1.codec != kCodecLz4 && !aligned_codec) return fail("bad_header");
+  // WHY: only the v2 header records payload_offset, so a page-aligned payload can
+  // WHY: never be smuggled into a v1 entry whose implied offset is 108 bytes.
+  if (aligned_codec && v1.version != kVersionV2) return fail("bad_header");
+  const uint32_t expected_header_bytes =
+      uint32_t(v1.version == kVersionV1 ? sizeof(BtcacheHeader) : sizeof(BtcacheHeaderV2));
+  if (v1.header_bytes != expected_header_bytes) return fail("bad_header");
+
+  uint64_t payload_offset = uint64_t(sizeof(BtcacheHeader));
+  if (v1.version == kVersionV2) {
+    if (have < sizeof(BtcacheHeaderV2)) return fail("bad_size");
+    BtcacheHeaderV2 v2{};
+    std::memcpy(&v2, bytes, sizeof(v2));
+    payload_offset = v2.payload_offset;
+  }
+  if (v1.raw_bytes == 0 || v1.raw_bytes > kMaxEntryBytes || v1.stored_bytes == 0 ||
+      v1.stored_bytes > kMaxEntryBytes) {
+    return fail("bad_payload_size");
+  }
+  if (payload_offset < uint64_t(v1.header_bytes) || payload_offset > kMaxPayloadOffset) {
+    return fail("bad_payload_offset");
+  }
+  if (aligned_codec) {
+    if (payload_offset % kPayloadAlign != 0) return fail("bad_alignment");
+    if (v1.stored_bytes != v1.raw_bytes) return fail("raw_size_mismatch");
+  } else if (payload_offset != uint64_t(v1.header_bytes)) {
+    return fail("bad_payload_offset");
+  }
+  // WHY: both operands are bounded above, so this sum cannot wrap; the single equality
+  // WHY: is what rejects truncation and trailing garbage.
+  const uint64_t expected_file_size = payload_offset + v1.stored_bytes;
+  if (file_size != expected_file_size) return fail("trailing_or_short");
+
+  out.version = v1.version;
+  out.codec = v1.codec;
+  out.raw_bytes = v1.raw_bytes;
+  out.stored_bytes = v1.stored_bytes;
+  out.payload_offset = payload_offset;
+  out.crc32 = v1.crc32;
+  std::memcpy(out.sha256, v1.sha256, 32);
+  std::memcpy(out.key, v1.key, 32);
+  return true;
+}
 
 bool hex_nibble(char c, uint8_t& out) {
   if (c >= '0' && c <= '9') { out = uint8_t(c - '0'); return true; }
@@ -205,6 +307,7 @@ bool read_entry_file(const fs::path& path,
                      const uint8_t expected_key[32],
                      bool verify_sha_all,
                      std::vector<uint8_t>& out_payload,
+                     CacheCodec* out_codec,
                      std::string* err) {
   std::error_code ec;
   if (!fs::is_regular_file(path, ec)) {
@@ -221,30 +324,22 @@ bool read_entry_file(const fs::path& path,
     if (err) *err = "open_failed";
     return false;
   }
-  BtcacheHeader hdr{};
-  ifs.read(reinterpret_cast<char*>(&hdr), std::streamsize(sizeof(hdr)));
-  if (!ifs.good() || std::memcmp(hdr.magic, kMagic, 8) != 0 ||
-      hdr.version != kVersion || hdr.header_bytes != uint32_t(sizeof(hdr)) ||
-      hdr.reserved != 0u ||
-      (hdr.codec != kCodecRaw && hdr.codec != kCodecLz4)) {
+  uint8_t header_bytes[sizeof(BtcacheHeaderV2)];
+  const size_t header_have = size_t(std::min<uint64_t>(file_size, sizeof(header_bytes)));
+  ifs.read(reinterpret_cast<char*>(header_bytes), std::streamsize(header_have));
+  if (!ifs.good()) {
     if (err) *err = "bad_header";
     return false;
   }
+  ParsedHeader hdr;
+  if (!parse_entry_header(header_bytes, header_have, file_size, hdr, err)) return false;
   if (expected_key && std::memcmp(hdr.key, expected_key, 32) != 0) {
     if (err) *err = "key_mismatch";
     return false;
   }
-  if (hdr.raw_bytes == 0 || hdr.raw_bytes > kMaxEntryBytes || hdr.stored_bytes == 0 ||
-      hdr.stored_bytes > kMaxEntryBytes) {
-    if (err) *err = "bad_payload_size";
-    return false;
-  }
-  if (file_size != uint64_t(sizeof(BtcacheHeader)) + hdr.stored_bytes) {
-    if (err) *err = "trailing_or_short";
-    return false;
-  }
 
   std::vector<uint8_t> stored(size_t(hdr.stored_bytes));
+  ifs.seekg(std::streamoff(hdr.payload_offset), std::ios::beg);
   ifs.read(reinterpret_cast<char*>(stored.data()), std::streamsize(stored.size()));
   if (!ifs.good()) {
     if (err) *err = "short_read";
@@ -283,14 +378,156 @@ bool read_entry_file(const fs::path& path,
       return false;
     }
   }
+  if (out_codec) *out_codec = codec_from_header(hdr.codec);
   return true;
+}
+
+/// Validated `mmap` of one page-aligned `raw_aligned` entry, before ownership moves
+/// into a `MappedEntry`. The caller adopts it (or `munmap`s it) on every path.
+struct MappedMapping {
+  void* map_base = nullptr;
+  size_t map_len = 0;
+  uint64_t payload_offset = 0;
+  uint64_t payload_len = 0;
+  bool verified = false;
+};
+
+/// Maps one page-aligned `raw_aligned` entry as a read-only view. Returns false with
+/// `*err = "not_mappable"` for a legacy codec or a host whose `mmap` base is not
+/// 16 KiB aligned, so the caller decodes it into an owned copy instead of a bad view.
+bool map_entry_file(const fs::path& path,
+                    const uint8_t expected_key[32],
+                    CacheVerify verify,
+                    MappedMapping& out,
+                    std::string* err) {
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec)) {
+    if (err) *err = "missing";
+    return false;
+  }
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    if (err) *err = "open_failed";
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      uint64_t(st.st_size) < sizeof(BtcacheHeader)) {
+    ::close(fd);
+    if (err) *err = "bad_size";
+    return false;
+  }
+  const uint64_t file_size = uint64_t(st.st_size);
+  uint8_t header_bytes[sizeof(BtcacheHeaderV2)];
+  const size_t header_have = size_t(std::min<uint64_t>(file_size, sizeof(header_bytes)));
+  if (::pread(fd, header_bytes, header_have, 0) != ssize_t(header_have)) {
+    ::close(fd);
+    if (err) *err = "bad_header";
+    return false;
+  }
+  ParsedHeader hdr;
+  if (!parse_entry_header(header_bytes, header_have, file_size, hdr, err)) {
+    ::close(fd);
+    return false;
+  }
+  if (std::memcmp(hdr.key, expected_key, 32) != 0) {
+    ::close(fd);
+    if (err) *err = "key_mismatch";
+    return false;
+  }
+  if (hdr.codec != kCodecRawAligned) {
+    ::close(fd);
+    if (err) *err = "not_mappable";
+    return false;
+  }
+  void* map = ::mmap(nullptr, size_t(file_size), PROT_READ, MAP_PRIVATE, fd, 0);
+  ::close(fd);
+  if (map == MAP_FAILED) {
+    if (err) *err = "mmap_failed";
+    return false;
+  }
+  const uint8_t* payload = static_cast<const uint8_t*>(map) + size_t(hdr.payload_offset);
+  // WHY: a 16 KiB page host always returns a 16 KiB aligned base, but the guarantee
+  // WHY: is checked rather than assumed; a 4 KiB base host falls back to the owned
+  // WHY: decode path instead of handing out a pointer that only looks aligned.
+  if (reinterpret_cast<uintptr_t>(payload) % kPayloadAlign != 0) {
+    ::munmap(map, size_t(file_size));
+    if (err) *err = "not_mappable";
+    return false;
+  }
+  bool verified = false;
+  if (verify == CacheVerify::Full) {
+    if (crc32_bytes(payload, size_t(hdr.stored_bytes)) != hdr.crc32) {
+      ::munmap(map, size_t(file_size));
+      if (err) *err = "crc_mismatch";
+      return false;
+    }
+    if (hdr.raw_bytes <= kShaHotVerifyLimit) {
+      uint8_t digest[32];
+      CC_SHA256_CTX ctx;
+      CC_SHA256_Init(&ctx);
+      sha256_update_chunked(ctx, payload, size_t(hdr.raw_bytes));
+      CC_SHA256_Final(digest, &ctx);
+      if (std::memcmp(digest, hdr.sha256, 32) != 0) {
+        ::munmap(map, size_t(file_size));
+        if (err) *err = "sha256_mismatch";
+        return false;
+      }
+    }
+    verified = true;
+  }
+  out.map_base = map;
+  out.map_len = size_t(file_size);
+  out.payload_offset = hdr.payload_offset;
+  out.payload_len = hdr.raw_bytes;
+  out.verified = verified;
+  return true;
+}
+
+/// Counts entries written with the 16 KiB aligned codec, from their on-disk headers.
+uint64_t count_raw_aligned_entries(const std::vector<EntryStat>& entries) {
+  uint64_t count = 0;
+  for (const EntryStat& e : entries) {
+    std::ifstream ifs(e.path, std::ios::binary);
+    if (!ifs.is_open()) continue;
+    uint8_t head[20] = {0};
+    ifs.read(reinterpret_cast<char*>(head), std::streamsize(sizeof(head)));
+    if (!ifs.good()) continue;
+    uint32_t version = 0;
+    uint32_t codec = 0;
+    std::memcpy(&version, head + 8, 4);
+    std::memcpy(&codec, head + 16, 4);
+    if (std::memcmp(head, kMagic, 8) == 0 && version == kVersionV2 && codec == kCodecRawAligned) {
+      ++count;
+    }
+  }
+  return count;
 }
 
 }  // namespace
 
+static CacheCodec parse_env_codec(const char* name, CacheCodec def) {
+  const char* v = std::getenv(name);
+  if (!v || v[0] == '\0') return def;
+  std::string s(v);
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+  }
+  if (s == "lz4") return CacheCodec::Lz4;
+  if (s == "raw_aligned") return CacheCodec::RawAligned;
+  // WHY: an unknown token is rejected loudly instead of silently picking a codec,
+  // WHY: matching the strict budget-token validation in this same function.
+  std::fprintf(stderr,
+               "[FEATURE_CACHE_INVALID_CODEC] %s='%s' is not lz4|raw_aligned; keeping the "
+               "default codec lz4\n",
+               name, v);
+  return def;
+}
+
 FeatureCacheOptions feature_cache_options_from_env() {
   FeatureCacheOptions opts;
   opts.enabled = parse_env_bool("BLAZINGTABLE_FEATURE_CACHE", true);
+  opts.codec = parse_env_codec("BLAZINGTABLE_BTCACHE_CODEC", CacheCodec::Lz4);
   const char* dir = std::getenv("BLAZINGTABLE_BTCACHE_DIR");
   opts.root = (dir && dir[0] != '\0') ? std::string(dir) : default_root();
   // WHY: bytes take precedence over MiB (see feature_cache.h); an omitted or zero
@@ -325,6 +562,91 @@ FeatureCacheOptions feature_cache_options_from_env() {
     opts.budget_bytes = mb_env.value * 1024ull * 1024ull;
   }
   return opts;
+}
+
+const char* feature_cache_codec_name(CacheCodec codec) {
+  switch (codec) {
+    case CacheCodec::Raw: return "raw";
+    case CacheCodec::Lz4: return "lz4";
+    case CacheCodec::RawAligned: return "raw_aligned";
+  }
+  return "lz4";
+}
+
+MappedEntry::~MappedEntry() { reset(); }
+
+MappedEntry::MappedEntry(MappedEntry&& other) noexcept { *this = std::move(other); }
+
+MappedEntry& MappedEntry::operator=(MappedEntry&& other) noexcept {
+  if (this == &other) return *this;
+  reset();
+  map_base_ = other.map_base_;
+  map_len_ = other.map_len_;
+  payload_offset_ = other.payload_offset_;
+  owned_ = std::move(other.owned_);
+  size_bytes_ = other.size_bytes_;
+  codec_ = other.codec_;
+  storage_ = other.storage_;
+  checksum_verified_ = other.checksum_verified_;
+  other.map_base_ = nullptr;
+  other.map_len_ = 0;
+  other.payload_offset_ = 0;
+  other.owned_.clear();
+  other.size_bytes_ = 0;
+  other.codec_ = CacheCodec::Lz4;
+  other.storage_ = MappedEntryStorage::Owned;
+  other.checksum_verified_ = false;
+  return *this;
+}
+
+const uint8_t* MappedEntry::data() const {
+  if (storage_ == MappedEntryStorage::Mapped) {
+    return map_base_ ? static_cast<const uint8_t*>(map_base_) + size_t(payload_offset_) : nullptr;
+  }
+  return owned_.empty() ? nullptr : owned_.data();
+}
+
+void MappedEntry::reset() {
+  if (map_base_) ::munmap(map_base_, map_len_);
+  map_base_ = nullptr;
+  map_len_ = 0;
+  payload_offset_ = 0;
+  owned_.clear();
+  size_bytes_ = 0;
+  codec_ = CacheCodec::Lz4;
+  storage_ = MappedEntryStorage::Owned;
+  checksum_verified_ = false;
+}
+
+bool MappedEntry::adopt_owned(std::vector<uint8_t>&& owned, CacheCodec codec, bool verified) {
+  reset();
+  owned_ = std::move(owned);
+  size_bytes_ = owned_.size();
+  codec_ = codec;
+  storage_ = MappedEntryStorage::Owned;
+  checksum_verified_ = verified;
+  return size_bytes_ > 0;
+}
+
+bool MappedEntry::adopt_mapped(void* map_base,
+                               size_t map_len,
+                               uint64_t payload_offset,
+                               uint64_t payload_len,
+                               CacheCodec codec,
+                               bool verified) {
+  reset();
+  if (!map_base || payload_len == 0 || payload_offset == 0 || payload_offset > map_len ||
+      payload_len > uint64_t(map_len) - payload_offset) {
+    return false;
+  }
+  map_base_ = map_base;
+  map_len_ = map_len;
+  payload_offset_ = payload_offset;
+  size_bytes_ = size_t(payload_len);
+  codec_ = codec;
+  storage_ = MappedEntryStorage::Mapped;
+  checksum_verified_ = verified;
+  return true;
 }
 
 FeatureCache::FeatureCache(const FeatureCacheOptions& opts) : opts_(opts) {}
@@ -400,7 +722,7 @@ bool FeatureCache::get(const std::string& key, std::vector<uint8_t>& out_payload
   const fs::path path = fs::path(opts_.root) / (norm + ".btf");
   const double t0 = now_ms();
   std::string why;
-  const bool ok = read_entry_file(path, key_bytes, false, out_payload, &why);
+  const bool ok = read_entry_file(path, key_bytes, false, out_payload, nullptr, &why);
   const double elapsed = now_ms() - t0;
   if (!ok) {
     ++misses_;
@@ -419,6 +741,71 @@ bool FeatureCache::get(const std::string& key, std::vector<uint8_t>& out_payload
   return true;
 }
 
+bool FeatureCache::get_mapped(const std::string& key,
+                              MappedEntry& out_entry,
+                              double* out_load_ms,
+                              CacheVerify verify) {
+  out_entry.reset();
+  if (!opts_.enabled || opts_.root.empty()) {
+    ++misses_;
+    return false;
+  }
+  const std::string norm = lower_hex_key(key);
+  uint8_t key_bytes[32];
+  if (!key_to_bytes(norm, key_bytes)) {
+    ++misses_;
+    return false;
+  }
+  const fs::path path = fs::path(opts_.root) / (norm + ".btf");
+  const double t0 = now_ms();
+  std::string why;
+  bool ok = false;
+  bool owned_fallback = false;
+  MappedMapping mapping;
+  if (map_entry_file(path, key_bytes, verify, mapping, &why)) {
+    if (out_entry.adopt_mapped(mapping.map_base, mapping.map_len, mapping.payload_offset,
+                               mapping.payload_len, CacheCodec::RawAligned, mapping.verified)) {
+      ok = true;
+    } else {
+      ::munmap(mapping.map_base, mapping.map_len);
+      why = "bad_payload_size";
+    }
+  } else if (why == "not_mappable") {
+    // WHY: legacy lz4/raw entries (and a host whose mmap base is only 4 KiB aligned)
+    // WHY: are decoded into an owned copy, so every codec stays readable through
+    // WHY: get_mapped() and never yields a view with a broken alignment promise.
+    std::vector<uint8_t> payload;
+    CacheCodec codec = CacheCodec::Lz4;
+    std::string decode_why;
+    ok = read_entry_file(path, key_bytes, false, payload, &codec, &decode_why);
+    why = decode_why;
+    if (ok) {
+      out_entry.adopt_owned(std::move(payload), codec, true);
+      owned_fallback = true;
+    }
+  }
+  const double elapsed = now_ms() - t0;
+  if (!ok) {
+    ++misses_;
+    std::error_code ec;
+    if (why != "missing" && fs::exists(path, ec)) {
+      fs::remove(path, ec);
+      ++corrupt_evictions_;
+    }
+    return false;
+  }
+  std::error_code ec;
+  fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
+  ++hits_;
+  if (owned_fallback) {
+    ++mapped_fallbacks_;
+  } else if (out_entry.is_mapped()) {
+    ++mapped_hits_;
+  }
+  if (out_load_ms) *out_load_ms = elapsed;
+  return true;
+}
+
 bool FeatureCache::put(const std::string& key, const uint8_t* payload, size_t len, double* out_store_ms) {
   if (!opts_.enabled || opts_.root.empty() || !payload || len == 0 || len > kMaxEntryBytes) {
     return false;
@@ -432,7 +819,15 @@ bool FeatureCache::put(const std::string& key, const uint8_t* payload, size_t le
   const uint8_t* stored_ptr = payload;
   size_t stored_bytes = len;
   uint32_t codec = kCodecRaw;
-  if (len >= 64) {
+  uint32_t header_version = kVersionV1;
+  uint64_t payload_offset = uint64_t(sizeof(BtcacheHeader));
+  if (opts_.codec == CacheCodec::RawAligned) {
+    // WHY: the payload starts on the next 16 KiB page boundary so mmap plus
+    // WHY: payload_offset is directly usable as a zero-copy tensor view.
+    codec = kCodecRawAligned;
+    header_version = kVersionV2;
+    payload_offset = align_up_u64(uint64_t(sizeof(BtcacheHeaderV2)), kPayloadAlign);
+  } else if (len >= 64) {
     const size_t cap = len + len / 8 + 65536;
     compressed.resize(cap);
     const size_t enc = compression_encode_buffer(compressed.data(), cap, payload, len, nullptr,
@@ -448,13 +843,14 @@ bool FeatureCache::put(const std::string& key, const uint8_t* payload, size_t le
     }
   }
 
-  const uint64_t entry_bytes = uint64_t(sizeof(BtcacheHeader)) + stored_bytes;
+  const uint64_t entry_bytes = payload_offset + uint64_t(stored_bytes);
   if (opts_.budget_bytes > 0 && entry_bytes > opts_.budget_bytes) return false;
 
   BtcacheHeader hdr{};
   std::memcpy(hdr.magic, kMagic, 8);
-  hdr.version = kVersion;
-  hdr.header_bytes = uint32_t(sizeof(BtcacheHeader));
+  hdr.version = header_version;
+  hdr.header_bytes = uint32_t(header_version == kVersionV1 ? sizeof(BtcacheHeader)
+                                                           : sizeof(BtcacheHeaderV2));
   hdr.codec = codec;
   hdr.reserved = 0u;
   hdr.raw_bytes = uint64_t(len);
@@ -467,6 +863,15 @@ bool FeatureCache::put(const std::string& key, const uint8_t* payload, size_t le
     CC_SHA256_Final(hdr.sha256, &ctx);
   }
   std::memcpy(hdr.key, key_bytes, 32);
+  BtcacheHeaderV2 hdr_v2{};
+  const uint8_t* header_ptr = reinterpret_cast<const uint8_t*>(&hdr);
+  size_t header_len = sizeof(BtcacheHeader);
+  if (header_version == kVersionV2) {
+    hdr_v2.v1 = hdr;
+    hdr_v2.payload_offset = payload_offset;
+    header_ptr = reinterpret_cast<const uint8_t*>(&hdr_v2);
+    header_len = sizeof(BtcacheHeaderV2);
+  }
 
   std::error_code ec;
   fs::create_directories(opts_.root, ec);
@@ -478,7 +883,16 @@ bool FeatureCache::put(const std::string& key, const uint8_t* payload, size_t le
   {
     std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
-    ofs.write(reinterpret_cast<const char*>(&hdr), std::streamsize(sizeof(hdr)));
+    ofs.write(reinterpret_cast<const char*>(header_ptr), std::streamsize(header_len));
+    if (payload_offset > uint64_t(header_len)) {
+      static const uint8_t kZeroPad[kPayloadAlign] = {0};
+      size_t remaining = size_t(payload_offset - uint64_t(header_len));
+      while (remaining > 0) {
+        const size_t chunk = std::min<size_t>(remaining, sizeof(kZeroPad));
+        ofs.write(reinterpret_cast<const char*>(kZeroPad), std::streamsize(chunk));
+        remaining -= chunk;
+      }
+    }
     ofs.write(reinterpret_cast<const char*>(stored_ptr), std::streamsize(stored_bytes));
     ofs.flush();
     if (!ofs.good()) {
@@ -520,7 +934,7 @@ bool FeatureCache::verify_and_repair(uint64_t* entries_out, uint64_t* corrupt_re
     std::vector<uint8_t> payload;
     std::string why;
     const bool ok = key_to_bytes(lower_hex_key(stem), key_bytes) &&
-                    read_entry_file(st.path, key_bytes, true, payload, &why);
+                    read_entry_file(st.path, key_bytes, true, payload, nullptr, &why);
     if (!ok) {
       std::error_code ec;
       if (fs::remove(st.path, ec) && !ec) {
@@ -577,8 +991,9 @@ std::string FeatureCache::stats_json(bool include_entries) const {
   const std::vector<EntryStat> entries = scan_entries(opts_.root);
   uint64_t total = 0;
   for (const auto& e : entries) total += e.bytes;
+  const uint64_t raw_aligned_entries = count_raw_aligned_entries(entries);
   std::string out;
-  out.reserve(360 + (include_entries ? entries.size() * 68 : 0));
+  out.reserve(460 + (include_entries ? entries.size() * 68 : 0));
   out += "{\"enabled\":";
   out += opts_.enabled ? "true" : "false";
   out += ",\"entries\":" + std::to_string(entries.size());
@@ -590,7 +1005,15 @@ std::string FeatureCache::stats_json(bool include_entries) const {
   out += ",\"evictions\":" + std::to_string(evictions_);
   out += ",\"budget_evictions\":" + std::to_string(budget_evictions_);
   out += ",\"corrupt_evictions\":" + std::to_string(corrupt_evictions_);
-  out += ",\"codec\":\"lz4\"";
+  out += ",\"codec\":\"";
+  out += feature_cache_codec_name(opts_.codec);
+  out += "\"";
+  out += ",\"storage_codec\":\"";
+  out += feature_cache_codec_name(opts_.codec);
+  out += "\"";
+  out += ",\"raw_aligned_entries\":" + std::to_string(raw_aligned_entries);
+  out += ",\"mapped_hits\":" + std::to_string(mapped_hits_);
+  out += ",\"mapped_fallbacks\":" + std::to_string(mapped_fallbacks_);
   if (include_entries) {
     out += ",\"keys\":[";
     for (size_t i = 0; i < entries.size(); ++i) {
