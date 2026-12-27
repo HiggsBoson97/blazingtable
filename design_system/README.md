@@ -43,11 +43,11 @@ Read in that order. Document 1 explains why the interface must change, document 
 |---|---|---|
 | Tokens & components | `src/app/Theme/DesignTokens.swift` | `BTTheme`, `BTSpace`, `BTRadius`, `OpticalSlider`, `LiveScopeView`, `DarkroomBadge` |
 | Module catalogue | `src/app/Core/ModuleCatalog.swift` | All 46 native Metal IOPs as `ModuleSpec` (display name, technical name, synonyms, presets, params, tier) |
-| Document model | `src/app/Core/PipeDocument.swift` | `@Observable` projection of engine state, coalesced undo, cull flags, batch sync, display options |
+| Document model | `src/app/Core/PipeDocument.swift` (+ `PipeDocumentTypes.swift`, `PipeDocument+Workflow.swift`, `PipeDocument+Controls.swift`, `PipeDocument+Studio.swift`) | `@Observable` projection of engine state, coalesced undo, cull flags, batch sync, display options |
 | Canvas | `src/app/Canvas/DarkroomMetalCanvas.swift` | 16-bit EDR `MTKView`, split-wipe GPU blit, crop and AI-pin overlays, drop target |
-| Prototype A | `src/app/Prototypes/ApertureCanvasPrototype.swift` | Canvas-first direct manipulation, floating glass dock |
-| Prototype B | `src/app/Prototypes/FocusIntentPrototype.swift` | Progressive-disclosure studio, `⌘K` palette |
-| Prototype C | `src/app/Prototypes/VelocityShootPrototype.swift` | Cull → Loupe → Deliver production line |
+| Prototype A | `src/app/Workspaces/FocusIntentPrototype.swift` (`ApertureCanvasPrototype` view) | Canvas-first direct manipulation, floating glass dock |
+| Prototype B | `src/app/Workspaces/FocusIntentPrototype.swift` (`FocusIntentPrototype` view) | Progressive-disclosure studio, `⌘K` palette |
+| Prototype C | `src/app/Workspaces/VelocityShootPrototype.swift` | Cull → Loupe → Deliver production line |
 | Host app | `src/app/main.swift` | Window, menu bar, prototype switcher, CLI and screenshot flags |
 | Engine bridge | `src/bridge/bt_capi.h`, `bt_capi.mm` | `bt_render_original_to_texture`, display-option preservation, state JSON |
 | JSON ↔ `.xmp` | `src/core/xmp_codec.cpp` | `serialize_pipestate_to_json` ↔ `compile_edit_json`, now the same 48-op set |

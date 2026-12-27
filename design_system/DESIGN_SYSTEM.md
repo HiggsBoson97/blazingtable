@@ -198,7 +198,7 @@ All three run inside one app over one `PipeDocument`, switchable live (`⌘1` / 
 | Chrome | Bottom glass dock, 7 intents; one 310pt card at bottom-right; the same intent clicked twice dismisses it for pure canvas | 320pt right inspector, 4 real tabs; collapsible; permanent `⌘K` button | 3-stage switcher (Cull → Loupe → Deliver) + 300pt speed column |
 | Core interaction | Vertical **direct canvas scrub** with a live value pill (`+0.45 EV`) | `⌘K` palette searching actions and all 46 ops | Pinned *Sync Edits to All Picks* |
 | Solves | Photographers who want the photo, not the tool | reference's 3-clicks-to-Exposure, tab/chip confusion and vocabulary lock | Culling throughput and batch sync |
-| File | `src/app/Prototypes/ApertureCanvasPrototype.swift` | `FocusIntentPrototype.swift` | `VelocityShootPrototype.swift` |
+| File | `src/app/Workspaces/FocusIntentPrototype.swift` (`ApertureCanvasPrototype` view) | `src/app/Workspaces/FocusIntentPrototype.swift` | `src/app/Workspaces/VelocityShootPrototype.swift` |
 
 ---
 
