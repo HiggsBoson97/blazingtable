@@ -540,6 +540,7 @@ def main() -> int:
               flush=True)
         print("P16_WARM_AI_COREML pass=0 fail=1")
         return 1
+    os.environ["BLAZINGTABLE_FEATURE_CACHE"] = "0"
     with tempfile.TemporaryDirectory(prefix="bt_p16_warm_coreml_") as td:
         tmp = Path(td)
         test_agent_serve_warm_residency(tmp)

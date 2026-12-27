@@ -172,6 +172,7 @@ add_library(blazingtable_core STATIC
   src/silicon/ai_residency.mm
   src/silicon/ane_engine.mm
   src/silicon/clip_bpe_tokenizer.cpp
+  src/silicon/feature_cache.mm
   src/silicon/sam31_mask_engine.mm
   src/silicon/model_manager.mm
   src/silicon/neural_denoise_sr.mm
@@ -191,6 +192,7 @@ set_source_files_properties(
   src/core/spline_lut.cpp   # P18 Track B: monotone spline tangents must stay IEEE-754 exact
   src/silicon/neural_denoise_sr.mm
   src/silicon/icc_softproof.mm
+  src/silicon/feature_cache.mm
   PROPERTIES COMPILE_OPTIONS "-fno-fast-math"
 )
 # PUBLIC: every target that links the core (CLIs, app, tests) must report the SAME
@@ -219,6 +221,7 @@ target_link_libraries(blazingtable_core PUBLIC
   blazingtable_libraw
   turbojpeg
   z
+  "-lcompression"
   ${APPLE_FRAMEWORKS}
 )
 
@@ -234,6 +237,7 @@ add_executable(blazingtable
   src/cli/models_cli.mm
   # P18 Track A — `dust-detect` adapter
   src/cli/dust_cli.mm
+   src/cli/cache_cli.mm
 )
 target_compile_options(blazingtable PRIVATE ${COMMON_FLAGS})
 target_link_libraries(blazingtable PRIVATE blazingtable_core)
@@ -304,7 +308,7 @@ add_custom_command(
     ${APP_SWIFT_SOURCES}
     ${CMAKE_BINARY_DIR}/libblazingtable_core.a
     ${CMAKE_BINARY_DIR}/third_party/libraw/libblazingtable_libraw.a
-    -L${HOMEBREW_PREFIX}/lib ${JPEG_TURBO_KEG_LIB_FLAG} -lturbojpeg -lz -lc++
+    -L${HOMEBREW_PREFIX}/lib ${JPEG_TURBO_KEG_LIB_FLAG} -lturbojpeg -lz -lcompression -lc++
     -framework Foundation -framework Metal -framework MetalPerformanceShaders
     -framework MetalKit -framework CoreGraphics -framework ImageIO
     -framework CoreImage -framework CoreVideo -framework CoreML

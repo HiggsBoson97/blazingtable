@@ -138,7 +138,7 @@ def main():
                        BUILD / "libblazingtable_core.a", BUILD / "third_party/libraw/libblazingtable_libraw.a"]
                 if turbojpeg_lib.is_dir():
                     cmd += ["-L", turbojpeg_lib, f"-Wl,-rpath,{turbojpeg_lib}"]
-                cmd += ["-lturbojpeg", "-lz"]
+                cmd += ["-lturbojpeg", "-lz", "-lcompression"]
                 for framework in ("Foundation", "Metal", "MetalPerformanceShaders", "MetalKit", "CoreGraphics", "ImageIO", "CoreImage", "CoreVideo", "CoreML", "Vision", "Accelerate", "UniformTypeIdentifiers", "QuartzCore", "AppKit"):
                     cmd += ["-framework", framework]
                 cmd += ["-o", td / "probe"]

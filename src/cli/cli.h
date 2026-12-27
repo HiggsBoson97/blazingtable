@@ -51,6 +51,7 @@ int run_schema(int argc, char** argv);
 int run_docs(int argc, char** argv);
 int run_list_ai_models(int argc, char** argv);
 int run_models_cli(int argc, char** argv);
+int run_cache_cli(int argc, char** argv);
 
 // Shared, engine-free usage/help printing (no Metal init).
 void print_usage(FILE* out = stderr);

@@ -1111,6 +1111,9 @@ struct PipeStats {
   double ai_mask_image_encoder_ms = 0.0;
   double ai_mask_prompt_ms = 0.0;
   double ai_mask_birefnet_ms = 0.0;
+  double ai_mask_disk_load_ms = 0.0;
+  bool ai_mask_disk_cache_hit = false;
+  bool ai_mask_birefnet_disk_cache_hit = false;
   double ai_rgb_denoise_ms = 0.0;
   double ai_upscale_ms = 0.0;
   float ai_preview_exposure = 1.0f;  // scene-linear lift applied to the shared ANE/Vision preview (1.0 == untouched)

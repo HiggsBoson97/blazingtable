@@ -61,7 +61,10 @@ class AneEngine {
                            uint64_t frame_key = 0,
                            double* out_image_encoder_ms = nullptr,
                            double* out_prompt_ms = nullptr,
-                           double* out_birefnet_ms = nullptr);
+                           double* out_birefnet_ms = nullptr,
+                           bool* out_disk_cache_hit = nullptr,
+                           bool* out_birefnet_disk_cache_hit = nullptr,
+                           double* out_disk_load_ms = nullptr);
 
   void clear_mask_cache();
 

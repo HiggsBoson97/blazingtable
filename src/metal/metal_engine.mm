@@ -1138,9 +1138,12 @@ bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf
   std::string backend;
   double ane_ms = 0.0;
   double encoder_ms = 0.0, prompt_ms = 0.0, birefnet_ms = 0.0;
+  double disk_load_ms = 0.0;
+  bool disk_cache_hit = false, biref_disk_cache_hit = false;
     if (!ane_->compute_ai_mask_f32(pbytes, pw, ph, 1u, sam_spec, coarse_buf, mw, mh,
                                  backend, ane_ms, ctx.err, frame_key, &encoder_ms, &prompt_ms,
-                                 &birefnet_ms) || !coarse_buf) {
+                                 &birefnet_ms, &disk_cache_hit, &biref_disk_cache_hit,
+                                 &disk_load_ms) || !coarse_buf) {
     if (ctx.err.empty()) ctx.err = "AI mask CoreML inference failed";
     return false;
   }
@@ -1203,6 +1206,10 @@ bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf
   ctx.stats.ai_mask_image_encoder_ms += encoder_ms;
   ctx.stats.ai_mask_prompt_ms += prompt_ms;
   ctx.stats.ai_mask_birefnet_ms += birefnet_ms;
+  ctx.stats.ai_mask_disk_load_ms += disk_load_ms;
+  ctx.stats.ai_mask_disk_cache_hit = ctx.stats.ai_mask_disk_cache_hit || disk_cache_hit;
+  ctx.stats.ai_mask_birefnet_disk_cache_hit =
+      ctx.stats.ai_mask_birefnet_disk_cache_hit || biref_disk_cache_hit;
   ctx.stats.ai_mask_ms += (now_ms() - t0); ctx.stats.ai_mask_backend = backend;
   return true;
 }

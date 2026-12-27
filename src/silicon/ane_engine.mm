@@ -177,7 +177,10 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
                                     uint64_t frame_key,
                                     double* out_image_encoder_ms,
                                     double* out_prompt_ms,
-                                    double* out_birefnet_ms) {
+                                    double* out_birefnet_ms,
+                                    bool* out_disk_cache_hit,
+                                    bool* out_birefnet_disk_cache_hit,
+                                    double* out_disk_load_ms) {
   out_mask_buf = nil;
   out_w = 0;
   out_h = 0;
@@ -205,6 +208,9 @@ bool AneEngine::compute_ai_mask_f32(const uint8_t* bgra8,
   if (out_image_encoder_ms) *out_image_encoder_ms = meta.image_encoder_ms;
   if (out_prompt_ms) *out_prompt_ms = meta.prompt_ms;
   if (out_birefnet_ms) *out_birefnet_ms = meta.birefnet_ms;
+  if (out_disk_cache_hit) *out_disk_cache_hit = meta.disk_cache_hit;
+  if (out_birefnet_disk_cache_hit) *out_birefnet_disk_cache_hit = meta.birefnet_disk_cache_hit;
+  if (out_disk_load_ms) *out_disk_load_ms = meta.disk_load_ms;
   return out_mask_buf != nil;
 }
 

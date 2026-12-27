@@ -998,6 +998,9 @@ int run_render(int argc, char** argv) {
            << ",\"mask_image_encoder_ms\":" << stats.ai_mask_image_encoder_ms
            << ",\"mask_prompt_ms\":" << stats.ai_mask_prompt_ms
            << ",\"mask_birefnet_ms\":" << stats.ai_mask_birefnet_ms
+           << ",\"mask_disk_cache_hit\":" << (stats.ai_mask_disk_cache_hit ? "true" : "false")
+           << ",\"mask_birefnet_disk_cache_hit\":" << (stats.ai_mask_birefnet_disk_cache_hit ? "true" : "false")
+           << ",\"mask_disk_load_ms\":" << stats.ai_mask_disk_load_ms
            << ",\"preview_exposure\":" << stats.ai_preview_exposure
            << ",\"raw_denoise_backend\":\"" << bt::json_escape(stats.ai_raw_denoise_backend) << "\""
            << ",\"raw_denoise_ms\":" << stats.ai_raw_denoise_ms

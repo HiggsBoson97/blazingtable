@@ -298,6 +298,7 @@ def main() -> int:
     if not models_installed():
         print("[FAIL] canonical CoreML models not installed (blazingtable models verify failed)", flush=True)
         return 1
+    os.environ["BLAZINGTABLE_FEATURE_CACHE"] = "0"
     with tempfile.TemporaryDirectory(prefix="bt-p17-overlap-") as td:
         tmp = Path(td)
         test_w4_ansel_plus_sam_parity(tmp)

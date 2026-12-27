@@ -586,6 +586,9 @@ std::string DaemonServer::handle_request(const std::string& line, bool& out_shou
          << ",\"mask_image_encoder_ms\":" << stats.ai_mask_image_encoder_ms
          << ",\"mask_prompt_ms\":" << stats.ai_mask_prompt_ms
          << ",\"mask_birefnet_ms\":" << stats.ai_mask_birefnet_ms
+         << ",\"mask_disk_cache_hit\":" << (stats.ai_mask_disk_cache_hit ? "true" : "false")
+         << ",\"mask_birefnet_disk_cache_hit\":" << (stats.ai_mask_birefnet_disk_cache_hit ? "true" : "false")
+         << ",\"mask_disk_load_ms\":" << stats.ai_mask_disk_load_ms
          << ",\"raw_denoise_ms\":" << stats.ai_raw_denoise_ms
          << ",\"rgb_denoise_ms\":" << stats.ai_rgb_denoise_ms
          << ",\"upscale_ms\":" << stats.ai_upscale_ms << "}"

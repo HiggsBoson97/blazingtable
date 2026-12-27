@@ -17,6 +17,7 @@
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"
+#include "silicon/feature_cache.h"
 #include "silicon/media_export.h"
 #include "silicon/neural_denoise_sr.h"
 #include "studio/edit_ledger.h"
@@ -1977,6 +1978,9 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
   out.ai_mask_image_encoder_ms = stats.ai_mask_image_encoder_ms;
   out.ai_mask_prompt_ms = stats.ai_mask_prompt_ms;
   out.ai_mask_birefnet_ms = stats.ai_mask_birefnet_ms;
+  out.ai_mask_disk_load_ms = stats.ai_mask_disk_load_ms;
+  out.ai_mask_disk_cache_hit = stats.ai_mask_disk_cache_hit;
+  out.ai_mask_birefnet_disk_cache_hit = stats.ai_mask_birefnet_disk_cache_hit;
   out.ai_raw_denoise_ms = stats.ai_raw_denoise_ms;
   out.ai_rgb_denoise_ms = stats.ai_rgb_denoise_ms;
   out.ai_upscale_ms = stats.ai_upscale_ms;
@@ -2061,6 +2065,8 @@ const std::vector<MethodSpecEntry>& method_registry() {
     {"ai.cache_status", {"doc"}, "Reports the Warm-AI CoreML residency cache: resident models and bytes, hits, misses, load ms, LRU/idle/explicit evictions and process RSS.", ""},
     {"ai.prewarm", {"doc", "models", "masks"}, "Loads the CoreML models a shoot needs into the bounded Warm-AI residency cache so the first photo is a warm hit.", ""},
     {"ai.evict", {"doc", "model"}, "Evicts idle resident CoreML models (every one when 'model' is omitted); never evicts a model running inference.", ""},
+      {"ai.cache_precompute", {"doc", "branch", "commit", "masks", "width", "height"}, "Pre-ingests a frame's SAM 3.1 FPN tensors and (when a mask needs it) BiRefNet v2 matte into the .btcache feature store for the open document, returning feature-cache telemetry.", ""},
+      {"ai.cache_evict", {"doc", "budget_mb", "all"}, "Evicts .btcache neural feature entries: all of them with 'all', or the least-recently-used ones down to 'budget_mb' (configured budget when omitted).", ""},
       {"doc.open", {"doc", "path", "branch"}, "Attaches a RAW/RGB source to a document and decodes it once into the shared zero-copy cache.", "\"path\""},
       {"doc.close", {"doc"}, "Releases the document and its unreferenced decoded source.", ""},
       {"doc.get", {"doc", "branch", "commit"}, "Returns the graph, actor and provenance of a branch head or commit.", ""},
@@ -2318,6 +2324,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
                                canon != "doc.open" && canon != "doc.close" &&
                                canon != "shoot.cull" && canon != "batch.apply" && canon != "dust.detect" &&
                                canon != "ai.cache_status" && canon != "ai.evict" &&
+                               canon != "ai.cache_evict" &&
                                canon != "ai.prewarm");
   RpcError code = RpcError::Ok;
   std::string err;
@@ -2366,7 +2373,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   // cache is one process-wide owner of every resident CoreML `MLModel*`.
   if (canon == "ai.cache_status") {
     std::ostringstream os;
-    os << "{\"ai_cache\":" << bt::ai_cache_stats_json(true) << "}";
+    os << "{\"ai_cache\":" << bt::ai_cache_stats_json(true)
+       << ",\"feature_cache\":" << bt::FeatureCache().stats_json(false) << "}";
     return ok_json(os.str());
   }
 
@@ -2503,6 +2511,120 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"models_requested\":" << models.size()
        << ",\"masks_requested\":" << masks.size()
        << ",\"ai_cache\":" << bt::ai_cache_stats_json(true) << "}";
+    return ok_json(os.str());
+  }
+
+  if (canon == "ai.cache_evict") {
+    bool evict_all = false;
+    jv_bool(p, "all", evict_all);
+    double budget_mb = 0;
+    jv_num(p, "budget_mb", budget_mb);
+    bt::FeatureCache fc;
+    const uint64_t target_bytes = budget_mb > 0.0 ? uint64_t(budget_mb * 1024.0 * 1024.0) : 0;
+    const uint64_t removed = evict_all ? fc.evict_all() : fc.evict_to_budget(target_bytes);
+    std::ostringstream os;
+    os << "{\"evicted\":" << removed
+       << ",\"feature_cache\":" << fc.stats_json(false) << "}";
+    return ok_json(os.str());
+  }
+
+  if (canon == "ai.cache_precompute") {
+    std::vector<bt::AiMaskSpec> masks;
+    NSArray* masks_arr = jv(p, "masks");
+    if (masks_arr != nil) {
+      if (![masks_arr isKindOfClass:[NSArray class]]) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: 'masks' must be an array of {mode} specs");
+      }
+      for (NSObject* item in masks_arr) {
+        if (![item isKindOfClass:[NSDictionary class]]) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: 'masks' entries must be objects");
+        }
+        NSDictionary* md = (NSDictionary*)item;
+        bt::AiMaskSpec spec;
+        spec.enabled = true;
+        std::string mode;
+        if (!jv_str(md, "mode", mode) || mode.empty()) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: each 'masks' entry needs a 'mode'");
+        }
+        if (!bt::is_supported_ai_mode(mode)) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: unknown mask mode '" + mode + "'");
+        }
+        spec.mode = mode;
+        if (jv(md, "prompt") != nil && !jv_str(md, "prompt", spec.prompt)) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: 'prompt' must be a string");
+        }
+        masks.push_back(std::move(spec));
+      }
+    }
+    double width_arg = 0, height_arg = 0;
+    jv_num(p, "width", width_arg);
+    jv_num(p, "height", height_arg);
+    const uint32_t vp_w = width_arg > 0 ? uint32_t(width_arg) : 0u;
+    const uint32_t vp_h = height_arg > 0 ? uint32_t(height_arg) : 0u;
+
+    if (!attach_source(*d, code, err)) return fail(code, err);
+    std::string commit, ghash;
+    GradeGraph g;
+    const std::string ref = ref_param();
+    if (!load_ref_graph(*d, ref, commit, ghash, g, code, err)) {
+      std::string head_branch, head_commit_hash, herr;
+      const bool unborn_head =
+          d->store->head_branch(head_branch, herr) &&
+          d->store->head_commit(head_commit_hash, herr) && head_commit_hash.empty() &&
+          (ref.empty() || ref == head_branch);
+      if (!unborn_head) return fail(code, err);
+      code = RpcError::Ok;
+      err.clear();
+      commit.clear();
+      g = GradeGraph{};
+    }
+    GradeGraph graded = g;
+    fill_source(*d, graded);
+    bt::PipeState state;
+    if (!lower_graph_to_pipestate(graded, fs::path(d->raw_path).parent_path().string(),
+                                  d->info, state, err)) {
+      return fail(RpcError::RenderFailed, err);
+    }
+    state.enable_fusion = true;
+    state.upscale = 0;
+    auto needs_biref = [](const std::string& m) {
+      return m == "subject" || m == "background" || m == "hair" || m == "clothes";
+    };
+    const bt::AiMaskSpec* chosen = nullptr;
+    for (const auto& s : masks) {
+      if (needs_biref(s.mode)) { chosen = &s; break; }
+    }
+    if (chosen == nullptr && !masks.empty()) chosen = &masks.front();
+    if (chosen != nullptr) {
+      state.ane.enabled = true;
+      state.ane.mask = *chosen;
+      state.ane.mask.enabled = true;
+    } else if (!state.ane.mask.enabled && !(state.ane.enabled && state.ane.ai_subject_mask)) {
+      state.ane.enabled = true;
+      state.ane.mask.enabled = true;
+      state.ane.mask.mode = "box";
+      state.ane.mask.has_box = false;
+    }
+
+    bt::PipeStats stats{};
+    if (!d->engine->process(state, vp_w, vp_h, false, stats, err)) {
+      code = (err.find("[MODEL_NOT_INSTALLED]") != std::string::npos)
+                 ? RpcError::ModelNotInstalled
+                 : RpcError::RenderFailed;
+      return fail(code, err);
+    }
+    bt::FeatureCache fc;
+    std::ostringstream os;
+    os << "{\"doc\":" << q(d->doc_id)
+       << ",\"source_identity\":" << q(d->source_identity)
+       << ",\"mask_ms\":" << stats.ai_mask_ms
+       << ",\"mask_image_encoder_ms\":" << stats.ai_mask_image_encoder_ms
+       << ",\"mask_prompt_ms\":" << stats.ai_mask_prompt_ms
+       << ",\"mask_birefnet_ms\":" << stats.ai_mask_birefnet_ms
+       << ",\"mask_disk_cache_hit\":" << (stats.ai_mask_disk_cache_hit ? "true" : "false")
+       << ",\"mask_birefnet_disk_cache_hit\":" << (stats.ai_mask_birefnet_disk_cache_hit ? "true" : "false")
+       << ",\"mask_disk_load_ms\":" << stats.ai_mask_disk_load_ms
+       << ",\"feature_cache\":" << fc.stats_json(false) << "}";
     return ok_json(os.str());
   }
 
@@ -3272,6 +3394,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
          << ",\"mask_image_encoder_ms\":" << rr.ai_mask_image_encoder_ms
          << ",\"mask_prompt_ms\":" << rr.ai_mask_prompt_ms
          << ",\"mask_birefnet_ms\":" << rr.ai_mask_birefnet_ms
+         << ",\"mask_disk_cache_hit\":" << (rr.ai_mask_disk_cache_hit ? "true" : "false")
+         << ",\"mask_birefnet_disk_cache_hit\":" << (rr.ai_mask_birefnet_disk_cache_hit ? "true" : "false")
+         << ",\"mask_disk_load_ms\":" << rr.ai_mask_disk_load_ms
          << ",\"raw_denoise_ms\":" << rr.ai_raw_denoise_ms
          << ",\"rgb_denoise_ms\":" << rr.ai_rgb_denoise_ms
          << ",\"upscale_ms\":" << rr.ai_upscale_ms << "}"

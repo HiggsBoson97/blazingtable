@@ -67,7 +67,7 @@ def compile_probe(src_text, out_path, td):
            src, CORE, LIBRAW]
     if turbojpeg_lib.is_dir():
         cmd += ["-L", turbojpeg_lib, f"-Wl,-rpath,{turbojpeg_lib}"]
-    cmd += ["-lturbojpeg", "-lz"]
+    cmd += ["-lturbojpeg", "-lz", "-lcompression"]
     for fw in FRAMEWORKS:
         cmd += ["-framework", fw]
     cmd += ["-o", out_path]
