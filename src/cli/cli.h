@@ -47,10 +47,13 @@ int run_bench(int argc, char** argv);
 int run_cull(int argc, char** argv);
 // P18 Track A — cross-photo sensor dust radar
 int run_dust_detect(int argc, char** argv);
+/// P19 Track C — differentiable Metal FP32 inverse-grading solver
+int run_match(int argc, char** argv);
 int run_schema(int argc, char** argv);
 int run_docs(int argc, char** argv);
 int run_list_ai_models(int argc, char** argv);
 int run_models_cli(int argc, char** argv);
+int run_cache_cli(int argc, char** argv);
 
 // Shared, engine-free usage/help printing (no Metal init).
 void print_usage(FILE* out = stderr);

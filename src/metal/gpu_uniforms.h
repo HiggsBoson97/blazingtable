@@ -868,6 +868,138 @@ struct SoftProofUniforms {
   float _pad0;
 };
 
+/// -----------------------------------------------------------------------------
+/// P19 Track B — Unlimited Multi-Instance Compiled Layer DAG
+/// -----------------------------------------------------------------------------
+enum LayerGpuOp : BT_UINT {
+  LAYER_OP_EXPOSURE        = 0,
+  LAYER_OP_COLORBALANCERGB = 1,
+  LAYER_OP_TONEEQUAL       = 2,
+  LAYER_OP_CURVES          = 3,
+  LAYER_OP_COLORSLICE      = 4,
+  LAYER_OP_SKINUNIFORMITY  = 5,
+  LAYER_OP_CHANNELMIXER    = 6,
+  LAYER_OP_COLOREQUAL      = 7,
+  LAYER_OP_LUT3D           = 8,
+};
+
+enum LayerGpuFlags : BT_UINT {
+  LAYER_FLAG_MASKED        = 1u << 0,
+  LAYER_FLAG_MASK_BUFFER   = 1u << 1,
+  LAYER_FLAG_CURVES_LUMA   = 1u << 2,
+  LAYER_FLAG_CURVES_RGB    = 1u << 3,
+  LAYER_FLAG_CURVES_HUE    = 1u << 4,
+  LAYER_FLAG_MASK_ELLIPSE  = 1u << 5,
+};
+
+enum LayerDagFinishFlags : BT_UINT {
+  LAYER_DAG_FLAG_COLORIN    = 1u << 0,
+  LAYER_DAG_FINISH_PACK16   = 1u << 1,
+  LAYER_DAG_FINISH_PACK8    = 1u << 2,
+  LAYER_DAG_FINISH_BLIT     = 1u << 3,
+};
+
+struct LayerDagUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT layer_count;
+  BT_UINT flip_mode;
+  float crop_cx;
+  float crop_cy;
+  float crop_cw;
+  float crop_ch;
+  BT_UINT flags;
+  BT_UINT tail_sbits;
+  BT_UINT reserved0;
+  BT_UINT reserved1;
+};
+
+struct LayerGpuLayer {
+  BT_UINT op;
+  BT_UINT flags;
+  BT_UINT mask_slot;
+  BT_UINT shape_offset;
+  BT_UINT curve_lut_offset;
+  BT_UINT reserved0;
+  BT_UINT reserved1;
+  BT_UINT reserved2;
+
+  float exp_black;
+  float exp_scale;
+  float exp_blend;
+  float exp_opacity;
+
+  float te_ev[9];
+  float te_exposure_boost;
+  float te_reserved0;
+  float te_reserved1;
+
+  BT_FLOAT4 cm_r0;
+  BT_FLOAT4 cm_r1;
+  BT_FLOAT4 cm_r2;
+  float chmix_clip;
+  float chmix_opacity;
+  float chmix_reserved0;
+  float chmix_reserved1;
+
+  float ce_threshold;
+  float ce_smoothing;
+  float ce_hue_shift;
+  float ce_opacity;
+  float ce_sat[8];
+  float ce_hue[8];
+  float ce_bright[8];
+
+  float cb_shadows_Y, cb_shadows_C, cb_shadows_H, cb_shadows_weight;
+  float cb_midtones_Y, cb_midtones_C, cb_midtones_H, cb_mask_grey;
+  float cb_highlights_Y, cb_highlights_C, cb_highlights_H, cb_highlights_weight;
+  float cb_global_Y, cb_global_C, cb_global_H, cb_opacity;
+  float cb_chroma_sh, cb_chroma_mi, cb_chroma_hi, cb_chroma_gl;
+  float cb_sat_sh, cb_sat_mi, cb_sat_hi, cb_sat_gl;
+  float cb_brill_sh, cb_brill_mi, cb_brill_hi, cb_brill_gl;
+  float cb_vibrance, cb_grey_fulcrum, cb_contrast, cb_hue_rad;
+  BT_UINT cb_sat_formula;
+  BT_UINT cb_reserved0;
+  BT_UINT cb_reserved1;
+  BT_UINT cb_reserved2;
+
+  float pc_curve_slope_luma;
+  float pc_curve_slope_red;
+  float pc_curve_slope_green;
+  float pc_curve_slope_blue;
+  float pc_cs_hue_center_rad;
+  float pc_cs_hue_range_rad;
+  float pc_cs_chroma_min;
+  float pc_cs_luma_min;
+  float pc_cs_luma_max;
+  float pc_cs_falloff;
+  float pc_cs_hue_shift_rad;
+  float pc_cs_sat_shift;
+  float pc_cs_luma_shift;
+  float pc_cs_density;
+  float pc_cs_reserved0;
+  float pc_cs_reserved1;
+  float pc_sk_anchor_hue_rad;
+  float pc_sk_anchor_chroma;
+  float pc_sk_anchor_luma;
+  float pc_sk_hue_range_rad;
+  float pc_sk_hue_unif;
+  float pc_sk_chroma_unif;
+  float pc_sk_luma_unif;
+  float pc_sk_smoothness;
+
+  float mf_cx;
+  float mf_cy;
+  float mf_a;
+  float mf_b;
+  float mf_c;
+  float mf_d;
+  float mf_fn;
+  float mf_fn2;
+  float mf_affine_a;
+  float mf_affine_b;
+};
+
 #ifndef __METAL_VERSION__
 
 // -----------------------------------------------------------------------------
@@ -1037,6 +1169,17 @@ static_assert(sizeof(ProScopesUniforms) == 32, "ProScopesUniforms size mismatch"
 static_assert(sizeof(ProScopeRenderUniforms) == 16, "ProScopeRenderUniforms size mismatch");
 static_assert(sizeof(ProScopeClearUniforms) == 16, "ProScopeClearUniforms size mismatch");
 static_assert(sizeof(SoftProofUniforms) == 32, "SoftProofUniforms size mismatch");
+
+/// P19 Track B — compiled layer DAG uniform layout locks
+static_assert(offsetof(LayerDagUniforms, flags) == 32 && sizeof(LayerDagUniforms) == 48,
+              "LayerDagUniforms size mismatch");
+static_assert(offsetof(LayerGpuLayer, cm_r0) == 96 &&
+              offsetof(LayerGpuLayer, cb_shadows_Y) == 272 &&
+              offsetof(LayerGpuLayer, cb_sat_formula) == 400 &&
+              offsetof(LayerGpuLayer, pc_curve_slope_luma) == 416 &&
+              offsetof(LayerGpuLayer, mf_cx) == 512 &&
+              sizeof(LayerGpuLayer) == 560,
+              "LayerGpuLayer layout mismatch");
 
 }  // namespace bt
 #endif

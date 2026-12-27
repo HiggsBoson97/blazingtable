@@ -606,6 +606,9 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
     {&pso_softproof_blit_, @"softproof_colorout_blit_f4"},
     {&pso_softproof_pack16_, @"softproof_colorout_pack16_f4"},
     {&pso_softproof_pack8_, @"softproof_colorout_pack8_f4"},
+      /// P19 Track B — unlimited multi-instance compiled layer DAG
+    {&pso_layer_dag_f4_, @"layer_dag_apply_f4"},
+    {&pso_layer_dag_finish_f4_, @"layer_dag_finish_f4"},
   };
   for (const auto& entry : kPsoTable) {
     id<MTLFunction> fn = [spatial_lib_ newFunctionWithName:entry.name];
@@ -620,6 +623,13 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
 
   buf_dummy_f32_ = [device_ newBufferWithLength:64 options:MTLResourceStorageModePrivate];
   buf_audit_ = [device_ newBufferWithLength:sizeof(uint32_t) * 2 options:MTLResourceStorageModeShared];
+  {
+    MTLTextureDescriptor* ldtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:1 height:1 mipmapped:NO];
+    ldtd.usage = MTLTextureUsageShaderWrite;
+    ldtd.storageMode = MTLStorageModeShared;
+    tex_layer_dummy_ = [device_ newTextureWithDescriptor:ldtd];
+  }
   buf_scopes_hist_ = [device_ newBufferWithLength:sizeof(uint32_t) * 1024 options:MTLResourceStorageModeShared];
   // P18 Track C — lightweight scope metrics + identity soft-proof 3D LUT fallback.
   buf_scope_metrics_ = [device_ newBufferWithLength:sizeof(uint32_t) * 16 options:MTLResourceStorageModeShared];
@@ -1138,9 +1148,12 @@ bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf
   std::string backend;
   double ane_ms = 0.0;
   double encoder_ms = 0.0, prompt_ms = 0.0, birefnet_ms = 0.0;
+  double disk_load_ms = 0.0;
+  bool disk_cache_hit = false, biref_disk_cache_hit = false;
     if (!ane_->compute_ai_mask_f32(pbytes, pw, ph, 1u, sam_spec, coarse_buf, mw, mh,
                                  backend, ane_ms, ctx.err, frame_key, &encoder_ms, &prompt_ms,
-                                 &birefnet_ms) || !coarse_buf) {
+                                 &birefnet_ms, &disk_cache_hit, &biref_disk_cache_hit,
+                                 &disk_load_ms) || !coarse_buf) {
     if (ctx.err.empty()) ctx.err = "AI mask CoreML inference failed";
     return false;
   }
@@ -1203,6 +1216,10 @@ bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf
   ctx.stats.ai_mask_image_encoder_ms += encoder_ms;
   ctx.stats.ai_mask_prompt_ms += prompt_ms;
   ctx.stats.ai_mask_birefnet_ms += birefnet_ms;
+  ctx.stats.ai_mask_disk_load_ms += disk_load_ms;
+  ctx.stats.ai_mask_disk_cache_hit = ctx.stats.ai_mask_disk_cache_hit || disk_cache_hit;
+  ctx.stats.ai_mask_birefnet_disk_cache_hit =
+      ctx.stats.ai_mask_birefnet_disk_cache_hit || biref_disk_cache_hit;
   ctx.stats.ai_mask_ms += (now_ms() - t0); ctx.stats.ai_mask_backend = backend;
   return true;
 }
@@ -1280,6 +1297,280 @@ void MetalEngine::encode_toneequal_map(RenderCtx& ctx, id<MTLBuffer> src, float 
                 {buf_te_q4_a_, buf_te_q4_b_}, &tbu, sizeof(tbu));
   bind_dispatch(ctx.enc, pso_te_q4_v_, te_map_w_, te_map_h_, ctx.cb_has_work, ctx.stats.dispatch_count,
                 {buf_te_q4_b_}, &tbu, sizeof(tbu), {tex_te_q4_});
+}
+
+bool MetalEngine::encode_layer_dag(RenderCtx& ctx, const PipeState& state,
+                                   id<MTLBuffer> __strong& cur, id<MTLBuffer> __strong& nxt,
+                                   uint64_t content_hash) {
+  (void)content_hash;
+  auto advance = [&]() {
+    cur = nxt;
+    nxt = (cur == buf_ping_f4_) ? buf_pong_f4_ : buf_ping_f4_;
+  };
+  LayerDagPackContext pctx;
+  pctx.width = ctx.work_w;
+  pctx.height = ctx.work_h;
+  pctx.flip_mode = ctx.flip_mode;
+  pctx.crop_cx = state.crop.enabled ? state.crop.cx : 0.0f;
+  pctx.crop_cy = state.crop.enabled ? state.crop.cy : 0.0f;
+  pctx.crop_cw = state.crop.enabled ? state.crop.cw : 1.0f;
+  pctx.crop_ch = state.crop.enabled ? state.crop.ch : 1.0f;
+  LayerDagPacked packed;
+  std::string perr;
+  if (!layer_dag_pack_gpu(state.layers, pctx, packed, perr)) {
+    ctx.err = "Layer DAG packing failed: " + perr;
+    return false;
+  }
+  const size_t npix = size_t(ctx.work_w) * ctx.work_h;
+  auto upload = [&](id<MTLBuffer> __strong& buf, const void* src, size_t bytes) -> bool {
+    if (bytes == 0u) return true;
+    ensure_buf_opts(device_, buf, bytes, MTLResourceStorageModeShared);
+    if (!buf) return false;
+    std::memcpy(buf.contents, src, bytes);
+    return true;
+  };
+  constexpr size_t kMaxGroup = 16u;
+  constexpr uint32_t kMaxSlots = 8u;
+  constexpr size_t kAlign = 256u;
+  struct LayerGroup {
+    size_t start = 0;
+    size_t count = 0;
+    bool is_lut3d = false;
+    size_t layer_offset = 0;
+    size_t mask_offset = 0;
+  };
+  std::vector<LayerGroup> groups;
+  groups.reserve(packed.layers.size());
+  size_t total_layer_bytes = 0u;
+  size_t total_mask_bytes = 0u;
+  {
+    auto align_up = [](size_t v) { return (v + kAlign - 1u) & ~(kAlign - 1u); };
+    auto push_group = [&](size_t start, size_t count, bool is_lut3d) {
+      LayerGroup g;
+      g.start = start;
+      g.count = count;
+      g.is_lut3d = is_lut3d;
+      g.layer_offset = align_up(total_layer_bytes);
+      total_layer_bytes = g.layer_offset + count * sizeof(LayerGpuLayer);
+      g.mask_offset = align_up(total_mask_bytes);
+      total_mask_bytes = g.mask_offset + count * sizeof(MaskEvalUniforms);
+      groups.push_back(g);
+    };
+    size_t i = 0;
+    while (i < packed.layers.size()) {
+      if (packed.layers[i].op == uint32_t(LAYER_OP_LUT3D)) {
+        push_group(i, 1u, true);
+        ++i;
+        continue;
+      }
+      size_t j = i;
+      uint32_t buffered = 0u;
+      while (j < packed.layers.size() && (j - i) < kMaxGroup) {
+        if (packed.layers[j].op == uint32_t(LAYER_OP_LUT3D)) break;
+        const bool needs_buf = (packed.layers[j].flags & LAYER_FLAG_MASK_BUFFER) != 0u;
+        if (needs_buf && buffered >= kMaxSlots) break;
+        if (needs_buf) packed.layers[j].mask_slot = buffered++;
+        ++j;
+      }
+      push_group(i, j - i, false);
+      i = j;
+    }
+  }
+  // SAFETY: full aligned slabs are allocated once before any dispatch so ensure_buf_opts
+  // SAFETY: never reallocates a buffer an earlier group in this command buffer still binds.
+  ensure_buf_opts(device_, buf_layer_dag_layers_, total_layer_bytes, MTLResourceStorageModeShared);
+  ensure_buf_opts(device_, buf_layer_dag_masks_, total_mask_bytes, MTLResourceStorageModeShared);
+  if (total_layer_bytes > 0u && !buf_layer_dag_layers_) {
+    ctx.err = "Failed to allocate layer DAG uniforms";
+    return false;
+  }
+  if (total_mask_bytes > 0u && !buf_layer_dag_masks_) {
+    ctx.err = "Failed to allocate layer DAG uniforms";
+    return false;
+  }
+  // HW: shared shape/vertex/curve-LUT/shape-aux arrays use global offsets from LayerGpuLayer,
+  // HW: so they are uploaded exactly once for the whole stack.
+  if (!packed.shapes.empty() &&
+      !upload(buf_layer_dag_shapes_, packed.shapes.data(), packed.shapes.size() * sizeof(MaskShapeF32))) {
+    ctx.err = "Failed to upload layer DAG mask shapes";
+    return false;
+  }
+  if (!packed.vertices.empty() &&
+      !upload(buf_layer_dag_verts_, packed.vertices.data(), packed.vertices.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG mask vertices";
+    return false;
+  }
+  if (!packed.curve_luts.empty() &&
+      !upload(buf_layer_dag_lut_, packed.curve_luts.data(), packed.curve_luts.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG curve LUT";
+    return false;
+  }
+  if (!packed.shape_aux.empty() &&
+      !upload(buf_layer_dag_shape_aux_, packed.shape_aux.data(), packed.shape_aux.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG mask shape aux";
+    return false;
+  }
+  for (const LayerGroup& g : groups) {
+    if (g.is_lut3d) {
+      const LayerInstance& li = state.layers[size_t(packed.source_index[g.start])];
+      Lut3DParams lp = li.lut3d;
+      lp.enabled = true;
+      if (!ensure_lut3d(lp, ctx.err)) return false;
+      if (lut3d_cache_.tex != nil) {
+        bool lm = false;
+        if (layer_dag_mask_active(li.mask)) {
+          if (!encode_module_mask(ctx, state, cur, li.mask, "lut3d", li.priority, buf_mask_f32_, lm)) return false;
+        }
+        const float opacity = li.mask.has_blend ? std::clamp(li.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+        Lut3DUniforms lu{uint32_t(ctx.work_w), uint32_t(ctx.work_h), uint32_t(li.lut3d.colorspace),
+                         lm ? 1u : 0u, opacity, 0.0f, 0.0f, 0.0f,
+                         simd_float4{lut3d_cache_.dom_min[0], lut3d_cache_.dom_min[1], lut3d_cache_.dom_min[2], 0.0f},
+                         simd_float4{lut3d_cache_.dom_max[0], lut3d_cache_.dom_max[1], lut3d_cache_.dom_max[2], 0.0f}};
+        bind_dispatch(ctx.enc, pso_lut3d_f4_, ctx.work_w, ctx.work_h, ctx.cb_has_work, ctx.stats.dispatch_count,
+                      {cur, nxt, lm ? buf_mask_f32_ : buf_dummy_f32_}, &lu, sizeof(lu), {lut3d_cache_.tex});
+        advance();
+      }
+      continue;
+    }
+    // SAFETY: buf_layer_dag_mask_slots_[0..7] and the shared mask intermediates are written
+    // SAFETY: only by GPU compute dispatches inside this single serial compute encoder, so
+    // SAFETY: slot reuse across groups keeps each mask encode -> layer_dag pair ordered.
+    // SAFETY: no CPU memcpy targets those buffers between dispatches in this command buffer.
+    for (size_t k = g.start; k < g.start + g.count; ++k) {
+      if ((packed.layers[k].flags & LAYER_FLAG_MASK_BUFFER) == 0u) continue;
+      const uint32_t slot = packed.layers[k].mask_slot;
+      ensure_buf_opts(device_, buf_layer_dag_mask_slots_[slot], npix * sizeof(float), MTLResourceStorageModeShared);
+      if (!buf_layer_dag_mask_slots_[slot]) {
+        ctx.err = "Failed to allocate layer DAG mask buffer";
+        return false;
+      }
+      const LayerInstance& li = state.layers[size_t(packed.source_index[k])];
+      bool needs = false;
+      if (!encode_module_mask(ctx, state, cur, li.mask, li.op, li.priority,
+                              buf_layer_dag_mask_slots_[slot], needs))
+        return false;
+      if (!needs) packed.layers[k].flags &= ~uint32_t(LAYER_FLAG_MASKED);
+    }
+    // SAFETY: [cb commit] defers GPU reads until later, so a CPU memcpy into a shared
+    // SAFETY: MTLBuffer must never overwrite bytes an earlier group still binds; each group
+    // SAFETY: writes only its own disjoint 256-byte-aligned slice once before its dispatch.
+    std::memcpy(static_cast<uint8_t*>(buf_layer_dag_layers_.contents) + g.layer_offset,
+                packed.layers.data() + g.start, g.count * sizeof(LayerGpuLayer));
+    std::memcpy(static_cast<uint8_t*>(buf_layer_dag_masks_.contents) + g.mask_offset,
+                packed.masks.data() + g.start, g.count * sizeof(MaskEvalUniforms));
+    LayerDagUniforms h{uint32_t(ctx.work_w), uint32_t(ctx.work_h), uint32_t(g.count), ctx.flip_mode,
+                       pctx.crop_cx, pctx.crop_cy, pctx.crop_cw, pctx.crop_ch, 0u, 0u, 0u, 0u};
+    [ctx.enc setBuffer:cur offset:0 atIndex:0];
+    [ctx.enc setBuffer:nxt offset:0 atIndex:1];
+    [ctx.enc setBytes:&h length:sizeof(h) atIndex:2];
+    [ctx.enc setBuffer:buf_layer_dag_layers_ offset:g.layer_offset atIndex:3];
+    [ctx.enc setBuffer:buf_layer_dag_masks_ offset:g.mask_offset atIndex:4];
+    [ctx.enc setBuffer:(packed.shapes.empty() ? buf_dummy_f32_ : buf_layer_dag_shapes_) offset:0 atIndex:5];
+    [ctx.enc setBuffer:(packed.vertices.empty() ? buf_dummy_f32_ : buf_layer_dag_verts_) offset:0 atIndex:6];
+    [ctx.enc setBuffer:(packed.curve_luts.empty() ? buf_dummy_f32_ : buf_layer_dag_lut_) offset:0 atIndex:7];
+    for (uint32_t s = 0; s < kMaxSlots; ++s) {
+      id<MTLBuffer> mb = buf_layer_dag_mask_slots_[s] != nil ? buf_layer_dag_mask_slots_[s] : buf_dummy_f32_;
+      [ctx.enc setBuffer:mb offset:0 atIndex:(8 + s)];
+    }
+    [ctx.enc setBuffer:(packed.shape_aux.empty() ? buf_dummy_f32_ : buf_layer_dag_shape_aux_) offset:0 atIndex:16];
+    dispatch_2d(ctx.enc, pso_layer_dag_f4_, ctx.work_w, ctx.work_h);
+    ctx.cb_has_work = true;
+    ctx.stats.dispatch_count += 1u;
+    if (ctx.fusion_allowed) ctx.stats.fused_ops_count += uint32_t(g.count);
+    advance();
+  }
+  return true;
+}
+
+bool MetalEngine::encode_layer_dag_finish(RenderCtx& ctx, const PipeState& state,
+                                          const FusedPointwiseUniforms& fu, uint32_t sbits,
+                                          bool pack_16bit, id<MTLBuffer> target_out,
+                                          id<MTLBuffer> src_img) {
+  LayerDagPackContext pctx;
+  pctx.width = ctx.work_w;
+  pctx.height = ctx.work_h;
+  pctx.flip_mode = ctx.flip_mode;
+  pctx.crop_cx = state.crop.enabled ? state.crop.cx : 0.0f;
+  pctx.crop_cy = state.crop.enabled ? state.crop.cy : 0.0f;
+  pctx.crop_cw = state.crop.enabled ? state.crop.cw : 1.0f;
+  pctx.crop_ch = state.crop.enabled ? state.crop.ch : 1.0f;
+  LayerDagPacked packed;
+  std::string perr;
+  if (!layer_dag_pack_gpu(state.layers, pctx, packed, perr)) {
+    ctx.err = "Layer DAG packing failed: " + perr;
+    return false;
+  }
+  if (packed.layers.empty() || packed.layers.size() > 16u) {
+    ctx.err = "Layer DAG single-pass group must hold 1..16 enabled layers";
+    return false;
+  }
+  for (const auto& l : packed.layers) {
+    if (l.op == uint32_t(LAYER_OP_LUT3D) || (l.flags & LAYER_FLAG_MASK_BUFFER) != 0u) {
+      ctx.err = "Layer DAG single-pass received a layer that needs the multi-pass path";
+      return false;
+    }
+  }
+  auto upload = [&](id<MTLBuffer> __strong& buf, const void* src, size_t bytes) -> bool {
+    if (bytes == 0u) return true;
+    ensure_buf_opts(device_, buf, bytes, MTLResourceStorageModeShared);
+    if (!buf) return false;
+    std::memcpy(buf.contents, src, bytes);
+    return true;
+  };
+  if (!upload(buf_layer_dag_layers_, packed.layers.data(), packed.layers.size() * sizeof(LayerGpuLayer)) ||
+      !upload(buf_layer_dag_masks_, packed.masks.data(), packed.masks.size() * sizeof(MaskEvalUniforms))) {
+    ctx.err = "Failed to upload layer DAG uniforms";
+    return false;
+  }
+  if (!packed.shapes.empty() &&
+      !upload(buf_layer_dag_shapes_, packed.shapes.data(), packed.shapes.size() * sizeof(MaskShapeF32))) {
+    ctx.err = "Failed to upload layer DAG mask shapes";
+    return false;
+  }
+  if (!packed.vertices.empty() &&
+      !upload(buf_layer_dag_verts_, packed.vertices.data(), packed.vertices.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG mask vertices";
+    return false;
+  }
+  if (!packed.curve_luts.empty() &&
+      !upload(buf_layer_dag_lut_, packed.curve_luts.data(), packed.curve_luts.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG curve LUT";
+    return false;
+  }
+  if (!packed.shape_aux.empty() &&
+      !upload(buf_layer_dag_shape_aux_, packed.shape_aux.data(), packed.shape_aux.size() * sizeof(float))) {
+    ctx.err = "Failed to upload layer DAG mask shape aux";
+    return false;
+  }
+  uint32_t flags = 0u;
+  if ((sbits & STAGE_COLORIN) != 0u) flags |= LAYER_DAG_FLAG_COLORIN;
+  flags |= pack_16bit ? LAYER_DAG_FINISH_PACK16 : LAYER_DAG_FINISH_PACK8;
+  LayerDagUniforms h{uint32_t(ctx.work_w), uint32_t(ctx.work_h), uint32_t(packed.layers.size()),
+                     ctx.flip_mode, pctx.crop_cx, pctx.crop_cy, pctx.crop_cw, pctx.crop_ch,
+                     flags, uint32_t(sbits & ~uint32_t(STAGE_COLORIN)), 0u, 0u};
+  [ctx.enc setBuffer:src_img offset:0 atIndex:0];
+  [ctx.enc setBuffer:target_out offset:0 atIndex:1];
+  [ctx.enc setBytes:&h length:sizeof(h) atIndex:2];
+  [ctx.enc setBuffer:buf_layer_dag_layers_ offset:0 atIndex:3];
+  [ctx.enc setBuffer:buf_layer_dag_masks_ offset:0 atIndex:4];
+  [ctx.enc setBuffer:(packed.shapes.empty() ? buf_dummy_f32_ : buf_layer_dag_shapes_) offset:0 atIndex:5];
+  [ctx.enc setBuffer:(packed.vertices.empty() ? buf_dummy_f32_ : buf_layer_dag_verts_) offset:0 atIndex:6];
+  [ctx.enc setBuffer:(packed.curve_luts.empty() ? buf_dummy_f32_ : buf_layer_dag_lut_) offset:0 atIndex:7];
+  for (uint32_t s = 0; s < 8u; ++s) [ctx.enc setBuffer:buf_dummy_f32_ offset:0 atIndex:(8 + s)];
+  [ctx.enc setBytes:&fu length:sizeof(fu) atIndex:16];
+  [ctx.enc setBuffer:(dng_has_hsm_ && buf_dng_hsm_f4_ ? buf_dng_hsm_f4_ : buf_dummy_f32_) offset:0 atIndex:17];
+  [ctx.enc setBuffer:(dng_has_look_ && buf_dng_look_f4_ ? buf_dng_look_f4_ : buf_dummy_f32_) offset:0 atIndex:18];
+  [ctx.enc setBuffer:(dng_has_tc_ && buf_dng_tc_f32_ ? buf_dng_tc_f32_ : buf_dummy_f32_) offset:0 atIndex:19];
+  [ctx.enc setBuffer:buf_audit_ offset:0 atIndex:20];
+  [ctx.enc setBuffer:(packed.shape_aux.empty() ? buf_dummy_f32_ : buf_layer_dag_shape_aux_) offset:0 atIndex:21];
+  [ctx.enc setTexture:tex_layer_dummy_ atIndex:1];
+  dispatch_2d(ctx.enc, pso_layer_dag_finish_f4_, ctx.work_w, ctx.work_h);
+  ctx.cb_has_work = true;
+  ctx.stats.dispatch_count += 1u;
+  if (ctx.fusion_allowed && packed.layers.size() > 1u) {
+    ctx.stats.fused_ops_count += uint32_t(packed.layers.size());
+  }
+  return true;
 }
 
 bool MetalEngine::encode_pointwise_segment(RenderCtx& ctx, uint32_t sbits, uint32_t mbits,
@@ -2378,12 +2669,77 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       }
     }
 
+    const bool has_layers = !state.layers.empty();
+    bool layered_single_pass = false;
+    if (has_layers) {
+      const bool hal_on = state.halation.enabled &&
+                          (state.halation.halation_strength > 1e-6f || state.halation.bloom_strength > 1e-6f);
+      bool any_lut3d = false, any_complex_mask = false;
+      int enabled_layers = 0;
+      for (const auto& l : state.layers) {
+        if (!l.enabled) continue;
+        ++enabled_layers;
+        if (l.op == "lut3d") any_lut3d = true;
+        if (layer_dag_mask_active(l.mask)) {
+          const ModuleMask& lm = l.mask;
+          const bool inline_ok = !lm.ai.enabled && (lm.blend.mask_mode & 8u) == 0u &&
+                                 !(lm.blend.feathering_radius > 0.0f) && !(lm.blend.blur_radius > 0.0f);
+          if (!inline_ok || layer_dag_mask_needs_pixels(lm) || lm.parametric.enabled) any_complex_mask = true;
+        }
+      }
+      const bool rgb_denoise_on = state.ane.rgb_denoise.enabled &&
+                                  std::clamp(state.ane.rgb_denoise.strength, 0.0f, 1.0f) > 1e-6f;
+      const bool tail_pending_only = (seg_sbits == 0u) || (seg_sbits == uint32_t(STAGE_COLORIN));
+      layered_single_pass = state.enable_fusion && enabled_layers > 0 && enabled_layers <= 16 && tail_pending_only &&
+                            !any_lut3d && !any_complex_mask && !hal_on && !rgb_denoise_on &&
+                            !has_hdr_or_edr && !soft_proof_path && !state.borders.enabled &&
+                            !state.enlargecanvas.enabled && !state.ane.upscale.enabled &&
+                            drawable_tex == nil && !state.export_masks;
+      // SAFETY: layered_single_pass selects exactly one of encode_layer_dag_finish (finish)
+      // SAFETY: or encode_layer_dag (multi-pass), so they never share a command buffer.
+      if (layered_single_pass) {
+        const uint32_t pending_sbits = seg_sbits;
+        uint32_t tail_bits = fill_creative_tail_stages(state, !(state.colorout.hdr_pq || state.colorout.edr_linear), seg_u);
+        if (state.grain.enabled || state.dither.enabled) {
+          tail_bits |= STAGE_GRAIN_DITHER;
+          fill_grain_dither_stage(state, pack_16bit, seg_u);
+        }
+        fill_colorout_stage(state, seg_u);
+        seg_u.flags = pending_sbits | tail_bits;
+        seg_u.mask_flags = seg_mbits;
+        id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
+        if (custom_out_buf) {
+          const size_t need = size_t(work_w) * work_h * (pack_16bit ? 8u : 4u);
+          if (custom_out_buf.length < need) {
+            [ctx.enc endEncoding];
+            return abort_render("Custom output buffer too small for export: need " + std::to_string(need) +
+                                " bytes, have " + std::to_string(custom_out_buf.length));
+          }
+        }
+        content_hash = fnv_one(content_hash, layer_dag_content_hash(state.layers));
+        if (!encode_layer_dag_finish(ctx, state, seg_u, pending_sbits | tail_bits, pack_16bit, target_out, cur)) {
+          [ctx.enc endEncoding]; return abort_render(err);
+        }
+        seg_sbits = 0u;
+        seg_mbits = 0u;
+        seg_u = FusedPointwiseUniforms{};
+        seg_u.width = work_w; seg_u.height = work_h;
+        seg_exp_mask = seg_cb_mask = buf_dummy_f32_;
+      } else {
+        if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
+        content_hash = fnv_one(content_hash, layer_dag_content_hash(state.layers));
+        if (!encode_layer_dag(ctx, state, cur, nxt, content_hash)) {
+          [ctx.enc endEncoding]; return abort_render(err);
+        }
+      }
+    }
+
     // Multi-Instance Exposure
     std::vector<ExposureParams> exp_list = state.exposure_instances;
     if (exp_list.empty() && state.exposure.enabled) exp_list.push_back(state.exposure);
     size_t exp_idx = 0;
     for (const auto& ep : exp_list) {
-      if (!ep.enabled) continue;
+      if (!ep.enabled || has_layers) continue;
       if ((seg_sbits & STAGE_EXPOSURE) != 0u && !flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
       const bool m_active = mask_has_active(ep.mask);
       if (m_active && (mask_needs_pixels(ep.mask) || state.export_masks) && !flush_segment()) {
@@ -2422,7 +2778,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
           (state.colorequal.enabled && state.colorequal.mask.enabled));
     const bool exp0_partial = exp0.enabled && (mask_has_active(exp0.mask) || (exp0.mask.has_blend && exp0.mask.blend.opacity < 99.99f));
     for (const auto& te : te_list) {
-      if (!te.enabled) continue;
+      if (!te.enabled || has_layers) continue;
       const bool te_m_active = mask_has_active(te.mask);
       const bool te_has_blend_op = te.mask.has_blend && (te.mask.blend.opacity < 99.99f);
       const bool te_prefused = (single_pass_eligible && enabled_te_count == 1 && !te_m_active && !te_has_blend_op &&
@@ -2460,7 +2816,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       if (te_m_active) content_hash = fnv_one(content_hash, hash_mask(te.mask, work_w, work_h, flip_mode, state.crop));
     }
 
-    if (state.channelmixerrgb.enabled) {
+    if (state.channelmixerrgb.enabled && !has_layers) {
       if (mask_has_active(state.channelmixerrgb.mask)) {
         if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
         bool cm_needs_mask = false;
@@ -2483,7 +2839,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                               state.channelmixerrgb.y, state.channelmixerrgb.matrix, state.channelmixerrgb.clip);
     }
 
-    if (state.lut3d.enabled && lut3d_cache_.tex != nil) {
+    if (state.lut3d.enabled && lut3d_cache_.tex != nil && !has_layers) {
       if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
       bool lm = false;
       if (!encode_module_mask(ctx, state, cur, state.lut3d.mask, "lut3d", 0, buf_mask_f32_, lm)) {
@@ -2500,7 +2856,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       content_hash = fnv_pack(content_hash, state.lut3d.colorspace, state.lut3d.filepath);
     }
 
-    if (state.colorequal.enabled) {
+    if (state.colorequal.enabled && !has_layers) {
       if (mask_has_active(state.colorequal.mask)) {
         if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
         bool ce_needs_mask = false;
@@ -2531,7 +2887,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     if (cb_list.empty() && state.colorbalancergb.enabled) cb_list.push_back(state.colorbalancergb);
     size_t cb_idx = 0;
     for (const auto& cb_p : cb_list) {
-      if (!cb_p.enabled) continue;
+      if (!cb_p.enabled || has_layers) continue;
       if ((seg_sbits & STAGE_COLORBALANCERGB) != 0u && !flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
       const bool m_active = mask_has_active(cb_p.mask);
       if (m_active && (mask_needs_pixels(cb_p.mask) || state.export_masks) && !flush_segment()) {
@@ -2577,7 +2933,8 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     // dispatch. Halation/bloom is the only stage that needs an intermediate
     // frame: flush, build the quarter-resolution pyramids in linear light, then
     // add the scatter inside the final segment (also before the view transform).
-    if (state.curves.enabled || state.colorslice.enabled || state.skinuniformity.enabled || state.halation.enabled) {
+    if (state.halation.enabled ||
+        (!has_layers && (state.curves.enabled || state.colorslice.enabled || state.skinuniformity.enabled))) {
       if (!prep_pro_color_stages(ctx, state, cur, seg_u, seg_sbits)) { [ctx.enc endEncoding]; return abort_render(err); }
       seg_mbits = seg_u.mask_flags;
       const HalationParams& hp = state.halation;
@@ -2608,7 +2965,9 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       }
     }
 
-    seg_sbits |= fill_creative_tail_stages(state, !(state.colorout.hdr_pq || state.colorout.edr_linear), seg_u);
+    if (!layered_single_pass) {
+      seg_sbits |= fill_creative_tail_stages(state, !(state.colorout.hdr_pq || state.colorout.edr_linear), seg_u);
+    }
 
     if (state.ane.rgb_denoise.enabled && std::clamp(state.ane.rgb_denoise.strength, 0.0f, 1.0f) > 1e-6f) {
       if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
@@ -2626,11 +2985,14 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       stats.ai_rgb_denoise_backend = sc_bk; stats.ai_rgb_denoise_iso = sc_iso;
     }
 
-    if (state.grain.enabled || state.dither.enabled) {
+    if (!layered_single_pass && (state.grain.enabled || state.dither.enabled)) {
       seg_sbits |= STAGE_GRAIN_DITHER;
       fill_grain_dither_stage(state, pack_16bit, seg_u);
     }
 
+    if (layered_single_pass) {
+      /// single-pass finish already wrote the packed output (or the terminal f4 tail was applied)
+    } else {
     const bool has_borders = state.borders.enabled || state.enlargecanvas.enabled;
     // A caller-supplied `custom_out_buf` (batch ring slot) is sized for the post-upscale
     // geometry; the export path below re-checks it against the real output size, so the
@@ -2839,6 +3201,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                         {target_out, buf_hdr_linear_f4_, buf_hdr_gainmap_u8_}, &gmu, sizeof(gmu));
         }
       }
+    }
     }
     [ctx.enc endEncoding];
 

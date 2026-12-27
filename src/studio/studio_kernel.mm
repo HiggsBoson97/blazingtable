@@ -14,9 +14,11 @@
 #include "core/btgrade_codec.h"
 #include "core/module_catalog.h"
 #include "core/dust_radar.h"  // P18 Track A — dust.detect
+#include "core/diff_grader.h"
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"
+#include "silicon/feature_cache.h"
 #include "silicon/media_export.h"
 #include "silicon/neural_denoise_sr.h"
 #include "studio/edit_ledger.h"
@@ -1977,6 +1979,9 @@ bool StudioKernel::Impl::render_commit(DocState& d, const std::string& commit, c
   out.ai_mask_image_encoder_ms = stats.ai_mask_image_encoder_ms;
   out.ai_mask_prompt_ms = stats.ai_mask_prompt_ms;
   out.ai_mask_birefnet_ms = stats.ai_mask_birefnet_ms;
+  out.ai_mask_disk_load_ms = stats.ai_mask_disk_load_ms;
+  out.ai_mask_disk_cache_hit = stats.ai_mask_disk_cache_hit;
+  out.ai_mask_birefnet_disk_cache_hit = stats.ai_mask_birefnet_disk_cache_hit;
   out.ai_raw_denoise_ms = stats.ai_raw_denoise_ms;
   out.ai_rgb_denoise_ms = stats.ai_rgb_denoise_ms;
   out.ai_upscale_ms = stats.ai_upscale_ms;
@@ -2061,6 +2066,8 @@ const std::vector<MethodSpecEntry>& method_registry() {
     {"ai.cache_status", {"doc"}, "Reports the Warm-AI CoreML residency cache: resident models and bytes, hits, misses, load ms, LRU/idle/explicit evictions and process RSS.", ""},
     {"ai.prewarm", {"doc", "models", "masks"}, "Loads the CoreML models a shoot needs into the bounded Warm-AI residency cache so the first photo is a warm hit.", ""},
     {"ai.evict", {"doc", "model"}, "Evicts idle resident CoreML models (every one when 'model' is omitted); never evicts a model running inference.", ""},
+      {"ai.cache_precompute", {"doc", "branch", "commit", "masks", "width", "height"}, "Pre-ingests a frame's SAM 3.1 FPN tensors and (when a mask needs it) BiRefNet v2 matte into the .btcache feature store for the open document, returning feature-cache telemetry.", ""},
+      {"ai.cache_evict", {"doc", "budget_mb", "all"}, "Evicts .btcache neural feature entries: all of them with 'all', or the least-recently-used ones down to 'budget_mb' (configured budget when omitted).", ""},
       {"doc.open", {"doc", "path", "branch"}, "Attaches a RAW/RGB source to a document and decodes it once into the shared zero-copy cache.", "\"path\""},
       {"doc.close", {"doc"}, "Releases the document and its unreferenced decoded source.", ""},
       {"doc.get", {"doc", "branch", "commit"}, "Returns the graph, actor and provenance of a branch head or commit.", ""},
@@ -2082,6 +2089,7 @@ const std::vector<MethodSpecEntry>& method_registry() {
       {"shoot.cull", {"path", "limit"}, "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON.", "\"path\""},
       // P18 Track A — cross-photo sensor dust radar (read-only over the sources)
       {"dust.detect", {"paths", "path", "sensitivity", "min_frames"}, "Cross-photo sensor dust radar: read-only attenuation-median across compatible frames, returns sensor-space retouch heal spots with confidence and a clean source point.", "\"paths\""},
+      {"grade.solve_match", {"source", "reference", "anchor", "references", "skin_weight", "max_dim", "iters", "solve_temperature", "solve_curves", "solve_colorslice", "solve_skinuniformity"}, "Differentiable Metal FP32 inverse grading: fits editable .btgrade ops (no black-box LUTs) against a reference or shoot anchor frame.", "\"source\",\"reference\""},
       {"render", {"doc", "branch", "commit", "output", "out_path", "view", "cache_only", "include_metrics"}, "Renders a commit and returns render_key, pixels_sha256, file_sha256 and the audit counters.", ""},
       {"render.compare", {"doc", "a", "b", "output"}, "Renders two commits with identical output specs and reports whether pixels are bit-identical.", "\"a\",\"b\""},
       {"ledger.list", {"doc", "limit"}, "Returns the hash-chained ledger entries for the document.", ""},
@@ -2119,6 +2127,12 @@ std::string arg_type_name(const std::string& method, const char* field) {
   if (f == "out_dir") return "string (output directory, never a source RAW dir)";
   if (f == "sensitivity") return "number [0..1] (dust.detect detection sensitivity)";
   if (f == "min_frames") return "integer (dust.detect: frames required, default 3)";
+  if (f == "source") return "string (read-only source RAW/RGB path)";
+  if (f == "reference" || f == "anchor") return "string (reference / shoot anchor frame path)";
+  if (f == "references") return "array of file paths (multiple anchor frames, averaged)";
+  if (f == "skin_weight") return "number [0..1] (grade.solve_match skin-tone loss weight, default 0.5)";
+  if (f == "max_dim") return "integer [128..512] (grade.solve_match analysis pyramid long edge, default 256)";
+  if (f == "iters") return "integer [1..128] (grade.solve_match L-BFGS schedule length, default 48)";
   if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom, gamut_warning, soft_proof_icc_path}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
   if (f == "limit") return "integer";
@@ -2317,7 +2331,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   const bool needs_open_doc = (canon != "studio.describe" && canon != "studio.status" &&
                                canon != "doc.open" && canon != "doc.close" &&
                                canon != "shoot.cull" && canon != "batch.apply" && canon != "dust.detect" &&
+                               canon != "grade.solve_match" &&
                                canon != "ai.cache_status" && canon != "ai.evict" &&
+                               canon != "ai.cache_evict" &&
                                canon != "ai.prewarm");
   RpcError code = RpcError::Ok;
   std::string err;
@@ -2366,7 +2382,8 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   // cache is one process-wide owner of every resident CoreML `MLModel*`.
   if (canon == "ai.cache_status") {
     std::ostringstream os;
-    os << "{\"ai_cache\":" << bt::ai_cache_stats_json(true) << "}";
+    os << "{\"ai_cache\":" << bt::ai_cache_stats_json(true)
+       << ",\"feature_cache\":" << bt::FeatureCache().stats_json(false) << "}";
     return ok_json(os.str());
   }
 
@@ -2503,6 +2520,127 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
        << ",\"models_requested\":" << models.size()
        << ",\"masks_requested\":" << masks.size()
        << ",\"ai_cache\":" << bt::ai_cache_stats_json(true) << "}";
+    return ok_json(os.str());
+  }
+
+  if (canon == "ai.cache_evict") {
+    bool evict_all = false;
+    jv_bool(p, "all", evict_all);
+    double budget_mb = 0;
+    jv_num(p, "budget_mb", budget_mb);
+    bt::FeatureCache fc;
+    uint64_t target_bytes = 0;
+    if (std::isfinite(budget_mb) && budget_mb > 0.0) {
+      const double bytes = budget_mb * 1024.0 * 1024.0;
+      const double kMaxBudgetBytes = double(1ull << 50);  // 1 PiB ceiling keeps the cast in range
+      target_bytes = (!std::isfinite(bytes) || bytes >= kMaxBudgetBytes)
+                         ? uint64_t(1ull << 50)
+                         : uint64_t(bytes);
+    }
+    const uint64_t removed = evict_all ? fc.evict_all() : fc.evict_to_budget(target_bytes);
+    std::ostringstream os;
+    os << "{\"evicted\":" << removed
+       << ",\"feature_cache\":" << fc.stats_json(false) << "}";
+    return ok_json(os.str());
+  }
+
+  if (canon == "ai.cache_precompute") {
+    std::vector<bt::AiMaskSpec> masks;
+    NSArray* masks_arr = jv(p, "masks");
+    if (masks_arr != nil) {
+      if (![masks_arr isKindOfClass:[NSArray class]]) {
+        return fail(RpcError::InvalidParam, "INVALID_PARAM: 'masks' must be an array of {mode} specs");
+      }
+      for (NSObject* item in masks_arr) {
+        if (![item isKindOfClass:[NSDictionary class]]) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: 'masks' entries must be objects");
+        }
+        NSDictionary* md = (NSDictionary*)item;
+        bt::AiMaskSpec spec;
+        spec.enabled = true;
+        std::string mode;
+        if (!jv_str(md, "mode", mode) || mode.empty()) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: each 'masks' entry needs a 'mode'");
+        }
+        if (!bt::is_supported_ai_mode(mode)) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: unknown mask mode '" + mode + "'");
+        }
+        spec.mode = mode;
+        if (jv(md, "prompt") != nil && !jv_str(md, "prompt", spec.prompt)) {
+          return fail(RpcError::InvalidParam, "INVALID_PARAM: 'prompt' must be a string");
+        }
+        masks.push_back(std::move(spec));
+      }
+    }
+    double width_arg = 0, height_arg = 0;
+    jv_num(p, "width", width_arg);
+    jv_num(p, "height", height_arg);
+    const uint32_t vp_w = width_arg > 0 ? uint32_t(width_arg) : 0u;
+    const uint32_t vp_h = height_arg > 0 ? uint32_t(height_arg) : 0u;
+
+    if (!attach_source(*d, code, err)) return fail(code, err);
+    std::string commit, ghash;
+    GradeGraph g;
+    const std::string ref = ref_param();
+    if (!load_ref_graph(*d, ref, commit, ghash, g, code, err)) {
+      std::string head_branch, head_commit_hash, herr;
+      const bool unborn_head =
+          d->store->head_branch(head_branch, herr) &&
+          d->store->head_commit(head_commit_hash, herr) && head_commit_hash.empty() &&
+          (ref.empty() || ref == head_branch);
+      if (!unborn_head) return fail(code, err);
+      code = RpcError::Ok;
+      err.clear();
+      commit.clear();
+      g = GradeGraph{};
+    }
+    GradeGraph graded = g;
+    fill_source(*d, graded);
+    bt::PipeState state;
+    if (!lower_graph_to_pipestate(graded, fs::path(d->raw_path).parent_path().string(),
+                                  d->info, state, err)) {
+      return fail(RpcError::RenderFailed, err);
+    }
+    state.enable_fusion = true;
+    state.upscale = 0;
+    auto needs_biref = [](const std::string& m) {
+      return m == "subject" || m == "background" || m == "hair" || m == "clothes";
+    };
+    const bt::AiMaskSpec* chosen = nullptr;
+    for (const auto& s : masks) {
+      if (needs_biref(s.mode)) { chosen = &s; break; }
+    }
+    if (chosen == nullptr && !masks.empty()) chosen = &masks.front();
+    if (chosen != nullptr) {
+      state.ane.enabled = true;
+      state.ane.mask = *chosen;
+      state.ane.mask.enabled = true;
+    } else if (!state.ane.mask.enabled && !(state.ane.enabled && state.ane.ai_subject_mask)) {
+      state.ane.enabled = true;
+      state.ane.mask.enabled = true;
+      state.ane.mask.mode = "box";
+      state.ane.mask.has_box = false;
+    }
+
+    bt::PipeStats stats{};
+    if (!d->engine->process(state, vp_w, vp_h, false, stats, err)) {
+      code = (err.find("[MODEL_NOT_INSTALLED]") != std::string::npos)
+                 ? RpcError::ModelNotInstalled
+                 : RpcError::RenderFailed;
+      return fail(code, err);
+    }
+    bt::FeatureCache fc;
+    std::ostringstream os;
+    os << "{\"doc\":" << q(d->doc_id)
+       << ",\"source_identity\":" << q(d->source_identity)
+       << ",\"mask_ms\":" << stats.ai_mask_ms
+       << ",\"mask_image_encoder_ms\":" << stats.ai_mask_image_encoder_ms
+       << ",\"mask_prompt_ms\":" << stats.ai_mask_prompt_ms
+       << ",\"mask_birefnet_ms\":" << stats.ai_mask_birefnet_ms
+       << ",\"mask_disk_cache_hit\":" << (stats.ai_mask_disk_cache_hit ? "true" : "false")
+       << ",\"mask_birefnet_disk_cache_hit\":" << (stats.ai_mask_birefnet_disk_cache_hit ? "true" : "false")
+       << ",\"mask_disk_load_ms\":" << stats.ai_mask_disk_load_ms
+       << ",\"feature_cache\":" << fc.stats_json(false) << "}";
     return ok_json(os.str());
   }
 
@@ -2963,6 +3101,86 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
     return ok_json(compact_json_ws(bt::format_dust_detect_json(dres)));
   }
 
+  if (canon == "grade.solve_match") {
+    bt::InverseGradeOptions opts;
+    if (!jv_str(p, "source", opts.source_path) || opts.source_path.empty()) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.solve_match needs 'source'",
+                  {"pass a read-only source RAW/RGB path and 'reference' (or 'anchor')"});
+    }
+    std::string ref_single;
+    if (jv_str(p, "reference", ref_single) && !ref_single.empty()) {
+      opts.reference_paths.push_back(ref_single);
+    }
+    std::string anchor_single;
+    if (jv_str(p, "anchor", anchor_single) && !anchor_single.empty()) {
+      opts.reference_paths.push_back(anchor_single);
+    }
+    NSArray* refs_arr = jv_array(p, "references");
+    if (refs_arr) {
+      for (NSObject* e in refs_arr) {
+        if (![e isKindOfClass:[NSString class]]) {
+          return fail(RpcError::InvalidParam,
+                      "INVALID_PARAM: grade.solve_match 'references' must be an array of strings");
+        }
+        std::string rp = [(NSString*)e UTF8String];
+        if (!rp.empty()) opts.reference_paths.push_back(rp);
+      }
+    }
+    if (opts.reference_paths.empty()) {
+      return fail(RpcError::InvalidParam,
+                  "INVALID_PARAM: grade.solve_match needs 'reference', 'anchor', or 'references'");
+    }
+    double skin_w = opts.skin_weight, max_dim = double(opts.analysis_long_edge), iters = double(opts.max_iters);
+    jv_num(p, "skin_weight", skin_w);
+    jv_num(p, "max_dim", max_dim);
+    jv_num(p, "iters", iters);
+    if (!(skin_w >= 0.0 && skin_w <= 1.0)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.solve_match 'skin_weight' must be in [0, 1]");
+    }
+    if (!(max_dim >= 128.0 && max_dim <= 512.0)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.solve_match 'max_dim' must be in [128, 512]");
+    }
+    if (!(iters >= 1.0 && iters <= 128.0)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.solve_match 'iters' must be in [1, 128]");
+    }
+    opts.skin_weight = float(skin_w);
+    opts.analysis_long_edge = uint32_t(std::lround(max_dim));
+    opts.max_iters = int32_t(std::lround(iters));
+    jv_bool(p, "solve_temperature", opts.solve_temperature);
+    jv_bool(p, "solve_curves", opts.solve_curves);
+    jv_bool(p, "solve_colorslice", opts.solve_colorslice);
+    jv_bool(p, "solve_skinuniformity", opts.solve_skinuniformity);
+    bt::InverseGradeResult res;
+    std::string gerr;
+    if (!bt::solve_inverse_grade(opts, res, gerr)) {
+      return fail(RpcError::RenderFailed, "INVERSE_GRADE_FAILED: " + gerr);
+    }
+    const std::string ops_array =
+        (res.ops_json.size() >= 9 && res.ops_json.rfind("{\"ops\":[", 0) == 0 &&
+         res.ops_json.back() == '}')
+            ? res.ops_json.substr(7, res.ops_json.size() - 8)
+            : std::string("[]");
+    const float before = std::isfinite(res.before_de00) ? res.before_de00 : 0.0f;
+    const float after = std::isfinite(res.after_de00) ? res.after_de00 : 0.0f;
+    const float reduction = (before > 1e-4f) ? (before - after) / before * 100.0f : 0.0f;
+    std::ostringstream os;
+    os << "{\"ok\":true"
+       << ",\"analysis\":{\"width\":" << res.analysis_w << ",\"height\":" << res.analysis_h << "}"
+       << ",\"ops\":" << ops_array
+       << ",\"before_de00\":" << before
+       << ",\"after_de00\":" << after
+       << ",\"before_skin_de00\":" << (std::isfinite(res.before_skin_de00) ? res.before_skin_de00 : 0.0f)
+       << ",\"skin_de00\":" << (std::isfinite(res.skin_de00) ? res.skin_de00 : 0.0f)
+       << ",\"skin_pixels\":" << res.skin_pixels
+       << ",\"de00_reduction_pct\":" << reduction
+       << ",\"solve_ms\":" << (std::isfinite(res.solve_ms) ? res.solve_ms : 0.0)
+       << ",\"iters\":" << res.iters
+       << ",\"temperature_solved\":" << (res.temperature_solved ? "true" : "false");
+    if (!res.note.empty()) os << ",\"note\":" << q(res.note);
+    os << "}";
+    return ok_json(os.str());
+  }
+
   // ---- batch.apply (one ops list over many sources) -----------------------
   if (canon == "batch.apply") {
     std::string out_dir, path;
@@ -3272,6 +3490,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
          << ",\"mask_image_encoder_ms\":" << rr.ai_mask_image_encoder_ms
          << ",\"mask_prompt_ms\":" << rr.ai_mask_prompt_ms
          << ",\"mask_birefnet_ms\":" << rr.ai_mask_birefnet_ms
+         << ",\"mask_disk_cache_hit\":" << (rr.ai_mask_disk_cache_hit ? "true" : "false")
+         << ",\"mask_birefnet_disk_cache_hit\":" << (rr.ai_mask_birefnet_disk_cache_hit ? "true" : "false")
+         << ",\"mask_disk_load_ms\":" << rr.ai_mask_disk_load_ms
          << ",\"raw_denoise_ms\":" << rr.ai_raw_denoise_ms
          << ",\"rgb_denoise_ms\":" << rr.ai_rgb_denoise_ms
          << ",\"upscale_ms\":" << rr.ai_upscale_ms << "}"

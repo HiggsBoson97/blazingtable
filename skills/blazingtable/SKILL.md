@@ -18,6 +18,8 @@ blazingtable batch   <input...> <output_dir> [flags]
 blazingtable agent   --rpc '<json>' | --rpc-file <path> | --serve | --describe
 blazingtable cull    <dir|file...> [--json]
 blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F] [--write-grades <dir>] [--json]
+blazingtable match   --source <frame> --reference <anchor> [--skin-weight F] [--out-grade <path>] [--json]
+blazingtable cache   status|evict|verify|selftest|precompute [flags]
 blazingtable bench   [--frames N] [--json] [--out-dir DIR]
 blazingtable schema  [edit-spec|grade|masks|ops|all]
 blazingtable docs    [--skill] [--reference <name>]
@@ -113,6 +115,18 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
   `--log-json` reports it as `ai_cache` (budget, hits, misses, loads, `load_ms_total`,
   `evictions_lru|idle|explicit`, resident models/bytes, `rss_mb`, `peak_rss_mb`).
 - Diagnostics: `--log-json`, `--verbose`, `--no-fusion`, `--no-disk-write`.
+- Feature cache (`.btcache/`): `blazingtable cache precompute|status|evict|verify|selftest` caches
+  LZ4-compressed SAM 3.1 FPN tensors (with global `const_762` dedupe) and BiRefNet v2 mattes in
+  sensor space (EXIF 1/3/6/8 warp on read, bounded LRU default 10 GB; disable with
+  `BLAZINGTABLE_FEATURE_CACHE=0`). Studio RPC twins: `ai.cache_precompute`, `ai.cache_status`,
+  `ai.cache_evict`.
+- Multi-instance layer DAG: all 9 core grading ops (`exposure`, `colorbalancergb`, `toneequal`,
+  `curves`, `colorslice`, `skinuniformity`, `channelmixerrgb`, `colorequal`, `lut3d`) plus
+  `rasterfile` support unlimited ordered masked layers while legacy single-op `.btgrade` documents
+  stay byte-compatible on the fused fast path.
+- Inverse grading: `blazingtable match --source <frame> --reference <anchor>` (Studio RPC:
+  `grade.solve_match`) runs deterministic Metal FP32 projected L-BFGS to emit editable `.btgrade`
+  ops (never black-box LUTs) targeting `<1.0` skin ΔE2000 lock across shoot sequences.
 - Build parallelism: `make build` and `make package` automatically run CMake at `JOBS = ncpu - 1`
   (override with `make JOBS=N`) while keeping AI test suites strictly serial (`<= 2` concurrent CoreML renders).
 

@@ -13,7 +13,7 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `diffuse` | `iterations`, `sharpness` | yes | no |
 | `hazeremoval` | `strength`, `distance` | no | no |
 | `lens` | `k1`, `k2`, `tca_r`, `tca_b`, `vignette_corr`, `lens_sharpness`, `auto_lens` | no | no |
-| `channelmixerrgb` | `illuminant`, `adaptation`, `x`, `y`, `clip` | yes | no |
+| `channelmixerrgb` | `illuminant`, `adaptation`, `x`, `y`, `clip` | yes | yes |
 | `hotpixels` | `strength`, `threshold` | no | no |
 | `rawdenoise` |  | no | no |
 | `cacorrectrgb` | `radius`, `strength` | no | no |
@@ -21,7 +21,7 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `primaries` | `achromatic_tint_hue`, `achromatic_tint_purity`, `red_purity`, `green_purity`, `blue_purity` | yes | no |
 | `colorharmonizer` | `anchor_hue`, `pull_strength`, `neutral_protection` | yes | no |
 | `contrastntexture` | `gain_coarse`, `gain_fine` | yes | no |
-| `lut3d` | `filepath`, `colorspace` | yes | no |
+| `lut3d` | `filepath`, `colorspace` | yes | yes |
 | `negadoctor` | `dmax`, `black`, `gamma`, `dmin`, `wb_high` | no | no |
 | `spektrafilm` | `contrast`, `saturation` | no | no |
 | `monochrome` | `a`, `b` | yes | no |
@@ -50,16 +50,16 @@ parameter drifts from the engine, and when an engine op is undocumented.
 | `ai_upscale` | `scale`, `sharpness` | no | no |
 | `ai_mask` | `mode`, `prompt`, `feather`, `invert`, `export_png`, `points`, `box` | no | no |
 | `colorbalancergb` | `shadows_Y`, `shadows_C`, `shadows_H`, `midtones_Y`, `midtones_C`, `midtones_H`, `highlights_Y`, `highlights_C`, `highlights_H`, `global_Y`, `global_C`, `global_H`, `shadows_weight`, `highlights_weight`, `chroma_shadows`, `chroma_midtones`, `chroma_highlights`, `chroma_global`, `saturation_shadows`, `saturation_midtones`, `saturation_highlights`, `saturation_global`, `brilliance_shadows`, `brilliance_midtones`, `brilliance_highlights`, `brilliance_global`, `mask_grey_fulcrum`, `vibrance`, `contrast`, `grey_fulcrum`, `hue_angle`, `saturation_formula` | yes | yes |
-| `colorequal` | `hue_shift`, `smoothing_hue`, `threshold`, `sat`, `hue`, `bright`, `sat_red`, `hue_red`, `bright_red`, `sat_orange`, `hue_orange`, `bright_orange`, `sat_yellow`, `hue_yellow`, `bright_yellow`, `sat_green`, `hue_green`, `bright_green`, `sat_cyan`, `hue_cyan`, `bright_cyan`, `sat_blue`, `hue_blue`, `bright_blue`, `sat_lavender`, `hue_lavender`, `bright_lavender`, `sat_magenta`, `hue_magenta`, `bright_magenta` | yes | no |
+| `colorequal` | `hue_shift`, `smoothing_hue`, `threshold`, `sat`, `hue`, `bright`, `sat_red`, `hue_red`, `bright_red`, `sat_orange`, `hue_orange`, `bright_orange`, `sat_yellow`, `hue_yellow`, `bright_yellow`, `sat_green`, `hue_green`, `bright_green`, `sat_cyan`, `hue_cyan`, `bright_cyan`, `sat_blue`, `hue_blue`, `bright_blue`, `sat_lavender`, `hue_lavender`, `bright_lavender`, `sat_magenta`, `hue_magenta`, `bright_magenta` | yes | yes |
 | `crop` | `cx`, `cy`, `cw`, `ch` | no | no |
 | `exposure` | `exposure`, `ev`, `black` | yes | yes |
 | `flip` | `orientation` | no | no |
 | `rasterfile` | `mode`, `path`, `file`, `space` | no | yes |
 | `rgblevels` | `black`, `gray`, `white` | no | no |
 | `temperature` | `red`, `green`, `blue` | no | no |
-| `curves` | `luma`, `red`, `green`, `blue`, `hue_vs_hue`, `hue_vs_sat`, `hue_vs_luma` | yes | no |
-| `colorslice` | `hue_shift`, `sat_shift`, `luma_shift`, `density`, `hue_center`, `hue_range`, `chroma_min`, `luma_min`, `luma_max`, `falloff` | yes | no |
-| `skinuniformity` | `hue_uniformity`, `chroma_uniformity`, `luma_uniformity`, `smoothness`, `anchor_hue`, `anchor_chroma`, `anchor_luma`, `hue_range` | yes | no |
+| `curves` | `luma`, `red`, `green`, `blue`, `hue_vs_hue`, `hue_vs_sat`, `hue_vs_luma` | yes | yes |
+| `colorslice` | `hue_shift`, `sat_shift`, `luma_shift`, `density`, `hue_center`, `hue_range`, `chroma_min`, `luma_min`, `luma_max`, `falloff` | yes | yes |
+| `skinuniformity` | `hue_uniformity`, `chroma_uniformity`, `luma_uniformity`, `smoothness`, `anchor_hue`, `anchor_chroma`, `anchor_luma`, `hue_range` | yes | yes |
 | `halation` | `halation_strength`, `bloom_strength`, `threshold`, `halation_radius`, `halation_hue`, `bloom_radius` | yes | no |
 
 ### `retouch` — non-destructive spot heal, clone and object remove

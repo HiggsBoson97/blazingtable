@@ -945,9 +945,13 @@ GradeGraph normalize_graph(GradeGraph graph) {  for (auto& v : graph.source.cam_
   return graph;
 }
 
+std::string node_instance_key(const GradeNode& node) {
+  return node.op + "#" + std::to_string(node.instance);
+}
+
 std::vector<std::string> changed_ops(const GradeGraph& before, const GradeGraph& after) {
   std::vector<std::string> out;
-  auto key = [](const GradeNode& n) { return n.op + "#" + std::to_string(n.instance); };
+  auto key = [](const GradeNode& n) { return node_instance_key(n); };
 
   std::vector<std::string> before_keys;
   std::vector<std::string> after_keys;
@@ -960,7 +964,7 @@ std::vector<std::string> changed_ops(const GradeGraph& before, const GradeGraph&
 
   auto find_node = [](const GradeGraph& g, const std::string& k) -> const GradeNode* {
     for (const auto& n : g.nodes) {
-      if (n.op + "#" + std::to_string(n.instance) == k) return &n;
+      if (node_instance_key(n) == k) return &n;
     }
     return nullptr;
   };

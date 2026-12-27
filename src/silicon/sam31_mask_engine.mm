@@ -12,6 +12,7 @@
 #include "core/time_util.h"
 #include "silicon/ai_residency.h"
 #include "silicon/clip_bpe_tokenizer.h"
+#include "silicon/feature_cache.h"
 #include "silicon/sam31_mask_engine.h"
 
 #include <arm_neon.h>
@@ -1219,6 +1220,169 @@ MLMultiArray* unpack_multiarray_from_bytes(uint32_t rank,
   return arr;
 }
 
+std::string compute_feature_encoder_version(const std::string& mlmodelc_path, const char* tag) {
+  namespace fs = std::filesystem;
+  Digest128 d;
+  d.mix_str("btcache_encoder_v1");
+  d.mix_str(tag ? tag : "");
+  d.mix_str(mlmodelc_path);
+  const fs::path p(mlmodelc_path);
+  mix_file_meta(d, p / "coremldata.bin");
+  mix_file_meta(d, p / "model.espresso.net");
+  mix_file_meta(d, p / "weights" / "weight.bin");
+  mix_file_meta(d, p / "Data" / "com.apple.CoreML" / "weights" / "weight.bin");
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                static_cast<unsigned long long>(d.hi),
+                static_cast<unsigned long long>(d.lo));
+  return std::string(buf);
+}
+
+struct CachedTensorRecord {
+  std::string name;
+  uint32_t rank = 0;
+  uint32_t dims[8]{};
+  int32_t dtype = 0;
+  std::vector<uint8_t> bytes;
+};
+
+void append_le_u32(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(uint8_t(v & 0xFF));
+  out.push_back(uint8_t((v >> 8) & 0xFF));
+  out.push_back(uint8_t((v >> 16) & 0xFF));
+  out.push_back(uint8_t((v >> 24) & 0xFF));
+}
+
+void append_le_u64(std::vector<uint8_t>& out, uint64_t v) {
+  for (int i = 0; i < 8; ++i) out.push_back(uint8_t((v >> (i * 8)) & 0xFF));
+}
+
+bool read_le_u32(const uint8_t* p, size_t avail, size_t& off, uint32_t& out) {
+  if (avail < off + 4) return false;
+  out = uint32_t(p[off]) | (uint32_t(p[off + 1]) << 8) | (uint32_t(p[off + 2]) << 16) |
+        (uint32_t(p[off + 3]) << 24);
+  off += 4;
+  return true;
+}
+
+bool read_le_u64(const uint8_t* p, size_t avail, size_t& off, uint64_t& out) {
+  if (avail < off + 8) return false;
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= uint64_t(p[off + i]) << (i * 8);
+  off += 8;
+  out = v;
+  return true;
+}
+
+bool serialize_tensor_records(const std::vector<std::pair<std::string, MLMultiArray*>>& tensors,
+                              std::vector<uint8_t>& out) {
+  out.clear();
+  static const char kMagic[8] = {'B', 'T', 'F', 'T', 'N', 'S', '1', '\0'};
+  out.insert(out.end(), kMagic, kMagic + 8);
+  append_le_u32(out, uint32_t(tensors.size()));
+  for (const auto& kv : tensors) {
+    if (!kv.second || kv.first.empty() || kv.first.size() > 15) return false;
+    std::vector<uint8_t> bytes;
+    uint32_t rank = 0;
+    uint32_t dims[8]{};
+    int32_t dtype = 0;
+    if (!pack_multiarray_contiguous(kv.second, bytes, rank, dims, dtype)) return false;
+    if (rank == 0 || rank > 8 || bytes.empty()) return false;
+    char namebuf[16]{};
+    std::memcpy(namebuf, kv.first.data(), kv.first.size());
+    out.insert(out.end(), namebuf, namebuf + 16);
+    append_le_u32(out, rank);
+    for (uint32_t d = 0; d < 8; ++d) append_le_u32(out, dims[d]);
+    append_le_u32(out, uint32_t(dtype));
+    append_le_u64(out, uint64_t(bytes.size()));
+    out.insert(out.end(), bytes.begin(), bytes.end());
+  }
+  return true;
+}
+
+bool parse_tensor_records(const std::vector<uint8_t>& payload, std::vector<CachedTensorRecord>& recs) {
+  recs.clear();
+  const uint8_t* p = payload.data();
+  const size_t n = payload.size();
+  if (n < 12 || std::memcmp(p, "BTFTNS1\0", 8) != 0) return false;
+  size_t off = 8;
+  uint32_t count = 0;
+  if (!read_le_u32(p, n, off, count) || count == 0 || count > 16) return false;
+  recs.resize(count);
+  for (auto& rec : recs) {
+    if (n < off + 16 + 4 + 32 + 4 + 8) return false;
+    char namebuf[16]{};
+    std::memcpy(namebuf, p + off, 16);
+    off += 16;
+    rec.name.assign(namebuf, strnlen(namebuf, 16));
+    if (rec.name.empty()) return false;
+    if (!read_le_u32(p, n, off, rec.rank) || rec.rank == 0 || rec.rank > 8) return false;
+    for (uint32_t d = 0; d < 8; ++d) {
+      if (!read_le_u32(p, n, off, rec.dims[d])) return false;
+    }
+    uint32_t dtype_u32 = 0;
+    if (!read_le_u32(p, n, off, dtype_u32)) return false;
+    rec.dtype = int32_t(dtype_u32);
+    uint64_t len = 0;
+    if (!read_le_u64(p, n, off, len) || len == 0 || len > n - off) return false;
+    rec.bytes.assign(p + off, p + off + size_t(len));
+    off += size_t(len);
+  }
+  return off == n;
+}
+
+MLMultiArray* multiarray_from_record(const CachedTensorRecord& rec) {
+  return unpack_multiarray_from_bytes(rec.rank, rec.dims, rec.dtype, rec.bytes.data(), rec.bytes.size());
+}
+
+bool apply_birefnet_mask_array(MLMultiArray* mask_arr,
+                               std::vector<float>& out_1024,
+                               PostProcScratch& scratch,
+                               std::string& err) {
+  if (!mask_arr || mask_arr.shape.count < 4 || mask_arr.strides.count < 4 ||
+      mask_arr.shape[2].integerValue < NSInteger(kBiRefSize) ||
+      mask_arr.shape[3].integerValue < NSInteger(kBiRefSize)) {
+    err = "BiRefNet v2 returned invalid 'mask' tensor rank/shape";
+    return false;
+  }
+  out_1024.resize(size_t(kBiRefSize) * kBiRefSize);
+  const NSInteger sy = mask_arr.strides[2].integerValue;
+  const NSInteger sx = mask_arr.strides[3].integerValue;
+  float min_v = 1e9f, max_v = -1e9f;
+  if (mask_arr.dataType == MLMultiArrayDataTypeFloat16) {
+    const __fp16* base = static_cast<const __fp16*>(mask_arr.dataPointer);
+    for (uint32_t y = 0; y < kBiRefSize; ++y) {
+      const __fp16* row = base + NSInteger(y) * sy;
+      float* dst = out_1024.data() + size_t(y) * kBiRefSize;
+      for (uint32_t x = 0; x < kBiRefSize; ++x) {
+        const float v = float(row[NSInteger(x) * sx]);
+        dst[x] = v;
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+      }
+    }
+  } else {
+    const float* base = static_cast<const float*>(mask_arr.dataPointer);
+    for (uint32_t y = 0; y < kBiRefSize; ++y) {
+      const float* row = base + NSInteger(y) * sy;
+      float* dst = out_1024.data() + size_t(y) * kBiRefSize;
+      for (uint32_t x = 0; x < kBiRefSize; ++x) {
+        const float v = row[NSInteger(x) * sx];
+        dst[x] = v;
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+      }
+    }
+  }
+  const bool needs_sigmoid = (min_v < -0.01f || max_v > 1.01f);
+  if (needs_sigmoid) {
+    vectorized_fast_sigmoid_inplace(out_1024.data(), out_1024.size(), scratch.sig_neg, scratch.sig_exp);
+  } else {
+    for (float& v : out_1024) v = clamp01(v);
+  }
+  return true;
+}
+
 #pragma pack(push, 1)
 struct Sam31TextCacheHeader {
   char magic[8];
@@ -1402,6 +1566,7 @@ struct Sam31MaskEngine::Impl {
   std::unordered_map<std::string, CachedText> text_cache;
   CachedFrame frame_cache;
   PostProcScratch scratch;
+  FeatureCache feature_cache;
 
   bool validate_sam31_installed(std::string& err) const {
     namespace fs = std::filesystem;
@@ -1502,9 +1667,12 @@ struct Sam31MaskEngine::Impl {
                                    uint32_t uh,
                                    uint32_t channels,
                                    bool is_bgra,
+                                   uint32_t exif_orientation,
                                    uint64_t fkey,
                                    double& out_img_ms,
                                    bool& out_cache_hit,
+                                   bool& out_disk_hit,
+                                   double& out_disk_ms,
                                    std::string& err) {
     if (frame_cache.valid && frame_cache.frame_key == fkey &&
         frame_cache.upright_w == uw && frame_cache.upright_h == uh &&
@@ -1515,6 +1683,64 @@ struct Sam31MaskEngine::Impl {
     }
 
     out_cache_hit = false;
+    const std::string encoder_version =
+        compute_feature_encoder_version(paths.image_encoder_mlmodelc, "sam31_image_encoder");
+    const std::string frame_key_str = FeatureCache::make_key(
+        upright_px, size_t(uw) * uh * channels, uw, uh, channels, is_bgra, exif_orientation,
+        "sam31_image_encoder", encoder_version);
+    const std::string const_key_str = FeatureCache::make_key(
+        nullptr, 0, 0, 0, 0, false, 0, "sam31_image_encoder_const_762", encoder_version);
+
+    if (feature_cache.enabled()) {
+      std::vector<uint8_t> frame_payload;
+      double frame_load_ms = 0.0;
+      if (feature_cache.get(frame_key_str, frame_payload, &frame_load_ms)) {
+        std::vector<CachedTensorRecord> recs;
+        std::vector<uint8_t> const_payload;
+        std::vector<CachedTensorRecord> crecs;
+        double const_load_ms = 0.0;
+        auto find_rec = [](const std::vector<CachedTensorRecord>& rs,
+                           const char* name) -> const CachedTensorRecord* {
+          for (const auto& r : rs) {
+            if (r.name == name) return &r;
+          }
+          return nullptr;
+        };
+        if (parse_tensor_records(frame_payload, recs)) {
+          const CachedTensorRecord* r0 = find_rec(recs, "x_495");
+          const CachedTensorRecord* r1 = find_rec(recs, "x_497");
+          const CachedTensorRecord* r2 = find_rec(recs, "x_499");
+          const bool const_hit = feature_cache.get(const_key_str, const_payload, &const_load_ms) &&
+                                 parse_tensor_records(const_payload, crecs);
+          const CachedTensorRecord* rv = const_hit ? find_rec(crecs, "const_762") : nullptr;
+          if (!const_hit && !const_payload.empty()) feature_cache.erase(const_key_str);
+          if (r0 && r1 && r2 && rv) {
+            MLMultiArray* f0 = multiarray_from_record(*r0);
+            MLMultiArray* f1 = multiarray_from_record(*r1);
+            MLMultiArray* f2 = multiarray_from_record(*r2);
+            MLMultiArray* vp = multiarray_from_record(*rv);
+            if (f0 && f1 && f2 && vp) {
+              frame_cache = CachedFrame{};
+              frame_cache.valid = true;
+              frame_cache.frame_key = fkey;
+              frame_cache.upright_w = uw;
+              frame_cache.upright_h = uh;
+              frame_cache.fpn0 = f0;
+              frame_cache.fpn1 = f1;
+              frame_cache.fpn2 = f2;
+              frame_cache.vis_pos = vp;
+              out_img_ms = 0.0;
+              out_cache_hit = true;
+              out_disk_hit = true;
+              out_disk_ms = frame_load_ms + const_load_ms;
+              return true;
+            }
+          }
+        }
+        feature_cache.erase(frame_key_str);
+      }
+    }
+
     const double t0 = now_ms();
     Sam31ModelLease image_encoder_lease;
     if (!acquire_image_encoder(err, image_encoder_lease)) return false;
@@ -1552,6 +1778,22 @@ struct Sam31MaskEngine::Impl {
         err = "SAM3.1 ImageEncoder returned missing FPN feature tensors";
         return false;
       }
+      if (feature_cache.enabled()) {
+        std::vector<std::pair<std::string, MLMultiArray*>> tensors;
+        tensors.emplace_back("x_495", frame_cache.fpn0);
+        tensors.emplace_back("x_497", frame_cache.fpn1);
+        tensors.emplace_back("x_499", frame_cache.fpn2);
+        std::vector<uint8_t> payload;
+        if (serialize_tensor_records(tensors, payload)) {
+          feature_cache.put(frame_key_str, payload.data(), payload.size());
+        }
+        std::vector<std::pair<std::string, MLMultiArray*>> const_tensor;
+        const_tensor.emplace_back("const_762", frame_cache.vis_pos);
+        std::vector<uint8_t> const_payload;
+        if (serialize_tensor_records(const_tensor, const_payload)) {
+          feature_cache.put(const_key_str, const_payload.data(), const_payload.size());
+        }
+      }
     }
     out_img_ms = now_ms() - t0;
     return true;
@@ -1562,11 +1804,46 @@ struct Sam31MaskEngine::Impl {
                               uint32_t uh,
                               uint32_t channels,
                               bool is_bgra,
+                              uint32_t exif_orientation,
                               double& out_biref_ms,
+                              bool& out_disk_hit,
+                              double& out_disk_ms,
                               std::string& err) {
     if (frame_cache.has_birefnet && frame_cache.birefnet_1024.size() == size_t(kBiRefSize) * kBiRefSize) {
       out_biref_ms = 0.0;
       return true;
+    }
+
+    const std::string encoder_version =
+        compute_feature_encoder_version(paths.birefnet_v2_mlmodelc, "birefnet_v2");
+    const std::string key_str = FeatureCache::make_key(
+        upright_px, size_t(uw) * uh * channels, uw, uh, channels, is_bgra, exif_orientation,
+        "birefnet_v2", encoder_version);
+
+    if (feature_cache.enabled()) {
+      std::vector<uint8_t> payload;
+      double load_ms = 0.0;
+      if (feature_cache.get(key_str, payload, &load_ms)) {
+        std::vector<CachedTensorRecord> recs;
+        const CachedTensorRecord* rm = nullptr;
+        if (parse_tensor_records(payload, recs)) {
+          for (const auto& r : recs) {
+            if (r.name == "mask") { rm = &r; break; }
+          }
+        }
+        MLMultiArray* mask_arr = rm ? multiarray_from_record(*rm) : nil;
+        std::string cache_err;
+        if (mask_arr && apply_birefnet_mask_array(mask_arr, frame_cache.birefnet_1024, scratch, cache_err)) {
+          frame_cache.has_birefnet = true;
+          out_biref_ms = 0.0;
+          out_disk_hit = true;
+          out_disk_ms = load_ms;
+          return true;
+        }
+        frame_cache.birefnet_1024.clear();
+        frame_cache.has_birefnet = false;
+        feature_cache.erase(key_str);
+      }
     }
 
     const double t0 = now_ms();
@@ -1595,51 +1872,16 @@ struct Sam31MaskEngine::Impl {
       }
 
       MLMultiArray* mask_arr = [out featureValueForName:@"mask"].multiArrayValue;
-      if (!mask_arr || mask_arr.shape.count < 4 || mask_arr.strides.count < 4 ||
-          mask_arr.shape[2].integerValue < NSInteger(kBiRefSize) ||
-          mask_arr.shape[3].integerValue < NSInteger(kBiRefSize)) {
-        err = "BiRefNet v2 returned invalid 'mask' tensor rank/shape";
-        return false;
-      }
-
-      frame_cache.birefnet_1024.resize(size_t(kBiRefSize) * kBiRefSize);
-      const NSInteger sy = mask_arr.strides[2].integerValue;
-      const NSInteger sx = mask_arr.strides[3].integerValue;
-      float min_v = 1e9f, max_v = -1e9f;
-      if (mask_arr.dataType == MLMultiArrayDataTypeFloat16) {
-        const __fp16* base = static_cast<const __fp16*>(mask_arr.dataPointer);
-        for (uint32_t y = 0; y < kBiRefSize; ++y) {
-          const __fp16* row = base + NSInteger(y) * sy;
-          float* dst = frame_cache.birefnet_1024.data() + size_t(y) * kBiRefSize;
-          for (uint32_t x = 0; x < kBiRefSize; ++x) {
-            const float v = float(row[NSInteger(x) * sx]);
-            dst[x] = v;
-            if (v < min_v) min_v = v;
-            if (v > max_v) max_v = v;
-          }
-        }
-      } else {
-        const float* base = static_cast<const float*>(mask_arr.dataPointer);
-        for (uint32_t y = 0; y < kBiRefSize; ++y) {
-          const float* row = base + NSInteger(y) * sy;
-          float* dst = frame_cache.birefnet_1024.data() + size_t(y) * kBiRefSize;
-          for (uint32_t x = 0; x < kBiRefSize; ++x) {
-            const float v = row[NSInteger(x) * sx];
-            dst[x] = v;
-            if (v < min_v) min_v = v;
-            if (v > max_v) max_v = v;
-          }
-        }
-      }
-      const bool needs_sigmoid = (min_v < -0.01f || max_v > 1.01f);
-      if (needs_sigmoid) {
-        vectorized_fast_sigmoid_inplace(frame_cache.birefnet_1024.data(),
-                                        frame_cache.birefnet_1024.size(),
-                                        scratch.sig_neg, scratch.sig_exp);
-      } else {
-        for (float& v : frame_cache.birefnet_1024) v = clamp01(v);
-      }
+      if (!apply_birefnet_mask_array(mask_arr, frame_cache.birefnet_1024, scratch, err)) return false;
       frame_cache.has_birefnet = true;
+      if (feature_cache.enabled()) {
+        std::vector<std::pair<std::string, MLMultiArray*>> tensors;
+        tensors.emplace_back("mask", mask_arr);
+        std::vector<uint8_t> payload;
+        if (serialize_tensor_records(tensors, payload)) {
+          feature_cache.put(key_str, payload.data(), payload.size());
+        }
+      }
     }
     out_biref_ms = now_ms() - t0;
     return true;
@@ -2332,6 +2574,58 @@ void Sam31MaskEngine::clear_frame_cache() {
   impl_->frame_cache = CachedFrame{};
 }
 
+bool Sam31MaskEngine::precompute_frame_features(const uint8_t* upright_pixels,
+                                                uint32_t upright_w,
+                                                uint32_t upright_h,
+                                                uint32_t channels,
+                                                bool is_bgra,
+                                                uint32_t exif_orientation,
+                                                const std::vector<AiMaskSpec>& specs,
+                                                Sam31FeaturePrecomputeResult& out,
+                                                std::string& err) {
+  out = Sam31FeaturePrecomputeResult{};
+  err.clear();
+  const double t_total0 = now_ms();
+  if (!upright_pixels || upright_w == 0 || upright_h == 0 || (channels != 3 && channels != 4)) {
+    err = "Invalid upright input image passed to Sam31MaskEngine";
+    return false;
+  }
+  bool need_biref = false;
+  for (const auto& s : specs) {
+    if (!is_supported_ai_mode(s.mode)) {
+      err = "[UNKNOWN_AI_MODE] Unsupported AI mask mode '" + s.mode + "'; supported modes: " + kSupportedAiModesList;
+      return false;
+    }
+    if (mode_needs_birefnet(s.mode)) need_biref = true;
+  }
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (!impl_->image_encoder_path_ok(err)) return false;
+  if (need_biref && !impl_->validate_birefnet_installed(err)) return false;
+
+  const uint64_t fkey = hash_frame_u8(upright_pixels, upright_w, upright_h, channels, is_bgra);
+  bool mem_hit = false;
+  if (!impl_->ensure_frame_encoded_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
+                                          exif_orientation, fkey, out.image_encoder_ms, mem_hit,
+                                          out.fpn_disk_cache_hit, out.disk_load_ms, err)) {
+    return false;
+  }
+  if (need_biref) {
+    bool br_disk_hit = false;
+    double br_disk_ms = 0.0;
+    if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
+                                       exif_orientation, out.birefnet_ms, br_disk_hit,
+                                       br_disk_ms, err)) {
+      return false;
+    }
+    out.birefnet_disk_cache_hit = br_disk_hit;
+    out.has_birefnet = true;
+    if (br_disk_hit) out.disk_load_ms += br_disk_ms;
+  }
+  out.total_ms = now_ms() - t_total0;
+  return true;
+}
+
 bool Sam31MaskEngine::prewarm_for_specs(const Sam31ModelPaths& paths, const std::vector<AiMaskSpec>& specs,
                                         std::string* err) {
   if (specs.empty()) return true;
@@ -2499,9 +2793,16 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
   const uint64_t fkey = (frame_key != 0) ? frame_key
                                          : hash_frame_u8(upright_pixels, upright_w, upright_h, channels, is_bgra);
 
-  if (!impl_->ensure_frame_encoded_locked(upright_pixels, upright_w, upright_h, channels, is_bgra, fkey,
-                                          out.image_encoder_ms, out.image_cache_hit, err)) {
+  bool fpn_disk_hit = false;
+  double fpn_disk_ms = 0.0;
+  if (!impl_->ensure_frame_encoded_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
+                                          exif_orientation, fkey, out.image_encoder_ms,
+                                          out.image_cache_hit, fpn_disk_hit, fpn_disk_ms, err)) {
     return false;
+  }
+  if (fpn_disk_hit) {
+    out.disk_cache_hit = true;
+    out.disk_load_ms += fpn_disk_ms;
   }
 
   // Determine working matte resolution (1024x1024 when BiRefNet is involved, 288x288 otherwise)
@@ -2509,6 +2810,23 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
   std::vector<float> work_mask;
 
   double t_prompt0 = now_ms();
+  bool biref_disk_hit = false;
+  double biref_disk_ms = 0.0;
+  auto ensure_biref = [&]() -> bool {
+    biref_disk_hit = false;
+    biref_disk_ms = 0.0;
+    if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
+                                       exif_orientation, out.birefnet_ms, biref_disk_hit,
+                                       biref_disk_ms, err)) {
+      return false;
+    }
+    if (biref_disk_hit) {
+      out.disk_cache_hit = true;
+      out.birefnet_disk_cache_hit = true;
+      out.disk_load_ms += biref_disk_ms;
+    }
+    return true;
+  };
   auto union_prompts = [&](const std::vector<std::pair<std::string, float>>& prompts,
                            std::vector<float>& dst_288) -> bool {
     dst_288.assign(size_t(kSamMaskSize) * kSamMaskSize, 0.0f);
@@ -2539,10 +2857,7 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
       }
     }
   } else if (spec.mode == "subject" || spec.mode == "background") {
-    if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
-                                       out.birefnet_ms, err)) {
-      return false;
-    }
+    if (!ensure_biref()) return false;
     t_prompt0 = now_ms();
     std::vector<float> sam_person;
     if (!union_prompts({{"person", 0.35f}}, sam_person)) return false;
@@ -2598,10 +2913,7 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
       work_mask[i] = sam_skin[i] * (1.0f - g_excl) * (1.0f - glove_excl);
     }
   } else if (spec.mode == "hair") {
-    if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
-                                       out.birefnet_ms, err)) {
-      return false;
-    }
+    if (!ensure_biref()) return false;
     t_prompt0 = now_ms();
     std::vector<float> sam_hair, sam_headwear, sam_fg_excl;
     if (!union_prompts({{"hair", 0.34f}}, sam_hair)) return false;
@@ -2635,10 +2947,7 @@ bool Sam31MaskEngine::compute_mask_internal(id<MTLDevice> mtl_device,
   } else if (spec.mode == "teeth") {
     if (!union_prompts({{"teeth", 0.28f}}, work_mask)) return false;
   } else if (spec.mode == "clothes") {
-    if (!impl_->ensure_birefnet_locked(upright_pixels, upright_w, upright_h, channels, is_bgra,
-                                       out.birefnet_ms, err)) {
-      return false;
-    }
+    if (!ensure_biref()) return false;
     t_prompt0 = now_ms();
     std::vector<float> sam_clothes, sam_headwear, sam_person;
     if (!union_prompts({{"jacket", 0.35f}, {"coat", 0.35f}, {"shirt", 0.35f},

@@ -254,6 +254,23 @@ class MetalEngine {
   void fill_halation_stage(const PipeState& state, bool has_mask, FusedPointwiseUniforms& u) const;
   bool encode_halation_pyramids(RenderCtx& ctx, const PipeState& state, id<MTLBuffer> img_buf);
 
+  /// P19 Track B — Unlimited Multi-Instance Compiled Layer DAG execution: runs the
+  /// ordered `state.layers` stack (including lut3d layers) and advances cur/nxt.
+  bool encode_layer_dag(RenderCtx& ctx,
+                        const PipeState& state,
+                        id<MTLBuffer> __strong& cur,
+                        id<MTLBuffer> __strong& nxt,
+                        uint64_t content_hash);
+  /// P19 Track B — single-dispatch finish: colorin + layer stack + creative tail +
+  /// colorout pack16/pack8 in one full-resolution Metal FP32 pass.
+  bool encode_layer_dag_finish(RenderCtx& ctx,
+                               const PipeState& state,
+                               const FusedPointwiseUniforms& fu,
+                               uint32_t sbits,
+                               bool pack_16bit,
+                               id<MTLBuffer> target_out,
+                               id<MTLBuffer> src_img);
+
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
   id<MTLLibrary> spatial_lib_ = nil;
@@ -352,6 +369,18 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_softproof_blit_ = nil;
   id<MTLComputePipelineState> pso_softproof_pack16_ = nil;
   id<MTLComputePipelineState> pso_softproof_pack8_ = nil;
+
+  /// P19 Track B — compiled layer DAG pipeline + per-dispatch uniform buffers.
+  id<MTLComputePipelineState> pso_layer_dag_f4_ = nil;
+  id<MTLComputePipelineState> pso_layer_dag_finish_f4_ = nil;
+  id<MTLBuffer> buf_layer_dag_layers_ = nil;
+  id<MTLBuffer> buf_layer_dag_masks_ = nil;
+  id<MTLBuffer> buf_layer_dag_shapes_ = nil;
+  id<MTLBuffer> buf_layer_dag_verts_ = nil;
+  id<MTLBuffer> buf_layer_dag_lut_ = nil;
+  id<MTLBuffer> buf_layer_dag_shape_aux_ = nil;
+  id<MTLTexture> tex_layer_dummy_ = nil;
+  id<MTLBuffer> __strong buf_layer_dag_mask_slots_[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
 
   LoadedRaw raw_;
   std::string raster_root_override_;

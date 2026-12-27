@@ -183,7 +183,7 @@ class TestV095SiliconLeap(unittest.TestCase):
             str(probe_src),
             str(core_lib),
             str(libraw_lib),
-            f"-L{hb}/lib", "-lturbojpeg", "-lz",
+            f"-L{hb}/lib", "-lturbojpeg", "-lz", "-lcompression",
             "-framework", "Foundation",
             "-framework", "Metal",
             "-framework", "MetalPerformanceShaders",

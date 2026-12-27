@@ -45,8 +45,21 @@ struct Sam31MaskResult {
   double prompt_ms = 0.0;           // TextEncoder + Detector / FPN exemplar matching
   double total_ms = 0.0;
   bool image_cache_hit = false;
+  bool disk_cache_hit = false;          // any feature (FPN or BiRefNet) served from .btcache
+  bool birefnet_disk_cache_hit = false; // BiRefNet 1024x1024 matte served from .btcache
+  double disk_load_ms = 0.0;            // total warm .btcache read + verify + unpack time
   int32_t detection_count = 0;
   float max_score = 0.0f;
+};
+
+struct Sam31FeaturePrecomputeResult {
+  bool fpn_disk_cache_hit = false;
+  bool birefnet_disk_cache_hit = false;
+  bool has_birefnet = false;
+  double image_encoder_ms = 0.0;
+  double birefnet_ms = 0.0;
+  double disk_load_ms = 0.0;
+  double total_ms = 0.0;
 };
 
 // 100% native Apple Silicon CoreML (MLComputeUnitsCPUAndGPU) SAM 3.1 + BiRefNet v2
@@ -75,6 +88,18 @@ class Sam31MaskEngine {
   // Skips loading TextEncoder + BPE vocab when all prompts for `specs` hit the verified disk cache.
   static bool prewarm_for_specs(const Sam31ModelPaths& paths, const std::vector<AiMaskSpec>& specs,
                                 std::string* err = nullptr);
+
+  /// Pre-ingest feature cache warm-up: encodes (or loads from `.btcache/`) the SAM 3.1
+  /// FPN tensors for an upright frame, plus the BiRefNet v2 matte when a spec needs it.
+  bool precompute_frame_features(const uint8_t* upright_pixels,
+                                 uint32_t upright_w,
+                                 uint32_t upright_h,
+                                 uint32_t channels,
+                                 bool is_bgra,
+                                 uint32_t exif_orientation,
+                                 const std::vector<AiMaskSpec>& specs,
+                                 Sam31FeaturePrecomputeResult& out,
+                                 std::string& err);
 
   // Computes a float [0..1] matte from an upright 8-bit RGB/RGBA/BGRA image and outputs
   // the mask in exact sensor orientation (`out_sensor_w x out_sensor_h`) for EXIF 1/3/6/8.

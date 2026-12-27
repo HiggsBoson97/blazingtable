@@ -1536,7 +1536,8 @@ namespace {
 // vectors in the pipeline state). One authority for the CLI, the agent RPC and
 // the Studio kernel.
 bool multi_instance_op(const std::string& op) {
-  return op == "exposure" || op == "colorbalancergb" || op == "rasterfile" || op == "toneequal";
+  if (op == "exposure" || op == "colorbalancergb" || op == "rasterfile" || op == "toneequal") return true;
+  return layer_dag_op_supported(op);
 }
 
 const char* engine_param_type(ParamKind k) {
@@ -2061,6 +2062,59 @@ std::string serialize_pipestate_to_json(const PipeState& in_state, bool include_
     }
     os << "}}";
   }
+  for (const auto& lay : st.layers) {
+    const OpSpec* lspec = find_op_spec(lay.op);
+    sep();
+    os << "    {\"op\":\"" << json_escape(lay.op) << "\",\"enabled\":"
+       << (lay.enabled ? "true" : "false") << ",\"instance\":" << lay.priority
+       << ",\"multi_name\":\"" << json_escape(lay.multi_name) << "\"";
+    if (lay.op == "exposure") {
+      os << ",\"params\":{\"black\":";
+      emit_json_number(os, lay.exposure.black, "exposure.black");
+      os << ",\"exposure\":";
+      emit_json_number(os, lay.exposure.ev, "exposure.exposure");
+      os << "}";
+      emit_mask_tail(lay.mask);
+    } else if (lay.op == "colorequal") {
+      const ColorEqualParams& ce = lay.colorequal;
+      os << ",\"params\":{\"hue_shift\":";
+      emit_json_number(os, ce.hue_shift, "colorequal.hue_shift");
+      os << ",\"smoothing_hue\":";
+      emit_json_number(os, ce.smoothing_hue, "colorequal.smoothing_hue");
+      os << ",\"threshold\":";
+      emit_json_number(os, ce.threshold, "colorequal.threshold");
+      os << ",\"sat\":[";
+      for (int i = 0; i < 8; ++i) {
+        if (i) os << ",";
+        emit_json_number(os, ce.sat[i], "colorequal.sat");
+      }
+      os << "],\"hue\":[";
+      for (int i = 0; i < 8; ++i) {
+        if (i) os << ",";
+        emit_json_number(os, ce.hue[i], "colorequal.hue");
+      }
+      os << "],\"bright\":[";
+      for (int i = 0; i < 8; ++i) {
+        if (i) os << ",";
+        emit_json_number(os, ce.bright[i], "colorequal.bright");
+      }
+      os << "]}";
+      emit_mask_tail(lay.mask);
+    } else if (lspec) {
+      PipeState one = st;
+      if (lay.op == "toneequal") one.toneequal = lay.toneequal;
+      else if (lay.op == "colorbalancergb") one.colorbalancergb = lay.colorbalancergb;
+      else if (lay.op == "channelmixerrgb") one.channelmixerrgb = lay.channelmixer;
+      else if (lay.op == "curves") one.curves = lay.curves;
+      else if (lay.op == "colorslice") one.colorslice = lay.colorslice;
+      else if (lay.op == "skinuniformity") one.skinuniformity = lay.skinuniformity;
+      else if (lay.op == "lut3d") one.lut3d = lay.lut3d;
+      os << ",";
+      emit_spec_params(os, *lspec, one, include_native_only);
+      emit_mask_tail(lay.mask);
+    }
+    os << "}";
+  }
   emit_spec("ai_upscale");
   os << "\n  ]\n}\n";
   return os.str();
@@ -2526,7 +2580,7 @@ bool lower_edit_spec(const std::string& json_text,
   const int32_t exif_orient = raw_info_opt ? raw_info_opt->exif_orientation
                                            : root.get_i("exif_orientation", 1);
 
-  auto apply_op_obj = [&](const JsonVal& jo, const std::string& ptr) {
+  auto apply_op_obj = [&](PipeState& dst, const JsonVal& jo, const std::string& ptr) {
     const std::string op = jo.get_s("op", "");
     const bool enabled = jo.get_b("enabled", true);
     const int32_t inst = jo.get_i("instance", 0);
@@ -2540,22 +2594,22 @@ bool lower_edit_spec(const std::string& json_text,
       for (const auto& [key, value] : params->obj) {
         (void)value;
         if (!op_accepts_key(op, key)) {
-          add_param_diag(out_state.diagnostics, "UNKNOWN_PARAM", op, inst, ptr + "/params/" + key,
+          add_param_diag(dst.diagnostics, "UNKNOWN_PARAM", op, inst, ptr + "/params/" + key,
                          "Unknown parameter '" + key + "' for operation '" + op +
                              "'; check for a typo or consult --print-schema");
         }
       }
       if (spec) {
         if (spec->custom_lowering) {
-          validate_custom_params(*spec, *params, inst, ptr, out_state.diagnostics);
+          validate_custom_params(*spec, *params, inst, ptr, dst.diagnostics);
         } else {
-          validate_op_aliases(*spec, *params, inst, ptr, out_state.diagnostics);
+          validate_op_aliases(*spec, *params, inst, ptr, dst.diagnostics);
         }
       }
     }
 
     if (jo.get_b("opaque", false)) {
-      add_param_diag(out_state.diagnostics, "OPAQUE_OP_UNSUPPORTED", op, inst, ptr,
+      add_param_diag(dst.diagnostics, "OPAQUE_OP_UNSUPPORTED", op, inst, ptr,
                      "Blazingtable grade documents are fully declarative; opaque '" + op +
                          "' pass-through rows are not accepted");
       return;
@@ -2569,29 +2623,29 @@ bool lower_edit_spec(const std::string& json_text,
       te.enabled = enabled;
       te.multi_priority = inst;
       te.multi_name = mname;
-      if (mask) parse_json_mask(*mask, exif_orient, te.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+      if (mask) parse_json_mask(*mask, exif_orient, te.mask, dst.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
       bool replaced = false;
-      for (auto& existing : out_state.toneequal_instances) {
+      for (auto& existing : dst.toneequal_instances) {
         if (existing.multi_priority == inst) { existing = te; replaced = true; break; }
       }
-      if (!replaced) out_state.toneequal_instances.push_back(te);
-      out_state.toneequal = te;
+      if (!replaced) dst.toneequal_instances.push_back(te);
+      dst.toneequal = te;
       return;
     }
     if (spec && !spec->custom_lowering) {
-      *spec->enabled(out_state) = enabled;
-      apply_op_spec(*spec, out_state, params, inst, ptr);
+      *spec->enabled(dst) = enabled;
+      apply_op_spec(*spec, dst, params, inst, ptr);
       if (op == "channelmixerrgb") {
-        out_state.channelmixerrgb.multi_priority = inst;
-        out_state.channelmixerrgb.multi_name = mname;
+        dst.channelmixerrgb.multi_priority = inst;
+        dst.channelmixerrgb.multi_name = mname;
       }
-      if (op == "diffuse") out_state.diffuse.iterations = std::clamp(out_state.diffuse.iterations, 1, 32);
-      if (op.rfind("ai_", 0) == 0) out_state.ane.enabled = true;
+      if (op == "diffuse") dst.diffuse.iterations = std::clamp(dst.diffuse.iterations, 1, 32);
+      if (op.rfind("ai_", 0) == 0) dst.ane.enabled = true;
       if (mask) {
         if (spec->mask) {
-          parse_json_mask(*mask, exif_orient, *spec->mask(out_state), out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+          parse_json_mask(*mask, exif_orient, *spec->mask(dst), dst.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
         } else {
-          validate_mask_json(*mask, out_state.diagnostics, ptr + "/mask", op, inst);
+          validate_mask_json(*mask, dst.diagnostics, ptr + "/mask", op, inst);
         }
       }
       return;
@@ -2605,52 +2659,52 @@ bool lower_edit_spec(const std::string& json_text,
         ep.black = params->get_f("black", 0.0f);
         ep.ev = params->get_f("exposure", params->get_f("ev", 0.0f));
       }
-      if (mask) parse_json_mask(*mask, exif_orient, ep.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+      if (mask) parse_json_mask(*mask, exif_orient, ep.mask, dst.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
       bool replaced = false;
-      for (auto& existing : out_state.exposure_instances) {
+      for (auto& existing : dst.exposure_instances) {
         if (existing.multi_priority == inst) { existing = ep; replaced = true; break; }
       }
-      if (!replaced) out_state.exposure_instances.push_back(ep);
-      if (inst == 0) out_state.exposure = ep;
+      if (!replaced) dst.exposure_instances.push_back(ep);
+      if (inst == 0) dst.exposure = ep;
     } else if (op == "temperature") {
-      out_state.temperature.enabled = enabled;
-      out_state.temperature.override_wb = enabled;
+      dst.temperature.enabled = enabled;
+      dst.temperature.override_wb = enabled;
       if (params && params->is_obj()) {
         const float green = params->get_f("green", 1.0f);
         const float red = params->get_f("red", green);
         const float blue = params->get_f("blue", green);
         if (green > 1e-4f) {
-          out_state.temperature.mul[0] = red / green;
-          out_state.temperature.mul[1] = 1.0f;
-          out_state.temperature.mul[2] = blue / green;
-          out_state.temperature.mul[3] = 1.0f;
+          dst.temperature.mul[0] = red / green;
+          dst.temperature.mul[1] = 1.0f;
+          dst.temperature.mul[2] = blue / green;
+          dst.temperature.mul[3] = 1.0f;
         }
       }
-      if (mask) validate_mask_json(*mask, out_state.diagnostics, ptr + "/mask", op, inst);
+      if (mask) validate_mask_json(*mask, dst.diagnostics, ptr + "/mask", op, inst);
     } else if (op == "colorequal") {
       PipeState scratch;
       if (spec) apply_op_spec(*spec, scratch, params, inst, ptr);
-      out_state.colorequal = scratch.colorequal;
-      out_state.colorequal.enabled = enabled;
+      dst.colorequal = scratch.colorequal;
+      dst.colorequal.enabled = enabled;
       if (params && params->is_obj()) {
         for (int i = 0; i < 8; ++i) {
-          out_state.colorequal.sat[i] = params->get_f(std::string("sat_") + kColorEqualNames[i], out_state.colorequal.sat[i]);
-          out_state.colorequal.hue[i] = params->get_f(std::string("hue_") + kColorEqualNames[i], out_state.colorequal.hue[i]);
-          out_state.colorequal.bright[i] = params->get_f(std::string("bright_") + kColorEqualNames[i], out_state.colorequal.bright[i]);
+          dst.colorequal.sat[i] = params->get_f(std::string("sat_") + kColorEqualNames[i], dst.colorequal.sat[i]);
+          dst.colorequal.hue[i] = params->get_f(std::string("hue_") + kColorEqualNames[i], dst.colorequal.hue[i]);
+          dst.colorequal.bright[i] = params->get_f(std::string("bright_") + kColorEqualNames[i], dst.colorequal.bright[i]);
         }
       }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.colorequal.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+      if (mask) parse_json_mask(*mask, exif_orient, dst.colorequal.mask, dst.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
     } else if (op == "curves") {
       // P18 Track B: the four 9-knot tone ramps default to the identity curve,
       // which no single scalar ParamSpec::def can express, so the op lowers from
       // the PipeState struct defaults and applies only the supplied arrays.
-      out_state.curves.enabled = enabled;
+      dst.curves.enabled = enabled;
       if (params && params->is_obj()) {
-        auto read_arr = [&](const char* key, float* dst, int n) {
+        auto read_arr = [&](const char* key, float* arr_dst, int n) {
           const JsonVal* v = params->get(key);
           if (!v) return;
           if (!v->is_arr() || int(v->arr.size()) != n) {
-            add_param_diag(out_state.diagnostics, "INVALID_PARAM_VALUE", op, inst, ptr + "/params/" + key,
+            add_param_diag(dst.diagnostics, "INVALID_PARAM_VALUE", op, inst, ptr + "/params/" + key,
                            "Parameter '" + std::string(key) + "' for operation 'curves' must be an array of exactly " +
                                std::to_string(n) + " finite numbers");
             return;
@@ -2658,24 +2712,24 @@ bool lower_edit_spec(const std::string& json_text,
           for (int i = 0; i < n; ++i) {
             const auto& e = v->arr[size_t(i)];
             if (!e.is_num() || !number_is_float_representable(e.num)) {
-              add_param_diag(out_state.diagnostics, "INVALID_PARAM_VALUE", op, inst,
+              add_param_diag(dst.diagnostics, "INVALID_PARAM_VALUE", op, inst,
                              ptr + "/params/" + key + "/" + std::to_string(i),
                              "Parameter '" + std::string(key) +
                                  "' for operation 'curves' must contain only finite numbers");
               return;
             }
-            dst[i] = float(e.num);
+            arr_dst[i] = float(e.num);
           }
         };
-        read_arr("luma", out_state.curves.luma, 9);
-        read_arr("red", out_state.curves.red, 9);
-        read_arr("green", out_state.curves.green, 9);
-        read_arr("blue", out_state.curves.blue, 9);
-        read_arr("hue_vs_hue", out_state.curves.hue_vs_hue, 8);
-        read_arr("hue_vs_sat", out_state.curves.hue_vs_sat, 8);
-        read_arr("hue_vs_luma", out_state.curves.hue_vs_luma, 8);
+        read_arr("luma", dst.curves.luma, 9);
+        read_arr("red", dst.curves.red, 9);
+        read_arr("green", dst.curves.green, 9);
+        read_arr("blue", dst.curves.blue, 9);
+        read_arr("hue_vs_hue", dst.curves.hue_vs_hue, 8);
+        read_arr("hue_vs_sat", dst.curves.hue_vs_sat, 8);
+        read_arr("hue_vs_luma", dst.curves.hue_vs_luma, 8);
       }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.curves.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+      if (mask) parse_json_mask(*mask, exif_orient, dst.curves.mask, dst.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
     } else if (op == "colorbalancergb") {
       PipeState scratch;
       if (spec) apply_op_spec(*spec, scratch, params, inst, ptr);
@@ -2683,13 +2737,13 @@ bool lower_edit_spec(const std::string& json_text,
       cb.enabled = enabled;
       cb.multi_priority = inst;
       cb.multi_name = mname;
-      if (mask) parse_json_mask(*mask, exif_orient, cb.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+      if (mask) parse_json_mask(*mask, exif_orient, cb.mask, dst.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
       bool replaced = false;
-      for (auto& existing : out_state.colorbalancergb_instances) {
+      for (auto& existing : dst.colorbalancergb_instances) {
         if (existing.multi_priority == inst) { existing = cb; replaced = true; break; }
       }
-      if (!replaced) out_state.colorbalancergb_instances.push_back(cb);
-      if (inst == 0) out_state.colorbalancergb = cb;
+      if (!replaced) dst.colorbalancergb_instances.push_back(cb);
+      if (inst == 0) dst.colorbalancergb = cb;
     } else if (op == "rasterfile") {
       RasterFileInstance rf;
       rf.enabled = enabled;
@@ -2701,44 +2755,44 @@ bool lower_edit_spec(const std::string& json_text,
         rf.file = params->get_s("file", "");
         rf.space = params->get_s("space", "sensor");
       }
-      if (mask) validate_mask_json(*mask, out_state.diagnostics, ptr + "/mask", op, inst);
+      if (mask) validate_mask_json(*mask, dst.diagnostics, ptr + "/mask", op, inst);
       bool replaced = false;
-      for (auto& existing : out_state.rasterfiles) {
+      for (auto& existing : dst.rasterfiles) {
         if (existing.multi_priority == inst) { existing = rf; replaced = true; break; }
       }
-      if (!replaced) out_state.rasterfiles.push_back(std::move(rf));
+      if (!replaced) dst.rasterfiles.push_back(std::move(rf));
     } else if (op == "ai_mask") {
-      out_state.ane.enabled = true;
-      out_state.ane.mask.enabled = enabled;
+      dst.ane.enabled = true;
+      dst.ane.mask.enabled = enabled;
       if (params && params->is_obj()) {
-        out_state.ane.mask.mode = params->get_s("mode", "subject");
-        out_state.ane.mask.prompt = params->get_s("prompt", "");
-        out_state.ane.mask.feather = params->get_f("feather", 0.02f);
-        out_state.ane.mask.invert = params->get_b("invert", false);
-        out_state.ane.mask.export_png_path = params->get_s("export_png", "");
+        dst.ane.mask.mode = params->get_s("mode", "subject");
+        dst.ane.mask.prompt = params->get_s("prompt", "");
+        dst.ane.mask.feather = params->get_f("feather", 0.02f);
+        dst.ane.mask.invert = params->get_b("invert", false);
+        dst.ane.mask.export_png_path = params->get_s("export_png", "");
         if (const auto* pts = params->get("points"); pts && pts->is_arr()) {
           for (const auto& pt : pts->arr) {
             if (!pt.is_obj()) continue;
-            out_state.ane.mask.points.push_back({pt.get_f("x", 0.5f), pt.get_f("y", 0.5f), pt.get_i("label", 1)});
+            dst.ane.mask.points.push_back({pt.get_f("x", 0.5f), pt.get_f("y", 0.5f), pt.get_i("label", 1)});
           }
         }
         if (const auto* bx = params->get("box"); bx && bx->is_arr() && bx->arr.size() >= 4) {
-          out_state.ane.mask.has_box = true;
-          for (int i = 0; i < 4; ++i) out_state.ane.mask.box[i] = float(bx->arr[i].num);
+          dst.ane.mask.has_box = true;
+          for (int i = 0; i < 4; ++i) dst.ane.mask.box[i] = float(bx->arr[i].num);
         }
       }
-      if (mask) validate_mask_json(*mask, out_state.diagnostics, ptr + "/mask", op, inst);
+      if (mask) validate_mask_json(*mask, dst.diagnostics, ptr + "/mask", op, inst);
     } else if (op == "rgblevels") {
-      out_state.rgblevels.enabled = enabled;
+      dst.rgblevels.enabled = enabled;
       if (params && params->is_obj()) {
         float bl = params->get_f("black", 0.0f), gr = params->get_f("gray", 0.5f), wh = params->get_f("white", 1.0f);
         for (int c = 0; c < 3; ++c) {
-          out_state.rgblevels.levels[c][0] = bl;
-          out_state.rgblevels.levels[c][1] = gr;
-          out_state.rgblevels.levels[c][2] = wh;
+          dst.rgblevels.levels[c][0] = bl;
+          dst.rgblevels.levels[c][1] = gr;
+          dst.rgblevels.levels[c][2] = wh;
         }
       }
-      if (mask) parse_json_mask(*mask, exif_orient, out_state.rgblevels.mask, out_state.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
+      if (mask) parse_json_mask(*mask, exif_orient, dst.rgblevels.mask, dst.diagnostics, ptr + "/mask", transform_to_sensor, op, inst);
     } else if (enabled) {
       DiagnosticIssue d;
       d.severity = "error";
@@ -2747,14 +2801,115 @@ bool lower_edit_spec(const std::string& json_text,
       d.instance = inst;
       d.json_pointer = ptr;
       d.message = "Unsupported operation '" + op + "' in edit spec JSON";
-      out_state.diagnostics.push_back(std::move(d));
+      dst.diagnostics.push_back(std::move(d));
     }
   };
 
-  if (const auto* ops = root.get("ops"); ops && ops->is_arr()) {
+  auto layer_rank = [](const std::string& op) -> int {
+    static const char* const kOrder[] = {"exposure", "toneequal", "channelmixerrgb", "lut3d",
+                                         "colorequal", "colorbalancergb", "curves", "colorslice",
+                                         "skinuniformity"};
+    for (int i = 0; i < 9; ++i) {
+      if (op == kOrder[i]) return i;
+    }
+    return -1;
+  };
+  bool layered_mode = false;
+  {
+    int last_rank = -1;
+    std::map<std::string, int32_t> layer_counts;
+    auto scan_layer_record = [&](const JsonVal& jo) {
+      if (!jo.is_obj()) return;
+      const std::string lo = jo.get_s("op", "");
+      const int rank = layer_rank(lo);
+      if (rank < 0) return;
+      ++layer_counts[lo];
+      if (rank < last_rank) layered_mode = true;
+      else last_rank = rank;
+    };
+    if (const auto* ops0 = root.get("ops"); ops0 && ops0->is_arr()) {
+      for (const auto& jo : ops0->arr) scan_layer_record(jo);
+    }
+    // WHY: patches adding an explicit layer instance join ordered-layer detection, so a
+    // WHY: second curves (etc.) stacks instead of silently overwriting.
+    if (const auto* patches0 = root.get("patches"); patches0 && patches0->is_arr()) {
+      for (const auto& jp : patches0->arr) {
+        if (!jp.is_obj()) continue;
+        if (jp.get_s("action", "set") != "add_instance") continue;
+        scan_layer_record(jp);
+      }
+    }
+    for (const auto& kv : layer_counts) {
+      if (kv.second > 1 && kv.first != "exposure" && kv.first != "toneequal" &&
+          kv.first != "colorbalancergb")
+        layered_mode = true;
+    }
+  }
+
+  auto lower_layer_record = [&](const JsonVal& jo, const std::string& ptr) {
+    const std::string raw_op = jo.get_s("op", "");
+    const std::string op = (raw_op == "cacorrect") ? "cacorrectrgb" : raw_op;
+    const bool enabled = jo.get_b("enabled", true);
+    const int32_t inst = jo.get_i("instance", 0);
+    const std::string mname = jo.get_s("multi_name", "");
+    PipeState scratch;
+    apply_op_obj(scratch, jo, ptr);
+    for (auto& d : scratch.diagnostics) out_state.diagnostics.push_back(d);
+    LayerInstance li;
+    if (op == "exposure") {
+      ExposureParams p = scratch.exposure_instances.empty() ? scratch.exposure : scratch.exposure_instances.back();
+      p.enabled = enabled;
+      li = layer_instance_from_exposure(p);
+    } else if (op == "toneequal") {
+      ToneEqualParams p = scratch.toneequal;
+      p.enabled = enabled;
+      li = layer_instance_from_toneequal(p);
+    } else if (op == "colorbalancergb") {
+      ColorBalanceRGBParams p = scratch.colorbalancergb_instances.empty() ? scratch.colorbalancergb
+                                                                           : scratch.colorbalancergb_instances.back();
+      p.enabled = enabled;
+      li = layer_instance_from_colorbalancergb(p);
+    } else if (op == "curves") {
+      CurvesParams p = scratch.curves;
+      p.enabled = enabled;
+      li = layer_instance_from_curves(p);
+    } else if (op == "colorslice") {
+      ColorSliceParams p = scratch.colorslice;
+      p.enabled = enabled;
+      li = layer_instance_from_colorslice(p);
+    } else if (op == "skinuniformity") {
+      SkinUniformityParams p = scratch.skinuniformity;
+      p.enabled = enabled;
+      li = layer_instance_from_skinuniformity(p);
+    } else if (op == "channelmixerrgb") {
+      ChannelMixerRGBParams p = scratch.channelmixerrgb;
+      p.enabled = enabled;
+      li = layer_instance_from_channelmixer(p);
+    } else if (op == "colorequal") {
+      ColorEqualParams p = scratch.colorequal;
+      p.enabled = enabled;
+      li = layer_instance_from_colorequal(p);
+    } else if (op == "lut3d") {
+      Lut3DParams p = scratch.lut3d;
+      p.enabled = enabled;
+      li = layer_instance_from_lut3d(p);
+    }
+    if (!li.is_valid()) return;
+    li.enabled = enabled;
+    li.priority = inst;
+    li.multi_name = mname;
+    out_state.layers.push_back(std::move(li));
+  };
+  auto apply_record = [&](const JsonVal& jo, const std::string& ptr) {
+    const std::string op = jo.get_s("op", "");
+    if (layered_mode && layer_dag_op_supported(op)) lower_layer_record(jo, ptr);
+    else apply_op_obj(out_state, jo, ptr);
+  };
+
+    if (const auto* ops = root.get("ops"); ops && ops->is_arr()) {
     for (size_t i = 0; i < ops->arr.size(); ++i) {
       if (ops->arr[i].is_obj()) {
-        apply_op_obj(ops->arr[i], "/ops/" + std::to_string(i));
+        apply_record(ops->arr[i], "/ops/" + std::to_string(i));
       }
     }
   }
@@ -2764,11 +2919,19 @@ bool lower_edit_spec(const std::string& json_text,
       if (!p.is_obj()) continue;
       std::string action = p.get_s("action", "set");
       if (action == "set" || action == "add_instance" || action == "enable") {
-        apply_op_obj(p, "/patches/" + std::to_string(i));
+        apply_record(p, "/patches/" + std::to_string(i));
       } else if (action == "disable" || action == "remove") {
         const std::string op = p.get_s("op", "");
         const int32_t inst = p.get_i("instance", 0);
-        if (op == "exposure") {
+        const bool has_instance = p.get("instance") != nullptr;
+        if (layered_mode && layer_dag_op_supported(op)) {
+          out_state.layers.erase(
+              std::remove_if(out_state.layers.begin(), out_state.layers.end(),
+                             [&](const LayerInstance& l) {
+                               return l.op == op && (!has_instance || l.priority == inst);
+                             }),
+              out_state.layers.end());
+        } else if (op == "exposure") {
           out_state.exposure_instances.erase(
               std::remove_if(out_state.exposure_instances.begin(), out_state.exposure_instances.end(),
                              [inst](const ExposureParams& e) { return e.multi_priority == inst; }),
@@ -2796,6 +2959,22 @@ bool lower_edit_spec(const std::string& json_text,
           else if (op == "retouch") out_state.retouch.enabled = false;
       }
     }
+  }
+
+  if (layered_mode) {
+    out_state.exposure.enabled = false;
+    out_state.exposure_instances.clear();
+    out_state.toneequal.enabled = false;
+    out_state.toneequal_instances.clear();
+    out_state.colorbalancergb.enabled = false;
+    out_state.colorbalancergb_instances.clear();
+    out_state.channelmixerrgb.enabled = false;
+    out_state.colorequal.enabled = false;
+    out_state.lut3d.enabled = false;
+    out_state.curves.enabled = false;
+    out_state.colorslice.enabled = false;
+    out_state.skinuniformity.enabled = false;
+    layer_dag_validate(out_state.layers, out_state.diagnostics);
   }
 
   // Validate every enabled mask.raster reference resolves to a present & enabled
@@ -2830,7 +3009,10 @@ bool lower_edit_spec(const std::string& json_text,
     }
   };
   for (const auto& spec : op_specs()) {
-    if (!multi_instance_op(spec.op) && spec.mask && spec.enabled && *spec.enabled(out_state)) {
+    const std::string sop = spec.op ? std::string(spec.op) : std::string();
+    const bool dedicated = sop == "exposure" || sop == "toneequal" ||
+                           sop == "colorbalancergb" || sop == "rasterfile";
+    if (!dedicated && spec.mask && spec.enabled && *spec.enabled(out_state)) {
       check_raster_ref(spec.op, 0, *spec.mask(out_state));
     }
   }
@@ -2851,6 +3033,11 @@ bool lower_edit_spec(const std::string& json_text,
       if (cb.enabled) check_raster_ref("colorbalancergb", cb.multi_priority, cb.mask);
   } else if (out_state.colorbalancergb.enabled) {
     check_raster_ref("colorbalancergb", out_state.colorbalancergb.multi_priority, out_state.colorbalancergb.mask);
+  }
+  if (layered_mode) {
+    for (const auto& l : out_state.layers) {
+      if (l.enabled) check_raster_ref(l.op, l.priority, l.mask);
+    }
   }
 
   for (const auto& d : out_state.diagnostics) {

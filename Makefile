@@ -34,6 +34,8 @@ PY_SUITES_FAST := \
 	tests/test_p18_track_b_color.py \
 	tests/test_p18_track_c_scopes_softproof.py \
 	tests/test_p18_integrated.py \
+	tests/test_p19_track_b_layer_dag.py \
+	tests/test_p19_track_c_diff_grading.py \
 	tests/test_ci_and_comment_gate.py
 
 PY_SUITES_AI := \
@@ -56,7 +58,8 @@ PY_SUITES_AI := \
 	tests/test_v095_silicon_leap.py \
 	tests/test_p16_warm_ai_coreml.py \
 	tests/test_p16_tile_seams.py \
-	tests/test_p17_heterogeneous_overlap.py
+	tests/test_p17_heterogeneous_overlap.py \
+	tests/test_p19_track_a_fpn_cache.py
 
 PY_SUITES := $(PY_SUITES_FAST) $(PY_SUITES_AI)
 
