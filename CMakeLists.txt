@@ -181,7 +181,7 @@ add_library(blazingtable_core STATIC
   src/core/diff_grader.cpp
   src/core/json.h
   src/core/lut_loader.cpp
-  src/core/daemon.mm
+  src/studio/session_host.mm
   src/core/scene_intel.mm
   # P18 Track A — cross-photo sensor dust radar
   src/core/dust_radar.mm
