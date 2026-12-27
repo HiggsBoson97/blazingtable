@@ -301,8 +301,8 @@ std::vector<uint8_t> craft_entry(uint32_t version,
   std::memcpy(out.data() + 44, sha256, 32);
   std::memcpy(out.data() + 76, key, 32);
   if (version == 2 && out.size() >= 116) std::memcpy(out.data() + 108, &payload_offset, 8);
-  if (payload_offset + payload.size() <= out.size()) {
-    std::memcpy(out.data() + payload_offset, payload.data(), payload.size());
+  if (payload_offset <= out.size() && payload.size() <= out.size() - payload_offset) {
+    std::memcpy(out.data() + size_t(payload_offset), payload.data(), payload.size());
   }
   return out;
 }
@@ -1752,7 +1752,7 @@ def test_probe(tmp: Path) -> None:
     run_dir = tmp / "probe_run"
     run_dir.mkdir(parents=True, exist_ok=True)
     rc, out, err = run(["nice", "-n", "10", str(binary), str(run_dir)], timeout=600)
-    check("probe_exit_zero", rc == 0, err[-300:] or "rc=0")
+    check("probe_exit_zero", rc == 0, f"rc={rc}" + (f" {err[-300:]}" if err else ""))
     doc = json_strict(out, "probe")
     if not doc:
         return
@@ -1870,7 +1870,8 @@ def test_codec_probe(tmp: Path) -> None:
     if det:
         cmd.append(str(det))
     rc, out, err = run(cmd, timeout=900)
-    check("codec_probe_exit_zero", rc == 0, (err or out)[-300:] or "rc=0")
+    check("codec_probe_exit_zero", rc == 0,
+          f"rc={rc}" + (f" {(err or out)[-300:]}" if (err or out) else ""))
     doc = json_strict(out, "codec_probe")
     if not doc:
         return
