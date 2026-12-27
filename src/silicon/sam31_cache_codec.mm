@@ -71,7 +71,9 @@ void mix_file_meta(Digest128& d, const std::filesystem::path& p) {
   d.mix_u64(ec ? 0ull : uint64_t(mt.time_since_epoch().count()));
 }
 
-void compute_text_encoder_sig(const Sam31ModelPaths& paths, uint64_t& out_hi, uint64_t& out_lo) {
+}  // namespace
+
+void compute_text_encoder_sig_digest(const Sam31ModelPaths& paths, uint64_t& out_hi, uint64_t& out_lo) {
   namespace fs = std::filesystem;
   Digest128 d;
   d.mix_str("sam31_text_v1");
@@ -86,6 +88,24 @@ void compute_text_encoder_sig(const Sam31ModelPaths& paths, uint64_t& out_hi, ui
   out_hi = d.hi;
   out_lo = d.lo;
 }
+
+void ensure_text_encoder_sig(const Sam31ModelPaths& paths, Sam31TextSigCache& cache,
+                             uint64_t& out_hi, uint64_t& out_lo) {
+  if (cache.valid && cache.text_encoder_path == paths.text_encoder_mlmodelc &&
+      cache.bpe_vocab_path == paths.bpe_vocab_gz) {
+    out_hi = cache.hi;
+    out_lo = cache.lo;
+    return;
+  }
+  compute_text_encoder_sig_digest(paths, cache.hi, cache.lo);
+  cache.text_encoder_path = paths.text_encoder_mlmodelc;
+  cache.bpe_vocab_path = paths.bpe_vocab_gz;
+  cache.valid = true;
+  out_hi = cache.hi;
+  out_lo = cache.lo;
+}
+
+namespace {
 
 std::filesystem::path text_cache_file_path(uint64_t w_hi, uint64_t w_lo, const std::string& prompt) {
   Digest128 d;
@@ -388,10 +408,15 @@ bool apply_birefnet_mask_array(MLMultiArray* mask_arr,
 
 bool try_load_cached_text_from_disk(const Sam31ModelPaths& paths,
                                     const std::string& prompt,
-                                    CachedText& out_ct) {
+                                    CachedText& out_ct,
+                                    Sam31TextSigCache* sig_cache) {
   namespace fs = std::filesystem;
   uint64_t w_hi = 0, w_lo = 0;
-  compute_text_encoder_sig(paths, w_hi, w_lo);
+  if (sig_cache) {
+    ensure_text_encoder_sig(paths, *sig_cache, w_hi, w_lo);
+  } else {
+    compute_text_encoder_sig_digest(paths, w_hi, w_lo);
+  }
   const fs::path fpath = text_cache_file_path(w_hi, w_lo, prompt);
   std::error_code ec;
   if (!fs::is_regular_file(fpath, ec)) return false;
@@ -441,13 +466,18 @@ bool try_load_cached_text_from_disk(const Sam31ModelPaths& paths,
 void save_cached_text_to_disk(const Sam31ModelPaths& paths,
                               const std::string& prompt,
                               MLMultiArray* tf,
-                              MLMultiArray* tm_fp16) {
+                              MLMultiArray* tm_fp16,
+                              Sam31TextSigCache* sig_cache) {
   namespace fs = std::filesystem;
   Sam31TextCacheHeader hdr{};
   std::memcpy(hdr.magic, "BTTXTE01", 8);
   hdr.version = 1u;
   hdr.prompt_len = uint32_t(prompt.size());
-  compute_text_encoder_sig(paths, hdr.weights_hi, hdr.weights_lo);
+  if (sig_cache) {
+    ensure_text_encoder_sig(paths, *sig_cache, hdr.weights_hi, hdr.weights_lo);
+  } else {
+    compute_text_encoder_sig_digest(paths, hdr.weights_hi, hdr.weights_lo);
+  }
 
   std::vector<uint8_t> tf_bytes, tm_bytes;
   if (!pack_multiarray_contiguous(tf, tf_bytes, hdr.tf_rank, hdr.tf_dims, hdr.tf_dtype)) return;
@@ -488,41 +518,32 @@ void save_cached_text_to_disk(const Sam31ModelPaths& paths,
   if (ec) fs::remove(tmp, ec);
 }
 
-std::vector<std::pair<std::string, float>> fixed_prompts_for_mode(const std::string& mode) {
-  if (mode == "subject" || mode == "background") {
-    return {{"person", 0.35f}};
-  }
-  if (mode == "sky") {
-    return {{"sky", 0.35f}};
-  }
-  if (mode == "skin") {
-    return {
+const std::vector<std::pair<std::string, float>>& fixed_prompts_for_mode(const std::string& mode) {
+  static const std::vector<std::pair<std::string, float>> kEmpty{};
+  static const std::vector<std::pair<std::string, float>> kSubject{{"person", 0.35f}};
+  static const std::vector<std::pair<std::string, float>> kSky{{"sky", 0.35f}};
+  static const std::vector<std::pair<std::string, float>> kSkin{
       {"face", 0.35f}, {"hand", 0.30f}, {"fingers", 0.32f}, {"skin", 0.42f},
-      {"coat", 0.42f}, {"jacket", 0.42f}, {"collar", 0.40f}, {"glove", 0.30f},
-    };
-  }
-  if (mode == "hair") {
-    return {
+      {"coat", 0.42f}, {"jacket", 0.42f}, {"collar", 0.40f}, {"glove", 0.30f}};
+  static const std::vector<std::pair<std::string, float>> kHair{
       {"hair", 0.34f},
       {"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.32f}, {"cap", 0.36f}, {"hood", 0.32f},
-      {"face", 0.35f}, {"neck", 0.35f}, {"collar", 0.35f}, {"scarf", 0.35f}, {"coat", 0.35f}, {"jacket", 0.35f},
-    };
-  }
-  if (mode == "eyes") {
-    return {{"eye", 0.28f}};
-  }
-  if (mode == "teeth") {
-    return {{"teeth", 0.28f}};
-  }
-  if (mode == "clothes") {
-    return {
+      {"face", 0.35f}, {"neck", 0.35f}, {"collar", 0.35f}, {"scarf", 0.35f}, {"coat", 0.35f}, {"jacket", 0.35f}};
+  static const std::vector<std::pair<std::string, float>> kEyes{{"eye", 0.28f}};
+  static const std::vector<std::pair<std::string, float>> kTeeth{{"teeth", 0.28f}};
+  static const std::vector<std::pair<std::string, float>> kClothes{
       {"jacket", 0.35f}, {"coat", 0.35f}, {"shirt", 0.35f}, {"sweater", 0.35f},
       {"dress", 0.35f}, {"pants", 0.35f}, {"scarf", 0.35f},
       {"beanie", 0.30f}, {"knit cap", 0.32f}, {"hat", 0.38f}, {"cap", 0.38f},
-      {"person", 0.32f},
-    };
-  }
-  return {};
+      {"person", 0.32f}};
+  if (mode == "subject" || mode == "background") return kSubject;
+  if (mode == "sky") return kSky;
+  if (mode == "skin") return kSkin;
+  if (mode == "hair") return kHair;
+  if (mode == "eyes") return kEyes;
+  if (mode == "teeth") return kTeeth;
+  if (mode == "clothes") return kClothes;
+  return kEmpty;
 }
 
 }  // namespace sam31_detail

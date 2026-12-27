@@ -160,264 +160,7 @@ void box_blur_f32(const float* src, float* dst, uint32_t w, uint32_t h, int radi
   }
 }
 
-/// O(N) He-Sun-Tang 3-channel RGB Color Guided Filter with reusable scratch buffers & GCD striping.
-void guided_filter_rgb_f32(const float* guide_r,
-                           const float* guide_g,
-                           const float* guide_b,
-                           const float* p,
-                           float* out,
-                           uint32_t w,
-                           uint32_t h,
-                           int radius,
-                           float eps,
-                           PostProcScratch& sc) {
-  const size_t n = size_t(w) * h;
-  sc.mr.resize(n); sc.mg.resize(n); sc.mb.resize(n); sc.mp.resize(n);
-  sc.prod.resize(n);
-  sc.crr.resize(n); sc.crg.resize(n); sc.crb.resize(n);
-  sc.cgg.resize(n); sc.cgb.resize(n); sc.cbb.resize(n);
-  sc.crp.resize(n); sc.cgp.resize(n); sc.cbp.resize(n);
-  sc.ar.resize(n); sc.ag.resize(n); sc.ab.resize(n); sc.bval.resize(n);
-
-  box_blur_f32(guide_r, sc.mr.data(), w, h, radius, sc.tmp);
-  box_blur_f32(guide_g, sc.mg.data(), w, h, radius, sc.tmp);
-  box_blur_f32(guide_b, sc.mb.data(), w, h, radius, sc.tmp);
-  box_blur_f32(p, sc.mp.data(), w, h, radius, sc.tmp);
-
-  auto blur_prod = [&](const float* a, const float* b, std::vector<float>& dst) {
-    vDSP_vmul(a, 1, b, 1, sc.prod.data(), 1, n);
-    box_blur_f32(sc.prod.data(), dst.data(), w, h, radius, sc.tmp);
-  };
-  blur_prod(guide_r, guide_r, sc.crr);
-  blur_prod(guide_r, guide_g, sc.crg);
-  blur_prod(guide_r, guide_b, sc.crb);
-  blur_prod(guide_g, guide_g, sc.cgg);
-  blur_prod(guide_g, guide_b, sc.cgb);
-  blur_prod(guide_b, guide_b, sc.cbb);
-  blur_prod(guide_r, p, sc.crp);
-  blur_prod(guide_g, p, sc.cgp);
-  blur_prod(guide_b, p, sc.cbp);
-
-  const float *mr = sc.mr.data(), *mg = sc.mg.data(), *mb = sc.mb.data(), *mp = sc.mp.data();
-  const float *crr = sc.crr.data(), *crg = sc.crg.data(), *crb = sc.crb.data();
-  const float *cgg = sc.cgg.data(), *cgb = sc.cgb.data(), *cbb = sc.cbb.data();
-  const float *crp = sc.crp.data(), *cgp = sc.cgp.data(), *cbp = sc.cbp.data();
-  float *ar = sc.ar.data(), *ag = sc.ag.data(), *ab = sc.ab.data(), *bval = sc.bval.data();
-
-  auto solve_range = [&](size_t i0, size_t i1) {
-    for (size_t i = i0; i < i1; ++i) {
-      const float vrr = crr[i] - mr[i] * mr[i] + eps;
-      const float vrg = crg[i] - mr[i] * mg[i];
-      const float vrb = crb[i] - mr[i] * mb[i];
-      const float vgg = cgg[i] - mg[i] * mg[i] + eps;
-      const float vgb = cgb[i] - mg[i] * mb[i];
-      const float vbb = cbb[i] - mb[i] * mb[i] + eps;
-
-      const float vrp = crp[i] - mr[i] * mp[i];
-      const float vgp = cgp[i] - mg[i] * mp[i];
-      const float vbp = cbp[i] - mb[i] * mp[i];
-
-      const float i00 = vgg * vbb - vgb * vgb;
-      const float i01 = vrb * vgb - vrg * vbb;
-      const float i02 = vrg * vgb - vrb * vgg;
-      const float i11 = vrr * vbb - vrb * vrb;
-      const float i12 = vrb * vrg - vrr * vgb;
-      const float i22 = vrr * vgg - vrg * vrg;
-      const float det = vrr * i00 + vrg * i01 + vrb * i02;
-      const float inv_det = (std::fabs(det) > 1e-12f) ? (1.0f / det) : 0.0f;
-
-      const float a_r = (i00 * vrp + i01 * vgp + i02 * vbp) * inv_det;
-      const float a_g = (i01 * vrp + i11 * vgp + i12 * vbp) * inv_det;
-      const float a_b = (i02 * vrp + i12 * vgp + i22 * vbp) * inv_det;
-      ar[i] = a_r;
-      ag[i] = a_g;
-      ab[i] = a_b;
-      bval[i] = mp[i] - a_r * mr[i] - a_g * mg[i] - a_b * mb[i];
-    }
-  };
-  const bool parallel = (n >= 65536u);
-  dispatch_queue_t q = parallel ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) : nullptr;
-  if (parallel) {
-    const size_t chunks = 8u;
-    const size_t per = (n + chunks - 1u) / chunks;
-    dispatch_apply(chunks, q, ^(size_t c) {
-      const size_t i0 = c * per;
-      const size_t i1 = std::min(n, i0 + per);
-      if (i0 < i1) solve_range(i0, i1);
-    });
-  } else {
-    solve_range(0u, n);
-  }
-
-  // WHY: mr/mg/mb/mp are dead after solve_range, so they are reused as mar/mag/mab/mbval.
-  box_blur_f32(ar, sc.mr.data(), w, h, radius, sc.tmp);
-  box_blur_f32(ag, sc.mg.data(), w, h, radius, sc.tmp);
-  box_blur_f32(ab, sc.mb.data(), w, h, radius, sc.tmp);
-  box_blur_f32(bval, sc.mp.data(), w, h, radius, sc.tmp);
-
-  const float *mar = sc.mr.data(), *mag = sc.mg.data(), *mab = sc.mb.data(), *mbval = sc.mp.data();
-  auto apply_range = [&](size_t i0, size_t i1) {
-    for (size_t i = i0; i < i1; ++i) {
-      out[i] = clamp01(mar[i] * guide_r[i] + mag[i] * guide_g[i] + mab[i] * guide_b[i] + mbval[i]);
-    }
-  };
-  if (parallel) {
-    const size_t chunks = 8u;
-    const size_t per = (n + chunks - 1u) / chunks;
-    dispatch_apply(chunks, q, ^(size_t c) {
-      const size_t i0 = c * per;
-      const size_t i1 = std::min(n, i0 + per);
-      if (i0 < i1) apply_range(i0, i1);
-    });
-  } else {
-    apply_range(0u, n);
-  }
-}
-
-/// Fast confidence-weighted Joint Bilateral filter on 288->1024 boundary bands.
-/// Precomputes spatial Gaussian LUT, confidence-weight LUT, and color-Gaussian LUT
-/// (zero per-tap std::pow / std::exp) and parallelizes rows via GCD dispatch_apply.
-void joint_bilateral_conf_band_f32(const std::vector<float>& gr,
-                                   const std::vector<float>& gg,
-                                   const std::vector<float>& gb,
-                                   const std::vector<uint8_t>& active,
-                                   std::vector<float>& mask,
-                                   uint32_t w,
-                                   uint32_t h,
-                                   int rad,
-                                   int step,
-                                   float sig_c,
-                                   float sig_s,
-                                   float conf_gamma,
-                                   PostProcScratch& sc) {
-  const size_t n = size_t(w) * h;
-  sc.jbf_out.resize(n);
-  std::memcpy(sc.jbf_out.data(), mask.data(), n * sizeof(float));
-  sc.jbf_cw.resize(n);
-
-  constexpr int kCwBins = 4096;
-  std::array<float, kCwBins + 1> cw_lut;
-  for (int k = 0; k <= kCwBins; ++k) {
-    const float m = float(k) / float(kCwBins);
-    cw_lut[k] = 0.08f + 0.92f * std::pow(std::fabs(2.0f * m - 1.0f), conf_gamma);
-  }
-  const float* mask_ptr = mask.data();
-  float* cw_ptr = sc.jbf_cw.data();
-  const float* cw_lut_ptr = cw_lut.data();
-
-  const bool parallel = (n >= 65536u);
-  dispatch_queue_t q = parallel ? dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) : nullptr;
-  auto fill_cw = [&](size_t i0, size_t i1) {
-    for (size_t i = i0; i < i1; ++i) {
-      const float m = clamp01(mask_ptr[i]);
-      const float f = m * float(kCwBins);
-      const int idx = std::min(kCwBins - 1, int(f));
-      const float frac = f - float(idx);
-      cw_ptr[i] = cw_lut_ptr[idx] + frac * (cw_lut_ptr[idx + 1] - cw_lut_ptr[idx]);
-    }
-  };
-  if (parallel) {
-    const size_t chunks = 8u;
-    const size_t per = (n + chunks - 1u) / chunks;
-    dispatch_apply(chunks, q, ^(size_t c) {
-      const size_t i0 = c * per;
-      const size_t i1 = std::min(n, i0 + per);
-      if (i0 < i1) fill_cw(i0, i1);
-    });
-  } else {
-    fill_cw(0u, n);
-  }
-
-  const float ic2 = -0.5f / std::max(sig_c * sig_c, 1e-6f);
-  const float is2 = -0.5f / std::max(sig_s * sig_s, 1e-6f);
-  const float d2_max = std::min(3.0f, 20.0f / std::max(-ic2, 1e-6f));
-  constexpr int kColBins = 4096;
-  const float d2_step = d2_max / float(kColBins);
-  const float inv_d2_step = float(kColBins) / d2_max;
-  std::array<float, kColBins + 1> color_lut;
-  for (int k = 0; k < kColBins; ++k) {
-    color_lut[k] = std::exp((float(k) * d2_step) * ic2);
-  }
-  color_lut[kColBins] = 0.0f;
-
-  struct JbfTap {
-    int dx;
-    int dy;
-    ptrdiff_t offset;
-    float sw;
-  };
-  std::vector<JbfTap> taps;
-  const int span = (2 * rad) / std::max(step, 1) + 1;
-  taps.reserve(size_t(span) * span);
-  for (int dy = -rad; dy <= rad; dy += step) {
-    const float dy2 = float(dy * dy);
-    for (int dx = -rad; dx <= rad; dx += step) {
-      taps.push_back({dx, dy, ptrdiff_t(dy) * ptrdiff_t(w) + ptrdiff_t(dx),
-                      std::exp((float(dx * dx) + dy2) * is2)});
-    }
-  }
-
-  const int iw = int(w);
-  const int ih = int(h);
-  const float *gr_ptr = gr.data(), *gg_ptr = gg.data(), *gb_ptr = gb.data();
-  const uint8_t* act_ptr = active.data();
-  float* out_ptr = sc.jbf_out.data();
-  const JbfTap* tap_ptr = taps.data();
-  const size_t n_taps = taps.size();
-  const float* col_lut_ptr = color_lut.data();
-
-  auto process_rows = [&](int y0, int y1) {
-    for (int y = y0; y < y1; ++y) {
-      const bool y_interior = (y >= rad && y < ih - rad);
-      const size_t row_base = size_t(y) * w;
-      for (int x = 0; x < iw; ++x) {
-        const size_t i = row_base + size_t(x);
-        if (!act_ptr[i]) continue;
-        const float r0 = gr_ptr[i], g0 = gg_ptr[i], b0 = gb_ptr[i];
-        float num = 0.0f;
-        float den = 0.0f;
-        auto accum_tap = [&](size_t j, float sw) {
-          const float dr = gr_ptr[j] - r0;
-          const float dg = gg_ptr[j] - g0;
-          const float db = gb_ptr[j] - b0;
-          const float d2 = dr * dr + dg * dg + db * db;
-          if (d2 >= d2_max) return;
-          const float fidx = d2 * inv_d2_step;
-          const int idx = std::min(kColBins - 1, int(fidx));
-          const float frac = fidx - float(idx);
-          const float cw_exp = col_lut_ptr[idx] + frac * (col_lut_ptr[idx + 1] - col_lut_ptr[idx]);
-          const float wt = cw_ptr[j] * sw * cw_exp;
-          num += wt * mask_ptr[j];
-          den += wt;
-        };
-        if (y_interior && x >= rad && x < iw - rad) {
-          for (size_t t = 0; t < n_taps; ++t) {
-            accum_tap(size_t(ptrdiff_t(i) + tap_ptr[t].offset), tap_ptr[t].sw);
-          }
-        } else {
-          for (size_t t = 0; t < n_taps; ++t) {
-            const int yy = std::clamp(y + tap_ptr[t].dy, 0, ih - 1);
-            const int xx = std::clamp(x + tap_ptr[t].dx, 0, iw - 1);
-            accum_tap(size_t(yy) * w + size_t(xx), tap_ptr[t].sw);
-          }
-        }
-        out_ptr[i] = num / std::max(den, 1e-8f);
-      }
-    }
-  };
-  if (parallel && ih >= 16) {
-    const int chunks = std::min(8, ih);
-    const int rows_per = (ih + chunks - 1) / chunks;
-    dispatch_apply(size_t(chunks), q, ^(size_t c) {
-      const int y0 = int(c) * rows_per;
-      const int y1 = std::min(ih, y0 + rows_per);
-      if (y0 < y1) process_rows(y0, y1);
-    });
-  } else {
-    process_rows(0, ih);
-  }
-  mask.swap(sc.jbf_out);
-}
+// HW: guided filter + joint bilateral band refinement live in src/metal/sam31_postprocess_fp32.metal.
 
 void build_rgb_guide_f32(const uint8_t* px,
                          uint32_t src_w,
@@ -486,23 +229,21 @@ void suppress_oof_non_biref_hair_silhouettes(const std::vector<float>& gr,
     luma[i] = 0.299f * gr[i] + 0.587f * gg[i] + 0.114f * gb[i];
   }
   box_blur_f32(luma, lsmooth, kBiRefSize, kBiRefSize, 2, sc.tmp);
-  std::vector<uint8_t> vis(N, 0);
-  std::vector<size_t> comp;
-  std::vector<float> grads;
+  sc.vis.assign(N, 0);
+  uint8_t* vis = sc.vis.data();
+  std::vector<size_t>& comp = sc.comp;
+  std::vector<float>& grads = sc.grads;
   const int w = int(kBiRefSize);
   for (uint32_t y = 0; y < kBiRefSize; ++y) {
     for (uint32_t x = 0; x < kBiRefSize; ++x) {
       const size_t idx = size_t(y) * kBiRefSize + x;
       if (vis[idx] || mask_1024[idx] < 0.25f) continue;
-      std::queue<size_t> q;
-      q.push(idx);
-      vis[idx] = 1;
       comp.clear();
+      comp.push_back(idx);
+      vis[idx] = 1;
       float br_max = 0.0f;
-      while (!q.empty()) {
-        const size_t cur = q.front();
-        q.pop();
-        comp.push_back(cur);
+      for (size_t head = 0; head < comp.size(); ++head) {
+        const size_t cur = comp[head];
         if (biref_1024[cur] > br_max) br_max = biref_1024[cur];
         const int cx = int(cur % kBiRefSize);
         const int cy = int(cur / kBiRefSize);
@@ -514,7 +255,7 @@ void suppress_oof_non_biref_hair_silhouettes(const std::vector<float>& gr,
           const size_t nidx = size_t(ny) * kBiRefSize + size_t(nx);
           if (!vis[nidx] && mask_1024[nidx] >= 0.25f) {
             vis[nidx] = 1;
-            q.push(nidx);
+            comp.push_back(nidx);
           }
         }
       }
@@ -573,19 +314,29 @@ MLMultiArray* make_sam31_image_array(const uint8_t* px,
   const float scale_y = float(src_h) / float(kSamImgSize);
   constexpr float kNorm = 2.0f / 255.0f;
 
-  std::vector<uint32_t> x0_lut(kSamImgSize), x1_lut(kSamImgSize);
-  std::vector<float> fx_lut(kSamImgSize);
-  for (uint32_t dx = 0; dx < kSamImgSize; ++dx) {
-    const float sx = std::clamp((float(dx) + 0.5f) * scale_x - 0.5f, 0.0f, float(src_w - 1u));
-    const uint32_t x0 = uint32_t(std::floor(sx));
-    x0_lut[dx] = x0;
-    x1_lut[dx] = std::min(x0 + 1u, src_w - 1u);
-    fx_lut[dx] = sx - float(x0);
+  // WHY: horizontal bilinear LUT depends only on src_w; keep it in a thread-local
+  // WHY: slot so per-frame preprocessing allocates nothing.
+  struct SamImageLut {
+    uint32_t src_w = 0;
+    std::array<uint32_t, kSamImgSize> x0{};
+    std::array<uint32_t, kSamImgSize> x1{};
+    std::array<float, kSamImgSize> fx{};
+  };
+  static thread_local SamImageLut lut;
+  if (lut.src_w != src_w) {
+    for (uint32_t dx = 0; dx < kSamImgSize; ++dx) {
+      const float sx = std::clamp((float(dx) + 0.5f) * scale_x - 0.5f, 0.0f, float(src_w - 1u));
+      const uint32_t x0 = uint32_t(std::floor(sx));
+      lut.x0[dx] = x0;
+      lut.x1[dx] = std::min(x0 + 1u, src_w - 1u);
+      lut.fx[dx] = sx - float(x0);
+    }
+    lut.src_w = src_w;
   }
 
-  const uint32_t* x0_ptr = x0_lut.data();
-  const uint32_t* x1_ptr = x1_lut.data();
-  const float* fx_ptr = fx_lut.data();
+  const uint32_t* x0_ptr = lut.x0.data();
+  const uint32_t* x1_ptr = lut.x1.data();
+  const float* fx_ptr = lut.fx.data();
   const uint32_t chunks = 8u;
   const uint32_t rows_per = (kSamImgSize + chunks - 1u) / chunks;
   dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
@@ -653,19 +404,27 @@ CVPixelBufferRef make_birefnet_pixelbuffer(const uint8_t* px,
   const float scale_x = float(src_w) / float(kBiRefSize);
   const float scale_y = float(src_h) / float(kBiRefSize);
 
-  std::vector<uint32_t> x0_lut(kBiRefSize), x1_lut(kBiRefSize);
-  std::vector<float> fx_lut(kBiRefSize);
-  for (uint32_t dx = 0; dx < kBiRefSize; ++dx) {
-    const float sx = std::clamp((float(dx) + 0.5f) * scale_x - 0.5f, 0.0f, float(src_w - 1u));
-    const uint32_t x0 = uint32_t(std::floor(sx));
-    x0_lut[dx] = x0;
-    x1_lut[dx] = std::min(x0 + 1u, src_w - 1u);
-    fx_lut[dx] = sx - float(x0);
+  struct SamBirefLut {
+    uint32_t src_w = 0;
+    std::array<uint32_t, kBiRefSize> x0{};
+    std::array<uint32_t, kBiRefSize> x1{};
+    std::array<float, kBiRefSize> fx{};
+  };
+  static thread_local SamBirefLut lut;
+  if (lut.src_w != src_w) {
+    for (uint32_t dx = 0; dx < kBiRefSize; ++dx) {
+      const float sx = std::clamp((float(dx) + 0.5f) * scale_x - 0.5f, 0.0f, float(src_w - 1u));
+      const uint32_t x0 = uint32_t(std::floor(sx));
+      lut.x0[dx] = x0;
+      lut.x1[dx] = std::min(x0 + 1u, src_w - 1u);
+      lut.fx[dx] = sx - float(x0);
+    }
+    lut.src_w = src_w;
   }
 
-  const uint32_t* x0_ptr = x0_lut.data();
-  const uint32_t* x1_ptr = x1_lut.data();
-  const float* fx_ptr = fx_lut.data();
+  const uint32_t* x0_ptr = lut.x0.data();
+  const uint32_t* x1_ptr = lut.x1.data();
+  const float* fx_ptr = lut.fx.data();
   const uint32_t chunks = 8u;
   const uint32_t rows_per = (kBiRefSize + chunks - 1u) / chunks;
   dispatch_apply(chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {

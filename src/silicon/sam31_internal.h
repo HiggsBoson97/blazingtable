@@ -1,10 +1,11 @@
 #pragma once
 
 /// Private shared surface of the SAM 3.1 + BiRefNet v2 mask engine split:
-///   sam31_tensor_utils.mm  — image/tensor math, resize, normalization, preprocessing
+///   sam31_tensor_utils.mm  — image/tensor preprocessing, guides, resize/normalization
 ///   sam31_cache_codec.mm   — text / FPN / BiRefNet cache (de)serialization
 ///   sam31_models.mm        — model paths, validation and lease acquisition
-///   sam31_mask_engine.mm   — Impl inference orchestration + public facade
+///   sam31_mask_engine.mm   — Impl inference orchestration + Metal postprocess facade
+///   src/metal/sam31_postprocess_fp32.metal — precompiled Metal 4 FP32 postprocess kernels
 /// Dependencies point one way: orchestration -> leaves. Nothing here changes the
 /// CoreML contract (strictly MLComputeUnitsCPUAndGPU, SAM3.1 + BiRefNet v2 only).
 
@@ -12,6 +13,8 @@
 #include "silicon/clip_bpe_tokenizer.h"
 #include "silicon/sam31_mask_engine.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -51,22 +54,50 @@ inline float fast_sigmoid(float x) {
   return 1.0f / (1.0f + std::exp(-c));
 }
 
+/// Sub-stage timings of one mask computation (ms), filled under the engine lock.
+struct Sam31Timings {
+  double disk_reconstruct_ms = 0.0;
+  double text_disk_cache_ms = 0.0;
+  double text_live_ms = 0.0;
+  bool text_disk_cache_hit = false;
+  bool text_mem_cache_hit = false;
+  double detector_ms = 0.0;
+  double decode_union_ms = 0.0;
+  double work_mask_ms = 0.0;
+  bool work_mask_gpu = false;
+  double edge_band_ms = 0.0;
+  double refine_ms = 0.0;
+  double guide_build_ms = 0.0;
+  double coarse_blur_ms = 0.0;
+  double jbf_ms = 0.0;
+  double guided_ms = 0.0;
+  double gate_ms = 0.0;
+  double feather_ms = 0.0;
+  double resize_rotate_ms = 0.0;
+  double gpu_upload_ms = 0.0;
+  double postprocess_ms = 0.0;
+  double metal_prepare_ms = 0.0;
+  bool metal_postprocess = false;
+};
+
+/// Cached digest of the TextEncoder bundle + BPE vocab; invalidated by path change.
+struct Sam31TextSigCache {
+  std::string text_encoder_path;
+  std::string bpe_vocab_path;
+  uint64_t hi = 0;
+  uint64_t lo = 0;
+  bool valid = false;
+};
+
 struct PostProcScratch {
   std::vector<float> tmp;
-  std::vector<float> mr, mg, mb, mp;
-  std::vector<float> prod;
-  std::vector<float> crr, crg, crb, cgg, cgb, cbb, crp, cgp, cbp;
-  std::vector<float> ar, ag, ab, bval;
+  std::vector<float> ar, ag;
   std::vector<float> gr, gg, gb;
-  std::vector<float> gf_out;
-  std::vector<float> coarse_support;
-  std::vector<uint8_t> active;
-  std::vector<float> jbf_out;
-  std::vector<float> jbf_cw;
   std::vector<float> sig_neg;
   std::vector<float> sig_exp;
-  std::vector<float> edge_row_min;
-  std::vector<float> edge_row_max;
+  std::vector<uint8_t> vis;
+  std::vector<size_t> comp;
+  std::vector<float> grads;
 };
 
 struct CachedText {
@@ -77,7 +108,6 @@ struct CachedText {
 struct CachedPromptQuery {
   uint32_t q = 0;
   float score = 0.0f;
-  std::vector<float> prob_288;
   std::vector<__fp16> raw_f16;
   std::vector<float> raw_f32;
 };
@@ -133,16 +163,9 @@ struct CachedTensorRecord {
 };
 
 /// --- sam31_tensor_utils.mm ---
-void vectorized_fast_sigmoid_from_neg(const float* neg_clamped, float* out, size_t n, std::vector<float>& scratch_exp);
 void vectorized_fast_sigmoid_inplace(float* data, size_t n, std::vector<float>& scratch_neg, std::vector<float>& scratch_exp);
 uint64_t hash_frame_u8(const uint8_t* px, uint32_t w, uint32_t h, uint32_t channels, bool is_bgra);
 void box_blur_f32(const float* src, float* dst, uint32_t w, uint32_t h, int radius, std::vector<float>& tmp);
-void guided_filter_rgb_f32(const float* guide_r, const float* guide_g, const float* guide_b, const float* p,
-                           float* out, uint32_t w, uint32_t h, int radius, float eps, PostProcScratch& sc);
-void joint_bilateral_conf_band_f32(const std::vector<float>& gr, const std::vector<float>& gg,
-                                   const std::vector<float>& gb, const std::vector<uint8_t>& active,
-                                   std::vector<float>& mask, uint32_t w, uint32_t h, int rad, int step,
-                                   float sig_c, float sig_s, float conf_gamma, PostProcScratch& sc);
 void build_rgb_guide_f32(const uint8_t* px, uint32_t src_w, uint32_t src_h, uint32_t channels, bool is_bgra,
                          uint32_t dst_w, uint32_t dst_h, std::vector<float>& out_r, std::vector<float>& out_g,
                          std::vector<float>& out_b);
@@ -152,7 +175,7 @@ void suppress_oof_non_biref_hair_silhouettes(const std::vector<float>& gr, const
 MLMultiArray* make_sam31_image_array(const uint8_t* px, uint32_t src_w, uint32_t src_h, uint32_t channels,
                                      bool is_bgra, std::string& err);
 CVPixelBufferRef make_birefnet_pixelbuffer(const uint8_t* px, uint32_t src_w, uint32_t src_h, uint32_t channels,
-                                           bool is_bgra, std::string& err);
+                            bool is_bgra, std::string& err);
 MLMultiArray* cast_text_mask_to_fp16(MLMultiArray* src, std::string& err);
 bool unpack_fpn_l2norm_hwc(MLMultiArray* arr, uint32_t H, uint32_t W, std::vector<float>& out_hwc, std::string& err);
 void l2_normalize_256(float proto[kSamFpnC]);
@@ -164,6 +187,9 @@ void compute_cosine_map(const std::vector<float>& hwc, uint32_t H, uint32_t W, c
                         std::vector<float>& out_sim);
 
 /// --- sam31_cache_codec.mm ---
+void compute_text_encoder_sig_digest(const Sam31ModelPaths& paths, uint64_t& out_hi, uint64_t& out_lo);
+void ensure_text_encoder_sig(const Sam31ModelPaths& paths, Sam31TextSigCache& cache,
+                             uint64_t& out_hi, uint64_t& out_lo);
 std::string compute_feature_encoder_version(const std::string& mlmodelc_path, const char* tag);
 bool serialize_tensor_records(const std::vector<std::pair<std::string, MLMultiArray*>>& tensors,
                               std::vector<uint8_t>& out);
@@ -171,10 +197,11 @@ bool parse_tensor_records(const std::vector<uint8_t>& payload, std::vector<Cache
 MLMultiArray* multiarray_from_record(const CachedTensorRecord& rec);
 bool apply_birefnet_mask_array(MLMultiArray* mask_arr, std::vector<float>& out_1024, PostProcScratch& scratch,
                                std::string& err);
-bool try_load_cached_text_from_disk(const Sam31ModelPaths& paths, const std::string& prompt, CachedText& out_ct);
+bool try_load_cached_text_from_disk(const Sam31ModelPaths& paths, const std::string& prompt, CachedText& out_ct,
+                                    Sam31TextSigCache* sig_cache = nullptr);
 void save_cached_text_to_disk(const Sam31ModelPaths& paths, const std::string& prompt, MLMultiArray* tf,
-                              MLMultiArray* tm_fp16);
-std::vector<std::pair<std::string, float>> fixed_prompts_for_mode(const std::string& mode);
+                              MLMultiArray* tm_fp16, Sam31TextSigCache* sig_cache = nullptr);
+const std::vector<std::pair<std::string, float>>& fixed_prompts_for_mode(const std::string& mode);
 
 /// --- sam31_models.mm ---
 std::string model_not_installed_error(const std::string& model_id, const std::string& task,
