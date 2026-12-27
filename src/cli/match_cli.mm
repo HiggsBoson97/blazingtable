@@ -1,10 +1,9 @@
 #include "cli/cli.h"
+#include "cli/cli_parse.h"
 
 #include "core/btgrade_codec.h"
 #include "core/diff_grader.h"
 
-#include <cctype>
-#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -74,26 +73,6 @@ std::string json_string(const std::string& s) {
 
 float fmt_finite(float v) { return std::isfinite(v) ? v : 0.0f; }
 
-bool parse_strict_double(const char* s, double& out) {
-  if (!s || !*s || std::isspace(static_cast<unsigned char>(*s))) return false;
-  errno = 0;
-  char* end = nullptr;
-  const double v = std::strtod(s, &end);
-  if (end == s || *end != '\0' || errno == ERANGE || !std::isfinite(v)) return false;
-  out = v;
-  return true;
-}
-
-bool parse_strict_long(const char* s, long& out) {
-  if (!s || !*s || std::isspace(static_cast<unsigned char>(*s))) return false;
-  errno = 0;
-  char* end = nullptr;
-  const long v = std::strtol(s, &end, 10);
-  if (end == s || *end != '\0' || errno == ERANGE) return false;
-  out = v;
-  return true;
-}
-
 }  // namespace
 
 int run_match(int argc, char** argv) {
@@ -146,8 +125,8 @@ int run_match(int argc, char** argv) {
     } else if (a == "--max-dim") {
       const char* v = need("--max-dim");
       if (!v) return kExitUsage;
-      long l = 0;
-      if (!parse_strict_long(v, l) || l < 0 || l > 4294967295L) {
+      uint32_t md = 0;
+      if (!parse_strict_u32(v, md)) {
         const std::string msg = "--max-dim requires a non-negative integer";
         std::fprintf(stderr, "blazingtable match: %s\n", msg.c_str());
         if (json_out) {
@@ -155,12 +134,12 @@ int run_match(int argc, char** argv) {
         }
         return kExitUsage;
       }
-      opts.analysis_long_edge = uint32_t(l);
+      opts.analysis_long_edge = md;
     } else if (a == "--iters") {
       const char* v = need("--iters");
       if (!v) return kExitUsage;
-      long l = 0;
-      if (!parse_strict_long(v, l) || l < -2147483647L - 1L || l > 2147483647L) {
+      int64_t it = 0;
+      if (!parse_strict_i64_range(v, -2147483647LL - 1LL, 2147483647LL, it)) {
         const std::string msg = "--iters requires an integer";
         std::fprintf(stderr, "blazingtable match: %s\n", msg.c_str());
         if (json_out) {
@@ -168,7 +147,7 @@ int run_match(int argc, char** argv) {
         }
         return kExitUsage;
       }
-      opts.max_iters = int32_t(l);
+      opts.max_iters = int32_t(it);
     } else if (a == "--no-temperature") {
       opts.solve_temperature = false;
     } else if (a == "--no-curves") {
@@ -224,6 +203,25 @@ int run_match(int argc, char** argv) {
     return code;
   }
 
+  // WHY: an ops envelope that is not the declared {"ops":[...]} wrapper means the
+  // WHY: solver produced nothing parseable — reporting "ok" with an empty grade
+  // WHY: would hand the caller a silently unsolved solve, so it fails loud before
+  // WHY: any grade is written.
+  const bool ops_wrapped = res.ops_json.size() >= 9 &&
+                           res.ops_json.rfind("{\"ops\":[", 0) == 0 &&
+                           res.ops_json.back() == '}';
+  if (!ops_wrapped) {
+    const std::string msg =
+        "INVERSE_GRADE_OPS_ENVELOPE: solver ops payload is not a {\"ops\":[...]} object";
+    std::fprintf(stderr, "blazingtable match: %s\n", msg.c_str());
+    if (json_out) {
+      std::printf("{\"ok\":false,\"code\":\"INVERSE_GRADE_OPS_ENVELOPE\",\"error\":%s}\n",
+                  json_string(msg).c_str());
+    }
+    return kExitFailure;
+  }
+  const std::string ops_array = res.ops_json.substr(7, res.ops_json.size() - 8);
+
   bool wrote_grade = false;
   if (!out_grade.empty()) {
     bt::BtGradeMeta meta = bt::make_btgrade_meta(res.source_info, out_grade, 95, 16);
@@ -246,11 +244,6 @@ int run_match(int argc, char** argv) {
   const float before = fmt_finite(res.before_de00);
   const float after = fmt_finite(res.after_de00);
   const float reduction = (before > 1e-4f) ? (before - after) / before * 100.0f : 0.0f;
-  const std::string ops_array =
-      (res.ops_json.size() >= 9 && res.ops_json.rfind("{\"ops\":[", 0) == 0 &&
-       res.ops_json.back() == '}')
-          ? res.ops_json.substr(7, res.ops_json.size() - 8)
-          : std::string("[]");
   const double solve_ms = std::isfinite(res.solve_ms) ? res.solve_ms : 0.0;
 
   if (json_out) {

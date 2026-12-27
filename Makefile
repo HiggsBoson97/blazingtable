@@ -36,6 +36,7 @@ PY_SUITES_FAST := \
 	tests/test_p18_integrated.py \
 	tests/test_p19_track_b_layer_dag.py \
 	tests/test_p19_track_c_diff_grading.py \
+	tests/test_p20_metamorphic_fuzz.py \
 	tests/test_ci_and_comment_gate.py
 
 PY_SUITES_AI := \
