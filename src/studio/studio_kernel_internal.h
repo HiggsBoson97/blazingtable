@@ -17,6 +17,7 @@
 #include "core/module_catalog.h"
 #include "core/scene_intel.h"
 #include "core/time_util.h"
+#include "core/version.h"
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"

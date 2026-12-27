@@ -158,7 +158,19 @@ bool StudioKernel::scope_metrics(ScopeMetrics& out) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   auto it = impl_->docs.find(impl_->last_rendered_doc);
   if (it == impl_->docs.end() || !it->second->engine) return false;
-  return it->second->engine->scope_metrics(out);
+  if (!it->second->engine->scope_metrics(out)) return false;
+  // WHY: these GPU metric floats cross the Swift/JSON boundary (Scopes inspector); a
+  /// non-finite or negative value would serialise as invalid JSON or draw a NaN path in
+  /// SwiftUI, so the façade reports the metrics as unavailable under the no-NaN/Inf
+  /// contract instead of handing garbage to the UI.
+  const float metrics[7] = {out.vectorscope_skin_line_pct, out.vectorscope_mean_hue_deg,
+                           out.vectorscope_mean_chroma, out.gamut_out_of_gamut_pct,
+                           out.luma_min, out.luma_p50, out.luma_max};
+  for (int i = 0; i < 7; ++i) {
+    const float v = metrics[i];
+    if (!std::isfinite(v) || v < 0.0f || v > 1.0e6f) return false;
+  }
+  return true;
 }
 
 std::string StudioKernel::describe_json() const {
