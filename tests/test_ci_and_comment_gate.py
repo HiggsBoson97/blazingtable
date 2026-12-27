@@ -250,5 +250,91 @@ class EndToEndCliTests(unittest.TestCase):
             self.assertIn("COMMENT_GATE FAIL", proc.stdout)
 
 
+
+class ColdReviewRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = make_repo(Path(self.tmp.name))
+        commit(self.repo, {"src/a.cpp": "void f() {\n}\n", "src/core/x.h": "int x;\n"}, "base")
+        run_git(self.repo, "checkout", "-qb", "feature")
+
+    def gate(self, *args):
+        return run_cli(self.repo, "scripts/check_comment_gate.py", *args)
+
+    def test_bad_refs(self):
+        for base in ("", "nonexistent"):
+            with self.subTest(base=base):
+                self.assertEqual(self.gate("--base", base).returncode, 1)
+
+    def test_hunk_content(self):
+        cases = [("src/a.cpp", "void f() {\n++x;\n// increment counter\n}\n", 3),
+                 ("src/new.cpp", "int a;\n++a;\n// increment counter\n", 3),
+                 ("src/raw.cpp", 'const char* s = R"(\n++ fake\n)";\n// increment counter\n', 4)]
+        commit(self.repo, {p: text for p, text, _ in cases}, "hunks")
+        result = self.gate("--base", "main")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for path, _, line in cases:
+            self.assertIn(f"{path}:{line}:", result.stdout)
+
+    def test_special_paths(self):
+        paths = ['src/café.cpp', 'src/a"b.cpp', 'src/q".cpp ', 'src/t.cpp ']
+        commit(self.repo, {p: "// increment counter\n" for p in paths}, "paths")
+        result = self.gate("--base", "main")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for path in paths:
+            self.assertIn(f"{path}:1:", result.stdout)
+
+    def test_rename_keeps_source_tier(self):
+        (self.repo / "docs").mkdir()
+        run_git(self.repo, "mv", "src/core/x.h", "docs/x.md")
+        run_git(self.repo, "commit", "-qm", "rename")
+        result = run_cli(self.repo, "scripts/check_ci_tier.py", "--base", "main", "--event", "pull_request")
+        self.assertIn("CI_TIER=2", result.stdout)
+
+    def test_unsafe_paths(self):
+        for p in ("design_system/../src/core/types.h", "scripts/../src/core/foo.txt",
+                  "design_system/../../.github/workflows/ci.yml", r"design_system\..\src\x.cpp"):
+            with self.subTest(path=p):
+                self.assertEqual(check_ci_tier.classify_path(p), 2)
+
+    def test_python_lexer_lines(self):
+        for n, char in enumerate(("\u2028", "\f")):
+            with self.subTest(char=char):
+                path = f"scripts/u{n}.py"
+                commit(self.repo, {path: f'x = """a{char}b"""\n# increment counter\n'}, "python")
+                result = self.gate("--base", "main")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"{path}:2:", result.stdout)
+
+    def test_committed_content_not_worktree(self):
+        commit(self.repo, {"src/a.cpp": "// increment counter\n"}, "violation")
+        (self.repo / "src/a.cpp").write_text("// WHY: clean\n")
+        result = self.gate("--base", "main", "--head", "HEAD")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("src/a.cpp:1:", result.stdout)
+
+    def test_bare_cr_fails_closed(self):
+        commit(self.repo, {"scripts/cr.py": "x=1\r# increment counter\n"}, "bare cr")
+        result = self.gate("--base", "main")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("bare CR", result.stdout)
+
+    def test_non_utf8_non_code_diff(self):
+        (self.repo / "README.md").write_bytes(b"caf\xe9\n")
+        run_git(self.repo, "add", "README.md")
+        run_git(self.repo, "commit", "-qm", "non utf8")
+        run_git(self.repo, "branch", "newbase")
+        (self.repo / "README.md").write_text("replacement\n")
+        run_git(self.repo, "add", "README.md")
+        run_git(self.repo, "commit", "-qm", "replace")
+        result = self.gate("--base", "newbase")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_coding_cookie(self):
+        commit(self.repo, {"scripts/cookie.py": "# -*- coding: utf-8 -*-\nx = 1\n"}, "cookie")
+        result = self.gate("--base", "main")
+        self.assertEqual(result.returncode, 0, result.stdout)
+
 if __name__ == "__main__":
     unittest.main()

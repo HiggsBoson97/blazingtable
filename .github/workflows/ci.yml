@@ -22,8 +22,12 @@ jobs:
       - name: Resolve diff base ref
         id: base
         run: |
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && git rev-parse --verify --quiet "origin/${GITHUB_BASE_REF}" > /dev/null; then
-            echo "ref=origin/${GITHUB_BASE_REF}" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            if git rev-parse --verify --quiet "origin/${GITHUB_BASE_REF}" > /dev/null; then
+              echo "ref=origin/${GITHUB_BASE_REF}" >> "$GITHUB_OUTPUT"
+            else
+              echo "ref=" >> "$GITHUB_OUTPUT"
+            fi
           elif git rev-parse --verify --quiet origin/main > /dev/null; then
             echo "ref=origin/main" >> "$GITHUB_OUTPUT"
           elif git rev-parse --verify --quiet HEAD~1 > /dev/null; then

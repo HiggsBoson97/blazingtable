@@ -34,9 +34,10 @@ CODE_SUFFIXES = (".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm",
 C_LIKE = {".c", ".cc", ".cpp", ".h", ".hpp", ".m", ".mm", ".metal", ".swift"}
 
 DIRECTIVE_RE = re.compile(
-    r"^(?:pragma\b|noqa\b|type:\s*(?:ignore|noqa)|swiftlint:|NOLINT|clang-format)", re.I)
+    r"^(?:pragma\s+(?:once|clang|GCC|region|endregion|mark|warning|pack|comment|omp)\b|noqa\b|type:\s*(?:ignore|noqa)|swiftlint:|NOLINT|clang-format)", re.I)
 TAG_RE = re.compile(r"^(?:HW|WHY|SAFETY|ABI|EXT)\s*:", re.I)
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+COOKIE_RE = re.compile(r"^#.*coding[:=]\s*[-\w.]+(?:\s*-\*-)?\s*$")
 
 FIX_HINT = ("tag the constraint with WHY:/HW:/SAFETY:/ABI:/EXT: or impossible/, "
             "turn it into a doc comment (///, /** */, //!, docstring), or delete it")
@@ -102,7 +103,8 @@ def scan_py(lines: list[str]):
         lineno, col = token.start
         if lines[lineno - 1][:col].strip():
             continue
-        if token.string.startswith("#!") or any(start <= lineno <= end for start, end in doc_spans):
+        if (token.string.startswith("#!") or (lineno <= 2 and COOKIE_RE.match(token.string))
+                or any(start <= lineno <= end for start, end in doc_spans)):
             yield lineno, "doc", ""
         else:
             yield lineno, "comment", token.string.lstrip("#")
@@ -123,8 +125,8 @@ def scan_sh(lines: list[str]):
 
 def comment_lines(path: str, text: str):
     """Yield comment entries for a source file based on its suffix."""
-    suffix = Path(path).suffix
-    lines = text.splitlines()
+    suffix = Path(path.rstrip()).suffix.lower()
+    lines = re.split(r"\r\n|\r|\n", text)
     if suffix in C_LIKE:
         return scan_c_like(lines)
     if suffix == ".py":
@@ -143,51 +145,109 @@ def evaluate_file(path: str, text: str, added: set[int]) -> list[tuple[int, str]
     return violations
 
 
+def unquote_git_path(path: str) -> str:
+    """Decode git's C-quoted path representation, including UTF-8 octets."""
+    path = path.removesuffix("\t")
+    if not path.startswith('"'):
+        return path
+    if not path.endswith('"'):
+        raise ValueError("malformed quoted git path")
+    data = bytearray()
+    i = 1
+    escapes = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13,
+               '"': 34, "\\": 92}
+    while i < len(path) - 1:
+        c = path[i]
+        if c != "\\":
+            data.extend(c.encode("utf-8", errors="surrogateescape"))
+            i += 1
+        elif i + 1 < len(path) - 1 and path[i + 1] in escapes:
+            data.append(escapes[path[i + 1]])
+            i += 2
+        elif i + 3 < len(path) and re.fullmatch(r"[0-7]{3}", path[i + 1:i + 4]):
+            data.append(int(path[i + 1:i + 4], 8))
+            i += 4
+        else:
+            raise ValueError("malformed git path escape")
+    return data.decode("utf-8", errors="surrogateescape")
+
+
 def added_lines(base: str, head: str) -> dict[str, set[int]] | None:
-    """Map repo-relative path -> added line numbers, or None when the diff fails."""
+    """Map repo-relative paths to added line numbers, failing closed on errors."""
+    if not base.strip() or not head.strip():
+        return None
+    for ref in (base, head):
+        probe = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                               capture_output=True)
+        if probe.returncode:
+            return None
     proc = subprocess.run(
-        ["git", "diff", "-U0", "--no-color", "--no-ext-diff", "--diff-filter=ACMR",
-         f"{base}...{head}", "--"],
-        capture_output=True, text=True)
-    if proc.returncode != 0:
+        ["git", "-c", "core.quotepath=false", "diff", "-U0", "--no-color", "--no-ext-diff",
+         "--diff-filter=ACMR", "--text", f"{base}...{head}", "--"], capture_output=True)
+    if proc.returncode:
         return None
     result: dict[str, set[int]] = {}
     current = None
-    cursor = 0
-    for line in proc.stdout.splitlines():
-        if line.startswith("+++ "):
-            target = line[4:].strip()
-            if target == "/dev/null":
-                current = None
+    cursor = old_remaining = new_remaining = 0
+    in_hunk = False
+    for line in proc.stdout.decode("utf-8", errors="surrogateescape").split("\n"):
+        if in_hunk:
+            if line.startswith("\\ No newline at end of file"):
+                continue
+            if line.startswith("+"):
+                if current is not None:
+                    result[current].add(cursor)
+                cursor += 1
+                new_remaining -= 1
+            elif line.startswith("-"):
+                old_remaining -= 1
+            elif line.startswith(" "):
+                old_remaining -= 1
+                new_remaining -= 1
+                cursor += 1
             else:
-                current = target[2:] if target.startswith("b/") else target
+                raise ValueError("malformed diff hunk")
+            if old_remaining < 0 or new_remaining < 0:
+                raise ValueError("invalid diff hunk counts")
+            in_hunk = old_remaining != 0 or new_remaining != 0
+            continue
+        if line.startswith("diff --git "):
+            current = None
+        elif line.startswith("+++ "):
+            target = unquote_git_path(line[4:])
+            current = None if target == "/dev/null" else target.removeprefix("b/")
+            if current is not None:
                 result.setdefault(current, set())
-            continue
-        match = HUNK_RE.match(line)
-        if match:
-            cursor = int(match.group(1))
-            continue
-        if current is not None and line.startswith("+") and not line.startswith("+++"):
-            result[current].add(cursor)
-            cursor += 1
+        else:
+            match = HUNK_RE.match(line)
+            if match:
+                old_remaining = int(match.group(2) or "1")
+                cursor = int(match.group(3))
+                new_remaining = int(match.group(4) or "1")
+                in_hunk = old_remaining != 0 or new_remaining != 0
+    if in_hunk:
+        raise ValueError("truncated diff hunk")
     return result
 
 
-def collect(diff: dict[str, set[int]]):
-    """Scan the added lines of every code file in the diff."""
+def collect(diff: dict[str, set[int]], head: str = "HEAD"):
+    """Scan committed added lines of every code file in the diff."""
     scanned = 0
     files = 0
     violations: list[tuple[str, int, str]] = []
     for path in sorted(diff):
-        if not path.endswith(CODE_SUFFIXES):
+        if not path.rstrip().lower().endswith(CODE_SUFFIXES):
             continue
-        target = Path(path)
-        if not target.is_file():
-            continue
+        proc = subprocess.run(["git", "show", f"{head}:{path}"], capture_output=True)
+        if proc.returncode:
+            raise ValueError(f"cannot read {head}:{path} from git")
         files += 1
         added = diff[path]
         scanned += len(added)
-        text = target.read_text(encoding="utf-8", errors="replace")
+        # WHY: Any bare CR can shift subsequent source lines relative to git hunks.
+        if re.search(rb"\r(?!\n)", proc.stdout):
+            raise ValueError(f"bare CR in {head}:{path} cannot be mapped to git diff lines")
+        text = proc.stdout.decode("utf-8")
         for lineno, body in evaluate_file(path, text, added):
             violations.append((path, lineno, body))
     return files, scanned, violations
@@ -199,15 +259,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head", default="HEAD", help="head ref")
     args = parser.parse_args(argv)
 
-    diff = added_lines(args.base, args.head)
+    try:
+        diff = added_lines(args.base, args.head)
+    except (UnicodeDecodeError, ValueError) as exc:
+        print(f"COMMENT_GATE FAIL invalid diff: {exc}")
+        return 1
     if diff is None:
         print(f"COMMENT_GATE FAIL unresolvable base ref or diff: {args.base!r}")
         return 1
 
     try:
-        files, scanned, violations = collect(diff)
-    except (SyntaxError, tokenize.TokenError, IndentationError) as exc:
-        print(f"COMMENT_GATE FAIL Python parsing error: {exc}")
+        files, scanned, violations = collect(diff, args.head)
+    except (SyntaxError, tokenize.TokenError, IndentationError, UnicodeDecodeError, ValueError) as exc:
+        print(f"COMMENT_GATE FAIL source read or parsing error: {exc}")
         return 1
     for path, lineno, body in violations:
         print(f"{path}:{lineno}: untagged narrating comment: {body}")

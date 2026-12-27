@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import subprocess
 import sys
 
@@ -33,10 +34,11 @@ TIER0, TIER1, TIER2 = 0, 1, 2
 
 def classify_path(path: str) -> int:
     """Return the tier (0, 1 or 2) implied by a single repo-relative path."""
-    p = path.strip().replace("\\", "/")
+    p = path.replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
-    if not p or p.startswith("/") or p.startswith(".."):
+    if (not p or "\0" in p or p.startswith("/") or ".." in p.split("/")
+            or posixpath.normpath(p) == ".." or posixpath.normpath(p).startswith("../")):
         return TIER2
     if p.endswith(".md") or p in TIER0_NAMES or p.startswith(TIER0_PREFIXES):
         return TIER0
@@ -68,11 +70,11 @@ def changed_paths(base: str, head: str) -> list[str] | None:
     if probe.returncode != 0:
         return None
     diff = subprocess.run(
-        ["git", "diff", "--name-only", "--no-ext-diff", f"{base}...{head}", "--"],
-        capture_output=True, text=True)
+        ["git", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", f"{base}...{head}", "--"],
+        capture_output=True)
     if diff.returncode != 0:
         return None
-    return [line for line in diff.stdout.splitlines() if line.strip()]
+    return [os.fsdecode(path) for path in diff.stdout.split(b"\0") if path]
 
 
 def classify_change(base: str, head: str, event: str,
