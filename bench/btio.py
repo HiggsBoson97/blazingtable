@@ -36,6 +36,7 @@ APP = BUILD / "Blazingtable.app" / "Contents" / "MacOS" / "Blazingtable"
 SUBCOMMANDS = {
     "render", "batch", "agent", "cull", "bench", "models", "schema", "docs",
     "list-ai-models", "version", "help", "dust-detect",  # P18 Track A
+    "cache", "match",  # P19 Track A / C
 }
 RENDER_FLAGS = {
     "--validate", "--dump-grade-json", "--edit-json", "--write-grade",

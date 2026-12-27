@@ -175,7 +175,8 @@ documented op or parameter drifts from the engine, or if an engine op is undocum
 `ops[]` is byte-identical to the declarative `--edit-json` contract, so one sidecar round-trips
 through `render --edit-json`, `render --validate`, `render --dump-grade-json`, and the
 `grade.*` RPC methods unchanged. Multi-instance ops (`exposure`, `colorbalancergb`, `toneequal`,
-`rasterfile`) are addressed by `instance`. Boundary diagnostics are explicit: `GRADE_COERCED`
+`curves`, `colorslice`, `skinuniformity`, `channelmixerrgb`, `colorequal`, `lut3d`, `rasterfile`)
+are addressed by `instance` (unlimited compiled layer DAG). Boundary diagnostics are explicit: `GRADE_COERCED`
 (clamped into range), `GRADE_DROPPED` (unknown op dropped), `GRADE_UNSUPPORTED_OP`,
 `GRADE_UNSUPPORTED_CONSTRUCT` (strict export refuses; `allow_lossy` drops). Writes are atomic
 (temp + rename) and the Studio store keeps a hash-chained edit ledger per branch.

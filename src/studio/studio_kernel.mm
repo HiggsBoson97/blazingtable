@@ -14,6 +14,7 @@
 #include "core/btgrade_codec.h"
 #include "core/module_catalog.h"
 #include "core/dust_radar.h"  // P18 Track A — dust.detect
+#include "core/diff_grader.h"
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"
@@ -2088,6 +2089,7 @@ const std::vector<MethodSpecEntry>& method_registry() {
       {"shoot.cull", {"path", "limit"}, "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON.", "\"path\""},
       // P18 Track A — cross-photo sensor dust radar (read-only over the sources)
       {"dust.detect", {"paths", "path", "sensitivity", "min_frames"}, "Cross-photo sensor dust radar: read-only attenuation-median across compatible frames, returns sensor-space retouch heal spots with confidence and a clean source point.", "\"paths\""},
+      {"grade.solve_match", {"source", "reference", "anchor", "references", "skin_weight", "max_dim", "iters", "solve_temperature", "solve_curves", "solve_colorslice", "solve_skinuniformity"}, "Differentiable Metal FP32 inverse grading: fits editable .btgrade ops (no black-box LUTs) against a reference or shoot anchor frame.", "\"source\",\"reference\""},
       {"render", {"doc", "branch", "commit", "output", "out_path", "view", "cache_only", "include_metrics"}, "Renders a commit and returns render_key, pixels_sha256, file_sha256 and the audit counters.", ""},
       {"render.compare", {"doc", "a", "b", "output"}, "Renders two commits with identical output specs and reports whether pixels are bit-identical.", "\"a\",\"b\""},
       {"ledger.list", {"doc", "limit"}, "Returns the hash-chained ledger entries for the document.", ""},
@@ -2125,6 +2127,12 @@ std::string arg_type_name(const std::string& method, const char* field) {
   if (f == "out_dir") return "string (output directory, never a source RAW dir)";
   if (f == "sensitivity") return "number [0..1] (dust.detect detection sensitivity)";
   if (f == "min_frames") return "integer (dust.detect: frames required, default 3)";
+  if (f == "source") return "string (read-only source RAW/RGB path)";
+  if (f == "reference" || f == "anchor") return "string (reference / shoot anchor frame path)";
+  if (f == "references") return "array of file paths (multiple anchor frames, averaged)";
+  if (f == "skin_weight") return "number [0..1] (grade.solve_match skin-tone loss weight, default 0.5)";
+  if (f == "max_dim") return "integer [128..512] (grade.solve_match analysis pyramid long edge, default 256)";
+  if (f == "iters") return "integer [1..128] (grade.solve_match L-BFGS schedule length, default 48)";
   if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom, gamut_warning, soft_proof_icc_path}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
   if (f == "limit") return "integer";
@@ -2323,6 +2331,7 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
   const bool needs_open_doc = (canon != "studio.describe" && canon != "studio.status" &&
                                canon != "doc.open" && canon != "doc.close" &&
                                canon != "shoot.cull" && canon != "batch.apply" && canon != "dust.detect" &&
+                               canon != "grade.solve_match" &&
                                canon != "ai.cache_status" && canon != "ai.evict" &&
                                canon != "ai.cache_evict" &&
                                canon != "ai.prewarm");
@@ -3083,6 +3092,85 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
                   {"frames must decode and share one sensor geometry (>= min_frames)"});
     }
     return ok_json(compact_json_ws(bt::format_dust_detect_json(dres)));
+  }
+
+  if (canon == "grade.solve_match") {
+    bt::InverseGradeOptions opts;
+    if (!jv_str(p, "source", opts.source_path) || opts.source_path.empty()) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.solve_match needs 'source'",
+                  {"pass a read-only source RAW/RGB path and 'reference' (or 'anchor')"});
+    }
+    std::string ref_single;
+    if (jv_str(p, "reference", ref_single) && !ref_single.empty()) {
+      opts.reference_paths.push_back(ref_single);
+    }
+    std::string anchor_single;
+    if (jv_str(p, "anchor", anchor_single) && !anchor_single.empty()) {
+      opts.reference_paths.push_back(anchor_single);
+    }
+    NSArray* refs_arr = jv_array(p, "references");
+    if (refs_arr) {
+      for (NSObject* e in refs_arr) {
+        if (![e isKindOfClass:[NSString class]]) {
+          return fail(RpcError::InvalidParam,
+                      "INVALID_PARAM: grade.solve_match 'references' must be an array of strings");
+        }
+        std::string rp = [(NSString*)e UTF8String];
+        if (!rp.empty()) opts.reference_paths.push_back(rp);
+      }
+    }
+    if (opts.reference_paths.empty()) {
+      return fail(RpcError::InvalidParam,
+                  "INVALID_PARAM: grade.solve_match needs 'reference', 'anchor', or 'references'");
+    }
+    double skin_w = opts.skin_weight, max_dim = double(opts.analysis_long_edge), iters = double(opts.max_iters);
+    jv_num(p, "skin_weight", skin_w);
+    jv_num(p, "max_dim", max_dim);
+    jv_num(p, "iters", iters);
+    if (!(skin_w >= 0.0 && skin_w <= 1.0)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.solve_match 'skin_weight' must be in [0, 1]");
+    }
+    if (!(max_dim >= 128.0 && max_dim <= 512.0)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.solve_match 'max_dim' must be in [128, 512]");
+    }
+    if (!(iters >= 1.0 && iters <= 128.0)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: grade.solve_match 'iters' must be in [1, 128]");
+    }
+    opts.skin_weight = float(skin_w);
+    opts.analysis_long_edge = uint32_t(std::lround(max_dim));
+    opts.max_iters = int32_t(std::lround(iters));
+    jv_bool(p, "solve_temperature", opts.solve_temperature);
+    jv_bool(p, "solve_curves", opts.solve_curves);
+    jv_bool(p, "solve_colorslice", opts.solve_colorslice);
+    jv_bool(p, "solve_skinuniformity", opts.solve_skinuniformity);
+    bt::InverseGradeResult res;
+    std::string gerr;
+    if (!bt::solve_inverse_grade(opts, res, gerr)) {
+      return fail(RpcError::RenderFailed, "INVERSE_GRADE_FAILED: " + gerr);
+    }
+    const std::string ops_array =
+        (res.ops_json.size() >= 9 && res.ops_json[0] == '{' && res.ops_json.back() == '}')
+            ? res.ops_json.substr(7, res.ops_json.size() - 8)
+            : std::string("[]");
+    const float before = std::isfinite(res.before_de00) ? res.before_de00 : 0.0f;
+    const float after = std::isfinite(res.after_de00) ? res.after_de00 : 0.0f;
+    const float reduction = (before > 1e-4f) ? (before - after) / before * 100.0f : 0.0f;
+    std::ostringstream os;
+    os << "{\"ok\":true"
+       << ",\"analysis\":{\"width\":" << res.analysis_w << ",\"height\":" << res.analysis_h << "}"
+       << ",\"ops\":" << ops_array
+       << ",\"before_de00\":" << before
+       << ",\"after_de00\":" << after
+       << ",\"before_skin_de00\":" << (std::isfinite(res.before_skin_de00) ? res.before_skin_de00 : 0.0f)
+       << ",\"skin_de00\":" << (std::isfinite(res.skin_de00) ? res.skin_de00 : 0.0f)
+       << ",\"skin_pixels\":" << res.skin_pixels
+       << ",\"de00_reduction_pct\":" << reduction
+       << ",\"solve_ms\":" << res.solve_ms
+       << ",\"iters\":" << res.iters
+       << ",\"temperature_solved\":" << (res.temperature_solved ? "true" : "false");
+    if (!res.note.empty()) os << ",\"note\":" << q(res.note);
+    os << "}";
+    return ok_json(os.str());
   }
 
   // ---- batch.apply (one ops list over many sources) -----------------------

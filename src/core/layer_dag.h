@@ -146,4 +146,3 @@ bool layer_dag_pack_gpu(const std::vector<LayerInstance>& layers,
                         const LayerDagPackContext& ctx,
                         LayerDagPacked& out,
                         std::string& err);
-

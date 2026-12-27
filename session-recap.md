@@ -8,9 +8,40 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `feat/p18-pro-retouch-and-color` (`p18-u2-integrate`, built on
-  `main @ dd7aac1`), which merges the three P18 islands `feat/p18-track-a-retouch` (`a8b8aff`),
-  `feat/p18-track-b-color-engine` (`15ad981`) and `feat/p18-track-c-scopes-softproof` (`b987dfb`).
+- **Branch/worktree for this package:** `integ-p19` (built on `main @ 6b74a24`, post-PR #22),
+  merging P19 Track A (`feat/p19-track-a-fpn-cache` @ `65411b8`), Track B
+  (`feat/p19-track-b-layer-dag` @ `db9251d`), and Track C (`feat/p19-track-c-diff-grading` @
+  `10e89be`).
+
+## P19 Unified Integration (integ-p19)
+
+- **Track A — Pre-ingest `.btcache/` neural feature cache** (`src/silicon/feature_cache.{h,mm}`,
+  `src/cli/cache_cli.mm`, `ai.cache_precompute|evict` + `feature_cache` in `ai.cache_status`,
+  `tests/test_p19_track_a_fpn_cache.py`): LZ4 `<compression.h>` store with global `const_762`
+  dedupe (`2.65 MB -> 63 KB`), SHA-256 keying, atomic `.tmp` + `rename`, integrity checks,
+  bounded 10 GB LRU budget, EXIF 1/3/6/8 warp on read. Real 5-frame warm `disk_load_ms`
+  `30.16–33.47 ms` (`19.9–25.6 ms` test), `IoU=1.000000` (`0` diff px) vs live FP16 encode;
+  warm total `mask_ms` `295–390 ms` vs cold `3.3–6.2 s` (~10–17×) because `SAM3.1_Detector` alone
+  takes `135.6–137.0 ms` under `CPU_AND_GPU` (`MLComputeUnitsAll` stalls E5RT ANE compiler `>90 s`).
+- **Track B — Unlimited multi-instance compiled layer DAG** (`src/core/layer_dag.{h,cpp}`,
+  `src/metal/layer_dag_fp32.metal`, `src/core/module_catalog.cpp`, `src/metal/metal_engine.mm`,
+  `tests/test_p19_track_b_layer_dag.py`): lifts the 4-op cap to all 9 core grading ops
+  (`exposure`, `colorbalancergb`, `toneequal`, `curves`, `colorslice`, `skinuniformity`,
+  `channelmixerrgb`, `colorequal`, `lut3d`) + `rasterfile` with order-sensitive hashing,
+  zero-regression legacy fused fast path, and single-dispatch 10-layer masked execution. On Apple
+  M4 bare metal: 10 masked layers 4K synthetic DNG p50 **5.86 ms** (`2.87 ms` Retina, `dispatches=1`,
+  `fused_ops=10`, `0` NaN/Inf); 24 MP real ARW 4K p50 **3.19 ms** (`2.03 ms` Retina, `118 MB` RSS).
+- **Track C — Differentiable Metal FP32 inverse grading** (`src/core/diff_grader.{h,cpp}`,
+  `src/metal/diff_grading_fp32.metal`, `src/cli/match_cli.mm`, `grade.solve_match` Studio RPC,
+  `tests/test_p19_track_c_diff_grading.py`): deterministic projected L-BFGS with diagonal
+  Gauss-Newton preconditioner emitting editable `.btgrade` ops (no black-box LUTs). Synthetic RAW
+  `6.12 -> 0.84` ΔE00 (`skin 10.06 -> 0.94`), multi-frame shoot skin lock `0.21–0.58` ΔE00,
+  independent full-res Python ΔE00 `6.17 -> 0.64`, bit-identical repeats, `solve_ms` (opt loop
+  only) `98.95 ms` cold / `35–52 ms` warm.
+- **Integration fixes on `integ-p19`:** wired `grade.solve_match` RPC in `src/studio/studio_kernel.mm`
+  (sharing `bt::solve_inverse_grade` with `match_cli.mm`), corrected stale `Adam` text to
+  `projected L-BFGS` in `diff_grader.{h,cpp}` / `match_cli.mm`, trimmed trailing blank line in
+  `layer_dag.h`, and aligned `AGENTS.md`, `bench/btio.py`, `skills/blazingtable/SKILL.md`.
 
 ## P18 Unified Integration (p18-u2-integrate)
 
