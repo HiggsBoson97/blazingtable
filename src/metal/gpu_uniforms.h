@@ -298,6 +298,35 @@ struct ColorBalanceRGBUniforms {
   BT_UINT _pad1;
 };
 
+// WHY: P20 Track B1 — multi-instance pointwise batch. N stacked instances run in ONE
+// WHY: Metal dispatch on a register-resident pixel: the per-instance fused uniform
+// WHY: blocks live in a device array so the kernel calls the same pw_exposure /
+// WHY: pw_colorbalancergb math per instance in stack order (bit-identical to N
+// WHY: sequential single-instance passes).
+struct PointwiseBatchUniforms {
+  BT_UINT width;
+  BT_UINT height;
+  BT_UINT count;         // instances in this batch (>= 2)
+  BT_UINT flags;         // bit0 = the batch kernel runs the pending colorin stage first
+};
+
+// WHY: Drawn-shape mask subset of one batched instance: the batch kernel evaluates
+// WHY: this instance's mask inline with the exact mask_eval_f4 shape math.
+struct BatchMaskRef {
+  BT_UINT shape_base;    // offset of this instance's MaskShapeF32 run
+  BT_UINT shape_count;
+  BT_UINT mask_mode;
+  BT_UINT mask_combine;
+  BT_UINT flip_mode;
+  float opacity;
+  float crop_cx;
+  float crop_cy;
+  float crop_cw;
+  float crop_ch;
+  BT_UINT _pad0;
+  BT_UINT _pad1;
+};
+
 struct AgXUniforms {
   BT_UINT width;
   BT_UINT height;
@@ -1146,6 +1175,15 @@ static_assert(offsetof(FusedPointwiseUniforms, cam_r0) == 96 &&
               offsetof(FusedPointwiseUniforms, pc_hal_q_w) == 1392 &&
               sizeof(FusedPointwiseUniforms) == 1408,
               "FusedPointwiseUniforms layout mismatch");
+
+// WHY: P20 Track B1 — multi-instance batch uniform layout locks (host array <-> device).
+static_assert(offsetof(PointwiseBatchUniforms, count) == 8 &&
+              sizeof(PointwiseBatchUniforms) == 16,
+              "PointwiseBatchUniforms layout mismatch");
+static_assert(offsetof(BatchMaskRef, opacity) == 20 &&
+              offsetof(BatchMaskRef, crop_cx) == 24 &&
+              sizeof(BatchMaskRef) == 48,
+              "BatchMaskRef layout mismatch");
 
 // P18 Track B — Pro Color Engine layout locks (host/device drift = compile error)
 static_assert(offsetof(ProColorUniforms, curve_slope_luma) == 16 &&

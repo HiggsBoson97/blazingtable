@@ -237,6 +237,29 @@ class MetalEngine {
   void fill_channelmixer_stage(const ChannelMixerRGBParams& cm, FusedPointwiseUniforms& u) const;
   void fill_colorequal_stage(const ColorEqualParams& ce, FusedPointwiseUniforms& u) const;
   void fill_colorbalancergb_stage(const ColorBalanceRGBParams& cb, bool has_mask, FusedPointwiseUniforms& u) const;
+
+  // WHY: P20 Track B1 — register-resident multi-instance batch: N stacked exposure /
+  // WHY: colorbalancergb instances execute in ONE full-frame dispatch on registers
+  // WHY: (bit-identical to N sequential single-instance passes).
+  bool encode_exposure_batch(RenderCtx& ctx,
+                             const PipeState& state,
+                             const std::vector<const ExposureParams*>& run,
+                             const FusedPointwiseUniforms* colorin_u,
+                             id<MTLBuffer> __strong& cur,
+                             id<MTLBuffer> __strong& nxt);
+  bool encode_colorbalancergb_batch(RenderCtx& ctx,
+                                    const PipeState& state,
+                                    const std::vector<const ColorBalanceRGBParams*>& run,
+                                    id<MTLBuffer> __strong& cur,
+                                    id<MTLBuffer> __strong& nxt);
+  bool encode_pointwise_batch(RenderCtx& ctx,
+                              id<MTLComputePipelineState> pso,
+                              const std::vector<FusedPointwiseUniforms>& insts,
+                              const std::vector<const ModuleMask*>& masks,
+                              const CropParams& crop,
+                              const FusedPointwiseUniforms* colorin_u,
+                              id<MTLBuffer> __strong& cur,
+                              id<MTLBuffer> __strong& nxt);
   uint32_t fill_creative_tail_stages(const PipeState& state, bool allow_tonemappers, FusedPointwiseUniforms& u) const;
   void fill_grain_dither_stage(const PipeState& state, bool pack_16bit, FusedPointwiseUniforms& u) const;
   void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u) const;
@@ -287,6 +310,9 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_mask_blur_sep_f4_ = nil;
   id<MTLComputePipelineState> pso_combine_ai_drawn_mask_ = nil;
   id<MTLComputePipelineState> pso_exposure_f4_ = nil;
+  // WHY: P20 Track B1 — register-resident multi-instance batch pipelines
+  id<MTLComputePipelineState> pso_exposure_multi_f4_ = nil;
+  id<MTLComputePipelineState> pso_colorbalancergb_multi_f4_ = nil;
   id<MTLComputePipelineState> pso_te_ext_f4_ = nil;
   id<MTLComputePipelineState> pso_te_q4_h_ = nil;
   id<MTLComputePipelineState> pso_te_q4_v_ = nil;
@@ -455,6 +481,21 @@ class MetalEngine {
     size_t cursor = 0;
   };
   MaskBufferPool mask_pool_;
+
+  // WHY: P20 Track B1 — pooled device buffers for the multi-instance batch kernels:
+  // WHY: one slot per emitted batch per render, so dispatches still in flight in the
+  // WHY: same command buffer never alias a uniform buffer.
+  struct BatchSlot {
+    id<MTLBuffer> inst_u = nil;    // count * sizeof(FusedPointwiseUniforms)
+    id<MTLBuffer> masks = nil;     // count * sizeof(BatchMaskRef)
+    id<MTLBuffer> shapes = nil;    // concatenated MaskShapeF32 runs
+    id<MTLBuffer> vertices = nil;  // concatenated float2 vertices
+    id<MTLBuffer> cin_u = nil;     // 1 x FusedPointwiseUniforms (pending colorin block)
+    size_t inst_u_bytes = 0, masks_bytes = 0, shapes_bytes = 0, vertices_bytes = 0;
+  };
+  std::vector<BatchSlot> batch_pool_;
+  size_t batch_pool_cursor_ = 0;
+  BatchSlot* next_batch_slot();
 
   // Memoized CAT16 / AgX / Sigmoid / ColorOut uniform matrices across scrub frames
   struct MatrixMemo {

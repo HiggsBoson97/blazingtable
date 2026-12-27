@@ -121,6 +121,91 @@ static inline bool mask_needs_pixels(const ModuleMask& m) {
          (m.blend.feathering_radius > 0.0f);
 }
 
+// WHY: P20 Track B1 — an instance mask may ride inside the register-resident batch
+// WHY: kernel only when every contribution is a pure function of pixel coordinates
+// WHY: plus shape uniforms: drawn shapes only, so no pixel reads (parametric blendif),
+// WHY: no AI pass, no raster lookup, no blur/feather refinement and no mask export.
+static inline bool mask_batch_inlinable(const ModuleMask& m, bool export_masks) {
+  if (!mask_has_active(m)) return true;
+  if (export_masks) return false;
+  if (mask_needs_pixels(m)) return false;
+  if (m.parametric.enabled) return false;
+  if (m.blend.feathering_radius > 0.0f || m.blend.blur_radius > 0.0f) return false;
+  if (m.has_blend && ((m.blend.mask_mode & 4u) != 0u || (m.blend.mask_mode & 8u) != 0u)) return false;
+  if (m.has_blend && (m.blend.blendif & 0x7FFFu) != 0u) return false;
+  return true;
+}
+
+// WHY: P20 Track B1 — exact algebraic fold of a consecutive unmasked, full-opacity,
+// WHY: normal-blend exposure chain. pw_exposure's default branch is
+// WHY:   f(x) = mix(x, (x - b) * s, w) = (x - b) * s   for w = 1
+// WHY: and composing two of them is again affine with no intermediate clamp:
+// WHY:   f2(f1(x)) = ((x - b1) * s1 - b2) * s2 = (x - (b1 + b2 / s1)) * (s1 * s2).
+// WHY: The fold is refused for masked, partial-opacity, non-normal blend modes and
+// WHY: non-finite parameters, where the intermediate value would be observable.
+struct ExposureFold {
+  bool foldable = false;
+  size_t count = 0;
+  ExposureParams eff{};
+};
+
+static ExposureFold fold_exposure_stack(const std::vector<ExposureParams>& list, bool export_masks) {
+  ExposureFold out;
+  if (list.empty() || export_masks) return out;
+  float s_acc = 1.0f, b_acc = 0.0f, ev_acc = 0.0f;
+  size_t n = 0;
+  for (const auto& ep : list) {
+    if (!ep.enabled) continue;
+    if (mask_has_active(ep.mask)) return ExposureFold{};
+    if (ep.mask.has_blend) {
+      if (ep.mask.blend.blend_mode != 0x18u) return ExposureFold{};
+      if (!(ep.mask.blend.opacity >= 99.99f)) return ExposureFold{};
+    }
+    const float s = std::exp2(ep.ev);
+    if (!std::isfinite(ep.ev) || !std::isfinite(ep.black) || !(s > 0.0f) || !std::isfinite(s)) {
+      return ExposureFold{};
+    }
+    b_acc = b_acc + ep.black / s_acc;
+    s_acc = s_acc * s;
+    ev_acc = ev_acc + ep.ev;
+    ++n;
+  }
+  if (n < 2 || !std::isfinite(b_acc) || !std::isfinite(ev_acc) || !(s_acc > 0.0f)) return out;
+  out.foldable = true;
+  out.count = n;
+  out.eff = list.front();
+  out.eff.enabled = true;
+  out.eff.ev = ev_acc;
+  out.eff.black = b_acc;
+  return out;
+}
+
+// WHY: P20 Track B1 — the one mask uniform block every mask consumer derives from:
+// WHY: mask_eval_f4 (mask pass) and the batched multi-instance kernels both read it,
+// WHY: so an inline batch mask cannot drift from the mask buffer a pass would write.
+static MaskEvalUniforms build_mask_eval_uniforms(const ModuleMask& mask, uint32_t w, uint32_t h,
+                                                 uint32_t flip_mode, const CropParams& crop) {
+  MaskEvalUniforms mu{};
+  mu.width = w; mu.height = h;
+  mu.mask_mode = mask.has_blend ? mask.blend.mask_mode : (mask.shapes.empty() ? 0u : 3u);
+  if (mask.parametric.enabled) mu.mask_mode |= 5u;
+  mu.mask_combine = mask.has_blend ? mask.blend.mask_combine : (mask.invert ? 1u : 0u);
+  mu.shape_count = uint32_t(mask.shapes.size());
+  mu.blendif = mask.blend.blendif;
+  mu.opacity = mask.has_blend ? std::clamp(mask.blend.opacity / 100.0f, 0.0f, 1.0f) : mask.opacity;
+  mu.flip_mode = flip_mode;
+  mu.crop_cx = crop.enabled ? crop.cx : 0.0f; mu.crop_cy = crop.enabled ? crop.cy : 0.0f;
+  mu.crop_cw = crop.enabled ? crop.cw : 1.0f; mu.crop_ch = crop.enabled ? crop.ch : 1.0f;
+  static_assert(sizeof(mu.blendif_params) == sizeof(mask.blend.blendif_parameters));
+  std::memcpy(mu.blendif_params, mask.blend.blendif_parameters.data(), sizeof(mu.blendif_params));
+  std::memcpy(mu.blendif_boost, mask.blend.blendif_boost_factors.data(), sizeof(mu.blendif_boost));
+  mu.feather_radius = mask.blend.feathering_radius; mu.blur_radius = mask.blend.blur_radius;
+  return mu;
+}
+
+// WHY: P20 Track B1 — batch kernels loop over this many instances per dispatch.
+static constexpr size_t kBatchMaxInstances = 64u;
+
 static inline void ensure_buf_opts(id<MTLDevice> dev,
                                    id<MTLBuffer> __strong& buf,
                                    size_t bytes,
@@ -559,6 +644,9 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
       {&pso_mask_blur_sep_f4_, @"mask_blur_sep_f4"},
       {&pso_combine_ai_drawn_mask_, @"combine_ai_and_drawn_mask_f32"},
       {&pso_exposure_f4_, @"exposure_inst_f4"},
+      // WHY: P20 Track B1 — register-resident multi-instance batch pipelines
+      {&pso_exposure_multi_f4_, @"exposure_multi_f4"},
+      {&pso_colorbalancergb_multi_f4_, @"colorbalancergb_multi_f4"},
       {&pso_te_ext_f4_, @"toneequal_q4_extract_f4"},
       {&pso_te_q4_h_, @"toneequal_filter_q4_h"},
       {&pso_te_q4_v_, @"toneequal_filter_q4_v"},
@@ -958,21 +1046,7 @@ void MetalEngine::encode_mask_f4(RenderCtx& ctx, id<MTLBuffer> img_buf, id<MTLBu
     [ctx.enc setBuffer:pool[slot] offset:0 atIndex:idx];
   };
 
-  MaskEvalUniforms mu{};
-  mu.width = ctx.work_w; mu.height = ctx.work_h;
-  mu.mask_mode = mask.has_blend ? mask.blend.mask_mode : (mask.shapes.empty() ? 0u : 3u);
-  if (mask.parametric.enabled) mu.mask_mode |= 5u;
-  mu.mask_combine = mask.has_blend ? mask.blend.mask_combine : (mask.invert ? 1u : 0u);
-  mu.shape_count = uint32_t(mask.shapes.size());
-  mu.blendif = mask.blend.blendif;
-  mu.opacity = mask.has_blend ? std::clamp(mask.blend.opacity / 100.0f, 0.0f, 1.0f) : mask.opacity;
-  mu.flip_mode = ctx.flip_mode;
-  mu.crop_cx = crop.enabled ? crop.cx : 0.0f; mu.crop_cy = crop.enabled ? crop.cy : 0.0f;
-  mu.crop_cw = crop.enabled ? crop.cw : 1.0f; mu.crop_ch = crop.enabled ? crop.ch : 1.0f;
-  static_assert(sizeof(mu.blendif_params) == sizeof(mask.blend.blendif_parameters));
-  std::memcpy(mu.blendif_params, mask.blend.blendif_parameters.data(), sizeof(mu.blendif_params));
-  std::memcpy(mu.blendif_boost, mask.blend.blendif_boost_factors.data(), sizeof(mu.blendif_boost));
-  mu.feather_radius = mask.blend.feathering_radius; mu.blur_radius = mask.blend.blur_radius;
+  MaskEvalUniforms mu = build_mask_eval_uniforms(mask, ctx.work_w, ctx.work_h, ctx.flip_mode, crop);
 
   id<MTLBuffer> raster_buf = buf_dummy_f32_;
   if (mu.mask_mode & 8u) {
@@ -1788,6 +1862,126 @@ void MetalEngine::fill_colorbalancergb_stage(const ColorBalanceRGBParams& cb, bo
   if (has_mask) u.mask_flags |= 2u; else u.mask_flags &= ~2u;
 }
 
+MetalEngine::BatchSlot* MetalEngine::next_batch_slot() {
+  if (batch_pool_cursor_ >= batch_pool_.size()) batch_pool_.emplace_back();
+  return &batch_pool_[batch_pool_cursor_++];
+}
+
+bool MetalEngine::encode_pointwise_batch(RenderCtx& ctx,
+                                         id<MTLComputePipelineState> pso,
+                                         const std::vector<FusedPointwiseUniforms>& insts,
+                                         const std::vector<const ModuleMask*>& masks,
+                                         const CropParams& crop,
+                                         const FusedPointwiseUniforms* colorin_u,
+                                         id<MTLBuffer> __strong& cur,
+                                         id<MTLBuffer> __strong& nxt) {
+  const size_t n = insts.size();
+  if (pso == nil || n == 0u || n != masks.size()) {
+    ctx.err = "P20 multi-instance batch kernel unavailable";
+    return false;
+  }
+  BatchSlot* slot = next_batch_slot();
+  ensure_buf_opts(device_, slot->inst_u, n * sizeof(FusedPointwiseUniforms), MTLResourceStorageModeShared);
+  ensure_buf_opts(device_, slot->masks, n * sizeof(BatchMaskRef), MTLResourceStorageModeShared);
+  if (!slot->inst_u || !slot->masks) {
+    ctx.err = "P20 multi-instance batch uniform allocation failed";
+    return false;
+  }
+  std::memcpy(slot->inst_u.contents, insts.data(), n * sizeof(FusedPointwiseUniforms));
+  BatchMaskRef* refs = static_cast<BatchMaskRef*>(slot->masks.contents);
+  std::vector<MaskShapeF32> shapes;
+  std::vector<float> verts;
+  for (size_t i = 0; i < n; ++i) {
+    refs[i] = BatchMaskRef{};
+    const ModuleMask* m = masks[i];
+    if (!m || !mask_has_active(*m)) continue;
+    const MaskEvalUniforms mu = build_mask_eval_uniforms(*m, ctx.work_w, ctx.work_h, ctx.flip_mode, crop);
+    refs[i].shape_base = uint32_t(shapes.size());
+    refs[i].shape_count = mu.shape_count;
+    refs[i].mask_mode = mu.mask_mode;
+    refs[i].mask_combine = mu.mask_combine;
+    refs[i].flip_mode = mu.flip_mode;
+    refs[i].opacity = mu.opacity;
+    refs[i].crop_cx = mu.crop_cx; refs[i].crop_cy = mu.crop_cy;
+    refs[i].crop_cw = mu.crop_cw; refs[i].crop_ch = mu.crop_ch;
+    for (const auto& s : m->shapes) {
+      MaskShapeF32 gs{uint32_t(s.kind), uint32_t(verts.size() / 2), uint32_t(s.points.size() / 2),
+                      s.state | (s.invert ? MASK_STATE_INVERSE : 0u),
+                      s.cx, s.cy, s.rx, s.ry, s.rotation, s.feather, s.opacity, 0.0f};
+      shapes.push_back(gs);
+      verts.insert(verts.end(), s.points.begin(), s.points.end());
+    }
+  }
+  const size_t shapes_bytes = shapes.size() * sizeof(MaskShapeF32);
+  const size_t verts_bytes = verts.size() * sizeof(float);
+  id<MTLBuffer> shape_buf = buf_dummy_f32_, vert_buf = buf_dummy_f32_;
+  if (shapes_bytes > 0u) {
+    ensure_buf_opts(device_, slot->shapes, shapes_bytes, MTLResourceStorageModeShared);
+    if (!slot->shapes) { ctx.err = "P20 multi-instance batch mask shape allocation failed"; return false; }
+    std::memcpy(slot->shapes.contents, shapes.data(), shapes_bytes);
+    shape_buf = slot->shapes;
+  }
+  if (verts_bytes > 0u) {
+    ensure_buf_opts(device_, slot->vertices, verts_bytes, MTLResourceStorageModeShared);
+    if (!slot->vertices) { ctx.err = "P20 multi-instance batch mask vertex allocation failed"; return false; }
+    std::memcpy(slot->vertices.contents, verts.data(), verts_bytes);
+    vert_buf = slot->vertices;
+  }
+  // WHY: The pending colorin stage rides in the same dispatch (flags bit0): its uniform
+  // WHY: block is the segment's own fill_colorin_stage output, so the math is identical.
+  id<MTLBuffer> cin_buf = buf_dummy_f32_;
+  if (colorin_u != nullptr) {
+    ensure_buf_opts(device_, slot->cin_u, sizeof(FusedPointwiseUniforms), MTLResourceStorageModeShared);
+    if (!slot->cin_u) { ctx.err = "P20 multi-instance batch colorin allocation failed"; return false; }
+    std::memcpy(slot->cin_u.contents, colorin_u, sizeof(FusedPointwiseUniforms));
+    cin_buf = slot->cin_u;
+  }
+  PointwiseBatchUniforms bu{ctx.work_w, ctx.work_h, uint32_t(n), colorin_u != nullptr ? 1u : 0u};
+  const bool bind_dng = colorin_u != nullptr;
+  bind_dispatch(ctx.enc, pso, ctx.work_w, ctx.work_h, ctx.cb_has_work, ctx.stats.dispatch_count,
+                {cur, nxt, slot->inst_u, slot->masks, shape_buf, vert_buf,
+                 (bind_dng && dng_has_hsm_ ? buf_dng_hsm_f4_ : buf_dummy_f32_),
+                 (bind_dng && dng_has_look_ ? buf_dng_look_f4_ : buf_dummy_f32_),
+                 (bind_dng && dng_has_tc_ ? buf_dng_tc_f32_ : buf_dummy_f32_)},
+                &bu, sizeof(bu), {}, cin_buf);
+  cur = nxt;
+  nxt = (cur == buf_ping_f4_) ? buf_pong_f4_ : buf_ping_f4_;
+  return true;
+}
+
+bool MetalEngine::encode_exposure_batch(RenderCtx& ctx, const PipeState& state,
+                                        const std::vector<const ExposureParams*>& run,
+                                        const FusedPointwiseUniforms* colorin_u,
+                                        id<MTLBuffer> __strong& cur, id<MTLBuffer> __strong& nxt) {
+  std::vector<FusedPointwiseUniforms> insts;
+  std::vector<const ModuleMask*> masks;
+  insts.reserve(run.size());
+  masks.reserve(run.size());
+  for (const ExposureParams* ep : run) {
+    FusedPointwiseUniforms u{};
+    fill_exposure_stage(*ep, mask_has_active(ep->mask), u);
+    insts.push_back(u);
+    masks.push_back(&ep->mask);
+  }
+  return encode_pointwise_batch(ctx, pso_exposure_multi_f4_, insts, masks, state.crop, colorin_u, cur, nxt);
+}
+
+bool MetalEngine::encode_colorbalancergb_batch(RenderCtx& ctx, const PipeState& state,
+                                               const std::vector<const ColorBalanceRGBParams*>& run,
+                                               id<MTLBuffer> __strong& cur, id<MTLBuffer> __strong& nxt) {
+  std::vector<FusedPointwiseUniforms> insts;
+  std::vector<const ModuleMask*> masks;
+  insts.reserve(run.size());
+  masks.reserve(run.size());
+  for (const ColorBalanceRGBParams* cb : run) {
+    FusedPointwiseUniforms u{};
+    fill_colorbalancergb_stage(*cb, mask_has_active(cb->mask), u);
+    insts.push_back(u);
+    masks.push_back(&cb->mask);
+  }
+  return encode_pointwise_batch(ctx, pso_colorbalancergb_multi_f4_, insts, masks, state.crop, nullptr, cur, nxt);
+}
+
 uint32_t MetalEngine::fill_creative_tail_stages(const PipeState& state, bool allow_tonemappers, FusedPointwiseUniforms& u) const {
   constexpr float kDeg = 3.14159265f / 180.0f;
   uint32_t sb = 0u;
@@ -2500,6 +2694,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
   const double t_wall0 = now_ms();
   RenderCtx ctx(stats, err);
   mask_pool_.cursor = 0;
+  batch_pool_cursor_ = 0;
   // P18 Track B/C: every per-render binding is re-established by this frame, so
   // clear them up front — a stage that ends up compiled out can never read a
   // buffer (or report scopes) left over from a previous render.
@@ -2734,12 +2929,96 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       }
     }
 
+    // WHY: ToneEqualizer census (feeds the exposure-stack reduction and single-pass eligibility below)
+    std::vector<ToneEqualParams> te_list = state.toneequal_instances;
+    if (te_list.empty() && state.toneequal.enabled) te_list.push_back(state.toneequal);
+    size_t enabled_te_count = 0;
+    const ToneEqualParams* te_first_enabled = nullptr;
+    for (const auto& te : te_list) {
+      if (!te.enabled) continue;
+      ++enabled_te_count;
+      if (te_first_enabled == nullptr) te_first_enabled = &te;
+    }
+    const bool te_prefusible = enabled_te_count == 1 && te_first_enabled != nullptr &&
+                               !mask_has_active(te_first_enabled->mask) &&
+                               !(te_first_enabled->mask.has_blend && te_first_enabled->mask.blend.opacity < 99.99f);
+
     // Multi-Instance Exposure
     std::vector<ExposureParams> exp_list = state.exposure_instances;
     if (exp_list.empty() && state.exposure.enabled) exp_list.push_back(state.exposure);
+    size_t exp_enabled_count = 0;
+    for (const auto& ep : exp_list) if (ep.enabled && !has_layers) ++exp_enabled_count;
+    // WHY: an unmasked full-opacity normal-blend exposure chain folds exactly into one
+    // WHY: affine exposure, so a multi-instance stack keeps the single-pass segment with
+    // WHY: ToneEqualizer prefusion intact. Without a prefusable ToneEqualizer the exact
+    // WHY: register-resident batch below evaluates every instance (0 LSB parity).
+    const ExposureFold exp_fold = fold_exposure_stack(exp_list, state.export_masks);
+    const bool exp_fold_active =
+        exp_fold.foldable && exp_enabled_count >= 2u && !has_layers && te_prefusible &&
+        (state.colorbalancergb_instances.size() <= 1) && (state.toneequal_instances.size() <= 1) &&
+        !has_ai_ops && !has_hdr_or_edr &&
+        !(state.borders.enabled || state.enlargecanvas.enabled || state.lut3d.enabled || state.export_masks) &&
+        !((state.toneequal.enabled && state.toneequal.mask.enabled) ||
+          (state.channelmixerrgb.enabled && state.channelmixerrgb.mask.enabled) ||
+          (state.colorequal.enabled && state.colorequal.mask.enabled));
     size_t exp_idx = 0;
-    for (const auto& ep : exp_list) {
-      if (!ep.enabled || has_layers) continue;
+    for (size_t ei = 0; ei < exp_list.size();) {
+      const ExposureParams& ep = exp_list[ei];
+      if (!ep.enabled || has_layers) { ++ei; continue; }
+      if (exp_fold_active) {
+        if ((seg_sbits & STAGE_EXPOSURE) != 0u && !flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
+        seg_sbits |= STAGE_EXPOSURE;
+        fill_exposure_stage(exp_fold.eff, false, seg_u);
+        seg_mbits = seg_u.mask_flags;
+        for (const auto& oi : exp_list) {
+          if (!oi.enabled) continue;
+          content_hash = fnv_pack(content_hash, oi.black, oi.ev,
+                                  oi.mask.has_blend ? oi.mask.blend.blend_mode : 24u,
+                                  oi.mask.has_blend ? oi.mask.blend.opacity : 100.0f);
+        }
+        break;
+      }
+      size_t run_end = ei;
+      while (run_end < exp_list.size() && exp_list[run_end].enabled &&
+             mask_batch_inlinable(exp_list[run_end].mask, state.export_masks)) {
+        ++run_end;
+      }
+      if (run_end - ei >= 2u) {
+        // WHY: colorin is the only stage that can be pending before exposure, so the
+        // WHY: batch kernel runs it first and the whole stack stays one read + one write.
+        const bool fuse_colorin = (seg_sbits == uint32_t(STAGE_COLORIN));
+        if (!fuse_colorin && !flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
+        FusedPointwiseUniforms cin_u{};
+        if (fuse_colorin) {
+          cin_u = seg_u;
+          seg_sbits = seg_mbits = 0u;
+          seg_u = FusedPointwiseUniforms{};
+          seg_u.width = work_w; seg_u.height = work_h;
+          seg_exp_mask = seg_cb_mask = buf_dummy_f32_;
+        }
+        for (size_t k = ei; k < run_end; k += kBatchMaxInstances) {
+          const size_t last = std::min(run_end, k + kBatchMaxInstances);
+          std::vector<const ExposureParams*> run;
+          run.reserve(last - k);
+          for (size_t j = k; j < last; ++j) run.push_back(&exp_list[j]);
+          const FusedPointwiseUniforms* cin_ptr = (fuse_colorin && k == ei) ? &cin_u : nullptr;
+          if (!encode_exposure_batch(ctx, state, run, cin_ptr, cur, nxt)) {
+            [ctx.enc endEncoding]; return abort_render(err);
+          }
+        }
+        for (size_t j = ei; j < run_end; ++j) {
+          const ExposureParams& rj = exp_list[j];
+          content_hash = fnv_pack(content_hash, rj.black, rj.ev,
+                                  rj.mask.has_blend ? rj.mask.blend.blend_mode : 24u,
+                                  rj.mask.has_blend ? rj.mask.blend.opacity : 100.0f);
+          if (mask_has_active(rj.mask)) {
+            content_hash = fnv_one(content_hash, hash_mask(rj.mask, work_w, work_h, flip_mode, state.crop));
+          }
+        }
+        exp_idx += run_end - ei;
+        ei = run_end;
+        continue;
+      }
       if ((seg_sbits & STAGE_EXPOSURE) != 0u && !flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
       const bool m_active = mask_has_active(ep.mask);
       if (m_active && (mask_needs_pixels(ep.mask) || state.export_masks) && !flush_segment()) {
@@ -2762,21 +3041,20 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                               ep.mask.has_blend ? ep.mask.blend.opacity : 100.0f);
       if (needs_mask) content_hash = fnv_one(content_hash, hash_mask(ep.mask, work_w, work_h, flip_mode, state.crop));
       ++exp_idx;
+      ++ei;
     }
 
     // ToneEqualizer (allows single-pass fusion with unmasked exposure when extracted directly on spatial cache)
-    std::vector<ToneEqualParams> te_list = state.toneequal_instances;
-    if (te_list.empty() && state.toneequal.enabled) te_list.push_back(state.toneequal);
-    size_t enabled_te_count = 0;
-    for (const auto& te : te_list) if (te.enabled) ++enabled_te_count;
+    const size_t exp_effective_count = exp_fold_active ? 1u : exp_enabled_count;
     const bool single_pass_eligible =
-        (state.exposure_instances.size() <= 1) && (state.colorbalancergb_instances.size() <= 1) &&
+        (exp_effective_count <= 1u) && (state.colorbalancergb_instances.size() <= 1) &&
         (state.toneequal_instances.size() <= 1) && !has_ai_ops && !has_hdr_or_edr &&
         !(state.borders.enabled || state.enlargecanvas.enabled || state.lut3d.enabled || state.export_masks) &&
         !((state.toneequal.enabled && state.toneequal.mask.enabled) ||
           (state.channelmixerrgb.enabled && state.channelmixerrgb.mask.enabled) ||
           (state.colorequal.enabled && state.colorequal.mask.enabled));
-    const bool exp0_partial = exp0.enabled && (mask_has_active(exp0.mask) || (exp0.mask.has_blend && exp0.mask.blend.opacity < 99.99f));
+    const ExposureParams& exp_eff = exp_fold_active ? exp_fold.eff : exp0;
+    const bool exp0_partial = exp_eff.enabled && (mask_has_active(exp_eff.mask) || (exp_eff.mask.has_blend && exp_eff.mask.blend.opacity < 99.99f));
     for (const auto& te : te_list) {
       if (!te.enabled || has_layers) continue;
       const bool te_m_active = mask_has_active(te.mask);
@@ -2784,8 +3062,8 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       const bool te_prefused = (single_pass_eligible && enabled_te_count == 1 && !te_m_active && !te_has_blend_op &&
                                 !exp0_partial && cur == buf_spatial_cache_f4_);
       if (!te_prefused && !flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
-      const float eff_boost = te.exposure_boost + (te_prefused && exp0.enabled ? exp0.ev : 0.0f);
-      const float eff_black = (te_prefused && exp0.enabled) ? exp0.black : 0.0f;
+      const float eff_boost = te.exposure_boost + (te_prefused && exp_eff.enabled ? exp_eff.ev : 0.0f);
+      const float eff_black = (te_prefused && exp_eff.enabled) ? exp_eff.black : 0.0f;
       bool run_te_map = true;
       if (enabled_te_count == 1) {
         uint64_t teh = fnv_pack(te_prefused ? sh : content_hash, te.smoothing, eff_boost, eff_black, te.multi_priority);
@@ -2886,8 +3164,37 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     std::vector<ColorBalanceRGBParams> cb_list = state.colorbalancergb_instances;
     if (cb_list.empty() && state.colorbalancergb.enabled) cb_list.push_back(state.colorbalancergb);
     size_t cb_idx = 0;
-    for (const auto& cb_p : cb_list) {
-      if (!cb_p.enabled || has_layers) continue;
+    for (size_t ci = 0; ci < cb_list.size();) {
+      const ColorBalanceRGBParams& cb_p = cb_list[ci];
+      if (!cb_p.enabled || has_layers) { ++ci; continue; }
+      size_t cb_run_end = ci;
+      while (cb_run_end < cb_list.size() && cb_list[cb_run_end].enabled &&
+             mask_batch_inlinable(cb_list[cb_run_end].mask, state.export_masks)) {
+        ++cb_run_end;
+      }
+      if (cb_run_end - ci >= 2u) {
+        if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
+        for (size_t k = ci; k < cb_run_end; k += kBatchMaxInstances) {
+          const size_t last = std::min(cb_run_end, k + kBatchMaxInstances);
+          std::vector<const ColorBalanceRGBParams*> run;
+          run.reserve(last - k);
+          for (size_t j = k; j < last; ++j) run.push_back(&cb_list[j]);
+          if (!encode_colorbalancergb_batch(ctx, state, run, cur, nxt)) {
+            [ctx.enc endEncoding]; return abort_render(err);
+          }
+        }
+        for (size_t j = ci; j < cb_run_end; ++j) {
+          const ColorBalanceRGBParams& rj = cb_list[j];
+          content_hash = fnv_pack(content_hash, rj.contrast, rj.vibrance, rj.shadows_Y,
+                                  rj.midtones_Y, rj.highlights_Y, rj.global_Y);
+          if (mask_has_active(rj.mask)) {
+            content_hash = fnv_one(content_hash, hash_mask(rj.mask, work_w, work_h, flip_mode, state.crop));
+          }
+        }
+        cb_idx += cb_run_end - ci;
+        ci = cb_run_end;
+        continue;
+      }
       if ((seg_sbits & STAGE_COLORBALANCERGB) != 0u && !flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
       const bool m_active = mask_has_active(cb_p.mask);
       if (m_active && (mask_needs_pixels(cb_p.mask) || state.export_masks) && !flush_segment()) {
@@ -2912,6 +3219,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                               cb_p.midtones_Y, cb_p.highlights_Y, cb_p.global_Y);
       if (needs_mask) content_hash = fnv_one(content_hash, hash_mask(cb_p.mask, work_w, work_h, flip_mode, state.crop));
       ++cb_idx;
+      ++ci;
     }
 
     if (state.colorout.hdr_gainmap) {
