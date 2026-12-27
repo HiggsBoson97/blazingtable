@@ -190,6 +190,11 @@ add_library(blazingtable_core STATIC
   src/studio/studio_store.cpp
   src/studio/btgrade_boundary.cpp
   src/studio/studio_kernel.mm
+  src/studio/studio_json.mm
+  src/studio/studio_source.mm
+  src/studio/studio_graph.mm
+  src/studio/studio_handlers_core.mm
+  src/studio/studio_handlers_media.mm
   src/studio/studio_capi.mm
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
