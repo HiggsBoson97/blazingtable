@@ -203,6 +203,15 @@ add_library(blazingtable_core STATIC
   src/studio/studio_capi.mm
   src/metal/shader_fuser.mm
   src/metal/metal_engine.mm
+  # WHY: P20 W2 audit Medium #15 — the 3.6k-line engine monolith is split into cohesive units;
+  # WHY: every unit compiles under COMMON_FLAGS (-fno-fast-math) like the rest of the core lib.
+  src/metal/metal_engine_helpers.mm
+  src/metal/metal_engine_lifecycle.mm
+  src/metal/metal_engine_masks.mm
+  src/metal/metal_engine_dag.mm
+  src/metal/metal_engine_color.mm
+  src/metal/metal_engine_retouch.mm
+  src/metal/metal_engine_spatial.mm
   src/silicon/ai_residency.mm
   src/silicon/ane_engine.mm
   src/silicon/clip_bpe_tokenizer.cpp

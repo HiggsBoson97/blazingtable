@@ -462,6 +462,99 @@ static inline float3 rec2020_to_jzazbz(float3 rgb) {
   return float3(Jz, Cz, hz);
 }
 
+// WHY: P20 Track B1 — shared drawn-shape mask evaluator. The standalone mask_eval_f4
+// WHY: pass and the batched multi-instance kernels both call this exact code, so an
+// WHY: inline batch mask is bit-identical to the mask buffer a mask pass would write.
+static inline float mask_eval_drawn(device const MaskShapeF32* shapes,
+                                    device const float2* vertices,
+                                    uint shape_count,
+                                    float2 sen_uv,
+                                    float aspect) {
+  float drawn = 0.0f;
+  for (uint i = 0; i < shape_count; ++i) {
+    MaskShapeF32 s = shapes[i];
+    float val = 0.0f;
+    float feather = max(s.feather, 0.002f);
+    if (s.kind == 0u || s.kind == 1u) {
+      float2 d = sen_uv - float2(s.cx, s.cy);
+      d.x *= aspect;
+      float ca = cos(-s.rotation), sa = sin(-s.rotation);
+      float2 dr = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+      float rx = max(s.rx * aspect, 0.002f);
+      float ry = max(s.ry, 0.002f);
+      float nd = length(float2(dr.x / rx, dr.y / ry));
+      float f_norm = max(feather / max(min(s.rx, s.ry), 0.01f), 0.02f);
+      val = 1.0f - smoothstep(1.0f, 1.0f + f_norm, nd);
+    } else if (s.kind == 2u) {
+      float2 d = sen_uv - float2(s.cx, s.cy);
+      float2 nrm = float2(-sin(s.rotation), cos(s.rotation));
+      float proj = dot(d, nrm);
+      val = smoothstep(-feather, feather, proj);
+    } else if (s.kind == 4u && s.pt_count >= 3u) {
+      // WHY: Closed polygon (Path): exact even-odd ray-casting interior test +
+      // WHY: minimum distance to ALL closed edges (including closing edge n-1 -> 0)
+      // WHY: in aspect-corrected sensor space.
+      float2 p_sc = float2(sen_uv.x * aspect, sen_uv.y);
+      bool inside = false;
+      float md = 1e9f;
+      for (uint p = 0u; p < s.pt_count; ++p) {
+        uint q = (p + 1u < s.pt_count) ? (p + 1u) : 0u;
+        float2 va = vertices[s.pt_offset + p];
+        float2 vb = vertices[s.pt_offset + q];
+        float2 a_sc = float2(va.x * aspect, va.y);
+        float2 b_sc = float2(vb.x * aspect, vb.y);
+        md = min(md, seg_dist_f32(p_sc, a_sc, b_sc));
+        bool crosses_y = (a_sc.y > p_sc.y) != (b_sc.y > p_sc.y);
+        if (crosses_y) {
+          float x_int = a_sc.x + (p_sc.y - a_sc.y) * (b_sc.x - a_sc.x) / (b_sc.y - a_sc.y);
+          if (p_sc.x < x_int) inside = !inside;
+        }
+      }
+      if (inside) {
+        val = 1.0f;
+      } else if (s.feather <= 1e-6f) {
+        val = 0.0f;
+      } else {
+        val = 1.0f - smoothstep(0.0f, s.feather, md);
+      }
+    } else if (s.kind == 3u && s.pt_count >= 1u) {
+      // WHY: Aspect-correct brush stroke (1-point disc or open polyline capsule)
+      const float2 p_sc = float2(sen_uv.x * aspect, sen_uv.y);
+      float md = 1e9f;
+      if (s.pt_count == 1u) {
+        const float2 v0 = vertices[s.pt_offset];
+        md = length(p_sc - float2(v0.x * aspect, v0.y));
+      } else {
+        for (uint p = 0u; p + 1u < s.pt_count; ++p) {
+          const float2 va = vertices[s.pt_offset + p];
+          const float2 vb = vertices[s.pt_offset + p + 1u];
+          md = min(md, seg_dist_f32(p_sc, float2(va.x * aspect, va.y), float2(vb.x * aspect, vb.y)));
+        }
+      }
+      const float half_w = max(s.rx, 0.002f);
+      val = 1.0f - smoothstep(max(half_w - feather, 0.0f), half_w + feather, md);
+    } else if (s.kind == 4u && s.pt_count == 2u) {
+      // WHY: Degenerate 2-vertex Path
+      const float md = seg_dist_f32(sen_uv, vertices[s.pt_offset], vertices[s.pt_offset + 1u]);
+      val = 1.0f - smoothstep(0.0f, feather, md);
+    }
+    if (s.state & 4u) val = 1.0f - val;  // MASK_STATE_INVERSE
+    val *= s.opacity;
+    if (i == 0u) {
+      drawn = val;
+    } else if (s.state & 16u) {          // INTERSECTION
+      drawn = min(drawn, val);
+    } else if (s.state & 32u) {          // DIFFERENCE
+      drawn = max(0.0f, drawn - val);
+    } else if (s.state & 64u) {          // EXCLUSION
+      drawn = fabs(drawn - val);
+    } else {                             // UNION
+      drawn = max(drawn, val);
+    }
+  }
+  return drawn;
+}
+
 kernel void mask_eval_f4(device const float4* img [[buffer(0)]],
                          device float* mask_out [[buffer(1)]],
                          device const MaskShapeF32* shapes [[buffer(2)]],
@@ -485,88 +578,7 @@ kernel void mask_eval_f4(device const float4* img [[buffer(0)]],
   // 1. Drawn mask shapes (in sensor space!)
   if ((u.mask_mode & 2u) && u.shape_count > 0u) {
     any_component = true;
-    float drawn = 0.0f;
-    for (uint i = 0; i < u.shape_count; ++i) {
-      MaskShapeF32 s = shapes[i];
-      float val = 0.0f;
-      float feather = max(s.feather, 0.002f);
-      if (s.kind == 0u || s.kind == 1u) {
-        float2 d = sen_uv - float2(s.cx, s.cy);
-        d.x *= aspect;
-        float ca = cos(-s.rotation), sa = sin(-s.rotation);
-        float2 dr = float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
-        float rx = max(s.rx * aspect, 0.002f);
-        float ry = max(s.ry, 0.002f);
-        float nd = length(float2(dr.x / rx, dr.y / ry));
-        float f_norm = max(feather / max(min(s.rx, s.ry), 0.01f), 0.02f);
-        val = 1.0f - smoothstep(1.0f, 1.0f + f_norm, nd);
-      } else if (s.kind == 2u) {
-        float2 d = sen_uv - float2(s.cx, s.cy);
-        float2 nrm = float2(-sin(s.rotation), cos(s.rotation));
-        float proj = dot(d, nrm);
-        val = smoothstep(-feather, feather, proj);
-      } else if (s.kind == 4u && s.pt_count >= 3u) {
-        // Closed polygon (Path): exact even-odd ray-casting interior test +
-        // minimum distance to ALL closed edges (including closing edge n-1 -> 0)
-        // in aspect-corrected sensor space.
-        float2 p_sc = float2(sen_uv.x * aspect, sen_uv.y);
-        bool inside = false;
-        float md = 1e9f;
-        for (uint p = 0u; p < s.pt_count; ++p) {
-          uint q = (p + 1u < s.pt_count) ? (p + 1u) : 0u;
-          float2 va = vertices[s.pt_offset + p];
-          float2 vb = vertices[s.pt_offset + q];
-          float2 a_sc = float2(va.x * aspect, va.y);
-          float2 b_sc = float2(vb.x * aspect, vb.y);
-          md = min(md, seg_dist_f32(p_sc, a_sc, b_sc));
-          bool crosses_y = (a_sc.y > p_sc.y) != (b_sc.y > p_sc.y);
-          if (crosses_y) {
-            float x_int = a_sc.x + (p_sc.y - a_sc.y) * (b_sc.x - a_sc.x) / (b_sc.y - a_sc.y);
-            if (p_sc.x < x_int) inside = !inside;
-          }
-        }
-        if (inside) {
-          val = 1.0f;
-        } else if (s.feather <= 1e-6f) {
-          val = 0.0f;
-        } else {
-          val = 1.0f - smoothstep(0.0f, s.feather, md);
-        }
-      } else if (s.kind == 3u && s.pt_count >= 1u) {
-        // Aspect-correct brush stroke (1-point disc or open polyline capsule)
-        const float2 p_sc = float2(sen_uv.x * aspect, sen_uv.y);
-        float md = 1e9f;
-        if (s.pt_count == 1u) {
-          const float2 v0 = vertices[s.pt_offset];
-          md = length(p_sc - float2(v0.x * aspect, v0.y));
-        } else {
-          for (uint p = 0u; p + 1u < s.pt_count; ++p) {
-            const float2 va = vertices[s.pt_offset + p];
-            const float2 vb = vertices[s.pt_offset + p + 1u];
-            md = min(md, seg_dist_f32(p_sc, float2(va.x * aspect, va.y), float2(vb.x * aspect, vb.y)));
-          }
-        }
-        const float half_w = max(s.rx, 0.002f);
-        val = 1.0f - smoothstep(max(half_w - feather, 0.0f), half_w + feather, md);
-      } else if (s.kind == 4u && s.pt_count == 2u) {
-        // Degenerate 2-vertex Path
-        const float md = seg_dist_f32(sen_uv, vertices[s.pt_offset], vertices[s.pt_offset + 1u]);
-        val = 1.0f - smoothstep(0.0f, feather, md);
-      }
-      if (s.state & 4u) val = 1.0f - val;  // MASK_STATE_INVERSE
-      val *= s.opacity;
-      if (i == 0u) {
-        drawn = val;
-      } else if (s.state & 16u) {          // INTERSECTION
-        drawn = min(drawn, val);
-      } else if (s.state & 32u) {          // DIFFERENCE
-        drawn = max(0.0f, drawn - val);
-      } else if (s.state & 64u) {          // EXCLUSION
-        drawn = fabs(drawn - val);
-      } else {                             // UNION
-        drawn = max(drawn, val);
-      }
-    }
+    const float drawn = mask_eval_drawn(shapes, vertices, u.shape_count, sen_uv, aspect);
     combined = inclusive ? max(combined, drawn) : min(combined, drawn);
   }
 
@@ -754,6 +766,113 @@ kernel void colorbalancergb_inst_f4(device const float4* src [[buffer(0)]],
       u.brill_shadows, u.brill_midtones, u.brill_highlights, u.brill_global,
       u.vibrance, u.grey_fulcrum, u.contrast, u.hue_angle_rad,
       u.sat_formula, w), 1.0f);
+}
+
+// WHY: P20 Track B1 — inline drawn-shape mask weight for one batched instance. The
+// WHY: host only batches masks whose every contribution is a pure function of pixel
+// WHY: coordinates and shape uniforms (no parametric / raster / AI / blur / feather),
+// WHY: so this reproduces mask_eval_f4 byte-for-byte for those masks.
+static inline float mask_batch_weight(device const BatchMaskRef* mref,
+                                      device const MaskShapeF32* shapes,
+                                      device const float2* vertices,
+                                      float2 out_uv,
+                                      PointwiseBatchUniforms u) {
+  const BatchMaskRef m = *mref;
+  float2 up_uv = float2(mix(m.crop_cx, m.crop_cw, out_uv.x), mix(m.crop_cy, m.crop_ch, out_uv.y));
+  float2 sen_uv = upright_uv_to_sensor_uv(up_uv, m.flip_mode);
+  const float aspect = (m.flip_mode == 5u || m.flip_mode == 6u)
+                       ? (float(u.height) / max(float(u.width), 1.0f))
+                       : (float(u.width) / max(float(u.height), 1.0f));
+  const bool inclusive = (m.mask_combine & 2u) != 0u;
+  float combined = inclusive ? 0.0f : 1.0f;
+  bool any_component = false;
+  if ((m.mask_mode & 2u) && m.shape_count > 0u) {
+    any_component = true;
+    const float drawn = mask_eval_drawn(shapes + m.shape_base, vertices, m.shape_count, sen_uv, aspect);
+    combined = inclusive ? max(combined, drawn) : min(combined, drawn);
+  }
+  if (!any_component) combined = 1.0f;
+  if ((m.mask_combine & 1u) != 0u) combined = 1.0f - combined;
+  return clamp(combined * m.opacity, 0.0f, 1.0f);
+}
+
+// WHY: P20 Track B1 — register-resident multi-instance exposure. The whole stack runs
+// WHY: in ONE full-frame dispatch: each instance is applied to the pixel held in
+// WHY: registers, so N exposures cost 1 read + 1 write instead of N. The per-instance
+// WHY: uniform block is the same FusedPointwiseUniforms the fused stage fills, and
+// WHY: every instance calls pw_exposure identically, so the result is bit-identical
+// WHY: to N sequential exposure_inst_f4 passes (0 LSB).
+kernel void exposure_multi_f4(device const float4* src [[buffer(0)]],
+                              device float4* dst [[buffer(1)]],
+                              device const FusedPointwiseUniforms* insts [[buffer(2)]],
+                              device const BatchMaskRef* mask_refs [[buffer(3)]],
+                              device const MaskShapeF32* shapes [[buffer(4)]],
+                              device const float2* vertices [[buffer(5)]],
+                              device const float4* dng_hsm [[buffer(6)]],
+                              device const float4* dng_look [[buffer(7)]],
+                              device const float* dng_tc [[buffer(8)]],
+                              constant PointwiseBatchUniforms& u [[buffer(9)]],
+                              device const FusedPointwiseUniforms* cin [[buffer(10)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float2 out_uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  float3 rgb = src[idx].rgb;
+  // WHY: colorin is the only stage that can precede exposure: run it here so the
+  // WHY: whole stack still costs ONE full-frame read + write.
+  if ((u.flags & 1u) != 0u) {
+    rgb = float3(dot(cin->cam_r0.xyz, rgb), dot(cin->cam_r1.xyz, rgb), dot(cin->cam_r2.xyz, rgb));
+    rgb = dng_apply_profile_colorin(rgb, dng_hsm, cin->dng_hsm_dims, dng_look, cin->dng_look_dims,
+                                    dng_tc, cin->dng_has_tc, cin->dng_flare_k, cin->dng_flare_s,
+                                    cin->dng_flare_a);
+  }
+  for (uint i = 0; i < u.count; ++i) {
+    float w = insts[i].exp_opacity;
+    if ((insts[i].mask_flags & 1u) != 0u) {
+      w = mask_batch_weight(mask_refs + i, shapes, vertices, out_uv, u);
+    }
+    rgb = pw_exposure(rgb, insts[i].exp_black, insts[i].exp_scale, insts[i].exp_blend_mode, w);
+  }
+  dst[idx] = float4(rgb, 1.0f);
+}
+
+// WHY: P20 Track B1 — register-resident multi-instance colorbalancergb, identical
+// WHY: contract to exposure_multi_f4 (one dispatch for the whole stack, 0 LSB).
+kernel void colorbalancergb_multi_f4(device const float4* src [[buffer(0)]],
+                                     device float4* dst [[buffer(1)]],
+                                     device const FusedPointwiseUniforms* insts [[buffer(2)]],
+                                     device const BatchMaskRef* mask_refs [[buffer(3)]],
+                                     device const MaskShapeF32* shapes [[buffer(4)]],
+                                     device const float2* vertices [[buffer(5)]],
+                                     device const float4* dng_hsm [[buffer(6)]],
+                                     device const float4* dng_look [[buffer(7)]],
+                                     device const float* dng_tc [[buffer(8)]],
+                                     constant PointwiseBatchUniforms& u [[buffer(9)]],
+                                     device const FusedPointwiseUniforms* cin [[buffer(10)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+  (void)cin;
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float2 out_uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+  float3 rgb = src[idx].rgb;
+  for (uint i = 0; i < u.count; ++i) {
+    float w = insts[i].cb_opacity;
+    if ((insts[i].mask_flags & 2u) != 0u) {
+      w = mask_batch_weight(mask_refs + i, shapes, vertices, out_uv, u);
+    }
+    rgb = pw_colorbalancergb(
+        rgb,
+        insts[i].cb_shadows_Y, insts[i].cb_shadows_C, insts[i].cb_shadows_H, insts[i].cb_shadows_weight,
+        insts[i].cb_midtones_Y, insts[i].cb_midtones_C, insts[i].cb_midtones_H, insts[i].cb_mask_grey,
+        insts[i].cb_highlights_Y, insts[i].cb_highlights_C, insts[i].cb_highlights_H, insts[i].cb_highlights_weight,
+        insts[i].cb_global_Y, insts[i].cb_global_C, insts[i].cb_global_H,
+        insts[i].cb_chroma_sh, insts[i].cb_chroma_mi, insts[i].cb_chroma_hi, insts[i].cb_chroma_gl,
+        insts[i].cb_sat_sh, insts[i].cb_sat_mi, insts[i].cb_sat_hi, insts[i].cb_sat_gl,
+        insts[i].cb_brill_sh, insts[i].cb_brill_mi, insts[i].cb_brill_hi, insts[i].cb_brill_gl,
+        insts[i].cb_vibrance, insts[i].cb_grey_fulcrum, insts[i].cb_contrast, insts[i].cb_hue_rad,
+        insts[i].cb_sat_formula, w);
+  }
+  dst[idx] = float4(rgb, 1.0f);
 }
 
 kernel void agx_f4(device const float4* src [[buffer(0)]],
