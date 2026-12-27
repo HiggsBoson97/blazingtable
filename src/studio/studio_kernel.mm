@@ -139,6 +139,13 @@ bool jv_num(NSDictionary* d, const char* key, double& out) {
   return true;
 }
 
+// JSON numbers only: Foundation bridges JSON true/false to NSNumber as well, so a
+// boolean must never pass a numeric field check.
+bool jv_is_number(id v) {
+  if (![v isKindOfClass:[NSNumber class]]) return false;
+  return CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID();
+}
+
 bool jv_bool(NSDictionary* d, const char* key, bool& out) {
   id v = jv(d, key);
   if (![v isKindOfClass:[NSNumber class]]) return false;
@@ -1204,6 +1211,30 @@ int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, int32_t 
           return static_cast<int>(RpcError::InvalidParam);
         }
         NSDictionary* d = (NSDictionary*)e;
+        // Strict schema: reject unknown keys and wrong-typed fields here instead of
+        // letting jv_str/jv_num silently coerce them to defaults and commit a
+        // malformed spot into the hash-chained ledger.
+        for (id key in d) {
+          const std::string k = jstr(key);
+          if (k == "kind" || k == "space") {
+            if (![jv(d, k.c_str()) isKindOfClass:[NSString class]]) {
+              err = "INVALID_PARAM: " + where + "." + k + " must be a string";
+              return static_cast<int>(RpcError::InvalidParam);
+            }
+            continue;
+          }
+          if (k == "x" || k == "y" || k == "src_x" || k == "src_y" ||
+              k == "radius" || k == "feather" || k == "opacity") {
+            if (!jv_is_number(jv(d, k.c_str()))) {
+              err = "INVALID_PARAM: " + where + "." + k + " must be a finite JSON number";
+              return static_cast<int>(RpcError::InvalidParam);
+            }
+            continue;
+          }
+          err = "INVALID_PARAM: " + where + " has unknown key '" + k +
+                "' (allowed: kind, space, x, y, src_x, src_y, radius, feather, opacity)";
+          return static_cast<int>(RpcError::InvalidParam);
+        }
         std::string kind = "heal", space = "upright";
         jv_str(d, "kind", kind);
         jv_str(d, "space", space);

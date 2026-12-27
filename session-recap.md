@@ -29,10 +29,11 @@ Updated at the end of every merged package. It is the one file a new agent reads
   per-render `pc_bind_*` slots were never cleared between frames; both fixed.
   `pro_softproof_count()` skipped row 0 (so row-0 out-of-gamut pixels were never counted) and the
   drawable soft-proof blit did not bind `buf_audit_`; both fixed (total pixel count is now the full frame).
-  `ProScopeMTKView.draw(in:)` rendered with `commandBuffer: nil` and no vertical flip — now one explicit
-  `MTLCommandBuffer` (CoreImage draw + `present` + `commit`) with the texture flipped through its extent
-  and letterboxed by aspect fit. `retouch_pm_cost()` scored reference taps inside the spot mask as valid
-  texture; interior taps are now skipped and the cost is normalized by the taps actually used.
+  `ProScopeMTKView.draw(in:)` rendered with `commandBuffer: nil` — now one explicit `MTLCommandBuffer`
+  (CoreImage draw + `present` + `commit`), the scope texture passed upright (row 0 top in both the
+  kernel and the drawable, no Y-flip) and letterboxed by aspect fit (`ProScopeBlit`).
+  `retouch_pm_cost()` scored reference taps inside the spot mask as valid texture; interior taps are now
+  skipped and the cost is normalized by the taps actually used.
   The Studio Kernel `grade.apply` validator had no `spots` parameter type (every `retouch` commit over RPC
   failed with `INVALID_PARAM`); it now validates and packs the same 9-float spot records as `.btgrade`.
 - **New unified oracle** `tests/test_p18_integrated.py` (wired into `PY_SUITES_FAST`): fused vs

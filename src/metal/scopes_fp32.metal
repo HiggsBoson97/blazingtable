@@ -291,12 +291,17 @@ kernel void softproof_colorout_pack16_f4(device const float4* src [[buffer(0)]],
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   const float3 c = clamp(rgb, 0.0f, 1.0f);
-  const float4 l = lut.sample(kProScopeSampler, c * sp.lut_scale + sp.lut_offset);
+  float4 l = lut.sample(kProScopeSampler, c * sp.lut_scale + sp.lut_offset);
+  // Same non-finite fallback as pro_softproof_sample(): a bad LUT sample falls
+    // back to the clamped source colour instead of writing NaN/Inf.
+    if (!isfinite(l.r) || !isfinite(l.g) || !isfinite(l.b)) l.rgb = c;
+  l.rgb = clamp(l.rgb, 0.0f, 1.0f);
+  l.a = isfinite(l.a) ? clamp(l.a, 0.0f, 1.0f) : 0.0f;
   if (counters != nullptr && (sp.flags & 2u) != 0u) {
     atomic_fetch_add_explicit(&counters[9], 1u, memory_order_relaxed);
     if (l.a > sp.gamut_threshold) atomic_fetch_add_explicit(&counters[8], 1u, memory_order_relaxed);
   }
-  const float3 out = pro_softproof_final(float4(clamp(l.rgb, 0.0f, 1.0f), l.a), gid, sp);
+  const float3 out = pro_softproof_final(l, gid, sp);
   dst[idx] = ushort4(ushort(out.r * 65535.0f + 0.5f),
                      ushort(out.g * 65535.0f + 0.5f),
                      ushort(out.b * 65535.0f + 0.5f),
@@ -316,12 +321,17 @@ kernel void softproof_colorout_pack8_f4(device const float4* src [[buffer(0)]],
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
   if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
   const float3 c = clamp(rgb, 0.0f, 1.0f);
-  const float4 l = lut.sample(kProScopeSampler, c * sp.lut_scale + sp.lut_offset);
+  float4 l = lut.sample(kProScopeSampler, c * sp.lut_scale + sp.lut_offset);
+  // Same non-finite fallback as pro_softproof_sample(): a bad LUT sample falls
+    // back to the clamped source colour instead of writing NaN/Inf.
+    if (!isfinite(l.r) || !isfinite(l.g) || !isfinite(l.b)) l.rgb = c;
+  l.rgb = clamp(l.rgb, 0.0f, 1.0f);
+  l.a = isfinite(l.a) ? clamp(l.a, 0.0f, 1.0f) : 0.0f;
   if (counters != nullptr && (sp.flags & 2u) != 0u) {
     atomic_fetch_add_explicit(&counters[9], 1u, memory_order_relaxed);
     if (l.a > sp.gamut_threshold) atomic_fetch_add_explicit(&counters[8], 1u, memory_order_relaxed);
   }
-  const float3 out = pro_softproof_final(float4(clamp(l.rgb, 0.0f, 1.0f), l.a), gid, sp);
+  const float3 out = pro_softproof_final(l, gid, sp);
   dst[idx] = uchar4(uchar(out.r * 255.0f + 0.5f),
                     uchar(out.g * 255.0f + 0.5f),
                     uchar(out.b * 255.0f + 0.5f),

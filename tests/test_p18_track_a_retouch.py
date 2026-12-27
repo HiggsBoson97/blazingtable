@@ -622,6 +622,69 @@ def test_dust_radar(td: Path) -> None:
     check("T5_dust_rpc_advertised_in_describe", "dust.detect" in so, so[:200])
 
 
+# ---------------------------------------------------------------------------
+# 6. PatchMatch legality: the legal rectangle must never sample the spot disc
+# ---------------------------------------------------------------------------
+def _metal_clamp(x: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, x))
+
+
+def _pm_legal_py(bx, by, cx, cy, radius_px, ph, wf, hf):
+    """Mirror of retouch_pm_legal() in src/metal/retouch_fp32.metal."""
+    if bx - ph < 0.0 or by - ph < 0.0 or bx + ph > wf - 1.0 or by + ph > hf - 1.0:
+        return False
+    min_px = math.floor(_metal_clamp(bx - ph, 0.0, wf - 1.0))
+    max_px = min(math.floor(_metal_clamp(bx + ph, 0.0, wf - 1.0)) + 1.0, wf - 1.0)
+    min_py = math.floor(_metal_clamp(by - ph, 0.0, hf - 1.0))
+    max_py = min(math.floor(_metal_clamp(by + ph, 0.0, hf - 1.0)) + 1.0, hf - 1.0)
+    nx = _metal_clamp(cx, min_px + 0.5, max(max_px, min_px) + 0.5)
+    ny = _metal_clamp(cy, min_py + 0.5, max(max_py, min_py) + 0.5)
+    dx, dy = nx - cx, ny - cy
+    return dx * dx + dy * dy >= radius_px * radius_px
+
+
+def _pm_sampled_pixels(bx, by, ph, wf, hf):
+    """Every pixel index retouch_pm_cost() and retouch_sample() can read at (bx, by)."""
+    pix = set()
+    wmax, hmax = int(wf) - 1, int(hf) - 1
+    for ty in range(-ph, ph + 1):
+        for tx in range(-ph, ph + 1):
+            px = int(math.floor(_metal_clamp(bx + tx, 0.0, wf - 1.0)))
+            py = int(math.floor(_metal_clamp(by + ty, 0.0, hf - 1.0)))
+            # cost() reads [px, py]; the bilinear retouch_sample() reads floor + 1 too.
+            for qx in (px, min(px + 1, wmax)):
+                for qy in (py, min(py + 1, hmax)):
+                    pix.add((qx, qy))
+    return pix
+
+
+def test_pm_legal_boundary(td: Path) -> None:
+    wf, hf, r = 64.0, 64.0, 5.0
+    for ph, bx_step, bys in (
+        (2, 1.0, (30.0, 32.0, 32.5, 33.9, 30.5, 31.0)),
+        (0, 0.5, (20.0, 24.0, 25.0, 25.5, 26.0, 26.4, 27.0)),
+    ):
+        legal = 0
+        bad = []
+        for cx in (32.0, 32.2, 32.5, 32.8):
+            for cy in (32.0, 32.5):
+                n = int(round((45.0 - 20.0) / bx_step))
+                for i in range(n):
+                    bx = 20.0 + i * bx_step
+                    for by in bys:
+                        if not _pm_legal_py(bx, by, cx, cy, r, ph, wf, hf):
+                            continue
+                        legal += 1
+                        for (px, py) in _pm_sampled_pixels(bx, by, ph, wf, hf):
+                            d = math.hypot(px + 0.5 - cx, py + 0.5 - cy)
+                            if d < r:
+                                bad.append((cx, cy, bx, by, (px, py), round(d, 3)))
+                                break
+        check(f"T6_pm_legal_ph{ph}_has_legal_candidates", legal > 0, f"legal={legal}")
+        check(f"T6_pm_legal_ph{ph}_zero_masked_samples", len(bad) == 0,
+              f"{len(bad)} legal pairs sample inside disc, e.g. {bad[:3]}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bt_p18a_") as tds:
         td = Path(tds)
@@ -630,6 +693,7 @@ def main() -> int:
         test_remove(td)
         test_sensor_space_alignment(td)
         test_dust_radar(td)
+        test_pm_legal_boundary(td)
     print(f"P18_TRACK_A_RESULT pass={PASS} fail={FAIL}")
     return 1 if FAIL else 0
 

@@ -96,9 +96,9 @@ def skip(name, reason):
     SKIPS.append(name)
 
 
-def run(args, timeout=300):
+def run(args, timeout=300, stdin=None):
     return subprocess.run([str(a) for a in args], cwd=ROOT, capture_output=True,
-                          text=True, timeout=timeout)
+                          text=True, timeout=timeout, input=stdin)
 
 
 def compile_probe(src_text, out_path, td):
@@ -153,6 +153,233 @@ def probe_json(r, tag):
         return json.loads(lines[-1]), lines
     except Exception:
         return {"error": tag, "stdout": r.stdout[-800:], "stderr": r.stderr[-400:]}, lines
+
+# ---------------------------------------------------------------------------
+# Probe 0a — live scope blit orientation (ProScopeBlit + Core Image on Metal)
+# ---------------------------------------------------------------------------
+SCOPE_ORIENT_SWIFT = r'''import Foundation
+import Metal
+import CoreImage
+import CoreGraphics
+
+@main
+struct Probe {
+    static func main() {
+        guard let dev = MTLCreateSystemDefaultDevice() else { fatalError("no Metal device") }
+        guard let q = dev.makeCommandQueue() else { fatalError("no command queue") }
+        let sd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 8,
+                                                         height: 8, mipmapped: false)
+        sd.usage = [.shaderRead]
+        sd.storageMode = .shared
+        guard let src = dev.makeTexture(descriptor: sd) else { fatalError("no source texture") }
+        var srcBytes = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        for x in 0..<8 {
+            // row 0 (top of the scope) = RED, row 7 (bottom) = BLUE, everything else black.
+            srcBytes[(0 * 8 + x) * 4 + 0] = 255
+            srcBytes[(7 * 8 + x) * 4 + 2] = 255
+            for row in 0..<8 { srcBytes[(row * 8 + x) * 4 + 3] = 255 }
+        }
+        src.replace(region: MTLRegionMake2D(0, 0, 8, 8), mipmapLevel: 0,
+                    withBytes: srcBytes, bytesPerRow: 8 * 4)
+
+        let dd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 16,
+                                                         height: 8, mipmapped: false)
+        dd.usage = [.renderTarget, .shaderRead, .shaderWrite]
+        dd.storageMode = .shared
+        guard let dst = dev.makeTexture(descriptor: dd) else { fatalError("no drawable texture") }
+
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let ctx = CIContext(mtlDevice: dev, options: [.cacheIntermediates: false])
+        guard let raw = CIImage(mtlTexture: src, options: [.colorSpace: srgb]) else {
+            fatalError("no CIImage")
+        }
+        let framed = ProScopeBlit.framed(raw, dstW: 16, dstH: 8)
+        guard let cmd = q.makeCommandBuffer() else { fatalError("no command buffer") }
+        ctx.render(framed, to: dst, commandBuffer: cmd,
+                   bounds: CGRect(x: 0, y: 0, width: 16, height: 8), colorSpace: srgb)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        var out = [UInt8](repeating: 0, count: 16 * 8 * 4)
+        dst.getBytes(&out, bytesPerRow: 16 * 4, from: MTLRegionMake2D(0, 0, 16, 8), mipmapLevel: 0)
+        func rgb(_ x: Int, _ y: Int) -> [Int] {
+            let i = (y * 16 + x) * 4
+            return [Int(out[i + 2]), Int(out[i + 1]), Int(out[i + 0])]
+        }
+        print("{\"top\":\(rgb(8, 0)),\"bottom\":\(rgb(8, 7)),\"mid\":\(rgb(8, 4)),"
+            + "\"left\":\(rgb(0, 4)),\"right\":\(rgb(15, 4))}")
+    }
+}
+'''
+
+
+def scope_orientation_probe(td):
+    """Deterministic proof that the live scope blit is upright on real Metal + Core Image."""
+    src = td / "scope_orient.swift"
+    exe = td / "scope_orient"
+    src.write_text(SCOPE_ORIENT_SWIFT, encoding="utf-8")
+    r = run(["swiftc", "-O", ROOT / "src/app/Theme/ProScopeBlit.swift", src, "-o", exe],
+            timeout=180)
+    check("scope_orient_swift_compiles", r.returncode == 0, (r.stderr or r.stdout)[-400:])
+    if r.returncode != 0:
+        return
+    r = run([exe], timeout=120)
+    d, _ = probe_json(r, "scope_orient")
+    check("scope_orient_runs", not d.get("error"), str(d)[:200])
+    if d.get("error"):
+        return
+
+    def near(got, want, tol=3):
+        return len(got) == len(want) and all(abs(int(g) - int(w)) <= tol for g, w in zip(got, want))
+
+    check("scope_orient_src_row0_lands_at_dst_top", near(d["top"], [255, 0, 0]), f"top={d['top']}")
+    check("scope_orient_src_last_row_lands_at_dst_bottom", near(d["bottom"], [0, 0, 255]),
+          f"bottom={d['bottom']}")
+    check("scope_orient_middle_untouched", near(d["mid"], [0, 0, 0]), f"mid={d['mid']}")
+    check("scope_orient_letterbox_matte_preserved",
+          near(d["left"], [8, 9, 11]) and near(d["right"], [8, 9, 11]),
+          f"left={d['left']} right={d['right']}")
+
+
+# ---------------------------------------------------------------------------
+# Probe 0b — strict retouch.spots[] schema on the Studio Kernel RPC boundary
+# ---------------------------------------------------------------------------
+ADVERSARIAL_SPOTS = [
+    ("str_x", {"x": "oops"}),
+    ("int_kind", {"kind": 123}),
+    ("str_radius", {"radius": "big"}),
+    ("bool_opacity", {"opacity": False}),
+    ("null_src_x", {"src_x": None}),
+    ("int_space", {"space": 1}),
+    ("unknown_key", {"raduis": 0.1}),
+]
+
+
+def studio_strict_spots(td, fixture):
+    """Every malformed/typoed spot must fail -32602 INVALID_PARAM without touching HEAD."""
+    store = td / "strict_spots_store"
+    reqs = [{"jsonrpc": "2.0", "id": 1, "method": "doc.open",
+             "params": {"doc": "strict", "path": str(fixture)}},
+            # Seed the chain so HEAD exists before the adversarial payloads.
+            {"jsonrpc": "2.0", "id": 2, "method": "grade.apply",
+             "params": {"doc": "strict", "expect_head": "*",
+                        "ops": [{"op": "exposure", "params": {"exposure": 0.1}}],
+                        "actor": {"kind": "human", "id": "p18-integrated"}}}]
+    for i, (_tag, spot) in enumerate(ADVERSARIAL_SPOTS):
+        reqs.append({"jsonrpc": "2.0", "id": 3 + i, "method": "grade.apply",
+                     "params": {"doc": "strict", "expect_head": "*",
+                                "ops": [{"op": "retouch", "params": {"spots": [spot]}}],
+                                "actor": {"kind": "human", "id": "p18-integrated"}}})
+    reqs.append({"jsonrpc": "2.0", "id": 99, "method": "doc.get", "params": {"doc": "strict"}})
+    body = "\n".join(json.dumps(q) for q in reqs)
+    r = run([BT, "agent", "--store", store, "--rpc-file", "-"], timeout=300, stdin=body)
+    lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    check("studio_spots_rpc_runs", r.returncode == 0 and len(lines) == len(reqs),
+          f"rc={r.returncode} lines={len(lines)} {r.stderr[-300:]}")
+    if r.returncode != 0 or len(lines) != len(reqs):
+        return
+    resp = [json.loads(ln) for ln in lines]
+    opened = (resp[0].get("result") or {})
+    check("studio_spots_doc_open", opened.get("doc") == "strict", str(resp[0])[:200])
+    seeded = (resp[1].get("result") or {})
+    head0 = seeded.get("commit", "")
+    check("studio_spots_seed_commit", len(head0) == 64, str(resp[1])[:220])
+    for i, (tag, _spot) in enumerate(ADVERSARIAL_SPOTS):
+        e = resp[2 + i].get("error") or {}
+        typ = (e.get("data") or {}).get("type")
+        check(f"studio_spots_rejects_{tag}",
+              e.get("code") == -32602 and typ == "INVALID_PARAM" and
+              "INVALID_PARAM" in str(e.get("message", "")),
+              json.dumps(resp[2 + i])[:220])
+    head_after = ((resp[-1].get("result") or {}).get("commit") or "")
+    check("studio_spots_ledger_head_unchanged", head_after == head0,
+          f"{head0} -> {head_after}")
+
+
+# ---------------------------------------------------------------------------
+# Probe 0c — patches disable/remove honours every P18 op
+# ---------------------------------------------------------------------------
+PATCH_DISABLE_OPS = ("retouch", "curves", "colorslice", "skinuniformity", "halation")
+
+
+
+def cli_validate_spots_probe(td):
+    """CLI --validate must reject malformed/typoed retouch.spots[] fields."""
+    bad = td / "bad_spots.json"
+    bad.write_text(json.dumps({"ops": [{"op": "retouch", "params": {"spots": [
+        {"x": "oops"},
+        {"opacity": False},
+        {"src_x": None},
+        {"raduis": 0.1},
+    ]}}]}))
+    r = run([BT, "render", "--validate", bad], timeout=120)
+    check("cli_validate_spots_rc3", r.returncode == 3,
+          f"rc={r.returncode} {(r.stdout + r.stderr)[-300:]}")
+    try:
+        doc = json.loads(r.stdout)
+    except Exception:
+        doc = {}
+    diags = doc.get("diagnostics") or []
+    blob = json.dumps(diags) + r.stderr + r.stdout
+    check("cli_validate_spots_diagnostics",
+          doc.get("ok") is False and len(diags) >= 4 and "INVALID_PARAM_VALUE" in blob,
+          blob[-300:])
+    check("cli_validate_spots_unknown_key_named", "raduis" in blob, blob[-300:])
+
+    good = td / "good_spots.json"
+    good.write_text(json.dumps({"ops": [{"op": "retouch", "params": {"spots": [
+        {"kind": "heal", "x": 0.5, "y": 0.5, "src_x": 0.5, "src_y": 0.5,
+         "radius": 0.03, "feather": 0.35, "opacity": 1.0, "space": "upright"}]}}]}))
+    rg = run([BT, "render", "--validate", good], timeout=120)
+    check("cli_validate_spots_valid_accepted", rg.returncode == 0,
+          (rg.stdout + rg.stderr)[-300:])
+
+
+def patches_disable_probe(td, fixture):
+    """`patches` disable must actually lower each P18 op to disabled/absent."""
+    base_spec = td / "patch_baseline.json"
+    base_spec.write_text(json.dumps({"ops": [{"op": op, "params": {}} for op in PATCH_DISABLE_OPS]}))
+    base_grade = td / "patch_baseline.btgrade"
+    r = run([BT, "render", fixture, td / "patch_baseline.png", "--edit-json", base_spec,
+             "--overwrite", "--no-grade-autoload", "--write-grade", base_grade], timeout=240)
+    check("patches_baseline_render_ok", r.returncode == 0, (r.stderr + r.stdout)[-400:])
+    if r.returncode != 0:
+        return
+    rd = run([BT, "render", "--dump-grade-json", base_grade], timeout=120)
+    check("patches_baseline_dump_ok", rd.returncode == 0, rd.stderr[-300:])
+    if rd.returncode != 0:
+        return
+    base_ops = json.loads(rd.stdout).get("ops", [])
+    for op in PATCH_DISABLE_OPS:
+        rows = [o for o in base_ops if o.get("op") == op]
+        check(f"patches_baseline_{op}_enabled",
+              bool(rows) and all(o.get("enabled", True) for o in rows), repr(rows)[:200])
+
+    spec = td / "patch_disable.json"
+    spec.write_text(json.dumps({
+        "ops": [{"op": op, "params": {}} for op in PATCH_DISABLE_OPS],
+        "patches": [{"action": "disable", "op": op} for op in PATCH_DISABLE_OPS],
+    }))
+    png = td / "patch_disable.png"
+    grade = td / "patch_disable.btgrade"
+    r = run([BT, "render", fixture, png, "--edit-json", spec, "--overwrite",
+             "--no-grade-autoload", "--write-grade", grade], timeout=240)
+    check("patches_disable_render_ok", r.returncode == 0, (r.stderr + r.stdout)[-400:])
+    if r.returncode != 0:
+        return
+    rd = run([BT, "render", "--dump-grade-json", grade], timeout=120)
+    check("patches_disable_dump_ok", rd.returncode == 0, rd.stderr[-300:])
+    if rd.returncode != 0:
+        return
+    dumped = json.loads(rd.stdout).get("ops", [])
+    for op in PATCH_DISABLE_OPS:
+        rows = [o for o in dumped if o.get("op") == op]
+        # Disabled ops are omitted from the canonical dump; an enabled row would mean
+        # the patch was silently ignored.
+        check(f"patches_disable_{op}_disabled",
+              all(not o.get("enabled", True) for o in rows), repr(rows)[:200])
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -567,6 +794,13 @@ def main():
         fixture_dng = td / "fixture.dng"
         g = run([GEN, str(fixture_dng), "640", "440"], timeout=180)
         check("synthetic_raw_ready", g.returncode == 0 and fixture_dng.exists(), g.stderr[-300:])
+
+        # ---- 0. scope blit orientation, strict spots[], patches disable ------
+        scope_orientation_probe(td)
+        cli_validate_spots_probe(td)
+        if fixture_dng.exists():
+            studio_strict_spots(td, fixture_dng)
+            patches_disable_probe(td, fixture_dng)
 
         # ---- 1. fused vs --no-fusion halation parity -------------------------
         hal_spec = td / "halation.json"

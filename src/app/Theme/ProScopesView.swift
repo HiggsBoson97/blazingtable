@@ -133,28 +133,15 @@ public final class ProScopeMTKView: MTKView, MTKViewDelegate {
         let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let raw = CIImage(mtlTexture: source, options: [CIImageOption.colorSpace: srgb]) else { return }
 
-        // Metal textures address row 0 at the top, Core Image at the bottom: flip
-        // through the image extent so the graticule reads upright on screen.
-        let srcW = CGFloat(max(1, source.width))
-        let srcH = CGFloat(max(1, source.height))
-        let flip = CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -srcH)
-        let upright = raw.transformed(by: flip)
-
-        // Letterbox the scope texture inside the drawable so its aspect stays honest.
-        // render(_:to:bounds:) maps `bounds` of the *image* onto the whole texture, so
-        // the fit has to live in the image transform and bounds is the drawable extent;
-        // passing the letterbox rect as bounds cropped and stretched the scope instead.
+        // The scope kernel writes row 0 as the top of the scope (100 IRE / +Cr) and the
+        // Core Image drawable also puts image row 0 at texture row 0, so the texture
+        // passes through with no Y-flip. Letterboxing lives in the image transform so
+        // `render(_:to:bounds:)`, which maps `bounds` of the image onto the whole
+        // texture, gets the drawable extent and keeps the scope's aspect honest.
         let dstW = CGFloat(max(1, dst.width))
         let dstH = CGFloat(max(1, dst.height))
-        let scale = min(dstW / srcW, dstH / srcH)
-        let fitX = ((dstW - srcW * scale) * 0.5).rounded()
-        let fitY = ((dstH - srcH * scale) * 0.5).rounded()
         let dstExtent = CGRect(x: 0, y: 0, width: dstW, height: dstH)
-        let placed = upright
-            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            .transformed(by: CGAffineTransform(translationX: fitX, y: fitY))
-        let matte = CIImage(color: CIColor(red: 0.030, green: 0.034, blue: 0.042)).cropped(to: dstExtent)
-        let framed = placed.composited(over: matte)
+        let framed = ProScopeBlit.framed(raw, dstW: dstW, dstH: dstH)
 
         // One explicit command buffer: CIImage draws into the drawable texture and
         // the same buffer presents it, so the blit can never race the presentation.

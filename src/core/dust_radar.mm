@@ -107,6 +107,8 @@ bool frame_luminance_grid(const LoadedRaw& lr, int gw, int gh, std::vector<float
         for (uint32_t y = y0; y < std::min(y1, ah); ++y) {
           for (uint32_t x = x0; x < std::min(x1, aw); ++x) {
             const float* p = px + (size_t(y) * aw + x) * 4;
+            // A non-finite sample must never poison box_blur()'s sliding-window sum.
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
             acc += 0.2627 * double(p[0]) + 0.6780 * double(p[1]) + 0.0593 * double(p[2]);
             n += 1.0;
           }

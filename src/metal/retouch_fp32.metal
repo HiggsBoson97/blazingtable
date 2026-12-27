@@ -199,11 +199,21 @@ kernel void retouch_heal_apply_f4(device const float4* src [[buffer(0)]],
 // offsets. A candidate is legal only when its whole comparison patch sits
 // outside the spot disc and inside the frame, so no occluded pixel can ever be
 // sampled back into the fill.
-static inline bool retouch_pm_legal(float bx, float by, float cx, float cy,
-                                    float radius_px, float ph, float wf, float hf) {
-  if (bx - ph < 0.5f || by - ph < 0.5f || bx + ph > wf - 1.5f || by + ph > hf - 1.5f) return false;
-  const float nx = clamp(cx, bx - ph, bx + ph);
-  const float ny = clamp(cy, by - ph, by + ph);
+// The target patch pixels actually read by retouch_pm_cost() (uint() truncation,
+  // i.e. floor) and retouch_pm_apply_f4() (bilinear floor + 1) are indexed by
+  //   px = floor(clamp(bx + t, 0, w-1)),  t in [-ph, ph]
+  // and their centres are (px + 0.5, py + 0.5). A candidate is legal only when that
+  // exact integer-indexed pixel-centre rectangle stays clear of the spot disc, so
+  // no masked pixel can ever be sampled back into the fill.
+  static inline bool retouch_pm_legal(float bx, float by, float cx, float cy,
+                                      float radius_px, float ph, float wf, float hf) {
+  if (bx - ph < 0.0f || by - ph < 0.0f || bx + ph > wf - 1.0f || by + ph > hf - 1.0f) return false;
+  const float min_px = floor(clamp(bx - ph, 0.0f, wf - 1.0f));
+  const float max_px = min(floor(clamp(bx + ph, 0.0f, wf - 1.0f)) + 1.0f, wf - 1.0f);
+  const float min_py = floor(clamp(by - ph, 0.0f, hf - 1.0f));
+  const float max_py = min(floor(clamp(by + ph, 0.0f, hf - 1.0f)) + 1.0f, hf - 1.0f);
+  const float nx = clamp(cx, min_px + 0.5f, max(max_px, min_px) + 0.5f);
+  const float ny = clamp(cy, min_py + 0.5f, max(max_py, min_py) + 0.5f);
   const float dx = nx - cx, dy = ny - cy;
   return (dx * dx + dy * dy) >= radius_px * radius_px;
 }

@@ -1299,6 +1299,27 @@ static void parse_retouch_spots(const OpSpec& spec, const JsonVal& v, int32_t in
                      "retouch spot must be an object {kind, x, y, src_x, src_y, radius, feather, opacity, space}");
       continue;
     }
+    // Strict schema (same as Studio Kernel): a typo'd spot key must fail loud
+    // under --validate instead of silently collapsing to defaults.
+    {
+      static const char* const kSpotFields[] = {"kind", "space", "x", "y", "src_x",
+                                                "src_y", "radius", "feather", "opacity"};
+      bool unknown = false;
+      for (const auto& kvp : e.obj) {
+        bool known = false;
+        for (const char* f : kSpotFields) {
+          if (kvp.first == f) { known = true; break; }
+        }
+        if (!known) {
+          add_param_diag(diags, "INVALID_PARAM_VALUE", spec.op, inst, ptr,
+                         "retouch spot has unknown field '" + kvp.first +
+                             "' (allowed: kind, space, x, y, src_x, src_y, radius, feather, opacity)");
+          unknown = true;
+          break;
+        }
+      }
+      if (unknown) continue;
+    }
     RetouchSpot s;
     const JsonVal* kv = e.get("kind");
     if (kv) {
@@ -2772,6 +2793,7 @@ bool lower_edit_spec(const std::string& json_text,
         else if (op == "colorslice") out_state.colorslice.enabled = false;
         else if (op == "skinuniformity") out_state.skinuniformity.enabled = false;
         else if (op == "halation") out_state.halation.enabled = false;
+          else if (op == "retouch") out_state.retouch.enabled = false;
       }
     }
   }
