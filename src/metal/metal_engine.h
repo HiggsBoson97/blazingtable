@@ -7,6 +7,7 @@
 #include "metal/shader_fuser.h"
 #include "silicon/ane_engine.h"
 #include "silicon/neural_denoise_sr.h"
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -18,11 +19,99 @@
 
 namespace bt {
 
+// WHY: P20 W2 audit High #8 — cache validity is a typed state machine, never a mutable bool
+// WHY: beside a loose payload field. A slot is readable only while it holds the key and the
+// WHY: upstream generation it was stored for.
+enum class CacheState : uint8_t { Empty = 0, Valid = 1 };
+
+template <typename Key>
+struct CacheTag {
+  CacheState state = CacheState::Empty;
+  Key key{};
+  uint64_t generation = 0;
+
+  bool valid() const { return state == CacheState::Valid; }
+  bool matches(const Key& k, uint64_t min_generation = 0) const {
+    return state == CacheState::Valid && key == k && generation >= min_generation;
+  }
+  void invalidate() {
+    state = CacheState::Empty;
+    key = Key{};
+    generation = 0;
+  }
+  void store(const Key& k, uint64_t gen) {
+    key = k;
+    generation = gen;
+    state = CacheState::Valid;
+  }
+};
+
+// WHY: the demosaic/RAW cache answers exactly one decode request, so the key is that request:
+// WHY: an overridden WB, highlight mode or raw-denoise setting must replay the sensor stage.
+struct DemosaicKey {
+  float wb[3] = {0.0f, 0.0f, 0.0f};
+  bool hl = false;
+  bool raw_denoise = false;
+  float raw_denoise_str = 0.0f;
+  float raw_denoise_blend = 0.0f;
+  bool operator==(const DemosaicKey& o) const {
+    return wb[0] == o.wb[0] && wb[1] == o.wb[1] && wb[2] == o.wb[2] && hl == o.hl &&
+           raw_denoise == o.raw_denoise && raw_denoise_str == o.raw_denoise_str &&
+           raw_denoise_blend == o.raw_denoise_blend;
+  }
+};
+
+// WHY: pending cache transaction — execute() records what it would commit while encoding and
+// WHY: applies it only once the command buffer reports success (no false-valid caches).
+struct CacheCommit {
+  CacheTag<DemosaicKey> demosaic;
+  CacheTag<uint64_t> spatial;
+  CacheTag<uint64_t> te;
+  CacheTag<uint64_t> mask_exp;
+  CacheTag<uint64_t> mask_cb;
+};
+
+// WHY: P20 W2 audit Medium #11 — command-buffer lifecycle is an explicit phase FSM.
+enum class CmdBufPhase : uint8_t { Empty = 0, Encoding = 1, Submitted = 2, Completed = 3, Failed = 4 };
+
 // Locate spatial_kernels.metallib across dev builds, Homebrew Cellar (../share/blazingtable),
 // Blazingtable.app/Contents/Resources, and $BLAZINGTABLE_METALLIB.
 std::string resolve_metallib_path(const std::string& explicit_hint = "");
 
 #ifdef __OBJC__
+
+// WHY: P20 W2 audit Medium #11 — the render context owns an explicit command-buffer FSM whose
+// WHY: transitions are the only way to record work, submit, complete or fail a command buffer,
+// WHY: so "has work to submit" and "sync failed" can never drift apart.
+struct RenderCtx {
+  id<MTLCommandBuffer> __strong cb = nil;
+  id<MTLComputeCommandEncoder> __strong enc = nil;
+  CmdBufPhase phase = CmdBufPhase::Empty;
+  std::string sync_err;
+  uint32_t full_w = 0, full_h = 0, work_w = 0, work_h = 0;
+  uint32_t rp_l = 0, rp_t = 0, flip_mode = 0, fcu_aa_mode = 0;
+  uint64_t sh = 0;
+  // WHY: immutable render policy (state.enable_fusion); never a lifecycle flag.
+  bool fusion_allowed = true;
+  CacheCommit commit;
+  PipeStats& stats;
+  std::string& err;
+  RenderCtx(PipeStats& s, std::string& e) : stats(s), err(e) {}
+
+  // WHY: a fresh encoder on a fresh command buffer; a failed render stays failed.
+  void begin_encoding() { if (phase != CmdBufPhase::Failed) phase = CmdBufPhase::Empty; }
+  void mark_work_encoded() { if (phase != CmdBufPhase::Failed) phase = CmdBufPhase::Encoding; }
+  void mark_submitted() { if (phase != CmdBufPhase::Failed) phase = CmdBufPhase::Submitted; }
+  void mark_completed() { if (phase != CmdBufPhase::Failed) phase = CmdBufPhase::Completed; }
+  void mark_failed(const std::string& msg) {
+    if (phase == CmdBufPhase::Failed) return;
+    phase = CmdBufPhase::Failed;
+    sync_err = msg;
+  }
+  bool has_work() const { return phase == CmdBufPhase::Encoding; }
+  bool failed() const { return phase == CmdBufPhase::Failed; }
+};
+
 class MetalEngine {
  public:
   MetalEngine();
@@ -108,33 +197,6 @@ class MetalEngine {
                PipeStats& stats,
                std::string& err);
   bool ensure_buffers(uint32_t full_w, uint32_t full_h, uint32_t work_w, uint32_t work_h);
-  // The demosaic/spatial/TE/mask caches are only reusable if the GPU work that
-  // filled them actually completed. `execute()` therefore accumulates into a
-  // local CacheCommit the state it *would* record while encoding, and applies it
-  // only once the command buffer reports success. Every failing or
-  // early-returning render calls invalidate_cache_state() first, so a later warm
-  // render can never reuse pixels that were never written (or that an abandoned
-  // render wrote).
-  //
-  // A flag gates the members it protects: `demosaic` gates cached_wb_/cached_hl_/
-  // cached_raw_denoise_*, `spatial` gates cached_spatial_hash_, `te` gates
-  // cached_te_hash_, `mask_exp`/`mask_cb` gate their respective mask hashes.
-  struct CacheCommit {
-    bool demosaic = false;
-    bool spatial = false;
-    bool te = false;
-    bool mask_exp = false;
-    bool mask_cb = false;
-    uint64_t spatial_hash = 0;
-    uint64_t te_hash = 0;
-    uint64_t mask_exp_hash = 0;
-    uint64_t mask_cb_hash = 0;
-    float wb[3] = {0.0f, 0.0f, 0.0f};
-    bool hl = false;
-    bool raw_denoise = false;
-    float raw_denoise_str = 0.0f;
-    float raw_denoise_blend = 0.0f;
-  };
   void commit_cache_state(const CacheCommit& c);
   void invalidate_cache_state();
   bool ensure_rasters(const PipeState& state, std::string& err);
@@ -143,22 +205,6 @@ class MetalEngine {
   bool ensure_scope_resources();
   bool ensure_softproof_lut(const SoftProofParams& sp, const ColorOutParams& co, bool soft_proof_active,
                             std::string& err);
-  struct RenderCtx {
-    id<MTLCommandBuffer> __strong cb = nil;
-    id<MTLComputeCommandEncoder> __strong enc = nil;
-    bool cb_has_work = false;
-    bool sync_failed = false;
-    std::string sync_err;
-    uint32_t full_w = 0, full_h = 0, work_w = 0, work_h = 0;
-    uint32_t rp_l = 0, rp_t = 0, flip_mode = 0, fcu_aa_mode = 0;
-    uint64_t sh = 0;
-    bool fusion_allowed = true;
-    CacheCommit commit;
-    PipeStats& stats;
-    std::string& err;
-    RenderCtx(PipeStats& s, std::string& e) : stats(s), err(e) {}
-  };
-
   void encode_mask_f4(RenderCtx& ctx,
                       id<MTLBuffer> img_buf,
                       id<MTLBuffer> dst_mask_buf,
@@ -194,9 +240,8 @@ class MetalEngine {
                           uint64_t content_hash,
                           bool cache_slot,
                           id<MTLBuffer> cache_buf,
-                          uint64_t cached_hash,
-                          bool& commit_flag,
-                          uint64_t& commit_hash,
+                          const CacheTag<uint64_t>& cache,
+                          CacheTag<uint64_t>& commit,
                           id<MTLBuffer> __strong& out_mask_buf,
                           bool& out_needs_mask);
   void encode_toneequal_map(RenderCtx& ctx,
@@ -335,10 +380,6 @@ class MetalEngine {
   id<MTLBuffer> buf_ai_preview_bgra_ = nil;
   uint32_t ai_preview_w_ = 0, ai_preview_h_ = 0;
   uint32_t ai_preview_bgra_w_ = 0, ai_preview_bgra_h_ = 0;
-  bool ai_preview_valid_ = false;
-  bool ai_preview_bgra_valid_ = false;
-  uint64_t ai_preview_geo_key_ = 0;  // Stage 2.5 ashift/lens/crop/flip geometry guard
-  uint64_t ai_preview_bgra_key_ = 0;
   float ai_preview_exposure_ = 1.0f;
   id<MTLComputePipelineState> pso_ai_mask_refine_ = nil;
   id<MTLComputePipelineState> pso_ai_mask_sensor_refine_ = nil;
@@ -369,8 +410,6 @@ class MetalEngine {
   id<MTLComputePipelineState> pso_hal_blur_v_f4_ = nil;
   id<MTLComputePipelineState> pso_hal_composite_f4_ = nil;
   id<MTLBuffer> buf_pro_color_lut_f32_ = nil;   // 7 x 256 FP32 spline LUT (shared unified memory)
-  uint64_t pro_color_lut_hash_ = 0;
-  bool pro_color_lut_valid_ = false;
   id<MTLBuffer> buf_hal_q4_a_ = nil;            // halation pyramid (extract -> blur h -> blur v)
   id<MTLBuffer> buf_hal_q4_b_ = nil;            // bloom pyramid
   id<MTLBuffer> buf_hal_q4_c_ = nil;            // halation blur scratch
@@ -524,21 +563,19 @@ class MetalEngine {
   };
   mutable MatrixMemo matrix_memo_;
 
-  // DAG node-level dirty tracking
-  bool demosaic_cache_valid_ = false;
-  bool spatial_cache_valid_ = false;
-  uint64_t cached_spatial_hash_ = 0;
+  // WHY: P20 W2 audit High #8 — each render cache is a CacheTag state machine keyed by what
+  // WHY: it answered and gated on raw_generation_, so stale pixels can never read as valid.
+  CacheTag<DemosaicKey> demosaic_cache_;
+  CacheTag<uint64_t> spatial_cache_;
+  CacheTag<uint64_t> te_cache_;
+  CacheTag<uint64_t> mask_exp_cache_;
+  CacheTag<uint64_t> mask_cb_cache_;
+  CacheTag<uint64_t> ai_preview_cache_;
+  CacheTag<uint64_t> ai_preview_bgra_cache_;
+  CacheTag<uint64_t> pro_color_lut_cache_;
   uint64_t raw_generation_ = 0;
-  uint64_t cached_te_hash_ = 0;
-  uint64_t cached_mask_exp_hash_ = 0;
-  uint64_t cached_mask_cb_hash_ = 0;
-  float cached_wb_[3] = {0, 0, 0};
   // camera -> Rec2020 actually bound for this render (see update_active_color_matrix).
   float cam_to_rec2020_active_[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-  bool cached_hl_ = true;
-  bool cached_raw_denoise_ = false;
-  float cached_raw_denoise_str_ = 0.0f;
-  float cached_raw_denoise_blend_ = 0.0f;
 };
 #endif
 
