@@ -138,6 +138,7 @@ void print_usage(FILE* out) {
       "  blazingtable agent --rpc '<json>' | --rpc-file <path> | --serve | --describe\n"
       "  blazingtable cull <dir|file...> [--json]\n"
       "  blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F] [--write-grades <out-dir>] [--json]\n"
+        "  blazingtable match --source <frame> --reference <anchor> [--json] [--out-grade <path>]\n"
       "  blazingtable bench [flags]\n"
       "  blazingtable schema [edit-spec|grade|masks|ops|all]\n"
       "  blazingtable docs [--skill|--reference <name>]\n"
@@ -503,6 +504,7 @@ int main(int argc, char** argv) {
     if (cmd == "agent") return bt::cli::run_agent(sub_argc, sub_argv);
     if (cmd == "cull") return bt::cli::run_cull(sub_argc, sub_argv);
   if (cmd == "dust-detect") return bt::cli::run_dust_detect(sub_argc, sub_argv);
+  if (cmd == "match") return bt::cli::run_match(sub_argc, sub_argv);
     if (cmd == "bench") return bt::cli::run_bench(sub_argc, sub_argv);
     if (cmd == "schema") return bt::cli::run_schema(sub_argc, sub_argv);
     if (cmd == "docs") return bt::cli::run_docs(sub_argc, sub_argv);
