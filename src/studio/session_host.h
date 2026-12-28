@@ -29,6 +29,18 @@ bool session_request(const std::string& session_name,
 /// remote `shutdown` can never make stop() skip joining the worker.
 enum class SessionState { Stopped, Starting, Running, Stopping };
 
+/// Warm decisional helper configuration owned by a live session. The helper stays
+/// resident while the session runs; idle_evict_sec >= 0 overrides the engine default
+/// (0 keeps the weights resident until an explicit evict RPC or stop()).
+struct SessionDecisionalConfig {
+  bool enabled = true;
+  int idle_evict_sec = -1;
+  int bits = 8;
+  std::string model_dir;
+  std::string helper_python;
+  std::string helper_script;
+};
+
 /// Persistent Unix-socket Metal 4 server.
 /// Runs either standalone (`blazingtable render --serve-session <name>`) OR embedded
 /// inside `Blazingtable.app`, sharing the live MetalEngine + PipeState for 120 Hz
@@ -54,6 +66,14 @@ class SessionHost {
   SessionState state() const;
   std::string socket_path() const;
 
+  /// Warm decisional residency (P22-A): keeps the single hs-decide-1-flash helper resident
+  /// for the session lifetime and reaps it cleanly from stop().
+  void set_decisional_config(const SessionDecisionalConfig& cfg);
+  bool warm_decisional(std::string& err);
+  bool evict_decisional(std::string& err);
+  std::string decisional_status_json() const;
+  void set_interactive_scrubbing(bool active);
+
  private:
   struct Listener {
     int listen_fd = -1;
@@ -76,6 +96,11 @@ class SessionHost {
   std::atomic<SessionState> phase_{SessionState::Stopped};
   mutable std::mutex lifecycle_mu_;
   std::thread thread_;
+
+  SessionDecisionalConfig decisional_cfg_;
+  mutable std::mutex decisional_mu_;
+  std::atomic<bool> decisional_owned_{false};
+  std::atomic<bool> session_scrub_owned_{false};
 };
 
 }  // namespace bt

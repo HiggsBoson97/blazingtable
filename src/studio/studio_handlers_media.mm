@@ -47,7 +47,12 @@ const std::vector<MethodSpecEntry>& method_registry() {
       {"grade.import", {"doc", "path", "branch", "actor", "message", "timestamp"}, "Imports a .btgrade sidecar or declarative JSON edit spec as a commit on the branch.", "\"path\""},
       {"grade.export", {"doc", "branch", "commit", "path", "allow_lossy"}, "Exports a commit to a native .btgrade document, refusing Studio-only constructs unless allow_lossy is set.", ""},
       {"batch.apply", {"path", "paths", "out_dir", "ops", "output", "actor", "message", "timestamp", "prompt", "request_id"}, "Applies one ops list to many sources, rendering each to out_dir with transient documents; never writes into the source RAW directory.", "\"paths\",\"ops\""},
-      {"shoot.cull", {"path", "limit"}, "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON.", "\"path\""},
+      {"shoot.cull", {"path", "limit", "decisional", "fast", "strictness", "cull_to_target"}, "Read-only parallel Apple Vision + Metal culling of a directory: focus, faces, eyes-open, exposure and a ranked JSON. Optional 'decisional' asks hs-decide-1-flash (MLX Q8) through the resident helper and fails loudly with MODEL_NOT_INSTALLED when the bundle is absent.", "\"path\""},
+      /// P22-A — warm hs-decide-1-flash residency control (no document required)
+      {"decisional.status", {"doc"}, "Reports the lightweight warm residency status of hs-decide-1-flash: running, resident, paused_for_scrub, model_id, cold_start_ms and warm_infer_count.", ""},
+      {"decisional.warm", {"doc"}, "Starts the resident hs-decide-1-flash helper (MLX Q8) and loads its weights; subsequent culls skip the cold start. Fails loudly with MODEL_NOT_INSTALLED when the bundle or MLX runtime is absent.", ""},
+      {"decisional.evict", {"doc"}, "Releases the MX weights held by the resident helper while keeping the helper process alive; the next inference reloads them.", ""},
+      {"decisional.scrub", {"doc", "active"}, "Toggles the cooperative render-pause gate: decisional inference stays paused while the darkroom scrubs and resumes when scrub ends.", "\"active\""},
       /// P18 Track A — cross-photo sensor dust radar (read-only over the sources)
       {"dust.detect", {"paths", "path", "sensitivity", "min_frames"}, "Cross-photo sensor dust radar: read-only attenuation-median across compatible frames, returns sensor-space retouch heal spots with confidence and a clean source point.", "\"paths\""},
       {"grade.solve_match", {"source", "reference", "anchor", "references", "skin_weight", "max_dim", "iters", "solve_temperature", "solve_curves", "solve_colorslice", "solve_skinuniformity"}, "Differentiable Metal FP32 inverse grading: fits editable .btgrade ops (no black-box LUTs) against a reference or shoot anchor frame.", "\"source\",\"reference\""},
@@ -97,6 +102,11 @@ std::string arg_type_name(const std::string& method, const char* field) {
   if (f == "view") return "object {edr, zebras, soft_proof, soft_proof_profile, zoom, gamut_warning, soft_proof_icc_path}";
   if (f == "expect_head") return "string (head commit hash or \"*\")";
   if (f == "limit") return "integer";
+  if (f == "decisional") return "boolean (default false: telemetry-only culling without the model)";
+  if (f == "fast") return "boolean (default false: 384 px decisional long side instead of 512)";
+  if (f == "strictness") return "string (lenient|moderate|strict|extreme cull policy preset)";
+  if (f == "cull_to_target") return "integer [10..60] (non-destructive pick percentage)";
+  if (f == "active") return "boolean (decisional.scrub: pause inference while interactive scrubbing runs)";
   if (f == "allow_lossy") return "boolean (default false: refuse Studio-only constructs)";
   if (f == "cache_only") return "boolean";
   if (f == "include_metrics") return "boolean";
@@ -562,7 +572,9 @@ std::string StudioKernel::Impl::call_method(const std::string& method, NSDiction
                                c.canon != "shoot.cull" && c.canon != "batch.apply" &&
                                c.canon != "dust.detect" && c.canon != "grade.solve_match" &&
                                c.canon != "ai.cache_status" && c.canon != "ai.evict" &&
-                               c.canon != "ai.cache_evict" && c.canon != "ai.prewarm");
+                               c.canon != "ai.cache_evict" && c.canon != "ai.prewarm" &&
+                               c.canon != "decisional.status" && c.canon != "decisional.warm" &&
+                               c.canon != "decisional.evict" && c.canon != "decisional.scrub");
   if (needs_open_doc) {
     c.d = doc(c.doc_id, c.code, c.err);
     if (!c.d) return c.fail(c.code, c.err);
