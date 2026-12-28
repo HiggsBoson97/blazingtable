@@ -7,12 +7,12 @@
 #include <mach-o/dyld.h>
 #include <signal.h>
 #include <spawn.h>
-#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,6 +63,9 @@ std::string json_quote(const std::string& s) {
 }
 
 std::string json_number(double value) {
+  // SAFETY: JSON carries no nan/inf literals, so a non-finite caller value would emit text
+  // SAFETY: every downstream JSON parser rejects; clamp it to zero instead.
+  if (!std::isfinite(value)) return "0";
   char buf[64];
   std::snprintf(buf, sizeof(buf), "%.6g", value);
   return std::string(buf);
@@ -482,6 +485,11 @@ struct DecisionalEngine::Helper {
     return false;
   }
 
+  int exit_status() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return exit_code;
+  }
+
   std::string detail() const {
     std::lock_guard<std::mutex> lock(mutex);
     if (stderr_tail.empty()) return {};
@@ -565,6 +573,11 @@ bool DecisionalEngine::interactive_scrubbing() {
 bool DecisionalEngine::running() const { return running_.load(); }
 bool DecisionalEngine::resident() const { return resident_.load(); }
 
+std::string DecisionalEngine::last_log() const {
+  std::lock_guard<std::mutex> lock(log_mutex_);
+  return last_log_json_;
+}
+
 DecisionCalibration DecisionalEngine::calibration() const {
   std::lock_guard<std::mutex> lock(calibration_mutex_);
   return calibration_;
@@ -599,8 +612,23 @@ bool DecisionalEngine::spawn_helper(std::string& err) {
     }
     return false;
   }
-  int one = 1;
-  ::setsockopt(in_pipe[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#ifdef F_SETNOSIGPIPE
+  // SAFETY: setsockopt(SO_NOSIGPIPE) fails with ENOTSOCK on a POSIX pipe; F_SETNOSIGPIPE is
+  // SAFETY: the macOS mechanism that turns a write to a dead helper into EPIPE instead of SIGPIPE.
+  if (::fcntl(in_pipe[1], F_SETNOSIGPIPE, 1) == -1) {
+    err = std::string("cannot set F_SETNOSIGPIPE on the helper stdin pipe: ") + std::strerror(errno);
+    for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]}) {
+      if (fd >= 0) ::close(fd);
+    }
+    return false;
+  }
+#else
+  err = "F_SETNOSIGPIPE is unavailable: refusing to spawn a helper whose dead pipe would deliver SIGPIPE";
+  for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]}) {
+    if (fd >= 0) ::close(fd);
+  }
+  return false;
+#endif
 
   std::vector<std::string> arguments;
   arguments.push_back(helper_python_);
@@ -658,7 +686,8 @@ bool DecisionalEngine::spawn_helper(std::string& err) {
 
 bool DecisionalEngine::send_and_receive(const std::string& command_json,
                                         std::string& response_json, int timeout_ms,
-                                        std::string& err) {
+                                        std::string& err, bool* timed_out) {
+  if (timed_out) *timed_out = false;
   if (!helper_ || helper_->to_child < 0) {
     err = "decisional helper is not running";
     return false;
@@ -678,10 +707,11 @@ bool DecisionalEngine::send_and_receive(const std::string& command_json,
   bool at_eof = false;
   if (!helper_->next_line(timeout_ms, line, at_eof)) {
     if (at_eof) {
-      err = "helper exited (code " + std::to_string(helper_->exit_code) + ")";
+      err = "helper exited (code " + std::to_string(helper_->exit_status()) + ")";
       const std::string detail = helper_->detail();
       if (!detail.empty()) err += ": " + detail;
     } else {
+      if (timed_out) *timed_out = true;
       err = "helper did not answer within " + std::to_string(timeout_ms) + " ms";
     }
     return false;
@@ -692,7 +722,12 @@ bool DecisionalEngine::send_and_receive(const std::string& command_json,
 
 bool DecisionalEngine::start(const Config& cfg, std::string& err) {
   err.clear();
-  if (running_.load() || helper_ != nullptr) stop();
+  bool restart = false;
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    restart = running_.load() || helper_ != nullptr;
+  }
+  if (restart) stop();
   cfg_ = cfg;
   if (cfg_.bits != 8 && cfg_.bits != 4) {
     err = "decisional bits must be 8 or 4";
@@ -728,7 +763,7 @@ bool DecisionalEngine::start(const Config& cfg, std::string& err) {
     if (!helper_->next_line(kStartTimeoutMs, line, at_eof)) {
       const std::string detail = helper_->detail();
       const std::string why = at_eof
-                                  ? "helper exited with code " + std::to_string(helper_->exit_code) +
+                                  ? "helper exited with code " + std::to_string(helper_->exit_status()) +
                                         " before its ready line"
                                   : "helper did not become ready within " +
                                         std::to_string(kStartTimeoutMs) + " ms";
@@ -764,6 +799,36 @@ bool DecisionalEngine::start(const Config& cfg, std::string& err) {
   return true;
 }
 
+void DecisionalEngine::terminate_helper_locked(int grace_ms) {
+  Helper* helper = helper_;
+  helper_ = nullptr;
+  running_.store(false);
+  resident_.store(false);
+  if (helper == nullptr) return;
+  if (helper->to_child >= 0) {
+    ::close(helper->to_child);
+    helper->to_child = -1;
+  }
+  {
+    std::unique_lock<std::mutex> wait_lock(helper->mutex);
+    const bool exited = helper->eof ||
+                        helper->cv.wait_for(wait_lock, std::chrono::milliseconds(grace_ms),
+                                            [helper] { return helper->eof; });
+    if (!exited) {
+      // SAFETY: a timed-out helper still holds ~1.15 GB of MLX weights; signal and reap it here so
+      // SAFETY: a later start() cannot leave an orphaned resident process behind.
+      ::kill(helper->pid, SIGTERM);
+      if (!helper->cv.wait_for(wait_lock, std::chrono::milliseconds(1000),
+                               [helper] { return helper->eof; })) {
+        ::kill(helper->pid, SIGKILL);
+      }
+    }
+  }
+  if (helper->out_reader.joinable()) helper->out_reader.join();
+  if (helper->err_reader.joinable()) helper->err_reader.join();
+  delete helper;
+}
+
 void DecisionalEngine::stop() {
   stop_idle_.store(true);
   idle_cv_.notify_all();
@@ -782,30 +847,12 @@ void DecisionalEngine::stop() {
     while (offset < command.size()) {
       const ssize_t written =
           ::write(helper->to_child, command.data() + offset, command.size() - offset);
+      if (written < 0 && errno == EINTR) continue;
       if (written <= 0) break;
       offset += size_t(written);
     }
-    ::close(helper->to_child);
-    helper->to_child = -1;
   }
-  bool exited = false;
-  {
-    std::unique_lock<std::mutex> wait_lock(helper->mutex);
-    exited = helper->cv.wait_for(wait_lock, std::chrono::milliseconds(3000),
-                                 [helper] { return helper->eof; });
-    if (!exited) {
-      ::kill(helper->pid, SIGTERM);
-      exited = helper->cv.wait_for(wait_lock, std::chrono::milliseconds(1000),
-                                   [helper] { return helper->eof; });
-    }
-  }
-  if (!exited) ::kill(helper->pid, SIGKILL);
-  if (helper->out_reader.joinable()) helper->out_reader.join();
-  if (helper->err_reader.joinable()) helper->err_reader.join();
-  delete helper;
-  helper_ = nullptr;
-  running_.store(false);
-  resident_.store(false);
+  terminate_helper_locked(3000);
 }
 
 void DecisionalEngine::idle_loop() {
@@ -831,6 +878,11 @@ void DecisionalEngine::idle_loop() {
       resident_.store(false);
       ++evictions_;
       last_weights_mb_ = 0.0;
+    } else {
+      // WHY: a dead or wedged helper never answers again; reaping it here clears running_ and
+      // WHY: resident_ so the idle timer cannot spin on a 5 s failing evict forever.
+      ++errors_;
+      terminate_helper_locked(0);
     }
   }
 }
@@ -928,9 +980,16 @@ bool DecisionalEngine::infer(const DecisionRequest& req, DecisionOutcome& out) {
   }
   std::string line;
   std::string io_err;
-  if (!send_and_receive(command, line, kInferTimeoutMs, io_err)) {
-    running_.store(false);
-    resident_.store(false);
+  bool timed_out = false;
+  if (!send_and_receive(command, line, kInferTimeoutMs, io_err, &timed_out)) {
+    if (timed_out) {
+      // WHY: the helper still holds ~1.15 GB of MLX weights after an RPC timeout; kill and reap
+      // WHY: it now and mark the engine dead instead of leaving an orphaned resident process.
+      terminate_helper_locked(0);
+    } else {
+      running_.store(false);
+      resident_.store(false);
+    }
     ++errors_;
     out.code = "DECISION_FAILED";
     out.err = io_err;
@@ -1047,7 +1106,10 @@ bool DecisionalEngine::infer(const DecisionRequest& req, DecisionOutcome& out) {
   last_weights_mb_ = log.weights_mb;
   last_peak_metal_mb_ = log.peak_metal_mb;
   last_used_ms_.store(now_ms());
-  last_log_ = log;
+  {
+    std::lock_guard<std::mutex> log_lock(log_mutex_);
+    last_log_json_ = log.to_json();
+  }
   out.log = std::move(log);
   out.ok = true;
   return true;

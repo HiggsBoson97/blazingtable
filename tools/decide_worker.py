@@ -682,10 +682,17 @@ def decode_base64(text: str) -> bytes:
         if not head.endswith(";base64"):
             raise RequestError("a data: URL must be base64")
     text = "".join(text.split()).replace("-", "+").replace("_", "/")
+    # WHY: the encoded-length pre-check rejects a huge payload before allocating its decoded copy.
+    max_encoded = 4 * ((MAX_ASSET_BYTES + 2) // 3) + 4
+    if len(text) > max_encoded:
+        raise RequestError(f"data_base64 is over the {MAX_ASSET_BYTES}-byte asset limit")
     try:
-        return base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
+        decoded = base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
     except Exception as exc:
         raise RequestError(f"data_base64 is not valid base64: {exc}") from exc
+    if len(decoded) > MAX_ASSET_BYTES:
+        raise RequestError(f"asset data is over the {MAX_ASSET_BYTES}-byte limit")
+    return decoded
 
 
 def read_safe_asset_path(path, asset_roots) -> bytes:
@@ -826,9 +833,16 @@ def prepare_asset_image(asset, asset_roots, long_side: int):
 
 def softmax(logits) -> list:
     """Numerically stable softmax over one question's option logits."""
-    top = max(logits)
-    exps = [math.exp(value - top) for value in logits]
+    if not logits:
+        raise ForwardError("a question produced no option logits")
+    values = [float(value) for value in logits]
+    if not all(math.isfinite(value) for value in values):
+        raise ForwardError("option logits contain a NaN or infinite value")
+    top = max(values)
+    exps = [math.exp(value - top) for value in values]
     total = sum(exps)
+    if not math.isfinite(total) or total <= 0:
+        raise ForwardError("option logits do not normalise to a finite distribution")
     return [value / total for value in exps]
 
 
@@ -917,6 +931,8 @@ def answer_for(question: dict, probabilities: list, policy: dict) -> tuple:
     """The System One answer and its calibrated route for one question's option probabilities."""
     kind = question["kind"]
     keys = question["options"]
+    if not all(math.isfinite(float(value)) for value in probabilities):
+        raise ForwardError(f"question '{question['id']}' produced a non-finite probability")
     total = sum(probabilities)
     if total <= 0:
         raise ForwardError(f"question '{question['id']}' produced no probability mass")

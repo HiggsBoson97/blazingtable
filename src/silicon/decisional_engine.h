@@ -226,8 +226,8 @@ class DecisionalEngine {
   DecisionCalibration calibration() const;
   void set_calibration(const DecisionCalibration& calibration);
 
-  /// The last inference's full audit record (empty until the first answer).
-  const DecisionLog& last_log() const { return last_log_; }
+  /// The last inference's full audit record as JSON (empty until the first answer).
+  std::string last_log() const;
 
   /// Compact operational status for CLI JSON and the Studio Kernel.
   std::string status_json() const;
@@ -239,7 +239,8 @@ class DecisionalEngine {
   bool wait_for_scrub_gate(std::string& err);
   void idle_loop();
   bool send_and_receive(const std::string& command_json, std::string& response_json,
-                        int timeout_ms, std::string& err);
+                        int timeout_ms, std::string& err, bool* timed_out = nullptr);
+  void terminate_helper_locked(int grace_ms);
 
   Config cfg_;
   mutable std::mutex io_mutex_;
@@ -253,7 +254,8 @@ class DecisionalEngine {
   std::atomic<int64_t> last_used_ms_{0};
   mutable std::mutex calibration_mutex_;
   DecisionCalibration calibration_;
-  DecisionLog last_log_;
+  mutable std::mutex log_mutex_;
+  std::string last_log_json_;
   std::string model_dir_;
   std::string helper_script_;
   std::string helper_python_;
