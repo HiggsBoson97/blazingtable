@@ -56,6 +56,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace bt {
@@ -162,7 +163,8 @@ void print_help_subtopic(const std::string& topic) {
         ".xmp never replaces .btgrade and never encodes the op array. With\n"
         "--write-grade <path> the companion is <path>.xmp, or <stem>.xmp when <path>\n"
         "ends in .btgrade. In --sidecar xmp mode only the .xmp file is written.\n"
-        "cull writes .xmp cull metadata only into an explicit --write-sidecars <dir>.\n"
+        "cull writes .xmp cull metadata only into an explicit --write-sidecars <dir>; in\n"
+        "cull, --sidecar both still writes only .xmp (no .btgrade: cull is read-only).\n"
         "\n"
         "Try: blazingtable cull shots/ --sidecar xmp --write-sidecars out/xmp\n");
   } else if (topic == "cull") {
@@ -355,7 +357,11 @@ std::string jpeg_thumb_base64(const std::string& path, uint32_t long_side,
       NSDictionary* jopts = @{ (id)kCGImageDestinationLossyCompressionQuality : @0.72 };
       CGImageDestinationAddImage(dest, img, (__bridge CFDictionaryRef)jopts);
       if (CGImageDestinationFinalize(dest)) {
-        out = std::string([[(NSData*)data base64EncodedStringWithOptions:0] UTF8String]);
+        // SAFETY: base64EncodedStringWithOptions may return nil, and UTF8String may
+        // SAFETY: yield nullptr; never construct std::string from a null pointer.
+        NSString* b64 = [(NSData*)data base64EncodedStringWithOptions:0];
+        const char* utf8 = b64 ? [b64 UTF8String] : nullptr;
+        if (utf8) out = std::string(utf8);
       }
       CFRelease(dest);
     }
@@ -859,33 +865,69 @@ int run_cull(int argc, char** argv) {
   if (!sidecar_out_dir.empty()) {
     std::error_code ec;
     std::filesystem::create_directories(sidecar_out_dir, ec);
-    for (size_t i = 0; i < res.size(); ++i) {
+    if (ec) {
+      sidecar_err =
+          bt::format_xmp_error("XMP_WRITE_FAILED", ec.message() + " (" + sidecar_out_dir + ")");
+    }
+    // WHY: every .xmp is validated and its output path resolved before the first write,
+    // WHY: so a validation failure never leaves a half-written output directory.
+    std::vector<std::pair<std::string, bt::XmpSidecarData>> sidecar_plan;
+    std::set<std::string> taken_names;
+    const std::filesystem::path out_root(sidecar_out_dir);
+    for (size_t i = 0; i < res.size() && sidecar_err.empty(); ++i) {
       const bt::CullDecisionOutput& d = decisions[i];
       bt::XmpSidecarData xmp;
-      xmp.rating = std::clamp(d.star_rating, bt::kXmpRatingMin, bt::kXmpRatingMax);
+      // WHY: cull policy marks a reject "Red" with a 1|2 star rating, but the XMP
+      // WHY: contract keeps a rejected frame at zero stars (written as xmp:Rating="-1").
+      xmp.rating = (d.flag == "reject")
+                       ? 0
+                       : std::clamp(d.star_rating, bt::kXmpRatingMin, bt::kXmpRatingMax);
       xmp.label = d.color_label;
       xmp.pick_flag = d.flag == "pick" ? "pick" : (d.flag == "reject" ? "reject" : "unflagged");
       xmp.keywords = d.reasons;
-      const std::string stem = std::filesystem::path(res[i].path).stem().string();
-      const std::string out_path =
-          (std::filesystem::path(sidecar_out_dir) / (stem + bt::kXmpSidecarExtension)).string();
-      std::string werr;
-      if (!bt::write_xmp_file(out_path, xmp, werr)) {
-        sidecar_err = werr;
+      std::string verr;
+      if (!bt::validate_xmp_data(xmp, verr)) {
+        sidecar_err = bt::format_xmp_error("XMP_WRITE_FAILED", res[i].path + ": " + verr);
         break;
       }
-      sidecars_written = true;
+      // EXT: `<filename>.xmp` matches batch --sidecar xmp, never `<stem>.xmp`.
+      const std::string out_name =
+          std::filesystem::path(res[i].path).filename().string() + bt::kXmpSidecarExtension;
+      std::string name_key = out_name;
+      std::transform(name_key.begin(), name_key.end(), name_key.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (!taken_names.insert(name_key).second) {
+        sidecar_err = bt::format_xmp_error(
+            "XMP_WRITE_FAILED",
+            "duplicate sidecar filename \"" + out_name + "\" in " + sidecar_out_dir);
+        break;
+      }
+      sidecar_plan.emplace_back((out_root / out_name).string(), std::move(xmp));
+    }
+    if (sidecar_err.empty()) {
+      for (const auto& entry : sidecar_plan) {
+        std::string werr;
+        if (!bt::write_xmp_file(entry.first, entry.second, werr)) {
+          sidecar_err = werr;
+          break;
+        }
+        sidecars_written = true;
+      }
     }
   }
 
   pipeline.wall_ms = now_ms() - t_work0;
-  json_guard.write_json(
-      bt::format_cull_report_json(res, cull_ms, decisions, policy_opts, extras, &pipeline));
-  json_guard.restore();
   if (!sidecar_err.empty()) {
+    // WHY: a failed sidecar write must never report "ok": true on stdout.
+    json_guard.write_json("{\"ok\":false,\"code\":\"XMP_WRITE_FAILED\",\"error\":\"" +
+                          bt::json_escape(sidecar_err) + "\"}\n");
+    json_guard.restore();
     std::fprintf(stderr, "error[XMP_WRITE_FAILED]: %s\n", sidecar_err.c_str());
     return kExitFailure;
   }
+  json_guard.write_json(
+      bt::format_cull_report_json(res, cull_ms, decisions, policy_opts, extras, &pipeline));
+  json_guard.restore();
   if (!json_out) {
     std::fprintf(stderr, "culled %zu image(s) in %.1f ms (%s%s)\n", targets.size(), cull_ms,
                  bt::cull_strictness_name(policy_opts.strictness),

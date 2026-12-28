@@ -11,6 +11,10 @@ Every assertion runs the shipped binary (no C++ driver, no mocked engine):
   * `--auto-triggers` and `--style-suggest` emit their plans;
   * `cull --json` carries the additive `pipeline` throughput block and repeats
     byte-identically once the wall-clock fields are dropped;
+  * `cull --sidecar xmp --write-sidecars <dir>` writes `<filename>.xmp` (never
+  `<stem>.xmp`), keeps a rejected frame at the XMP reject convention, and fails
+  loudly with `"ok": false` + `XMP_WRITE_FAILED` when the output cannot be written
+  or two frames would collide on one sidecar filename;
   * `--decisional` with a missing models dir exits `4` + `[MODEL_NOT_INSTALLED]`
     (fail-loud, zero telemetry-only substitution, no hung worker threads);
   * `render --write-grade ... --sidecar btgrade|xmp|both` writes the requested
@@ -32,9 +36,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "bench"))
+import btio  # noqa: E402  (shared PNG fixture writer)
 BUILD = ROOT / "build"
 CLI = BUILD / "blazingtable"
 GEN = BUILD / "gen_torture_dng"
@@ -269,6 +276,9 @@ def test_cull_xmp_sidecars(shoot: Path, tmp: Path) -> None:
     check("cull_xmp_sidecar_run", rc == 0 and isinstance(doc, dict), err[-200:])
     written = sorted(p.name for p in out_dir.glob("*.xmp")) if out_dir.is_dir() else []
     check("cull_xmp_written_all_frames", len(written) == 7, str(written))
+    check("cull_xmp_filename_matches_source_filename",
+          written == sorted(f"frame{i:02d}.dng.xmp" for i in range(7))
+          and "frame00.xmp" not in written, str(written[:3]))
     check("cull_xmp_never_in_source_dir", not list(shoot.glob("*.xmp")))
     sample = (out_dir / written[0]).read_text() if written else ""
     check("cull_xmp_packet_has_rating_and_flag",
@@ -291,6 +301,104 @@ def test_cull_xmp_sidecars(shoot: Path, tmp: Path) -> None:
           and not list(both_dir.glob("*.btgrade")) and not list(shoot.glob("*.btgrade"))
           and isinstance(doc.get("pipeline"), dict),
           f"rc={rc} {err[-200:]}")
+
+
+def make_mixed_shoot(tmp: Path) -> Path:
+    """One real DNG keeper plus flat frames cull policy marks reject under `extreme`."""
+    shoot = tmp / "mixed_shoot"
+    shoot.mkdir(parents=True, exist_ok=True)
+    rc, _, err = run([GEN, shoot / "keeper.dng", 256, 192], timeout=180)
+    if rc != 0:
+        raise RuntimeError(f"gen_torture_dng failed: {err[-200:]}")
+    w, h = 256, 192
+    btio.write_png8_rgb(shoot / "white.png", w, h, bytes([250] * (w * h * 3)))
+    btio.write_png8_rgb(shoot / "black.png", w, h, bytes([3] * (w * h * 3)))
+    return shoot
+
+
+def test_cull_xmp_rejected_frames(tmp: Path) -> None:
+    shoot = make_mixed_shoot(tmp)
+    out_dir = tmp / "mixed_xmp"
+    rc, doc, err = cull_json(["cull", str(shoot), "--json", "--strictness", "extreme",
+                              "--sidecar", "xmp", "--write-sidecars", str(out_dir)])
+    check("cull_xmp_mixed_run_ok",
+          rc == 0 and isinstance(doc, dict) and doc.get("ok") is True,
+          f"rc={rc} {(err or '')[-200:]}")
+    if not isinstance(doc, dict):
+        return
+    items = doc.get("items", [])
+    rejects = [it for it in items if it.get("flag") == "reject"]
+    check("cull_xmp_mixed_has_rejected_frame", len(rejects) >= 1,
+          str([it.get("flag") for it in items]))
+    source_names = sorted(p.name for p in shoot.iterdir())
+    written = sorted(p.name for p in out_dir.glob("*.xmp")) if out_dir.is_dir() else []
+    check("cull_xmp_filename_parity_is_full_filename",
+          written == sorted(n + ".xmp" for n in source_names)
+          and "keeper.xmp" not in written,
+          f"written={written} sources={source_names}")
+    problems = []
+    for it in items:
+        xmp_path = out_dir / (Path(it["path"]).name + ".xmp")
+        text = xmp_path.read_text() if xmp_path.is_file() else ""
+        if not text:
+            problems.append(f"{xmp_path.name}:missing")
+            continue
+        try:
+            ET.fromstring(text.strip())
+        except ET.ParseError as exc:
+            problems.append(f"{xmp_path.name}:xml:{exc}")
+            continue
+        flag = it.get("flag")
+        want_flag = "pick" if flag == "pick" else ("reject" if flag == "reject" else "unflagged")
+        m_flag = re.search(r'bt:PickFlag="([^"]+)"', text)
+        m_rating = re.search(r'xmp:Rating="(-?[0-9]+)"', text)
+        if not m_flag or m_flag.group(1) != want_flag:
+            problems.append(f"{xmp_path.name}:flag={m_flag.group(1) if m_flag else None}")
+            continue
+        if not m_rating:
+            problems.append(f"{xmp_path.name}:no-rating")
+            continue
+        rating = int(m_rating.group(1))
+        if flag == "reject":
+            # EXT: Adobe's reject convention is xmp:Rating="-1" (a parsed reject is 0 stars),
+            # EXT: never the cull policy's 1|2 star rating that tripped XMP_PICK_FLAG_CONFLICT.
+            if rating != -1:
+                problems.append(f"{xmp_path.name}:reject-rating={rating}")
+        elif not 0 <= rating <= 5:
+            problems.append(f"{xmp_path.name}:rating={rating}")
+    check("cull_xmp_rejected_frames_packets_valid", not problems, str(problems[:4]))
+    rejected_names = sorted(Path(it["path"]).name + ".xmp" for it in rejects)
+    check("cull_xmp_rejected_frame_sidecar_written",
+          bool(rejected_names) and all((out_dir / n).is_file() for n in rejected_names),
+          str(rejected_names))
+
+
+def test_cull_xmp_write_failures(shoot: Path, tmp: Path) -> None:
+    blocked = tmp / "blocked_sidecar_dir"
+    blocked.write_text("not a directory")
+    rc, doc, err = cull_json(["cull", str(shoot), "--json", "--sidecar", "xmp",
+                              "--write-sidecars", str(blocked)])
+    check("cull_xmp_blocked_output_dir_fails_loud",
+          rc != 0 and isinstance(doc, dict) and doc.get("ok") is False
+          and doc.get("code") == "XMP_WRITE_FAILED"
+          and "[XMP_WRITE_FAILED]" in err,
+          f"rc={rc} doc={doc} err={(err or '')[-200:]}")
+
+    a_dir = tmp / "collide_a"
+    b_dir = tmp / "collide_b"
+    a_dir.mkdir(parents=True, exist_ok=True)
+    b_dir.mkdir(parents=True, exist_ok=True)
+    run([GEN, a_dir / "dup.dng", 128, 96], timeout=180)
+    run([GEN, b_dir / "dup.dng", 128, 96, "iso=1000"], timeout=180)
+    collide_out = tmp / "collide_out"
+    rc, doc, err = cull_json(["cull", str(a_dir / "dup.dng"), str(b_dir / "dup.dng"),
+                              "--json", "--sidecar", "xmp",
+                              "--write-sidecars", str(collide_out)])
+    leftover = list(collide_out.glob("*.xmp")) if collide_out.is_dir() else []
+    check("cull_xmp_duplicate_basename_fails_loud",
+          rc != 0 and isinstance(doc, dict) and doc.get("ok") is False
+          and doc.get("code") == "XMP_WRITE_FAILED" and not leftover,
+          f"rc={rc} doc={doc} leftover={leftover} err={(err or '')[-160:]}")
 
 
 def test_decisional_fail_loud(shoot: Path, tmp: Path) -> None:
@@ -530,6 +638,8 @@ def main() -> int:
         test_suggestions(shoot)
         test_pipeline_telemetry(shoot)
         test_cull_xmp_sidecars(shoot, tmp)
+        test_cull_xmp_rejected_frames(tmp)
+        test_cull_xmp_write_failures(shoot, tmp)
         test_decisional_fail_loud(shoot, tmp)
         test_render_sidecar(tmp)
         test_batch_xmp_fallback(tmp)

@@ -261,8 +261,9 @@ public struct SurveyFrame: Identifiable, Equatable, Codable, Sendable {
             self.flag = .unflagged
         }
         self.starRating = min(5, max(0, c.surveyFirstInt([.starRating, .starRatingCamel]) ?? 0))
+        // EXT: cull --json emits Title-Case labels ("Green"), so decode case-insensitively.
         if let rawColor = c.surveyFirstString([.colorLabel, .colorLabelCamel]),
-           let parsedColor = SurveyColorLabel(rawValue: rawColor) {
+           let parsedColor = SurveyColorLabel(rawValue: rawColor.lowercased()) {
             self.colorLabel = parsedColor
         } else {
             self.colorLabel = .none
@@ -590,8 +591,9 @@ public struct SurveySessionState: Equatable, Sendable {
 
     public var targetKeptCount: Int {
         guard !frames.isEmpty else { return 0 }
-        let raw = (Double(frames.count) * Double(targetPercent) / 100.0).rounded()
-        return min(frames.count, max(1, Int(raw)))
+        // EXT: matches C++ cull_target_count(): std::ceil(raw - 1e-9), never .rounded().
+        let raw = Double(frames.count) * Double(targetPercent) / 100.0
+        return min(frames.count, max(1, Int(ceil(raw - 1e-9))))
     }
 
     public var keptCount: Int { targetKeptCount }

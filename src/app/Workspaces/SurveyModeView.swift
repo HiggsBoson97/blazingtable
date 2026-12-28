@@ -470,7 +470,7 @@ public struct SurveyModeView: View {
             Text("Keyboard")
                 .font(BTTheme.fontSection)
                 .foregroundStyle(BTTheme.textSecondary)
-            Text("P\u{00A0}Pick · X\u{00A0}Reject · U\u{00A0}Review")
+            Text("P\u{00A0}Pick · X\u{00A0}Reject · U\u{00A0}Unflag")
                 .font(BTTheme.fontCaption)
                 .foregroundStyle(BTTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)

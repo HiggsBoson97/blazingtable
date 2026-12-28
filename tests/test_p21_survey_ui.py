@@ -27,7 +27,7 @@ TD = Path("/tmp/bt_w1_d")
 FAILURES: list[str] = []
 CHECKS_RUN = 0
 
-EXPECTED_SWIFT_CHECKS = ["legacy_decodes_three_frames","legacy_flag_mapping","legacy_default_telemetry_mode","legacy_file_name_derived","legacy_scores_and_telemetry","legacy_reasons_merge","legacy_defaults_triage_fields","legacy_iso_default_and_value","p21_decodes_three_frames","p21_decision_mode_hybrid","p21_keeper_score_numeric","p21_noul_scores","p21_unresolved_review_flags","p21_star_and_color_labels","p21_reasons_and_review_notes","p21_explicit_flag_and_burst_winner","burst_groups_preserve_order_and_split","burst_winner_detected","burst_group_unresolved_detection","singleton_not_marked_winner","initial_selection_and_comparison","filter_picks","filter_review","filter_rejects","filter_unresolved","filter_bursts","filter_all","comparison_slots_dedupe_and_cap","triage_frames_decode_unflagged","triage_initial_selection","key_pick","key_reject","key_unflag","key_undo_restores_previous_triage","key_undo_restores_unflagged","undo_empty_noop","key_star_sets_rating","key_star_clamps_high","key_star_clamps_low","key_color_sets_label","key_next_frame","key_next_frame_wraps","key_prev_frame_wraps","key_next_burst","key_prev_burst","compare_initial_active","compare_toggle_collapse","compare_toggle_expand","open_loupe_request","key_map_triage","key_map_stars","key_map_colors","key_map_navigation","target_percent_init_clamped","target_percent_high_clamped","target_percent_low_clamped","target_percent_negative_clamped","target_percent_in_range_kept","target_kept_count_60pct","target_kept_count_10pct_floor","target_kept_count_empty","scrubbing_flag_true","scrubbing_flag_toggles_clean","roundtrip_encode_decode","decode_missing_items_throws","decode_garbage_throws","decode_empty_throws"]
+EXPECTED_SWIFT_CHECKS = ["legacy_decodes_three_frames","legacy_flag_mapping","legacy_default_telemetry_mode","legacy_file_name_derived","legacy_scores_and_telemetry","legacy_reasons_merge","legacy_defaults_triage_fields","legacy_iso_default_and_value","p21_decodes_three_frames","p21_decision_mode_hybrid","p21_keeper_score_numeric","p21_noul_scores","p21_unresolved_review_flags","p21_star_and_color_labels","p21_reasons_and_review_notes","p21_explicit_flag_and_burst_winner","p21_title_case_color_labels","burst_groups_preserve_order_and_split","burst_winner_detected","burst_group_unresolved_detection","singleton_not_marked_winner","initial_selection_and_comparison","filter_picks","filter_review","filter_rejects","filter_unresolved","filter_bursts","filter_all","comparison_slots_dedupe_and_cap","triage_frames_decode_unflagged","triage_initial_selection","key_pick","key_reject","key_unflag","key_undo_restores_previous_triage","key_undo_restores_unflagged","undo_empty_noop","key_star_sets_rating","key_star_clamps_high","key_star_clamps_low","key_color_sets_label","key_next_frame","key_next_frame_wraps","key_prev_frame_wraps","key_next_burst","key_prev_burst","compare_initial_active","compare_toggle_collapse","compare_toggle_expand","open_loupe_request","key_map_triage","key_map_stars","key_map_colors","key_map_navigation","target_percent_init_clamped","target_percent_high_clamped","target_percent_low_clamped","target_percent_negative_clamped","target_percent_in_range_kept","target_kept_count_60pct","target_kept_count_10pct_floor","target_kept_count_10frames_12pct","target_kept_count_empty","scrubbing_flag_true","scrubbing_flag_toggles_clean","roundtrip_encode_decode","decode_missing_items_throws","decode_garbage_throws","decode_empty_throws"]
 
 SWIFT_HARNESS = r'''import Foundation
 
@@ -116,6 +116,27 @@ if p21Frames.count == 3 {
                && a.isBurstWinner && !b.isBurstWinner && !c.isBurstWinner,
            "\(a.flag) \(b.flag) \(c.flag)")
 }
+
+// EXT: cull --json emits Title-Case color labels; every one must decode, not fall back to .none.
+let titleCaseJSON = #"{"items":[{"path":"/shoot/G.arw","color_label":"Green"},{"path":"/shoot/Y.arw","color_label":"Yellow"},{"path":"/shoot/R.arw","color_label":"Red"},{"path":"/shoot/B.arw","color_label":"Blue"},{"path":"/shoot/L.arw","color_label":"green"}]}"#
+let titleCaseFrames = (try? decodeCullReportJSON(Data(titleCaseJSON.utf8))) ?? []
+expect("p21_title_case_color_labels",
+       titleCaseFrames.count == 5
+           && titleCaseFrames[0].colorLabel == .green
+           && titleCaseFrames[1].colorLabel == .yellow
+           && titleCaseFrames[2].colorLabel == .red
+           && titleCaseFrames[3].colorLabel == .blue
+           && titleCaseFrames[4].colorLabel == .green,
+       "labels=\(titleCaseFrames.map { $0.colorLabel.rawValue })")
+
+let tenTargetJSON = #"{"items":[{"path":"/shoot/K01.arw"},{"path":"/shoot/K02.arw"},{"path":"/shoot/K03.arw"},{"path":"/shoot/K04.arw"},{"path":"/shoot/K05.arw"},{"path":"/shoot/K06.arw"},{"path":"/shoot/K07.arw"},{"path":"/shoot/K08.arw"},{"path":"/shoot/K09.arw"},{"path":"/shoot/K10.arw"}]}"#
+let tenTargetFrames = (try? decodeCullReportJSON(Data(tenTargetJSON.utf8))) ?? []
+let tenTarget = SurveySessionState(frames: tenTargetFrames, targetPercent: 12)
+// EXT: 10 * 12% = 1.2 -> C++ std::ceil(raw - 1e-9) == 2, never .rounded() (1).
+expect("target_kept_count_10frames_12pct",
+       tenTargetFrames.count == 10 && tenTarget.targetPercent == 12
+           && tenTarget.keptCount == 2,
+       "frames=\(tenTargetFrames.count) pct=\(tenTarget.targetPercent) kept=\(tenTarget.keptCount)")
 
 let burstState = SurveySessionState(frames: p21Frames)
 expect("burst_groups_preserve_order_and_split",
