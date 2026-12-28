@@ -1,0 +1,627 @@
+import SwiftUI
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Bounded, actor-isolated thumbnail cache. ImageIO downsamples off the main thread and
+/// only Sendable `Data` crosses back to the view.
+actor SurveyThumbnailLoader {
+    static let shared = SurveyThumbnailLoader()
+
+    private var cache: [String: Data] = [:]
+    private var insertionOrder: [String] = []
+    private let capacity = 48
+
+    func thumbnail(for path: String, maxPixel: Int) async -> Data? {
+        let key = "\(maxPixel)|\(path)"
+        if let hit = cache[key] { return hit }
+        let data = await Task.detached(priority: .utility) {
+            SurveyThumbnailLoader.decodeThumbnail(path: path, maxPixel: maxPixel)
+        }.value
+        guard let data else { return nil }
+        cache[key] = data
+        insertionOrder.append(key)
+        while insertionOrder.count > capacity {
+            let evicted = insertionOrder.removeFirst()
+            cache[evicted] = nil
+        }
+        return data
+    }
+
+    nonisolated static func decodeThumbnail(path: String, maxPixel: Int) -> Data? {
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            out, UTType.jpeg.identifier as CFString, 1, nil
+        ) else { return nil }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+}
+
+private enum SurveyColorTint {
+    // WHY: BTTheme has no purple token; colour labels are user metadata, never chrome, so the label palette stays local to Survey Mode.
+    static let purple = Color(red: 0.62, green: 0.45, blue: 0.94)
+
+    static func color(for label: SurveyColorLabel) -> Color {
+        switch label {
+        case .none:   return BTTheme.textMuted
+        case .red:    return BTTheme.rejectRed
+        case .yellow: return BTTheme.accentAmber
+        case .green:  return BTTheme.pickGreen
+        case .blue:   return BTTheme.accentCyan
+        case .purple: return purple
+        }
+    }
+}
+
+/// Side-by-side burst survey workspace: adaptive 2/3/4-up comparison grid, compact control
+/// bar, keyboard triage dispatcher and telemetry drawer. Embeddable from Wave 2 prototypes
+/// through callbacks without touching `PipeDocument`.
+public struct SurveyModeView: View {
+    @State private var state: SurveySessionState
+    @FocusState private var isKeyFocused: Bool
+
+    private let onApplyCropCandidate: (SurveyFrame) -> Void
+    private let onApplyStyle: (SurveyFrame) -> Void
+    private let onOpenLoupe: (SurveyFrame) -> Void
+    private let onCommitTriage: (SurveySessionState) -> Void
+
+    public init(
+        initialState: SurveySessionState = SurveySessionState(),
+        onApplyCropCandidate: @escaping (SurveyFrame) -> Void = { _ in },
+        onApplyStyle: @escaping (SurveyFrame) -> Void = { _ in },
+        onOpenLoupe: @escaping (SurveyFrame) -> Void = { _ in },
+        onCommitTriage: @escaping (SurveySessionState) -> Void = { _ in }
+    ) {
+        _state = State(initialValue: initialState)
+        self.onApplyCropCandidate = onApplyCropCandidate
+        self.onApplyStyle = onApplyStyle
+        self.onOpenLoupe = onOpenLoupe
+        self.onCommitTriage = onCommitTriage
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            controlBar
+            Rectangle().fill(BTTheme.hairline).frame(height: 1)
+            if state.frames.isEmpty {
+                emptyState
+            } else {
+                HStack(spacing: 0) {
+                    comparisonGrid
+                    Rectangle().fill(BTTheme.hairline).frame(width: 1)
+                    triageDrawer.frame(width: 276)
+                }
+            }
+        }
+        .background(BTTheme.canvasWell)
+        .focusable()
+        .focused($isKeyFocused)
+        .onKeyPress { press in handleKeyPress(press) }
+        .task { isKeyFocused = true }
+        .animation(.easeOut(duration: 0.14), value: state.isScrubbingActive)
+    }
+
+    private var controlBar: some View {
+        HStack(spacing: BTSpace.md) {
+            strictnessControl
+            targetControl
+            sidecarControl
+            Spacer(minLength: BTSpace.sm)
+            filterControl
+            if state.isScrubbingActive {
+                DarkroomBadge(
+                    "AI paused · 120 Hz Metal priority",
+                    tint: BTTheme.accentCyan,
+                    icon: "pause.circle.fill"
+                )
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, BTSpace.md)
+        .padding(.vertical, BTSpace.sm)
+        .background(BTTheme.chromeBase)
+    }
+
+    private var strictnessControl: some View {
+        HStack(spacing: BTSpace.xs) {
+            Text("Strictness")
+                .font(BTTheme.fontSection)
+                .foregroundStyle(BTTheme.textSecondary)
+            ForEach(SurveyStrictness.allCases) { tier in
+                DarkroomChipButton(title: tier.displayLabel, isActive: state.strictness == tier) {
+                    state.strictness = tier
+                }
+            }
+        }
+    }
+
+    private var targetControl: some View {
+        HStack(spacing: BTSpace.sm) {
+            Text("Cull to target")
+                .font(BTTheme.fontSection)
+                .foregroundStyle(BTTheme.textSecondary)
+            Slider(
+                value: Binding(
+                    get: { Double(state.targetPercent) },
+                    set: { state.targetPercent = Int($0.rounded()) }
+                ),
+                in: Double(SurveySessionState.minTargetPercent)...Double(SurveySessionState.maxTargetPercent),
+                step: 1
+            )
+            .frame(width: 132)
+            .controlSize(.mini)
+            .tint(BTTheme.accentAmber)
+            Text("\(state.targetPercent)% · \(state.keptCountLabel)")
+                .font(BTTheme.fontNumeric)
+                .foregroundStyle(BTTheme.textPrimary)
+                .monospacedDigit()
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private var sidecarControl: some View {
+        HStack(spacing: BTSpace.xs) {
+            Text("Sidecar")
+                .font(BTTheme.fontSection)
+                .foregroundStyle(BTTheme.textSecondary)
+            ForEach(SurveySidecarMode.allCases) { mode in
+                DarkroomChipButton(title: mode.displayLabel, isActive: state.sidecarMode == mode) {
+                    state.sidecarMode = mode
+                }
+            }
+        }
+    }
+
+    private var filterControl: some View {
+        HStack(spacing: BTSpace.xs) {
+            ForEach(SurveyFilter.allCases) { mode in
+                DarkroomChipButton(title: mode.displayLabel, isActive: state.filter == mode) {
+                    state.filter = mode
+                }
+            }
+        }
+    }
+
+    private var gridColumns: [GridItem] {
+        let count = max(2, min(4, state.visibleComparisonFrames.count))
+        return Array(
+            repeating: GridItem(.flexible(minimum: 140), spacing: BTSpace.sm, alignment: .top),
+            count: count
+        )
+    }
+
+    private var comparisonGrid: some View {
+        ScrollView {
+            LazyVGrid(columns: gridColumns, spacing: BTSpace.sm) {
+                ForEach(state.visibleComparisonFrames) { frame in
+                    SurveyFrameTile(
+                        frame: frame,
+                        isSelected: state.selectedFrameId == frame.id,
+                        isBurstWinner: frame.isBurstWinner,
+                        onSelect: { state.selectFrame(frame.id) },
+                        onLoupe: { openLoupe(for: frame) }
+                    )
+                }
+            }
+            .padding(BTSpace.md)
+        }
+        .background(BTTheme.canvasWell)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: BTSpace.sm) {
+            Image(systemName: "square.grid.3x2")
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(BTTheme.textMuted)
+            Text("No cull report loaded")
+                .font(BTTheme.fontLabel)
+                .foregroundStyle(BTTheme.textSecondary)
+            Text("Decode a blazingtable cull --json report to begin survey triage.")
+                .font(BTTheme.fontCaption)
+                .foregroundStyle(BTTheme.textMuted)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(BTTheme.canvasWell)
+    }
+
+    private var triageDrawer: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: BTSpace.md) {
+                drawerHeader
+                if let frame = state.selectedFrame {
+                    telemetry(for: frame)
+                } else {
+                    Text("No frame selected")
+                        .font(BTTheme.fontCaption)
+                        .foregroundStyle(BTTheme.textMuted)
+                }
+                quickActions
+                shortcutLegend
+            }
+            .padding(BTSpace.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(BTTheme.panelSurface)
+    }
+
+    private var drawerHeader: some View {
+        HStack(spacing: BTSpace.sm) {
+            Text("Triage")
+                .font(BTTheme.fontSection)
+                .foregroundStyle(BTTheme.textSecondary)
+            DarkroomBadge(
+                "\(state.filteredFrames.count)/\(state.frames.count)",
+                tint: BTTheme.textSecondary
+            )
+            Spacer(minLength: 0)
+            DarkroomPillButton(
+                "Undo",
+                systemImage: "arrow.uturn.backward",
+                isActive: state.canUndo,
+                accent: BTTheme.accentAmber,
+                compact: true
+            ) {
+                state.handleKeyAction(.undo)
+            }
+        }
+    }
+
+    private func telemetry(for frame: SurveyFrame) -> some View {
+        VStack(alignment: .leading, spacing: BTSpace.xs) {
+            Text(frame.fileName)
+                .font(BTTheme.fontLabel)
+                .foregroundStyle(BTTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Text(frame.path)
+                .font(BTTheme.fontCaption)
+                .foregroundStyle(BTTheme.textMuted)
+                .lineLimit(2)
+                .truncationMode(.middle)
+
+            HStack(spacing: BTSpace.xs) {
+                DarkroomBadge(
+                    frame.isDecisional ? "Hybrid Decisional" : "Telemetry Only",
+                    tint: frame.isDecisional ? BTTheme.accentCyan : BTTheme.textSecondary,
+                    icon: frame.isDecisional ? "cpu" : "waveform"
+                )
+                if frame.unresolvedReview {
+                    DarkroomBadge("Review needed", tint: BTTheme.accentAmber, icon: "exclamationmark.triangle.fill")
+                }
+            }
+            .padding(.top, BTSpace.xs)
+
+            telemetryRow("Composite", String(format: "%.1f", frame.compositeScore))
+            telemetryRow(
+                "Keeper",
+                frame.keeperScore1to10.map { String(format: "%.1f / 10", $0) } ?? "—"
+            )
+            telemetryRow("Focus", String(format: "%.1f", frame.focusSharpness))
+            telemetryRow("Blur noul", frame.blurNoul.map { String(format: "%.2f", $0) } ?? "—")
+            telemetryRow("Under noul", frame.underNoul.map { String(format: "%.2f", $0) } ?? "—")
+            telemetryRow("Faces", faceSummary(frame))
+            telemetryRow("ISO", frame.iso > 0 ? "\(frame.iso)" : "—")
+            telemetryRow("Burst", frame.isBurstWinner ? "\(frame.burstId) · winner" : frame.burstId)
+            if !frame.reasons.isEmpty {
+                telemetryRow("Reasons", frame.reasons.joined(separator: "; "))
+            }
+            if !frame.reviewNotes.isEmpty {
+                telemetryRow("Notes", frame.reviewNotes.joined(separator: "; "))
+            }
+        }
+    }
+
+    private func telemetryRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: BTSpace.sm) {
+            Text(label)
+                .font(BTTheme.fontSection)
+                .foregroundStyle(BTTheme.textMuted)
+                .frame(width: 74, alignment: .leading)
+            Text(value.isEmpty ? "—" : value)
+                .font(BTTheme.fontNumeric)
+                .foregroundStyle(BTTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func faceSummary(_ frame: SurveyFrame) -> String {
+        if frame.faceCount == 0 { return "0" }
+        return "\(frame.faceCount) · \(frame.eyesOpen ? "eyes open" : "eyes closed")"
+    }
+
+    private var quickActions: some View {
+        VStack(alignment: .leading, spacing: BTSpace.sm) {
+            Text("Actions")
+                .font(BTTheme.fontSection)
+                .foregroundStyle(BTTheme.textSecondary)
+            HStack(spacing: BTSpace.xs) {
+                DarkroomPillButton(
+                    "Pick",
+                    systemImage: "checkmark",
+                    isActive: state.selectedFrame?.flag == .pick,
+                    accent: BTTheme.pickGreen,
+                    compact: true
+                ) {
+                    state.handleKeyAction(.pick)
+                }
+                DarkroomPillButton(
+                    "Reject",
+                    systemImage: "xmark",
+                    isActive: state.selectedFrame?.flag == .reject,
+                    accent: BTTheme.rejectRed,
+                    compact: true
+                ) {
+                    state.handleKeyAction(.reject)
+                }
+                DarkroomPillButton(
+                    "Unflag",
+                    systemImage: "minus",
+                    isActive: state.selectedFrame?.flag == .unflagged,
+                    accent: BTTheme.textSecondary,
+                    compact: true
+                ) {
+                    state.handleKeyAction(.unflag)
+                }
+            }
+            HStack(spacing: BTSpace.xs) {
+                DarkroomPillButton(
+                    "Crop",
+                    systemImage: "crop",
+                    isActive: false,
+                    accent: BTTheme.accentAmber,
+                    compact: true
+                ) {
+                    if let frame = state.selectedFrame { onApplyCropCandidate(frame) }
+                }
+                DarkroomPillButton(
+                    "Style",
+                    systemImage: "paintpalette",
+                    isActive: false,
+                    accent: BTTheme.accentAmber,
+                    compact: true
+                ) {
+                    if let frame = state.selectedFrame { onApplyStyle(frame) }
+                }
+                DarkroomPillButton(
+                    "Loupe",
+                    systemImage: "eye",
+                    isActive: false,
+                    accent: BTTheme.accentCyan,
+                    compact: true
+                ) {
+                    openLoupe(for: state.selectedFrame)
+                }
+            }
+            DarkroomPillButton(
+                "Commit triage",
+                systemImage: "checkmark.seal",
+                isActive: true,
+                accent: BTTheme.accentAmber,
+                compact: false
+            ) {
+                onCommitTriage(state)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var shortcutLegend: some View {
+        VStack(alignment: .leading, spacing: BTSpace.xs) {
+            Text("Keyboard")
+                .font(BTTheme.fontSection)
+                .foregroundStyle(BTTheme.textSecondary)
+            Text("P Pick · X Reject · U Review · 1–5 Stars · 6–9 Color · Space Loupe · Z Undo")
+                .font(BTTheme.fontCaption)
+                .foregroundStyle(BTTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("←/→ Step · [ ] Burst · C Compare · Tab Next burst")
+                .font(BTTheme.fontCaption)
+                .foregroundStyle(BTTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func openLoupe(for frame: SurveyFrame?) {
+        guard let frame else { return }
+        state.selectFrame(frame.id)
+        state.handleKeyAction(.openLoupe)
+        onOpenLoupe(frame)
+    }
+
+    private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        switch press.key {
+        case .rightArrow, .downArrow:
+            state.handleKeyAction(.nextFrame)
+            return .handled
+        case .leftArrow, .upArrow:
+            state.handleKeyAction(.prevFrame)
+            return .handled
+        default:
+            break
+        }
+        let characters = press.characters.lowercased()
+        guard let action = SurveyKeyAction.action(forKey: characters) else { return .ignored }
+        if action == .openLoupe {
+            openLoupe(for: state.selectedFrame)
+            return .handled
+        }
+        state.handleKeyAction(action)
+        return .handled
+    }
+}
+
+private struct SurveyFrameTile: View {
+    let frame: SurveyFrame
+    let isSelected: Bool
+    let isBurstWinner: Bool
+    let onSelect: () -> Void
+    let onLoupe: () -> Void
+
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        VStack(spacing: BTSpace.xs) {
+            preview
+            metadata
+        }
+        .padding(BTSpace.sm)
+        .background(
+            RoundedRectangle(cornerRadius: BTRadius.lg)
+                .fill(isSelected ? BTTheme.panelSurface : BTTheme.chromeBase)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: BTRadius.lg)
+                .strokeBorder(
+                    isSelected ? BTTheme.accentAmber.opacity(0.55) : BTTheme.hairline,
+                    lineWidth: 0.75
+                )
+        )
+    }
+
+    private var preview: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.canvasWell)
+            if let thumbnail {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .clipShape(RoundedRectangle(cornerRadius: BTRadius.md))
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 22, weight: .light))
+                    .foregroundStyle(BTTheme.textMuted)
+            }
+        }
+        .frame(height: 164)
+        .overlay(alignment: .topLeading) { flagBadge }
+        .overlay(alignment: .topTrailing) { unresolvedBadge }
+        .overlay(
+            RoundedRectangle(cornerRadius: BTRadius.md)
+                .strokeBorder(
+                    isSelected ? BTTheme.accentAmber : BTTheme.hairline,
+                    lineWidth: isSelected ? 1.5 : 0.75
+                )
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onLoupe() }
+        .onTapGesture { onSelect() }
+        .task(id: frame.path) { await loadThumbnail() }
+    }
+
+    @ViewBuilder private var flagBadge: some View {
+        switch frame.flag {
+        case .pick:
+            flagDot(symbol: "checkmark", tint: BTTheme.pickGreen)
+        case .reject:
+            flagDot(symbol: "xmark", tint: BTTheme.rejectRed)
+        case .review:
+            flagDot(symbol: "questionmark", tint: BTTheme.accentAmber)
+        case .unflagged:
+            EmptyView()
+        }
+    }
+
+    private func flagDot(symbol: String, tint: Color) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(BTTheme.canvasWell)
+            .frame(width: 18, height: 18)
+            .background(Circle().fill(tint))
+            .overlay(Circle().strokeBorder(BTTheme.canvasWell.opacity(0.6), lineWidth: 0.75))
+            .padding(BTSpace.xs)
+    }
+
+    @ViewBuilder private var unresolvedBadge: some View {
+        if frame.unresolvedReview {
+            DarkroomBadge(
+                "Review",
+                tint: BTTheme.accentAmber,
+                filled: true,
+                icon: "exclamationmark.triangle.fill"
+            )
+            .padding(BTSpace.xs)
+        }
+    }
+
+    private var metadata: some View {
+        VStack(alignment: .leading, spacing: BTSpace.xs) {
+            HStack(spacing: BTSpace.xs) {
+                Text(frame.fileName)
+                    .font(BTTheme.fontCaption)
+                    .foregroundStyle(BTTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+                Circle()
+                    .fill(SurveyColorTint.color(for: frame.colorLabel))
+                    .frame(width: 7, height: 7)
+                    .overlay(Circle().strokeBorder(BTTheme.hairlineStrong, lineWidth: 0.5))
+            }
+            HStack(spacing: BTSpace.xs) {
+                if isBurstWinner {
+                    DarkroomBadge("Burst winner", tint: BTTheme.accentAmber, icon: "star.fill")
+                }
+                if let keeper = frame.keeperScore1to10 {
+                    DarkroomBadge(String(format: "K %.1f", keeper), tint: BTTheme.textSecondary)
+                }
+                Spacer(minLength: 0)
+                stars
+            }
+            HStack(spacing: BTSpace.xs) {
+                if let blur = frame.blurNoul {
+                    DarkroomBadge(String(format: "Blur %.2f", blur), tint: BTTheme.rejectRed)
+                }
+                if let under = frame.underNoul {
+                    DarkroomBadge(String(format: "Under %.2f", under), tint: BTTheme.rejectRed)
+                }
+                Spacer(minLength: 0)
+                eyePill
+            }
+        }
+    }
+
+    private var stars: some View {
+        HStack(spacing: 2) {
+            ForEach(0..<5, id: \.self) { index in
+                Circle()
+                    .fill(index < frame.starRating ? BTTheme.accentAmber : BTTheme.controlSurface)
+                    .frame(width: 5, height: 5)
+            }
+        }
+    }
+
+    private var eyePill: some View {
+        Group {
+            if frame.faceCount == 0 {
+                DarkroomBadge("No face", tint: BTTheme.textMuted)
+            } else if frame.eyesOpen {
+                DarkroomBadge("Eyes open", tint: BTTheme.pickGreen, icon: "eye")
+            } else {
+                DarkroomBadge("Eyes closed", tint: BTTheme.rejectRed, icon: "eye.slash")
+            }
+        }
+    }
+
+    private func loadThumbnail() async {
+        guard thumbnail == nil else { return }
+        let data = await SurveyThumbnailLoader.shared.thumbnail(for: frame.path, maxPixel: 512)
+        if let data, let image = NSImage(data: data) {
+            thumbnail = image
+        }
+    }
+}

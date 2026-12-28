@@ -1,0 +1,841 @@
+import Foundation
+
+/// Decision-mode tokens shared between legacy `cull --json` payloads and the P21
+/// decisional report fields.
+public enum SurveyDecisionMode {
+    public static let hybrid = "hybrid_decisional"
+    public static let telemetryOnly = "telemetry_only"
+}
+
+/// Aggressiveness tier of the cull-to-target decision model.
+public enum SurveyStrictness: String, CaseIterable, Identifiable, Codable, Sendable {
+    case lenient
+    case moderate
+    case strict
+    case extreme
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .lenient:  return "Lenient"
+        case .moderate: return "Moderate"
+        case .strict:   return "Strict"
+        case .extreme:  return "Extreme"
+        }
+    }
+
+    /// Suggested keep percentage for the tier; the operator can still override the slider.
+    public var suggestedTargetPercent: Int {
+        switch self {
+        case .lenient:  return 50
+        case .moderate: return 35
+        case .strict:   return 25
+        case .extreme:  return 15
+        }
+    }
+}
+
+/// Sidecar artefacts written when a survey triage decision is committed.
+public enum SurveySidecarMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case btgrade
+    case xmp
+    case both
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .btgrade: return ".btgrade"
+        case .xmp:     return "XMP"
+        case .both:    return "Both"
+        }
+    }
+}
+
+/// Triage flag on a surveyed frame.
+public enum SurveyFlag: String, CaseIterable, Codable, Sendable {
+    case pick
+    case review
+    case reject
+    case unflagged
+
+    public var displayLabel: String {
+        switch self {
+        case .pick:      return "Pick"
+        case .review:    return "Review"
+        case .reject:    return "Reject"
+        case .unflagged: return "Unflagged"
+        }
+    }
+}
+
+/// Colour label metadata (user triage metadata, never chrome).
+public enum SurveyColorLabel: String, CaseIterable, Codable, Sendable {
+    case none
+    case red
+    case yellow
+    case green
+    case blue
+    case purple
+
+    public var displayLabel: String {
+        switch self {
+        case .none:   return "None"
+        case .red:    return "Red"
+        case .yellow: return "Yellow"
+        case .green:  return "Green"
+        case .blue:   return "Blue"
+        case .purple: return "Purple"
+        }
+    }
+}
+
+/// Grid filter mode of the survey workspace.
+public enum SurveyFilter: String, CaseIterable, Identifiable, Codable, Sendable {
+    case all
+    case picks
+    case review
+    case rejects
+    case unresolved
+    case bursts
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .all:        return "All"
+        case .picks:      return "Picks"
+        case .review:     return "Review"
+        case .rejects:    return "Rejects"
+        case .unresolved: return "Unresolved"
+        case .bursts:     return "Bursts"
+        }
+    }
+}
+
+/// One surveyed frame: legacy `cull --json` telemetry plus the optional P21
+/// decisional, burst and unresolved-review fields.
+public struct SurveyFrame: Identifiable, Equatable, Codable, Sendable {
+    public var path: String
+    public var fileName: String
+    public var burstId: String
+    public var isBurstWinner: Bool
+    public var compositeScore: Double
+    public var keeperScore1to10: Double?
+    public var blurNoul: Double?
+    public var underNoul: Double?
+    public var focusSharpness: Double
+    public var faceCount: Int
+    public var eyesOpen: Bool
+    public var iso: Int
+    public var unresolvedReview: Bool
+    public var decisionMode: String
+    public var flag: SurveyFlag
+    public var starRating: Int
+    public var colorLabel: SurveyColorLabel
+    public var reasons: [String]
+    public var reviewNotes: [String]
+
+    public var id: String { path }
+
+    public init(
+        path: String,
+        fileName: String? = nil,
+        burstId: String = "",
+        isBurstWinner: Bool = false,
+        compositeScore: Double = 0,
+        keeperScore1to10: Double? = nil,
+        blurNoul: Double? = nil,
+        underNoul: Double? = nil,
+        focusSharpness: Double = 0,
+        faceCount: Int = 0,
+        eyesOpen: Bool = true,
+        iso: Int = 0,
+        unresolvedReview: Bool = false,
+        decisionMode: String = SurveyDecisionMode.telemetryOnly,
+        flag: SurveyFlag = .unflagged,
+        starRating: Int = 0,
+        colorLabel: SurveyColorLabel = .none,
+        reasons: [String] = [],
+        reviewNotes: [String] = []
+    ) {
+        self.path = path
+        self.fileName = fileName ?? URL(fileURLWithPath: path).lastPathComponent
+        self.burstId = burstId
+        self.isBurstWinner = isBurstWinner
+        self.compositeScore = compositeScore
+        self.keeperScore1to10 = keeperScore1to10
+        self.blurNoul = blurNoul
+        self.underNoul = underNoul
+        self.focusSharpness = focusSharpness
+        self.faceCount = max(0, faceCount)
+        self.eyesOpen = eyesOpen
+        self.iso = max(0, iso)
+        self.unresolvedReview = unresolvedReview
+        self.decisionMode = decisionMode
+        self.flag = flag
+        self.starRating = min(5, max(0, starRating))
+        self.colorLabel = colorLabel
+        self.reasons = reasons
+        self.reviewNotes = reviewNotes
+    }
+
+    /// True when the report came from the P21 decisional model instead of raw telemetry.
+    public var isDecisional: Bool { decisionMode == SurveyDecisionMode.hybrid }
+
+    public enum CodingKeys: String, CodingKey {
+        case path
+        case fileName = "file_name"
+        case fileNameCamel = "fileName"
+        case burstId = "burst_id"
+        case burstIdCamel = "burstId"
+        case isBurstWinner = "burst_winner"
+        case isBurstWinnerAlt = "is_burst_winner"
+        case isBurstWinnerCamel = "isBurstWinner"
+        case compositeScore = "composite_score"
+        case compositeScoreLegacy = "cull_score"
+        case compositeScoreCamel = "compositeScore"
+        case keeperScore = "keeper_score_1to10"
+        case keeperScoreAlt = "keeper_score"
+        case keeperScoreCamel = "keeperScore1to10"
+        case blurNoul = "blur_noul"
+        case blurNoulCamel = "blurNoul"
+        case underNoul = "under_noul"
+        case underNoulCamel = "underNoul"
+        case focusSharpness = "focus_sharpness"
+        case focusSharpnessCamel = "focusSharpness"
+        case faceCount = "face_count"
+        case faceCountCamel = "faceCount"
+        case eyesOpen = "eyes_open"
+        case eyesOpenCamel = "eyesOpen"
+        case iso
+        case unresolvedReview = "unresolved_review"
+        case unresolvedReviewCamel = "unresolvedReview"
+        case decisionMode = "decision_mode"
+        case decisionModeCamel = "decisionMode"
+        case flag
+        case legacyFlag = "pick_flag"
+        case starRating = "star_rating"
+        case starRatingCamel = "starRating"
+        case colorLabel = "color_label"
+        case colorLabelCamel = "colorLabel"
+        case reasons
+        case legacyRejectReasons = "reject_reasons"
+        case legacySuspectReasons = "suspect_reasons"
+        case reviewNotes = "review_notes"
+        case reviewNotesCamel = "reviewNotes"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let pathValue = c.surveyFirstString([.path]) ?? ""
+        self.path = pathValue
+        self.fileName = c.surveyFirstString([.fileName, .fileNameCamel])
+            ?? URL(fileURLWithPath: pathValue).lastPathComponent
+        self.burstId = c.surveyFirstString([.burstId, .burstIdCamel]) ?? ""
+        self.isBurstWinner = c.surveyFirstBool([.isBurstWinner, .isBurstWinnerAlt, .isBurstWinnerCamel]) ?? false
+        self.compositeScore = c.surveyFirstDouble([.compositeScore, .compositeScoreLegacy, .compositeScoreCamel]) ?? 0
+        self.keeperScore1to10 = c.surveyFirstDouble([.keeperScore, .keeperScoreAlt, .keeperScoreCamel])
+        self.blurNoul = c.surveyFirstDouble([.blurNoul, .blurNoulCamel])
+        self.underNoul = c.surveyFirstDouble([.underNoul, .underNoulCamel])
+        self.focusSharpness = c.surveyFirstDouble([.focusSharpness, .focusSharpnessCamel]) ?? 0
+        self.faceCount = max(0, c.surveyFirstInt([.faceCount, .faceCountCamel]) ?? 0)
+        self.eyesOpen = c.surveyFirstBool([.eyesOpen, .eyesOpenCamel]) ?? true
+        self.iso = max(0, c.surveyFirstInt([.iso]) ?? 0)
+        self.unresolvedReview = c.surveyFirstBool([.unresolvedReview, .unresolvedReviewCamel]) ?? false
+        let rawMode = c.surveyFirstString([.decisionMode, .decisionModeCamel]) ?? ""
+        self.decisionMode = rawMode == SurveyDecisionMode.hybrid
+            ? SurveyDecisionMode.hybrid
+            : SurveyDecisionMode.telemetryOnly
+        if let rawFlag = c.surveyFirstString([.flag]), let parsed = SurveyFlag(rawValue: rawFlag) {
+            self.flag = parsed
+        } else if let legacy = c.surveyFirstString([.legacyFlag])?.lowercased() {
+            switch legacy {
+            case "pick": self.flag = .pick
+            case "review": self.flag = .review
+            case "reject": self.flag = .reject
+            default: self.flag = .unflagged
+            }
+        } else {
+            self.flag = .unflagged
+        }
+        self.starRating = min(5, max(0, c.surveyFirstInt([.starRating, .starRatingCamel]) ?? 0))
+        if let rawColor = c.surveyFirstString([.colorLabel, .colorLabelCamel]),
+           let parsedColor = SurveyColorLabel(rawValue: rawColor) {
+            self.colorLabel = parsedColor
+        } else {
+            self.colorLabel = .none
+        }
+        if let explicit = c.surveyFirstStrings([.reasons]) {
+            self.reasons = explicit
+        } else {
+            let rejects = c.surveyFirstStrings([.legacyRejectReasons]) ?? []
+            let suspects = c.surveyFirstStrings([.legacySuspectReasons]) ?? []
+            self.reasons = rejects + suspects
+        }
+        self.reviewNotes = c.surveyFirstStrings([.reviewNotes, .reviewNotesCamel]) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(path, forKey: .path)
+        try c.encode(fileName, forKey: .fileName)
+        try c.encode(burstId, forKey: .burstId)
+        try c.encode(isBurstWinner, forKey: .isBurstWinner)
+        try c.encode(compositeScore, forKey: .compositeScore)
+        try c.encodeIfPresent(keeperScore1to10, forKey: .keeperScore)
+        try c.encodeIfPresent(blurNoul, forKey: .blurNoul)
+        try c.encodeIfPresent(underNoul, forKey: .underNoul)
+        try c.encode(focusSharpness, forKey: .focusSharpness)
+        try c.encode(faceCount, forKey: .faceCount)
+        try c.encode(eyesOpen, forKey: .eyesOpen)
+        try c.encode(iso, forKey: .iso)
+        try c.encode(unresolvedReview, forKey: .unresolvedReview)
+        try c.encode(decisionMode, forKey: .decisionMode)
+        try c.encode(flag, forKey: .flag)
+        try c.encode(starRating, forKey: .starRating)
+        try c.encode(colorLabel, forKey: .colorLabel)
+        try c.encode(reasons, forKey: .reasons)
+        try c.encode(reviewNotes, forKey: .reviewNotes)
+    }
+}
+
+private extension KeyedDecodingContainer where Key == SurveyFrame.CodingKeys {
+    /// WHY: legacy reports emit ints/bools where P21 emits floats (and vice versa), so every
+    /// scalar decode accepts the full JSON number/string/bool ladder before falling back.
+    func surveyFirstDouble(_ keys: [Key]) -> Double? {
+        for key in keys {
+            if let value = try? decodeIfPresent(Double.self, forKey: key) { return value }
+            if let value = try? decodeIfPresent(Int.self, forKey: key) { return Double(value) }
+            if let value = try? decodeIfPresent(Bool.self, forKey: key) { return value ? 1 : 0 }
+            if let value = try? decodeIfPresent(String.self, forKey: key), let parsed = Double(value) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    func surveyFirstInt(_ keys: [Key]) -> Int? {
+        for key in keys {
+            if let value = try? decodeIfPresent(Int.self, forKey: key) { return value }
+            if let value = try? decodeIfPresent(Bool.self, forKey: key) { return value ? 1 : 0 }
+            if let value = try? decodeIfPresent(Double.self, forKey: key), value.isFinite {
+                return Int(value.rounded())
+            }
+            if let value = try? decodeIfPresent(String.self, forKey: key), let parsed = Int(value) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
+    func surveyFirstBool(_ keys: [Key]) -> Bool? {
+        for key in keys {
+            if let value = try? decodeIfPresent(Bool.self, forKey: key) { return value }
+            if let value = try? decodeIfPresent(Int.self, forKey: key) { return value != 0 }
+            if let value = try? decodeIfPresent(Double.self, forKey: key) { return value != 0 }
+            if let value = try? decodeIfPresent(String.self, forKey: key)?.lowercased() {
+                if value == "true" || value == "1" { return true }
+                if value == "false" || value == "0" { return false }
+            }
+        }
+        return nil
+    }
+
+    func surveyFirstString(_ keys: [Key]) -> String? {
+        for key in keys {
+            if let value = try? decodeIfPresent(String.self, forKey: key) { return value }
+        }
+        return nil
+    }
+
+    func surveyFirstStrings(_ keys: [Key]) -> [String]? {
+        for key in keys {
+            if let value = try? decodeIfPresent([String].self, forKey: key) { return value }
+        }
+        return nil
+    }
+}
+
+/// Decode error raised when a payload is not a cull report.
+public enum SurveyDecodeError: Error, Equatable, Sendable {
+    case emptyPayload
+    case missingItems
+    case invalidReport
+}
+
+private struct SurveyReportEnvelope: Decodable {
+    let items: [SurveyFrame]
+
+    private struct AnyKey: CodingKey {
+        var stringValue: String
+        var intValue: Int?
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { self.stringValue = String(intValue); self.intValue = intValue }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        for name in ["items", "frames", "cull_items"] {
+            guard let key = AnyKey(stringValue: name) else { continue }
+            if let list = try? c.decodeIfPresent([SurveyFrame].self, forKey: key) {
+                self.items = list
+                return
+            }
+        }
+        throw SurveyDecodeError.missingItems
+    }
+}
+
+/// Decode both legacy `blazingtable cull --json` payloads and P21 decisional reports.
+public func decodeCullReportJSON(_ data: Data) throws -> [SurveyFrame] {
+    guard !data.isEmpty else { throw SurveyDecodeError.emptyPayload }
+    let decoder = JSONDecoder()
+    if let envelope = try? decoder.decode(SurveyReportEnvelope.self, from: data) {
+        return envelope.items
+    }
+    if let frames = try? decoder.decode([SurveyFrame].self, from: data) {
+        return frames
+    }
+    throw SurveyDecodeError.invalidReport
+}
+
+/// A capture burst: frames grouped by `burst_id` preserving first-appearance order.
+public struct SurveyBurstGroup: Identifiable, Equatable, Sendable {
+    public var burstId: String
+    public var frames: [SurveyFrame]
+    public var winnerPath: String?
+    public var hasUnresolved: Bool
+
+    public init(
+        burstId: String,
+        frames: [SurveyFrame],
+        winnerPath: String? = nil,
+        hasUnresolved: Bool? = nil
+    ) {
+        self.burstId = burstId
+        self.frames = frames
+        self.winnerPath = winnerPath ?? SurveyBurstGroup.bestFrame(in: frames)?.path
+        self.hasUnresolved = hasUnresolved ?? frames.contains(where: { $0.unresolvedReview })
+    }
+
+    public var id: String { burstId.isEmpty ? (frames.first?.path ?? "") : burstId }
+
+    public var isBurst: Bool { frames.count >= 2 }
+
+    public static func bestFrame(in frames: [SurveyFrame]) -> SurveyFrame? {
+        var best: SurveyFrame?
+        for frame in frames {
+            if let current = best {
+                if frame.compositeScore > current.compositeScore { best = frame }
+            } else {
+                best = frame
+            }
+        }
+        return best
+    }
+}
+
+/// Single-step triage mutation snapshot for undo.
+public struct SurveyTriageSnapshot: Equatable, Sendable {
+    public var frames: [SurveyFrame]
+    public var selectedFrameId: String?
+    public var visibleComparisonIds: [String]
+
+    public init(frames: [SurveyFrame], selectedFrameId: String?, visibleComparisonIds: [String]) {
+        self.frames = frames
+        self.selectedFrameId = selectedFrameId
+        self.visibleComparisonIds = visibleComparisonIds
+    }
+}
+
+/// Keyboard triage actions dispatched by the survey workspace.
+public enum SurveyKeyAction: Equatable, Sendable {
+    case pick
+    case reject
+    case unflag
+    case star(Int)
+    case color(SurveyColorLabel)
+    case nextFrame
+    case prevFrame
+    case nextBurst
+    case prevBurst
+    case toggleCompare
+    case undo
+    case openLoupe
+}
+
+public extension SurveyKeyAction {
+    /// Single-character key mapping; arrow keys and Tab are routed by the SwiftUI key handler.
+    static func action(forKey key: String) -> SurveyKeyAction? {
+        switch key.lowercased() {
+        case "p": return .pick
+        case "x": return .reject
+        case "u": return .unflag
+        case "0": return .star(0)
+        case "1": return .star(1)
+        case "2": return .star(2)
+        case "3": return .star(3)
+        case "4": return .star(4)
+        case "5": return .star(5)
+        case "6": return .color(.red)
+        case "7": return .color(.yellow)
+        case "8": return .color(.green)
+        case "9": return .color(.blue)
+        case "z": return .undo
+        case "c": return .toggleCompare
+        case "[": return .prevBurst
+        case "]", "\t": return .nextBurst
+        case " ", "\r", "\n": return .openLoupe
+        default: return nil
+        }
+    }
+}
+
+/// Complete value-type survey session: frames, bursts, selection, compare slots, filters,
+/// clamped cull target, scrub indicator and the undo stack for triage mutations.
+public struct SurveySessionState: Equatable, Sendable {
+    public static let minTargetPercent = 10
+    public static let maxTargetPercent = 60
+    public static let maxComparisonSlots = 6
+    public static let maxUndoDepth = 128
+
+    public private(set) var frames: [SurveyFrame]
+    public private(set) var burstGroups: [SurveyBurstGroup]
+    public var selectedFrameId: String?
+    public var visibleComparisonIds: [String] {
+        didSet {
+            let bounded = SurveySessionState.sanitizeComparisonIds(visibleComparisonIds)
+            if bounded != visibleComparisonIds { visibleComparisonIds = bounded }
+        }
+    }
+    public var strictness: SurveyStrictness
+    public var targetPercent: Int {
+        didSet {
+            let clamped = SurveySessionState.clampPercent(targetPercent)
+            if clamped != targetPercent { targetPercent = clamped }
+        }
+    }
+    public var sidecarMode: SurveySidecarMode
+    public var isScrubbingActive: Bool
+    public var filter: SurveyFilter {
+        didSet {
+            if let selected = selectedFrameId, !filteredFrames.contains(where: { $0.id == selected }) {
+                selectedFrameId = filteredFrames.first?.id
+                visibleComparisonIds = defaultComparisonIds(for: selectedFrameId)
+            }
+        }
+    }
+    public private(set) var undoStack: [SurveyTriageSnapshot]
+    public private(set) var loupeRequestCount: Int
+    public private(set) var lastLoupedFrameId: String?
+
+    public init(
+        frames: [SurveyFrame] = [],
+        selectedFrameId: String? = nil,
+        visibleComparisonIds: [String] = [],
+        strictness: SurveyStrictness = .moderate,
+        targetPercent: Int = 25,
+        sidecarMode: SurveySidecarMode = .btgrade,
+        isScrubbingActive: Bool = false,
+        filter: SurveyFilter = .all
+    ) {
+        self.frames = frames
+        self.burstGroups = []
+        self.selectedFrameId = selectedFrameId
+        self.visibleComparisonIds = SurveySessionState.sanitizeComparisonIds(visibleComparisonIds)
+        self.strictness = strictness
+        self.targetPercent = SurveySessionState.clampPercent(targetPercent)
+        self.sidecarMode = sidecarMode
+        self.isScrubbingActive = isScrubbingActive
+        self.undoStack = []
+        self.loupeRequestCount = 0
+        self.lastLoupedFrameId = nil
+        self.filter = filter
+        self.refreshDerivedState()
+    }
+
+    public var selectedFrame: SurveyFrame? {
+        guard let id = selectedFrameId else { return nil }
+        return frames.first(where: { $0.id == id })
+    }
+
+    public var visibleComparisonFrames: [SurveyFrame] {
+        let byId = Dictionary(uniqueKeysWithValues: frames.map { ($0.id, $0) })
+        return visibleComparisonIds.compactMap { byId[$0] }
+    }
+
+    public var isCompareActive: Bool { visibleComparisonIds.count > 1 }
+
+    public var canUndo: Bool { !undoStack.isEmpty }
+
+    public var filteredFrames: [SurveyFrame] {
+        switch filter {
+        case .all:
+            return frames
+        case .picks:
+            return frames.filter { $0.flag == .pick }
+        case .review:
+            return frames.filter { $0.flag == .review }
+        case .rejects:
+            return frames.filter { $0.flag == .reject }
+        case .unresolved:
+            return frames.filter { $0.unresolvedReview }
+        case .bursts:
+            let burstIds = Set(burstGroups.filter { $0.isBurst }.flatMap { $0.frames.map(\.id) })
+            return frames.filter { burstIds.contains($0.id) }
+        }
+    }
+
+    public var targetKeptCount: Int {
+        guard !frames.isEmpty else { return 0 }
+        let raw = (Double(frames.count) * Double(targetPercent) / 100.0).rounded()
+        return min(frames.count, max(1, Int(raw)))
+    }
+
+    public var keptCount: Int { targetKeptCount }
+
+    public var keptCountLabel: String {
+        frames.isEmpty ? "0 of 0" : "\(targetKeptCount) of \(frames.count) kept"
+    }
+
+    public mutating func setFrames(_ newFrames: [SurveyFrame]) {
+        frames = newFrames
+        refreshDerivedState()
+    }
+
+    public mutating func selectFrame(_ id: String) {
+        guard frames.contains(where: { $0.id == id }) else { return }
+        selectedFrameId = id
+        visibleComparisonIds = isCompareActive
+            ? burstComparisonIds(for: id)
+            : defaultComparisonIds(for: id)
+    }
+
+    public mutating func handleKeyAction(_ action: SurveyKeyAction) {
+        switch action {
+        case .pick:
+            mutateFlag(.pick)
+        case .reject:
+            mutateFlag(.reject)
+        case .unflag:
+            mutateFlag(.unflagged)
+        case .star(let value):
+            mutateStarRating(value)
+        case .color(let label):
+            mutateColorLabel(label)
+        case .nextFrame:
+            stepFrame(delta: 1)
+        case .prevFrame:
+            stepFrame(delta: -1)
+        case .nextBurst:
+            stepBurst(delta: 1)
+        case .prevBurst:
+            stepBurst(delta: -1)
+        case .toggleCompare:
+            toggleCompare()
+        case .undo:
+            undo()
+        case .openLoupe:
+            loupeRequestCount += 1
+            lastLoupedFrameId = selectedFrameId
+        }
+    }
+}
+
+private extension SurveySessionState {
+    static func clampPercent(_ value: Int) -> Int {
+        min(maxTargetPercent, max(minTargetPercent, value))
+    }
+
+    static func sanitizeComparisonIds(_ ids: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for id in ids where seen.insert(id).inserted {
+            out.append(id)
+            if out.count >= maxComparisonSlots { break }
+        }
+        return out
+    }
+
+    static func groupKey(for frame: SurveyFrame) -> String {
+        frame.burstId.isEmpty ? frame.path : frame.burstId
+    }
+
+    static func makeGroups(from frames: [SurveyFrame]) -> [SurveyBurstGroup] {
+        var order: [String] = []
+        var buckets: [String: [SurveyFrame]] = [:]
+        for frame in frames {
+            let key = groupKey(for: frame)
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = []
+            }
+            buckets[key]?.append(frame)
+        }
+        return order.map { key in
+            let members = buckets[key] ?? []
+            return SurveyBurstGroup(
+                burstId: key,
+                frames: members,
+                winnerPath: SurveyBurstGroup.bestFrame(in: members)?.path,
+                hasUnresolved: members.contains(where: { $0.unresolvedReview })
+            )
+        }
+    }
+
+    var selectedFrameIndex: Int? {
+        guard let id = selectedFrameId else { return nil }
+        return frames.firstIndex(where: { $0.id == id })
+    }
+
+    func activeGroup(for id: String?) -> SurveyBurstGroup? {
+        guard let id else { return nil }
+        return burstGroups.first(where: { $0.frames.contains(where: { $0.id == id }) })
+    }
+
+    /// Default compare slots: the selected frame's burst when it is a real burst, else the frame.
+    func defaultComparisonIds(for id: String?) -> [String] {
+        guard let id else { return [] }
+        if let group = activeGroup(for: id), group.frames.count >= 2 {
+            return SurveySessionState.sanitizeComparisonIds(group.frames.map(\.id))
+        }
+        return [id]
+    }
+
+    /// Compare expansion: the burst frames, or a cyclic window of neighbours for solo frames.
+    func burstComparisonIds(for id: String?) -> [String] {
+        guard let id else { return [] }
+        if let group = activeGroup(for: id), group.frames.count >= 2 {
+            return SurveySessionState.sanitizeComparisonIds(group.frames.map(\.id))
+        }
+        var ids = [id]
+        let pool = filteredFrames.map(\.id)
+        if let start = pool.firstIndex(of: id), pool.count > 1 {
+            var step = 1
+            while ids.count < min(4, pool.count) && step < pool.count {
+                let next = pool[(start + step) % pool.count]
+                if !ids.contains(next) { ids.append(next) }
+                step += 1
+            }
+        }
+        return SurveySessionState.sanitizeComparisonIds(ids)
+    }
+
+    mutating func markBurstWinners() {
+        let groups = SurveySessionState.makeGroups(from: frames)
+        var updated = frames
+        for group in groups where group.frames.count >= 2 {
+            let winner = group.winnerPath
+            for index in updated.indices
+            where SurveySessionState.groupKey(for: updated[index]) == group.burstId {
+                updated[index].isBurstWinner = (updated[index].path == winner)
+            }
+        }
+        frames = updated
+    }
+
+    mutating func refreshDerivedState() {
+        markBurstWinners()
+        burstGroups = SurveySessionState.makeGroups(from: frames)
+        if let selected = selectedFrameId, !frames.contains(where: { $0.id == selected }) {
+            selectedFrameId = filteredFrames.first?.id ?? frames.first?.id
+        } else if selectedFrameId == nil {
+            selectedFrameId = filteredFrames.first?.id ?? frames.first?.id
+        }
+        let validIds = Set(frames.map(\.id))
+        var comparison = visibleComparisonIds.filter { validIds.contains($0) }
+        if comparison.isEmpty { comparison = defaultComparisonIds(for: selectedFrameId) }
+        if comparison.isEmpty, let selected = selectedFrameId { comparison = [selected] }
+        visibleComparisonIds = comparison
+    }
+
+    mutating func pushUndoSnapshot() {
+        undoStack.append(
+            SurveyTriageSnapshot(
+                frames: frames,
+                selectedFrameId: selectedFrameId,
+                visibleComparisonIds: visibleComparisonIds
+            )
+        )
+        if undoStack.count > SurveySessionState.maxUndoDepth {
+            undoStack.removeFirst(undoStack.count - SurveySessionState.maxUndoDepth)
+        }
+    }
+
+    mutating func undo() {
+        guard let snapshot = undoStack.popLast() else { return }
+        frames = snapshot.frames
+        selectedFrameId = snapshot.selectedFrameId
+        visibleComparisonIds = snapshot.visibleComparisonIds
+        refreshDerivedState()
+    }
+
+    mutating func mutateFlag(_ flag: SurveyFlag) {
+        guard let index = selectedFrameIndex else { return }
+        if frames[index].flag == flag { return }
+        pushUndoSnapshot()
+        frames[index].flag = flag
+        refreshDerivedState()
+    }
+
+    mutating func mutateStarRating(_ value: Int) {
+        guard let index = selectedFrameIndex else { return }
+        let clamped = min(5, max(0, value))
+        if frames[index].starRating == clamped { return }
+        pushUndoSnapshot()
+        frames[index].starRating = clamped
+        refreshDerivedState()
+    }
+
+    mutating func mutateColorLabel(_ label: SurveyColorLabel) {
+        guard let index = selectedFrameIndex else { return }
+        if frames[index].colorLabel == label { return }
+        pushUndoSnapshot()
+        frames[index].colorLabel = label
+        refreshDerivedState()
+    }
+
+    mutating func stepFrame(delta: Int) {
+        let pool = filteredFrames
+        guard !pool.isEmpty else { return }
+        let currentIndex = selectedFrameId.flatMap { id in pool.firstIndex(where: { $0.id == id }) }
+        let base = currentIndex ?? (delta > 0 ? -1 : 0)
+        let count = pool.count
+        let nextIndex = ((base + delta) % count + count) % count
+        let nextId = pool[nextIndex].id
+        selectedFrameId = nextId
+        visibleComparisonIds = isCompareActive
+            ? burstComparisonIds(for: nextId)
+            : defaultComparisonIds(for: nextId)
+    }
+
+    mutating func stepBurst(delta: Int) {
+        let visibleIds = Set(filteredFrames.map(\.id))
+        let groups = burstGroups.filter { group in group.frames.contains(where: { visibleIds.contains($0.id) }) }
+        guard !groups.isEmpty else { return }
+        let currentGroupIndex = groups.firstIndex { group in
+            group.frames.contains(where: { $0.id == selectedFrameId })
+        }
+        let base = currentGroupIndex ?? (delta > 0 ? -1 : 0)
+        let count = groups.count
+        let nextIndex = ((base + delta) % count + count) % count
+        let target = groups[nextIndex]
+        let visibleFrames = target.frames.filter { visibleIds.contains($0.id) }
+        let targetFrame = visibleFrames.first(where: { $0.path == target.winnerPath })
+            ?? visibleFrames.first
+            ?? target.frames.first
+        guard let nextId = targetFrame?.id else { return }
+        selectedFrameId = nextId
+        visibleComparisonIds = defaultComparisonIds(for: nextId)
+    }
+
+    mutating func toggleCompare() {
+        if isCompareActive, let selected = selectedFrameId {
+            visibleComparisonIds = [selected]
+        } else {
+            visibleComparisonIds = burstComparisonIds(for: selectedFrameId)
+        }
+    }
+}
