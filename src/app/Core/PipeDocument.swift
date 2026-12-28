@@ -195,6 +195,9 @@ public final class PipeDocument {
     }
 
     public func shutdown() {
+        // WHY: a document torn down mid-gesture must release its gate holders, or decisional
+        // WHY: inference would stay paused for the rest of the process lifetime.
+        resetInteractiveScrubbing()
         toastDismissTask?.cancel()
         toastDismissTask = nil
         if let eng = engine {
@@ -211,39 +214,50 @@ public final class PipeDocument {
 
     /// MARK: - Interactive Scrub Gate (P22-C)
 
-    /// Holder tokens for the interactive scrub gate, one per live gesture source.
+    /// Holder tokens for the interactive scrub gate, one per live gesture source. Canvas holders are
+    /// qualified per view (see `EDRCanvasNSView`) so dismantling one canvas never releases another's.
     public static let sliderScrubHolder = "panel-slider"
     public static let canvasScrubHolder = "canvas-direct-scrub"
     public static let speedEditScrubHolder = "canvas-speed-edit"
-    public static let surveyScrubHolder = "survey-scrubbing"
     public static let shootImpactScrubHolder = "shoot-impact-slider"
 
-    /// Named holders of the cooperative render-pause gate. A set (not a counter) keeps repeated
-    /// gesture-start callbacks idempotent — the speed-edit scroll firehose and the canvas
-    /// mouse-down probe fire start more than once per drag — and keeps overlapping gestures
-    /// (a panel slider while the canvas is scrubbed) from resuming inference under a live gesture.
-    public var scrubGateHolders: Set<String> = []
+    /// Named-holder gate for this document (see `SurveyScrubGate`), observed by the canvas bridge.
+    public private(set) var scrubGate = SurveyScrubGate()
     /// True while any live gesture holds the gate and decisional inference must stay paused.
-    public var isInteractiveScrubbing: Bool { !scrubGateHolders.isEmpty }
+    public var isInteractiveScrubbing: Bool { scrubGate.isActive }
 
-    /// Pause background decisional inference for one named gesture holder.
+    private let scrubGateTag = UUID().uuidString
+    /// WHY: `bt_set_interactive_scrubbing` is process-global while holders are per document, so the
+    /// WHY: gate truth is the union of every document's holders, qualified by a per-document tag:
+    /// WHY: one document's release can never resume MLX under another document's live gesture.
+    private static var activeScrubGateKeys: Set<String> = []
+
+    private func scrubGateKey(_ holder: String) -> String { "\(scrubGateTag)/\(holder)" }
+
+    /// Pause background decisional inference for one named gesture holder (idempotent).
     public func beginInteractiveScrubbing(_ holder: String) {
-        guard scrubGateHolders.insert(holder).inserted else { return }
+        guard scrubGate.begin(holder) else { return }
+        Self.activeScrubGateKeys.insert(scrubGateKey(holder))
         Self.setInteractiveScrubbing(true)
     }
 
-    /// Release one named holder; inference resumes only when the last holder lets go.
+    /// Release one named holder; inference resumes only when no document holds a live holder.
     public func endInteractiveScrubbing(_ holder: String) {
-        guard scrubGateHolders.remove(holder) != nil else { return }
-        Self.setInteractiveScrubbing(!scrubGateHolders.isEmpty)
+        guard scrubGate.holders.contains(holder) else { return }
+        _ = scrubGate.end(holder)
+        Self.activeScrubGateKeys.remove(scrubGateKey(holder))
+        Self.setInteractiveScrubbing(!Self.activeScrubGateKeys.isEmpty)
     }
 
     /// WHY: teardown, cancellation and view-disappear paths land here, so a cancelled gesture can
-    /// WHY: never leave the gate stuck true and decisional MLX work permanently paused.
+    /// WHY: never leave the gate stuck active and decisional MLX work permanently paused.
     public func resetInteractiveScrubbing() {
-        guard !scrubGateHolders.isEmpty else { return }
-        scrubGateHolders.removeAll()
-        Self.setInteractiveScrubbing(false)
+        guard scrubGate.isActive else { return }
+        for holder in scrubGate.holders {
+            Self.activeScrubGateKeys.remove(scrubGateKey(holder))
+        }
+        _ = scrubGate.reset()
+        Self.setInteractiveScrubbing(!Self.activeScrubGateKeys.isEmpty)
     }
 
     /// MARK: - Computed Helpers
@@ -419,6 +433,9 @@ public final class PipeDocument {
         redoStack.append(ops)
         redoKernelFlags.append(hadCommit)
         ops = prev
+        // WHY: the restored op list is no longer the curated style's shape, so the applied slug must
+        // WHY: not be trusted to describe it any more.
+        appliedCuratedStyleSlug = ""
         pendingKernelCommit = false
         pushToEngine()
         if hadCommit { stepKernel(undo: true) }
@@ -430,6 +447,8 @@ public final class PipeDocument {
         undoStack.append(ops)
         undoKernelFlags.append(hadCommit)
         ops = next
+        // WHY: a redone op list is not guaranteed to be the curated style's shape either.
+        appliedCuratedStyleSlug = ""
         pendingKernelCommit = false
         pushToEngine()
         if hadCommit { stepKernel(undo: false) }

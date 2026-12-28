@@ -147,8 +147,10 @@ extension PipeDocument {
         return str
     }
 
-    public func pushToEngine() {
-        guard let eng = engine else { return }
+    /// Push the declarative op array to the engine; false when `bt_apply_json` rejected it.
+    @discardableResult
+    public func pushToEngine() -> Bool {
+        guard let eng = engine else { return false }
         let json = serializeOpsJSON(suppressCrop: cropModeActive)
         var errBuf = [CChar](repeating: 0, count: 512)
         let baseDir = currentPhotoURL?.deletingLastPathComponent().path ?? "."
@@ -165,6 +167,7 @@ extension PipeDocument {
         } else {
             lastError = Self.decodeCBuffer(errBuf)
         }
+        return ok
     }
 
     public func pullFromEngine() {
@@ -891,9 +894,9 @@ extension PipeDocument {
     public static var curatedStyleSlugs: [String] { SurveyCuratedStyle.all.map(\.slug) }
 
     /// Apply one curated style as a live, undoable grade edit and return whether it landed.
-    /// WHY: the style's own ops array is the declarative contract, so each declared op replaces its
-    /// WHY: instance-0 params wholesale; geometry (crop), masked layers and the AgX display tone map
-    /// WHY: belong to the document, not the style, and survive so the frame never goes flat.
+    /// WHY: the style's own ops array is the declarative contract, but it only owns the params it
+    /// WHY: declares — user-set params it never mentions, geometry (crop), masked layers and the AgX
+    /// WHY: display tone map belong to the document and survive so the frame never goes flat.
     @discardableResult
     public func applyCuratedStyle(slug: String) -> Bool {
         guard let style = SurveyCuratedStyle.style(forSlug: slug) else {
@@ -905,30 +908,77 @@ extension PipeDocument {
         }
         guard engine != nil else { return false }
 
-        let declared = Set(style.ops.map(\.op))
-        let retired = SurveyCuratedStyle.style(forSlug: appliedCuratedStyleSlug)?.ops ?? []
+        let previous = SurveyCuratedStyle.style(forSlug: appliedCuratedStyleSlug)
+        let before = ops
+        let beforeSlug = appliedCuratedStyleSlug
         beginCoalescedEdit()
-        // WHY: ops the previous curated style introduced but the new one does not declare are
-        // WHY: disabled instead of deleted, so switching styles never stacks two looks.
-        for entry in retired where !declared.contains(entry.op) {
-            if let idx = findOpIndex(entry.op, instance: 0) {
-                ops[idx].enabled = false
-            }
+        if let previous, previous.slug != style.slug, curatedStyleIsInstalled(previous) {
+            retireCuratedStyle(previous, keeping: style)
         }
         for entry in style.ops {
-            var params: [String: JSONVal] = [:]
-            for (key, value) in entry.params { params[key] = value.jsonValue }
-            if let idx = findOpIndex(entry.op, instance: 0) {
-                ops[idx].enabled = true
-                ops[idx].params = params
-            } else {
-                ops.append(PipeOpInstance(op: entry.op, enabled: true, instance: 0, params: params))
-            }
+            installCuratedStyleOp(entry)
         }
         appliedCuratedStyleSlug = style.slug
-        pushToEngine()
+        guard pushToEngine() else {
+            // WHY: the engine rejected the grade, so the op list, the applied slug and the kernel must
+            // WHY: never record a look that did not render; roll back and re-sync the engine instead.
+            let message = lastError ?? "engine rejected the curated style"
+            ops = before
+            appliedCuratedStyleSlug = beforeSlug
+            pushToEngine()
+            endCoalescedEdit()
+            showToast("Style failed: \(message)")
+            return false
+        }
         endCoalescedEdit()
         showToast("Style · \(style.name)")
         return true
+    }
+
+    /// Index of the unmasked instance that carries exactly this op's declared style values.
+    private func curatedStyleInstalledIndex(for entry: SurveyStyleOp) -> Int? {
+        ops.firstIndex { item in
+            item.op == entry.op && item.enabled && item.mask == nil
+                && entry.params.allSatisfy { key, value in item.params[key] == value.jsonValue }
+        }
+    }
+
+    /// WHY: undo, redo, kernel adoption and branch checkouts can change the op list behind the
+    /// WHY: recorded slug, so retirement is gated on every declared op still being installed.
+    private func curatedStyleIsInstalled(_ style: SurveyCuratedStyle) -> Bool {
+        style.ops.allSatisfy { curatedStyleInstalledIndex(for: $0) != nil }
+    }
+
+    /// Disable the ops only the retired style declared and drop the params each style owned, so
+    /// switching looks never stacks two styles or leaves the retired look's values behind.
+    private func retireCuratedStyle(_ previous: SurveyCuratedStyle, keeping next: SurveyCuratedStyle) {
+        for entry in previous.ops {
+            guard let idx = curatedStyleInstalledIndex(for: entry) else { continue }
+            guard let nextEntry = next.ops.first(where: { $0.op == entry.op }) else {
+                ops[idx].enabled = false
+                for key in entry.params.keys { ops[idx].params.removeValue(forKey: key) }
+                continue
+            }
+            for key in entry.params.keys where nextEntry.params[key] == nil {
+                ops[idx].params.removeValue(forKey: key)
+            }
+        }
+    }
+
+    /// Install one style op on the global (unmasked) instance, preserving params the style does not
+    /// declare. WHY: a masked instance-0 (an imported grade) keeps its mask, so the style's global op
+    /// lands on the next free unmasked instance instead of inside someone's mask.
+    private func installCuratedStyleOp(_ entry: SurveyStyleOp) {
+        var params: [String: JSONVal] = [:]
+        for (key, value) in entry.params { params[key] = value.jsonValue }
+        if let idx = findOpIndex(entry.op, instance: 0), ops[idx].mask == nil {
+            ops[idx].enabled = true
+            for (key, value) in params { ops[idx].params[key] = value }
+            return
+        }
+        let used = Set(ops.filter { $0.op == entry.op && $0.mask == nil }.map(\.instance))
+        var instance = 0
+        while used.contains(instance) { instance += 1 }
+        ops.append(PipeOpInstance(op: entry.op, enabled: true, instance: instance, params: params))
     }
 }

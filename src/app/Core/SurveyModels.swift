@@ -1292,3 +1292,39 @@ public struct SurveyCuratedStyle: Identifiable, Equatable, Sendable {
         return all.first { $0.slug == slug }
     }
 }
+
+/// MARK: - Interactive Scrub Gate (P22-C)
+
+/// Named-holder gate that pauses background decisional inference while any live gesture renders
+/// RAW frames. Named holders (not a reference count) keep the repeated gesture-start callbacks of
+/// the canvas scroll/speed-edit paths idempotent, keep overlapping gestures from resuming
+/// inference under a still-live drag, and expose a reset that clears every holder so a cancelled
+/// gesture can never leave the gate stuck active.
+public struct SurveyScrubGate: Equatable, Sendable {
+    public private(set) var holders: Set<String> = []
+
+    public init() {}
+
+    public var isActive: Bool { !holders.isEmpty }
+
+    /// Insert a holder; returns true when this call newly added it (repeats are idempotent).
+    @discardableResult
+    public mutating func begin(_ holder: String) -> Bool {
+        holders.insert(holder).inserted
+    }
+
+    /// Remove a holder; returns true when this call released the last one.
+    @discardableResult
+    public mutating func end(_ holder: String) -> Bool {
+        guard holders.remove(holder) != nil else { return false }
+        return holders.isEmpty
+    }
+
+    /// Drop every holder; returns true when the gate had been active.
+    @discardableResult
+    public mutating func reset() -> Bool {
+        guard !holders.isEmpty else { return false }
+        holders.removeAll()
+        return true
+    }
+}

@@ -8,10 +8,12 @@ import UniformTypeIdentifiers
 actor SurveyThumbnailLoader {
     static let shared = SurveyThumbnailLoader()
 
-    /// One in-flight decode, tagged so a coalesced waiter can recognise its own request.
+    /// One in-flight decode, tagged so a coalesced waiter can recognise its own request and
+    /// reference-counted so the slot is released only when the last waiter has consumed it.
     private struct InFlight {
         let id: UInt64
         let task: Task<Data?, Never>
+        var waiters: Int
     }
 
     private var cache: [String: Data] = [:]
@@ -25,32 +27,47 @@ actor SurveyThumbnailLoader {
     /// storing or handing back a thumbnail its view no longer shows.
     func thumbnail(for path: String, maxPixel: Int) async -> Data? {
         let key = "\(maxPixel)|\(path)"
-        if let hit = cache[key], !Task.isCancelled { return hit }
+        // WHY: P22-C — a cancelled waiter returns at once instead of awaiting a decode it will discard.
+        if let hit = cache[key] { return Task.isCancelled ? nil : hit }
+        if Task.isCancelled { return nil }
 
         let request: InFlight
-        if let coalesced = inFlight[key] {
+        if var coalesced = inFlight[key] {
+            coalesced.waiters += 1
+            inFlight[key] = coalesced
             request = coalesced
         } else {
             request = InFlight(
                 id: nextRequestId,
                 task: Task.detached(priority: .utility) {
                     SurveyThumbnailLoader.decodeThumbnail(path: path, maxPixel: maxPixel)
-                }
+                },
+                waiters: 1
             )
             nextRequestId &+= 1
             inFlight[key] = request
         }
 
         let data = await request.task.value
-        // WHY: P22-C — the coalescing slot is released before any early return, so a cancelled waiter
-        // WHY: can never strand a completed decode inside the in-flight map.
-        if inFlight[key]?.id == request.id { inFlight[key] = nil }
+        // WHY: P22-C — the slot is released only once the last coalesced waiter resumes, so a request
+        // WHY: arriving while a sibling drains cannot start a second decode for the same key; a
+        // WHY: cancelled waiter still decrements it so no completed decode is stranded.
+        if var entry = inFlight[key], entry.id == request.id {
+            entry.waiters -= 1
+            if entry.waiters <= 0 {
+                inFlight[key] = nil
+            } else {
+                inFlight[key] = entry
+            }
+        }
         // WHY: P22-C — a stale survey tile can be cancelled while its decode is queued or finished;
         // WHY: the post-await check keeps it from storing or returning a thumbnail it no longer needs.
         guard !Task.isCancelled else { return nil }
         guard let data else { return nil }
+        // WHY: ImageIO's synchronous thumbnail decode is not cancellable, so the shared task runs to
+        // WHY: completion and a cancelled waiter simply drops the result (coalescing prevents repeats).
+        if cache[key] == nil { insertionOrder.append(key) }
         cache[key] = data
-        insertionOrder.append(key)
         while insertionOrder.count > capacity {
             let evicted = insertionOrder.removeFirst()
             cache[evicted] = nil
@@ -116,7 +133,6 @@ public struct SurveyModeView: View {
     private let onOpenLoupe: (SurveyFrame) -> Void
     private let onCommitTriage: (SurveySessionState) -> Void
     private let onStateChange: ((SurveySessionState) -> Void)?
-    private let onScrubbingChanged: ((Bool) -> Void)?
 
     public init(
         initialState: SurveySessionState = SurveySessionState(),
@@ -124,8 +140,7 @@ public struct SurveyModeView: View {
         onApplyStyle: @escaping (SurveyFrame, String) -> Void = { _, _ in },
         onOpenLoupe: @escaping (SurveyFrame) -> Void = { _ in },
         onCommitTriage: @escaping (SurveySessionState) -> Void = { _ in },
-        onStateChange: ((SurveySessionState) -> Void)? = nil,
-        onScrubbingChanged: ((Bool) -> Void)? = nil
+        onStateChange: ((SurveySessionState) -> Void)? = nil
     ) {
         _state = State(initialValue: initialState)
         _triageBaseline = State(initialValue: initialState.frames)
@@ -134,7 +149,6 @@ public struct SurveyModeView: View {
         self.onOpenLoupe = onOpenLoupe
         self.onCommitTriage = onCommitTriage
         self.onStateChange = onStateChange
-        self.onScrubbingChanged = onScrubbingChanged
     }
 
     public var body: some View {
@@ -157,7 +171,6 @@ public struct SurveyModeView: View {
         .onKeyPress { press in handleKeyPress(press) }
         .task { isKeyFocused = true }
         .onChange(of: state) { _, newState in onStateChange?(newState) }
-        .onChange(of: state.isScrubbingActive) { _, active in onScrubbingChanged?(active) }
         .animation(.easeOut(duration: 0.14), value: state.isScrubbingActive)
     }
 

@@ -537,14 +537,7 @@ public struct VelocityShootPrototype: View {
                 onApplyStyle: { frame, slug in applySurveyStyle(frame, slug: slug) },
                 onOpenLoupe: { frame in openSurveyLoupe(frame) },
                 onCommitTriage: { state in commitSurveyTriage(state) },
-                onStateChange: { newState in surveyFrames = newState.frames },
-                onScrubbingChanged: { active in
-                    if active {
-                        doc.beginInteractiveScrubbing(PipeDocument.surveyScrubHolder)
-                    } else {
-                        doc.endInteractiveScrubbing(PipeDocument.surveyScrubHolder)
-                    }
-                }
+                onStateChange: { newState in surveyFrames = newState.frames }
             )
             .id(surveySeed)
         }

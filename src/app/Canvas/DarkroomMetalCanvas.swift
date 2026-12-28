@@ -40,6 +40,13 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     private var speedScrollEnd: DispatchWorkItem?
     public var onSpeedEditGesture: ((Bool) -> Void)?
 
+    /// WHY: P22-C — one logical gesture must produce exactly one coalesced edit and one gate hold,
+    /// WHY: so the begin/end callbacks are tracked here rather than fired per input event.
+    private var directScrubGestureActive = false
+    private var speedEditGestureActive = false
+    private var speedMouseDown = false
+    private let scrubTag = UUID().uuidString
+
     private var originalScratchTexture: MTLTexture?
     private var blitQueue: MTLCommandQueue?
     private var dragStartPoint: CGPoint?
@@ -52,8 +59,13 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public var interactiveScrubbing: Bool = false
     private var pendingAsyncDrawable = false
     public private(set) var lastDrawableError: String?
-    /// Set by the SwiftUI bridge so teardown and disappear can release the document scrub gate.
-    public var onTeardown: (() -> Void)?
+    /// Reports an async drawable frame that failed when it was drained.
+    public var onDrawableError: ((String) -> Void)?
+
+    /// Gate holder tokens qualified per canvas view, so dismantling one canvas (side-by-side,
+    /// split-wipe transitions) can never release another canvas's or a panel slider's hold.
+    public var directScrubHolder: String { "\(PipeDocument.canvasScrubHolder)#\(scrubTag)" }
+    public var speedEditHolder: String { "\(PipeDocument.speedEditScrubHolder)#\(scrubTag)" }
 
     public override init(frame frameRect: NSRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device)
@@ -123,8 +135,8 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public override func scrollWheel(with event: NSEvent) {
         if isSpeedEditing {
             speedScrollEnd?.cancel()
-            onSpeedEditGesture?(true)
-            let end = DispatchWorkItem { [weak self] in self?.onSpeedEditGesture?(false) }
+            beginSpeedEditGesture()
+            let end = DispatchWorkItem { [weak self] in self?.finishScrollSpeedEdit() }
             speedScrollEnd = end
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: end)
             let raw = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 8.0
@@ -153,9 +165,12 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if isSpeedEditing {
+            // WHY: P22-C — mouseDown must not close the coalesced edit it is about to own (it used to
+            // WHY: fire end-then-start), and the scroll timer must not end this drag mid-gesture.
             speedScrollEnd?.cancel()
-            onSpeedEditGesture?(false)
-            onSpeedEditGesture?(true)
+            speedScrollEnd = nil
+            speedMouseDown = true
+            beginSpeedEditGesture()
             lastSpeedDragY = pt.y
             return
         }
@@ -190,6 +205,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
 
     public override func mouseDragged(with event: NSEvent) {
         if isSpeedEditing {
+            beginSpeedEditGesture()
             let pt = convert(event.locationInWindow, from: nil)
             let prevY = lastSpeedDragY ?? pt.y
             lastSpeedDragY = pt.y
@@ -201,6 +217,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             let dx = (pt.x - prev.x) / max(1.0, bounds.width)
             let dy = (pt.y - prev.y) / max(1.0, bounds.height)
             lastScrubPoint = pt
+            directScrubGestureActive = true
             onDirectScrub?(dx, dy, false)
             return
         }
@@ -215,15 +232,41 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
 
     public override func mouseUp(with event: NSEvent) {
         if isSpeedEditing {
-            lastSpeedDragY = nil
-            onSpeedEditGesture?(false)
+            speedMouseDown = false
+            endSpeedEditGesture()
             return
         }
         if interactionMode == .directScrub && lastScrubPoint != nil {
             lastScrubPoint = nil
+            directScrubGestureActive = false
             onDirectScrub?(0, 0, true)
         }
         dragStartPoint = nil
+    }
+
+    /// Open the speed-edit gesture once (idempotent for repeated scroll events).
+    private func beginSpeedEditGesture() {
+        guard !speedEditGestureActive else { return }
+        speedEditGestureActive = true
+        onSpeedEditGesture?(true)
+    }
+
+    /// Close the speed-edit gesture once and drop the idle-scroll timer.
+    private func endSpeedEditGesture() {
+        speedScrollEnd?.cancel()
+        speedScrollEnd = nil
+        guard speedEditGestureActive else { return }
+        speedEditGestureActive = false
+        lastSpeedDragY = nil
+        onSpeedEditGesture?(false)
+    }
+
+    /// WHY: a scroll-driven speed edit ends after a short idle window, but never while the mouse is
+    /// WHY: still down on the canvas — mouseUp owns that end callback.
+    private func finishScrollSpeedEdit() {
+        speedScrollEnd = nil
+        guard !speedMouseDown else { return }
+        endSpeedEditGesture()
     }
 
     // MARK: - Drag and Drop
@@ -264,9 +307,13 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public func draw(in view: MTKView) {
         guard needsRender, let eng = engine, let drawable = currentDrawable else { return }
         needsRender = false
-        if !interactiveScrubbing {
-            // WHY: every non-interactive frame is a drain point: the interactive slot is folded back
-            // WHY: before this frame renders, so a gesture release never leaves a stale drawable.
+        // WHY: every synchronous path — a non-interactive redraw, hold-original, compare and split
+        // WHY: wipe — drains the async slot first, so no in-flight interactive frame is left behind.
+        // WHY: Successive interactive frames do not drain here: the engine's drawable gate serializes
+        // WHY: them and consumes the older slot, keeping exactly one frame in flight.
+        let synchronousPath = !interactiveScrubbing || renderOriginalOnly || isHoldingOriginal
+            || compareMode != .off
+        if synchronousPath {
             drainPendingDrawable(eng: eng)
         }
 
@@ -329,13 +376,12 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
         }
 
         if interactiveScrubbing {
-            // WHY: the interactive commit returns with commit-time telemetry only, so the host thread
-            // WHY: never stalls on the GPU while RAW frames scrub; the slot's nan/inf/gpu_ms land on
-            // WHY: the drained final frame (see bt_capi.h contract).
+            // WHY: the interactive commit returns with commit-time counters only, so the host thread
+            // WHY: never stalls on the GPU while RAW frames scrub, and telemetry is NOT published
+            // WHY: here — the drained slot publishes the authoritative nan/inf/gpu_ms (bt_capi.h).
             if bt_render_to_texture_async(eng, dstPtr, &stats) {
                 pendingAsyncDrawable = true
                 drawable.present()
-                onStats?(stats)
             }
             return
         }
@@ -353,9 +399,15 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
         pendingAsyncDrawable = false
         var drainStats = bt_stats_c()
         var errBuf = [CChar](repeating: 0, count: 512)
-        if !bt_wait_for_drawable_completion(eng, &drainStats, &errBuf, Int32(errBuf.count)) {
-            lastDrawableError = PipeDocument.decodeCBuffer(errBuf)
+        guard bt_wait_for_drawable_completion(eng, &drainStats, &errBuf, Int32(errBuf.count)) else {
+            let message = PipeDocument.decodeCBuffer(errBuf)
+            lastDrawableError = message
+            onDrawableError?(message)
+            return
         }
+        // WHY: the drained slot owns the last interactive frame's telemetry, so it is published once
+        // WHY: the GPU has actually completed that frame.
+        onStats?(drainStats)
     }
 
     public override func viewDidMoveToWindow() {
@@ -371,7 +423,20 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     private func releaseInteractiveState() {
         speedScrollEnd?.cancel()
         speedScrollEnd = nil
-        lastSpeedDragY = nil
+        speedMouseDown = false
+        // WHY: P22-C — a gesture cut off by teardown or disappear must still close its coalesced edit
+        // WHY: and release its own gate holder, or the document would keep isCoalescingEdit true for
+        // WHY: the rest of the session and silently stop recording undo steps.
+        if speedEditGestureActive {
+            speedEditGestureActive = false
+            lastSpeedDragY = nil
+            onSpeedEditGesture?(false)
+        }
+        if directScrubGestureActive {
+            directScrubGestureActive = false
+            lastScrubPoint = nil
+            onDirectScrub?(0, 0, true)
+        }
         lastScrubPoint = nil
         dragStartPoint = nil
         if let eng = engine {
@@ -379,7 +444,6 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
         }
         pendingAsyncDrawable = false
         interactiveScrubbing = false
-        onTeardown?()
     }
 
     /// Full teardown for the representable's dismantle path: release state, drop the engine handle.
@@ -558,8 +622,10 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         }
 
         let document = doc
-        view.onTeardown = { [weak document] in
-            document?.resetInteractiveScrubbing()
+        let directHolder = view.directScrubHolder
+        let speedHolder = view.speedEditHolder
+        view.onDrawableError = { [weak document] message in
+            document?.lastError = message
         }
         view.onStats = { stats in
             document.stats = stats
@@ -570,10 +636,10 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         }
         view.onDirectScrub = { dx, dy, ended in
             if ended {
-                document.endInteractiveScrubbing(PipeDocument.canvasScrubHolder)
+                document.endInteractiveScrubbing(directHolder)
                 document.endCoalescedEdit()
             } else {
-                document.beginInteractiveScrubbing(PipeDocument.canvasScrubHolder)
+                document.beginInteractiveScrubbing(directHolder)
                 document.beginCoalescedEdit()
                 let curExp = document.paramDouble(op: "exposure", key: "exposure", fallback: 0.0)
                 let curContrast = document.paramDouble(op: "colorbalancergb", key: "contrast", fallback: 0.08)
@@ -585,10 +651,10 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         }
         view.onSpeedEditGesture = { began in
             if began {
-                document.beginInteractiveScrubbing(PipeDocument.speedEditScrubHolder)
+                document.beginInteractiveScrubbing(speedHolder)
                 document.beginCoalescedEdit()
             } else {
-                document.endInteractiveScrubbing(PipeDocument.speedEditScrubHolder)
+                document.endInteractiveScrubbing(speedHolder)
                 document.endCoalescedEdit()
             }
         }
