@@ -46,7 +46,11 @@ PY_SUITES_FAST := \
 	tests/test_p21_xmp_and_p20_fixes.py \
 	tests/test_p21_decide_runtime.py \
 	tests/test_p21_120hz_and_ui_wiring.py \
-	tests/test_p21_cli_e2e.py
+	tests/test_p21_cli_e2e.py \
+	tests/test_p22_warm_residency.py \
+	tests/test_p22_mlx_batching_100arw.py \
+	tests/test_p22_survey_live_wiring.py \
+	tests/test_p22_bench_smoke_and_drawable.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \
