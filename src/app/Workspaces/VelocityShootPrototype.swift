@@ -141,9 +141,19 @@ public struct VelocityShootPrototype: View {
             }
             refreshSurveyFramesFromDocument(reset: true)
         }
+        .onAppear {
+            // WHY: P23-C — opening the shoot workspace warms hs-decide-1-flash off the main thread; a
+            // WHY: missing bundle lands on an honest .notInstalled badge, never a silent fallback.
+            doc.warmDecisionalModel()
+        }
         .onChange(of: cullDisplayMode) { _, mode in
-            if mode == .survey, surveyFrames.isEmpty {
-                refreshSurveyFramesFromDocument(reset: true)
+            if mode == .survey {
+                // WHY: P23-C — Survey Mode is the decisional surface, so warm the resident helper
+                // WHY: asynchronously here instead of blocking the 120 Hz UI thread.
+                doc.warmDecisionalModel()
+                if surveyFrames.isEmpty {
+                    refreshSurveyFramesFromDocument(reset: true)
+                }
             }
         }
         .onChange(of: flagFilter) { _, newValue in
@@ -163,6 +173,9 @@ public struct VelocityShootPrototype: View {
             // WHY: P22-C — leaving the prototype cancels any live gesture, so the decisional gate must
             // WHY: never stay stuck true with MLX paused behind a view that is gone.
             doc.resetInteractiveScrubbing()
+            // WHY: P23-C — leaving the shoot workspace releases the resident MX weights off the main
+            // WHY: thread instead of pinning them for the rest of the session.
+            doc.releaseDecisionalModel()
         }
     }
 
@@ -459,6 +472,7 @@ public struct VelocityShootPrototype: View {
                     .foregroundStyle(BTTheme.textSecondary)
                     .lineLimit(1)
                     .fixedSize()
+                decisionalBadge
             }
             Spacer(minLength: 0)
         }
@@ -522,6 +536,42 @@ public struct VelocityShootPrototype: View {
         let decisional = surveyFrames.first?.isDecisional ?? false
         let pendingLabel = pending > 0 ? "\(pending) pending · " : ""
         return "\(surveyFrames.count) frames · \(picks)P \(review)R \(rejects)X · \(pendingLabel)\(decisional ? "decisional" : "telemetry")"
+    }
+
+    /// P23-C — honest `hs-decide-1-flash` residency badge for the Survey Mode chrome. `.notInstalled`
+    /// shows the exact install command instead of failing silently, and nothing here ever claims
+    /// `warm` before the resident helper really holds the weights.
+    @ViewBuilder
+    private var decisionalBadge: some View {
+        let state = doc.decisionalWarmState
+        switch state {
+        case .idle:
+            EmptyView()
+        case .warming:
+            DarkroomBadge(state.badgeText, tint: BTTheme.accentAmber, icon: "cpu")
+                .help("hs-decide-1-flash is starting off the main thread")
+        case .warm:
+            DarkroomBadge(state.badgeText, tint: BTTheme.accentCyan, icon: "cpu")
+                .help("hs-decide-1-flash is resident and ready to decide")
+        case .paused:
+            DarkroomBadge(state.badgeText, tint: BTTheme.textSecondary, icon: "pause.circle")
+                .help("Inference waits while a live gesture scrubs the canvas")
+        case .notInstalled:
+            HStack(spacing: BTSpace.xs) {
+                DarkroomBadge(state.badgeText, tint: BTTheme.rejectRed, icon: "exclamationmark.triangle")
+                if let hint = doc.decisionalInstallHint {
+                    Text(hint)
+                        .font(BTTheme.fontCaption)
+                        .foregroundStyle(BTTheme.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .textSelection(.enabled)
+                }
+            }
+        case .error(let message):
+            DarkroomBadge(state.badgeText, tint: BTTheme.rejectRed, icon: "xmark.octagon")
+                .help(message)
+        }
     }
 
     @ViewBuilder
@@ -973,8 +1023,10 @@ public struct VelocityShootPrototype: View {
                     // WHY: for the whole gesture and resumes on release or cancellation.
                     if editing {
                         doc.beginInteractiveScrubbing(PipeDocument.shootImpactScrubHolder)
+                        doc.syncDecisionalScrubbing()
                     } else {
                         doc.endInteractiveScrubbing(PipeDocument.shootImpactScrubHolder)
+                        doc.syncDecisionalScrubbing()
                     }
                 }
             )
