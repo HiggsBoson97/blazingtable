@@ -884,14 +884,15 @@ void DecisionalEngine::idle_loop() {
         return;
       }
     }
-    if (cfg_.idle_evict_sec <= 0) continue;
     if (!running_.load() || !resident_.load()) continue;
-    const int64_t idle_ms = now_ms() - last_used_ms_.load();
-    if (idle_ms < int64_t(cfg_.idle_evict_sec) * 1000) continue;
+    // WHY: cfg_ is mutated under io_mutex_ by start(); take the same lock before reading the
+    // WHY: idle policy so the timer thread and the lifecycle path never touch it concurrently.
     std::unique_lock<std::mutex> io(io_mutex_, std::try_to_lock);
     if (!io.owns_lock()) continue;
     if (!running_.load() || !resident_.load()) continue;
-    if (now_ms() - last_used_ms_.load() < int64_t(cfg_.idle_evict_sec) * 1000) continue;
+    if (cfg_.idle_evict_sec <= 0) continue;
+    const int64_t idle_ms = now_ms() - last_used_ms_.load();
+    if (idle_ms < int64_t(cfg_.idle_evict_sec) * 1000) continue;
     std::string response;
     std::string evict_err;
     if (send_and_receive("{\"cmd\":\"evict\"}", response, 5000, evict_err)) {
@@ -1287,19 +1288,12 @@ bool DecisionalEngine::batch_infer(const std::vector<DecisionRequest>& requests,
     std::vector<char> chunk_done(pending.size(), 0);
     for (const JsonVal& item : items->arr) {
       if (!item.is_obj()) continue;
+      // WHY: an item is attached to its own request only by the echoed index; a missing,
+      // WHY: duplicate or out-of-range index leaves that slot to the missing-result sweep so a
+      // WHY: malformed response fails loudly instead of scoring another frame's photo.
       const int32_t echoed = item.get_i("index", -1);
-      size_t pos = pending.size();
-      if (echoed >= 0 && size_t(echoed) < pending.size() && !chunk_done[size_t(echoed)]) {
-        pos = size_t(echoed);
-      } else {
-        for (size_t p = 0; p < pending.size(); ++p) {
-          if (!chunk_done[p]) {
-            pos = p;
-            break;
-          }
-        }
-      }
-      if (pos >= pending.size()) continue;
+      if (echoed < 0 || size_t(echoed) >= pending.size() || chunk_done[size_t(echoed)]) continue;
+      const size_t pos = size_t(echoed);
       chunk_done[pos] = 1;
       const size_t idx = pending[pos];
       const int item_long_side = requests[idx].fast ? kFastLongSide : requests[idx].long_side;
@@ -1311,10 +1305,13 @@ bool DecisionalEngine::batch_infer(const std::vector<DecisionRequest>& requests,
       } else {
         ++requests_;
         ++warm_infer_count_;
+        last_used_ms_.store(now_ms());
+        // WHY: status_json() reads these plain doubles under io_mutex_, so the batch success
+        // WHY: path publishes them under the same lock as infer() instead of racing readers.
+        std::lock_guard<std::mutex> io_lock(io_mutex_);
         last_latency_ms_ = decoded.log.latency_ms;
         last_weights_mb_ = decoded.log.weights_mb;
-        last_peak_metal_mb_ = decoded.log.peak_metal_mb;
-        last_used_ms_.store(now_ms());
+          last_peak_metal_mb_ = decoded.log.peak_metal_mb;
         std::lock_guard<std::mutex> log_lock(log_mutex_);
         last_log_json_ = decoded.log.to_json();
       }

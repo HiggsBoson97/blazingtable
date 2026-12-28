@@ -62,6 +62,8 @@ STATE = Path(os.environ["STUB_STATE_DIR"])
 COLD_MS = int(os.environ.get("STUB_COLD_MS", "20"))
 FIRST_DELAY_MS = int(os.environ.get("STUB_BATCH_FIRST_DELAY_MS", "0"))
 MARKER = os.environ.get("STUB_BATCH_MARKER", "")
+OMIT_INDEX = os.environ.get("STUB_OMIT_INDEX") == "1"
+NO_BATCH = os.environ.get("STUB_NO_BATCH") == "1"
 LIVE = STATE / "live"
 COMMIT = "209dd164ddc8a203674cd15394a6aadb5896f960"
 
@@ -164,6 +166,9 @@ def main() -> int:
                   "route": "accept", "answers": answers, "routes": routes})
             continue
         if cmd == "batch_infer":
+            if NO_BATCH:
+                emit({"ok": False, "code": "BAD_REQUEST", "error": "unknown command 'batch_infer'"})
+                continue
             resident = True
             items = payload.get("items") or []
             record("batch.log", json.dumps({
@@ -182,15 +187,16 @@ def main() -> int:
                 request = item.get("request") if isinstance(item, dict) else None
                 state = (request or {}).get("state") if isinstance(request, dict) else None
                 marker = json.dumps(state, sort_keys=True) if isinstance(state, dict) else ""
+                echoed_index = -1 if OMIT_INDEX else index
                 if "stub_bad_item" in marker:
-                    results.append({"index": index, "id": item.get("id"), "ok": False,
+                    results.append({"index": echoed_index, "id": item.get("id"), "ok": False,
                                     "code": "DECISION_FAILED", "error": "stub per-item failure"})
                     continue
                 answers, routes = build_answers((request or {}).get("questions", {})
                                                 if isinstance(request, dict) else {})
                 ok_count += 1
                 results.append({
-                    "index": index, "id": item.get("id"), "ok": True,
+                    "index": echoed_index, "id": item.get("id"), "ok": True,
                     "model": "hs-decide-1-flash", "checkpoint_commit": COMMIT,
                     "prompt_version": 2, "answers": answers, "routes": routes, "route": "accept",
                     "usage": {"input_tokens": 64, "output_tokens": 0, "image_tokens": 32},
@@ -248,13 +254,18 @@ int main(int argc, char** argv) {
   std::atomic<int> evict_calls{0};
   std::atomic<int> infer_calls{0};
   std::atomic<int> infer_ok{0};
+  std::atomic<int> batch_calls{0};
+  std::atomic<int> batch_ok{0};
+  std::vector<bt::DecisionRequest> batch_requests;
+  batch_requests.reserve(5);
+  for (int i = 0; i < 5; ++i) batch_requests.push_back(request);
   const int kThreads = 6;
   std::vector<std::thread> workers;
   workers.reserve(kThreads);
   for (int t = 0; t < kThreads; ++t) {
     workers.emplace_back([&, t] {
       for (int i = 0; i < iterations; ++i) {
-        const int op = (t + i) % 5;
+        const int op = (t + i) % 6;
         if (op == 0) {
           ++start_calls;
           std::string err;
@@ -271,10 +282,14 @@ int main(int argc, char** argv) {
           ++evict_calls;
           std::string err;
           engine.evict(&err);
-        } else {
+        } else if (op == 4) {
           ++infer_calls;
           bt::DecisionOutcome out;
           if (engine.infer(request, out)) ++infer_ok;
+        } else {
+          ++batch_calls;
+          std::vector<bt::DecisionOutcome> outs;
+          if (engine.batch_infer(batch_requests, outs)) ++batch_ok;
         }
       }
     });
@@ -282,9 +297,10 @@ int main(int argc, char** argv) {
   for (auto& w : workers) w.join();
   engine.stop();
   std::printf("threads_done=1 started_ok=%d start_calls=%d stop_calls=%d status_calls=%d "
-              "evict_calls=%d infer_calls=%d infer_ok=%d running=%d\n",
+              "evict_calls=%d infer_calls=%d infer_ok=%d batch_calls=%d batch_ok=%d running=%d\n",
               started_ok.load(), start_calls.load(), stop_calls.load(), status_calls.load(),
-              evict_calls.load(), infer_calls.load(), infer_ok.load(), engine.running() ? 1 : 0);
+              evict_calls.load(), infer_calls.load(), infer_ok.load(), batch_calls.load(),
+              batch_ok.load(), engine.running() ? 1 : 0);
   return 0;
 }
 '''
@@ -335,9 +351,10 @@ int main(int argc, char** argv) {
     std::printf("START_FAILED %s\n", err.c_str());
     return 3;
   }
-  if (mode == "chunk" || mode == "isolation" || mode == "pause_pre") {
+  if (mode == "chunk" || mode == "isolation" || mode == "pause_pre" ||
+      mode == "downgrade" || mode == "bad_index") {
     std::vector<bt::DecisionRequest> requests;
-    const int count = mode == "chunk" ? 10 : 6;
+    const int count = mode == "chunk" ? 10 : (mode == "downgrade" ? 5 : 6);
     for (int i = 0; i < count; ++i) {
       std::string photo = "p" + std::to_string(i);
       if (mode == "isolation" && (i == 2 || i == 4)) photo = "stub_bad_item_" + std::to_string(i);
@@ -546,7 +563,8 @@ def test_lifecycle_stress() -> None:
         return
     rounds = 3
     exits_zero, no_crash, threads_done, starts_ok = [], [], [], []
-    infer_ok_ok, starts_match, no_overlap, no_leak, no_orphan = [], [], [], [], []
+    infer_ok_ok, batch_ok_ok, starts_match, no_overlap = [], [], [], []
+    no_leak, no_orphan = [], []
     details = []
     for round_idx in range(rounds):
         state = OUT_DIR / f"stress_state_{round_idx}"
@@ -563,6 +581,8 @@ def test_lifecycle_stress() -> None:
         started_ok = int(match.group(1)) if match else -1
         ok_match = re.search(r"infer_ok=(\d+)", out)
         infer_ok = int(ok_match.group(1)) if ok_match else -1
+        batch_match = re.search(r"batch_ok=(\d+)", out)
+        batch_ok = int(batch_match.group(1)) if batch_match else -1
         starts = lines_of(state / "starts.log")
         overlaps = lines_of(state / "overlaps.log")
         leftover = sorted(p.name for p in (state / "live").iterdir()) if (state / "live").is_dir() else []
@@ -572,12 +592,13 @@ def test_lifecycle_stress() -> None:
         threads_done.append("threads_done=1" in out and "running=0" in out)
         starts_ok.append(started_ok > 0)
         infer_ok_ok.append(infer_ok >= 1)
+        batch_ok_ok.append(batch_ok >= 1)
         starts_match.append(len(starts) == started_ok)
         no_overlap.append(not overlaps)
         no_leak.append(not leftover)
         no_orphan.append(not orphans)
         details.append(f"r{round_idx}:rc={proc.returncode} started_ok={started_ok} "
-                       f"starts={len(starts)} infer_ok={infer_ok} overlaps={len(overlaps)} "
+                       f"starts={len(starts)} infer_ok={infer_ok} batch_ok={batch_ok} overlaps={len(overlaps)} "
                        f"leftover={len(leftover)} orphans={len(orphans)} "
                        f"{(stderr + out).strip()[-120:]}")
     summary = "; ".join(details)
@@ -587,6 +608,8 @@ def test_lifecycle_stress() -> None:
     check("stress_had_successful_starts", all(starts_ok), summary if not all(starts_ok) else "")
     check("stress_infer_completed_while_lifecycle_churned", all(infer_ok_ok),
           summary if not all(infer_ok_ok) else "")
+    check("stress_batch_completed_while_lifecycle_churned", all(batch_ok_ok),
+          summary if not all(batch_ok_ok) else "")
     check("stress_starts_match_successful_calls", all(starts_match),
           summary if not all(starts_match) else "")
     check("stress_no_overlapping_helpers", all(no_overlap), summary if not all(no_overlap) else "")
@@ -648,6 +671,37 @@ def test_batch_error_isolation() -> None:
     check("isolation_isolated_chunks",
           [b["count"] for b in batches] == [4, 2] and all(b["count"] <= 4 for b in batches),
           str([b["count"] for b in batches]))
+
+
+def test_batch_malformed_index() -> None:
+    proc, state = run_batch_mode("bad_index", "bad_index_state",
+                                 env_extra={"STUB_OMIT_INDEX": "1"})
+    if proc is None:
+        return
+    out = proc.stdout or ""
+    check("bad_index_exits_zero", proc.returncode == 0, ((proc.stderr or "") + out)[-300:])
+    check("bad_index_reports_failure", "all_ok=0 total=6" in out, out[:200])
+    failed = re.findall(r"item=(\d+) ok=0 code=DECISION_FAILED", out)
+    ok_any = re.findall(r"item=(\d+) ok=1", out)
+    check("bad_index_fails_every_item_no_misattachment",
+          sorted(int(i) for i in failed) == [0, 1, 2, 3, 4, 5] and not ok_any,
+          f"failed={failed} ok={ok_any}")
+
+
+def test_batch_legacy_downgrade() -> None:
+    proc, state = run_batch_mode("downgrade", "downgrade_state",
+                                 env_extra={"STUB_NO_BATCH": "1"})
+    if proc is None:
+        return
+    out = proc.stdout or ""
+    check("downgrade_exits_zero", proc.returncode == 0, ((proc.stderr or "") + out)[-300:])
+    check("downgrade_all_items_ok", "all_ok=1 total=5" in out, out[:200])
+    ok_lines = re.findall(r"item=\d+ ok=1 code= answers=\d+", out)
+    check("downgrade_five_single_infer_answers", len(ok_lines) == 5, str(len(ok_lines)))
+    check("downgrade_used_single_infer_rpc", len(lines_of(state / "infer.log")) == 5,
+          str(lines_of(state / "infer.log")))
+    check("downgrade_no_batch_results", lines_of(state / "batch.log") == [],
+          str(lines_of(state / "batch.log")))
 
 
 def test_batch_scrub_pause() -> None:
@@ -802,6 +856,8 @@ def main() -> int:
         test_lifecycle_stress()
         test_batch_chunking()
         test_batch_error_isolation()
+        test_batch_malformed_index()
+        test_batch_legacy_downgrade()
         test_batch_scrub_pause()
     with tempfile.TemporaryDirectory(prefix="bt_p23_") as tmp_raw:
         test_shoot_cull_batch_wiring(Path(tmp_raw))
