@@ -621,6 +621,53 @@ def test_safe_asset_paths(worker) -> None:
         check("asset_path_missing_file_refused", ok)
 
 
+
+def test_worker_hardening(worker) -> None:
+    """Advisory 5: decode_base64 enforces MAX_ASSET_BYTES and softmax/answer_for reject non-finite values."""
+    max_encoded = 4 * ((worker.MAX_ASSET_BYTES + 2) // 3) + 4
+    try:
+        worker.decode_base64("A" * (max_encoded + 8))
+        ok = False
+    except worker.RequestError:
+        ok = True
+    check("decode_base64_rejects_oversized_encoded_length", ok)
+    oversized = base64.b64encode(b"\x00" * (worker.MAX_ASSET_BYTES + 1)).decode("ascii")
+    try:
+        worker.decode_base64(oversized)
+        ok = False
+    except worker.RequestError:
+        ok = True
+    check("decode_base64_rejects_decoded_over_limit", ok)
+    tiny = base64.b64encode(b"hi").decode("ascii")
+    check("decode_base64_accepts_payload_under_limit",
+          worker.decode_base64("data:image/png;base64," + tiny) == b"hi")
+    for name, logits in {
+        "nan": [0.0, float("nan")],
+        "pos_inf": [0.0, float("inf")],
+        "neg_inf": [float("-inf"), 1.0],
+    }.items():
+        try:
+            worker.softmax(logits)
+            ok = False
+        except worker.ForwardError:
+            ok = True
+        check(f"softmax_rejects_{name}_logits", ok)
+    check("softmax_normalises_finite_logits",
+          abs(sum(worker.softmax([0.0, 0.0])) - 1.0) < 1e-12)
+    policy = worker.normalize_policy(None)
+    question = {"id": "sharp", "kind": "noul", "options": ["false", "true"]}
+    for name, probabilities in {
+        "nan_probability": [0.5, float("nan")],
+        "infinite_probability": [0.5, float("inf")],
+        "negative_infinite_probability": [float("-inf"), 0.5],
+    }.items():
+        try:
+            worker.answer_for(question, probabilities, policy)
+            ok = False
+        except worker.ForwardError:
+            ok = True
+        check(f"answer_for_rejects_{name}", ok)
+
 def test_cpp_compile() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     clang = shutil.which("clang++")
@@ -1015,6 +1062,132 @@ int main() {
 '''
 
 
+PIPE_PROBE_SOURCE = r'''#include "silicon/decisional_engine.h"
+#include <csignal>
+#include <cstdio>
+#include <limits>
+#include <string>
+
+int main(int argc, char** argv) {
+  using namespace bt;
+  if (argc < 5) return 2;
+  const std::string python = argv[1];
+  const std::string script = argv[2];
+  const std::string model_dir = argv[3];
+  const std::string mode = argv[4];
+  ::signal(SIGPIPE, SIG_DFL);
+  auto& engine = DecisionalEngine::shared();
+  std::string err;
+  if (mode == "nan") {
+    DecisionCalibration calibration;
+    calibration.noul_low = std::numeric_limits<double>::quiet_NaN();
+    calibration.noul_high = std::numeric_limits<double>::infinity();
+    calibration.score_min_confidence = -std::numeric_limits<double>::infinity();
+    calibration.choice_min_confidence = std::numeric_limits<double>::quiet_NaN();
+    engine.set_calibration(calibration);
+    const std::string status = engine.status_json();
+    const bool clean = status.find("nan") == std::string::npos && status.find("inf") == std::string::npos;
+    std::printf("status_clean=%d\n", clean ? 1 : 0);
+    std::printf("last_log_empty=%d\n", engine.last_log().empty() ? 1 : 0);
+    return clean ? 0 : 1;
+  }
+  DecisionalEngine::Config cfg;
+  cfg.model_dir = model_dir;
+  cfg.helper_python = python;
+  cfg.helper_script = script;
+  cfg.bits = 8;
+  if (mode == "closed_stdin") {
+    if (!engine.start(cfg, err)) {
+      std::printf("start_ok=0 err=%s\n", err.c_str());
+      return 3;
+    }
+    std::printf("start_ok=1\n");
+    DecisionRequestBuilder builder(R"({"photo":"img-0"})");
+    builder.add_image_base64("img-0", "aGk=");
+    builder.add_noul("sharp", "Is the photo sharp?");
+    DecisionRequest request;
+    if (!builder.ok() || !builder.build(request, err)) {
+      std::printf("build_ok=0 err=%s\n", builder.error().c_str());
+      return 4;
+    }
+    DecisionOutcome outcome;
+    const bool inferred = engine.infer(request, outcome);
+    std::printf("infer_ok=%d code=%s err=%s\n", inferred ? 1 : 0, outcome.code.c_str(), outcome.err.c_str());
+    std::printf("running_after=%d resident_after=%d\n", engine.running() ? 1 : 0, engine.resident() ? 1 : 0);
+    const bool second = engine.infer(request, outcome);
+    std::printf("second_infer_ok=%d code=%s\n", second ? 1 : 0, outcome.code.c_str());
+    engine.stop();
+    std::printf("survived=1\n");
+    return inferred ? 1 : 0;
+  }
+  if (mode == "dead_child") {
+    const bool started = engine.start(cfg, err);
+    std::printf("start_ok=%d err=%s\n", started ? 1 : 0, err.c_str());
+    engine.stop();
+    std::printf("survived=1\n");
+    return started ? 1 : 0;
+  }
+  return 5;
+}
+'''
+
+
+def run_engine_pipe_probe() -> None:
+    """B2/Advisory 4 probe: dead helper pipes answer EPIPE instead of SIGPIPE; NaN configs stay JSON."""
+    clang = shutil.which("clang++")
+    check("pipe_probe_clang_available", clang is not None)
+    if clang is None:
+        return
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    source_path = OUT_DIR / "pipe_probe.cpp"
+    source_path.write_text(PIPE_PROBE_SOURCE, encoding="utf-8")
+    flags = ["-std=c++17", "-O2", "-fno-fast-math", "-fobjc-arc", "-Wall", "-Wextra",
+             "-Wno-unused-parameter", "-I", str(ROOT / "src")]
+    build = subprocess.run([clang, *flags, "-c", str(source_path), "-o", str(OUT_DIR / "pipe_probe.o")],
+                           capture_output=True, text=True, timeout=300)
+    warnings = [line for line in (build.stderr or "").splitlines() if "warning:" in line]
+    check("pipe_probe_compiles", build.returncode == 0 and not warnings,
+          (build.stderr or "")[-300:] if build.returncode != 0 else "; ".join(warnings[:3]))
+    if build.returncode != 0:
+        return
+    link = subprocess.run([clang, str(OUT_DIR / "pipe_probe.o"), str(OUT_DIR / "decisional_engine.o"),
+                           str(OUT_DIR / "model_manager.o"), "-framework", "Foundation",
+                           "-o", str(OUT_DIR / "pipe_probe")],
+                          capture_output=True, text=True, timeout=300)
+    check("pipe_probe_links", link.returncode == 0, (link.stderr or "")[-300:])
+    if link.returncode != 0:
+        return
+    with tempfile.TemporaryDirectory(prefix="bt_pipe_probe_") as tmp:
+        root = Path(tmp)
+        closed_stdin = root / "closed_stdin.py"
+        closed_stdin.write_text(
+            "import os, sys, time\n"
+            "os.close(0)\n"
+            "sys.stdout.write('{\"ready\": true, \"bits\": 8, \"weights_mb\": 0.0}\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(5)\n",
+            encoding="utf-8")
+        dead_child = root / "dead_child.py"
+        dead_child.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        cases = (
+            ("nan", dead_child, ["status_clean=1", "last_log_empty=1"]),
+            ("closed_stdin", closed_stdin,
+             ["start_ok=1", "infer_ok=0", "write failed", "running_after=0", "resident_after=0",
+              "second_infer_ok=0", "survived=1"]),
+            ("dead_child", dead_child, ["start_ok=0", "survived=1"]),
+        )
+        for mode, script, needles in cases:
+            proc = subprocess.run(
+                [str(OUT_DIR / "pipe_probe"), sys.executable, str(script), str(root), mode],
+                capture_output=True, text=True, timeout=120, cwd=str(ROOT))
+            out = proc.stdout or ""
+            detail = ((proc.stderr or "") + out)[-240:]
+            check(f"pipe_probe_{mode}_survives_without_sigpipe", proc.returncode == 0, detail)
+            for needle in needles:
+                label = needle.replace("=", "_").replace(" ", "_")
+                check(f"pipe_probe_{mode}_{label}", needle in out, detail)
+
+
 def main() -> int:
     worker = load_worker()
     test_prompt_rendering(worker)
@@ -1024,10 +1197,12 @@ def main() -> int:
     test_zero_token_contract(worker)
     test_manifest_and_tamper(worker)
     test_safe_asset_paths(worker)
+    test_worker_hardening(worker)
     test_contract_parity(worker)
     test_no_workstation_paths()
     test_comment_gate()
     test_cpp_compile()
+    run_engine_pipe_probe()
     live = LIVE_PYTHON.is_file() and (LIVE_MODEL / "model.safetensors").is_file() and LIVE_THUMB.is_file()
     check("live_model_bundle_present_or_skipped", True,
           "running live smoke" if live else "bundle absent; live smoke skipped")
