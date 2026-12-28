@@ -565,11 +565,15 @@ def scrub_gate_checks():
           and "doc.endInteractiveScrubbing(cropDragHolder)" in overlay
           and "doc.endInteractiveScrubbing(straightenHolder)" in overlay
           and "if wasEditing { doc.endCoalescedEdit() }" in overlay)
-    check("controls_comment_states_theme_bypass_honestly",
+    # WHY: P23-D routed the Theme sliders through doc.coalesceHandler, so the comment must now claim
+    # WHY: that routing instead of the retired bypass — an over-claiming comment fails just as loudly.
+    check("controls_comment_states_theme_gate_routing_honestly",
           "every live grade slider in the panel layer funnels through this one handler" not in controls
-          and "the private `coalesceHandler` closures in `Theme/DesignTokens.swift`" in controls
+          and "bypass this gate" not in controls
+          and "private `coalesceHandler` closures" not in controls
+          and "`Theme/DesignTokens.swift`" in controls
           and "`Theme/VisualGradingControls.swift`" in controls
-          and "bypass this gate" in controls,
+          and "route through this same handler" in controls,
           "coalesceHandler comment")
 
     check("prototype_impact_slider_gates_drag",
