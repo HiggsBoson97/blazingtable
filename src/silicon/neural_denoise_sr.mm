@@ -432,7 +432,8 @@ static void binomial_3x3_strided_f32(const float* src,
       const float* rc = src + size_t(sy) * w;
       const float* rd = src + size_t(sy_d) * w;
       float* out = dst + size_t(sy) * w;
-      // Keep scalar FP tree identical to v0.9.4 under -ffast-math while scaling across cores.
+      // WHY: the scalar FP tree must stay identical to v0.9.4 (the vectorizer would
+      // WHY: reassociate it), so it is kept scalar while the loop scales across cores.
       #pragma clang loop vectorize(disable)
       for (uint32_t sx = 0; sx < w; ++sx) {
         const uint32_t sx_l = (sx >= step) ? (sx - step) : sx;
@@ -886,7 +887,8 @@ static void apply_tone_banded_dc_anchor(const uint16_t* raw_in,
     float* struct_map = struct_b.get();
 
     parallel_for_size(raw_h, 64u, [&](size_t y0_s, size_t y1_s) {
-      // Preserve v0.9.4 (right+up)+(left+down) FP pairing under -ffast-math for 0-LSB golden parity.
+      // WHY: preserve the v0.9.4 (right+up)+(left+down) FP pairing with reassociation
+      // WHY: off, so the 0-LSB golden parity holds on every core count.
       #pragma clang fp reassociate(off)
       for (uint32_t sy = uint32_t(y0_s); sy < uint32_t(y1_s); ++sy) {
         const uint8_t yp = cfa.y_phase[sy];

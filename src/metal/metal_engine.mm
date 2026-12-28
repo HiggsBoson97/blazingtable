@@ -3,6 +3,43 @@
 namespace bt {
 using namespace me;
 
+namespace {
+// WHY: P21 Wave 2 — one drawable render at a time owns the shared FP32 scratch buffers; the
+// WHY: gate is acquired before encoding and released by whoever finishes the frame (sync wait,
+// WHY: on_done handler or the interactive completion handler), so every return path frees it.
+struct DrawableGateGuard {
+  dispatch_semaphore_t sem = nil;
+  bool held = false;
+  explicit DrawableGateGuard(dispatch_semaphore_t s) : sem(s) {
+    if (sem) {
+      dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+      held = true;
+    }
+  }
+  void release() {
+    if (!held) return;
+    held = false;
+    dispatch_semaphore_signal(sem);
+  }
+  /// WHY: P21 Wave 2 — a committed completion handler signals the gate once the GPU frame ends,
+  /// WHY: so the guard must drop its claim without signalling a second time.
+  void disarm() { held = false; }
+  ~DrawableGateGuard() { release(); }
+};
+
+  // WHY: P21 Wave 3 — a failed Metal command buffer may carry a nil NSError or a nil
+  // WHY: localizedDescription; std::string(nullptr) aborts, so every error text funnels
+  // WHY: through this non-null fallback.
+  const char* metal_error_text(NSError* err) {
+    static const char* const kUnknown = "unknown Metal error";
+    if (err == nil) return kUnknown;
+    NSString* desc = err.localizedDescription;
+    if (desc == nil) return kUnknown;
+    const char* text = desc.UTF8String;
+    return text != nullptr ? text : kUnknown;
+  }
+}  // namespace
+
 void* MetalEngine::scope_texture(int32_t kind) const {
 id<MTLTexture> t = nil;
 if (kind == 0) t = tex_scope_vs_;
@@ -50,8 +87,11 @@ return true;
 
 bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t viewport_h,
                           bool pack_16bit, id<MTLTexture> drawable_tex, id<MTLBuffer> custom_out_buf,
-                          void (^on_done)(const PipeStats&), PipeStats& stats, std::string& err) {
+                          void (^on_done)(const PipeStats&), PipeStats& stats, std::string& err,
+                          bool wait_for_completion) {
   const double t_wall0 = now_ms();
+  if (!drawable_gate_) drawable_gate_ = dispatch_semaphore_create(1);
+  DrawableGateGuard gate_guard(drawable_gate_);
   RenderCtx ctx(stats, err);
   mask_pool_.cursor = 0;
   batch_pool_cursor_ = 0;
@@ -67,6 +107,16 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
   pc_bind_mask_hal_ = nil;
   scopes_rendered_ = false;
   auto abort_render = [&](const std::string& msg) { invalidate_cache_state(); err = msg; return false; };
+
+  // WHY: P21 Wave 2 — the gate wait above means any earlier interactive frame has completed,
+  // WHY: so its cache commit (or failure) is applied here before this render reads the caches.
+  if (async_drawable_slot_) {
+    PipeStats drained{};
+    std::string drain_err;
+    const bool drain_ok = apply_async_drawable_slot(&drained, drain_err);
+    async_drawable_slot_.reset();
+    if (!drain_ok) return abort_render(drain_err);
+  }
 
   if (!has_raw()) return abort_render("No image loaded");
   if (!ensure_rasters(state, err)) return abort_render(err);
@@ -699,8 +749,11 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
           fc[0] = state.enlargecanvas.color[0]; fc[1] = state.enlargecanvas.color[1]; fc[2] = state.enlargecanvas.color[2];
         }
         uint32_t nw = out_w + pl + pr, nh = out_h + pt + pb;
-        id<MTLBuffer> bbuf = [device_ newBufferWithLength:size_t(nw) * nh * sizeof(float) * 4
-                                                 options:MTLResourceStorageModeShared];
+        // WHY: P21 Wave 2 — the border/enlarge scratch buffer is reused across frames so a
+        // WHY: 120 Hz drawable scrub performs zero Metal buffer allocations per frame.
+        ensure_buf_opts(device_, buf_borders_f4_, size_t(nw) * nh * sizeof(float) * 4,
+                        MTLResourceStorageModeShared);
+        id<MTLBuffer> bbuf = buf_borders_f4_;
         BordersUniforms bu{out_w, out_h, nw, nh, pl, pt, 0u, 0u, simd_float4{fc[0], fc[1], fc[2], 1.0f}};
         bind_dispatch(ctx.enc, pso_borders_f4_, nw, nh, ctx, {final_f4, bbuf}, &bu, sizeof(bu));
         final_f4 = bbuf; out_w = nw; out_h = nh;
@@ -879,6 +932,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       PipeStats base_stats = stats;
       id<MTLBuffer> audit_ref = buf_audit_;
       const CacheCommit pending = ctx.commit;
+      dispatch_semaphore_t gate = drawable_gate_;
       [ctx.cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         PipeStats fin = base_stats;
         const bool failed = completed.error != nil;
@@ -896,9 +950,58 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
         }
         fin.wall_ms = now_ms() - t_wall0;
         fin.peak_rss_mb = current_rss_mb();
+        // WHY: P21 Wave 3 — every audit/metrics read above already finished into fin and the
+        // WHY: cache state was committed before this point, so release the gate BEFORE on_done:
+        // WHY: a re-entrant callback (submitting the next frame from the completion) would
+        // WHY: otherwise block forever on drawable_gate_.
+        dispatch_semaphore_signal(gate);
         on_done(fin);
       }];
       [ctx.cb commit];
+      gate_guard.disarm();
+      stats.wall_ms = now_ms() - t_wall0;
+      stats.peak_rss_mb = current_rss_mb();
+      return true;
+    }
+
+    if (!wait_for_completion) {
+      // WHY: P21 Wave 2 — interactive drawable presentation commits and returns; the completion
+      // WHY: handler publishes GPU telemetry into a shared slot and releases the single in-flight
+      // WHY: gate, so no host wait sits on the main thread and nothing touches `this` later.
+      auto slot = std::make_shared<AsyncDrawableSlot>();
+      slot->pending = ctx.commit;
+      slot->raw_generation = raw_generation_;
+      slot->soft_proof_counters = stats.soft_proof_enabled;
+      id<MTLBuffer> audit_ref = buf_audit_;
+      id<MTLBuffer> metrics_ref = buf_scope_metrics_;
+      const bool soft_proof_counters = slot->soft_proof_counters;
+      dispatch_semaphore_t gate = drawable_gate_;
+      async_drawable_slot_ = slot;
+      [ctx.cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (completed.error != nil) {
+          slot->failed = true;
+          slot->error = metal_error_text(completed.error);
+          slot->nan_count = UINT32_MAX;
+          slot->inf_count = UINT32_MAX;
+        } else {
+          const uint32_t* ap = audit_ref ? static_cast<const uint32_t*>(audit_ref.contents) : nullptr;
+          slot->nan_count = ap ? ap[0] : 0u;
+          slot->inf_count = ap ? ap[1] : 0u;
+          if (soft_proof_counters && metrics_ref) {
+            const uint32_t* mp = static_cast<const uint32_t*>(metrics_ref.contents);
+            slot->oog_pixels = mp[8];
+            slot->total_pixels = mp[9];
+          }
+          if (completed.GPUEndTime > completed.GPUStartTime) {
+            slot->gpu_ms = (completed.GPUEndTime - completed.GPUStartTime) * 1000.0;
+          }
+        }
+        dispatch_semaphore_signal(gate);
+      }];
+      [ctx.cb commit];
+      gate_guard.disarm();
+      stats.wall_ms = now_ms() - t_wall0;
+      stats.peak_rss_mb = current_rss_mb();
       return true;
     }
 
@@ -906,7 +1009,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     [ctx.cb waitUntilCompleted];
     if (ctx.cb.error) {
       return abort_render(std::string("Metal command buffer error: ") +
-                          ctx.cb.error.localizedDescription.UTF8String);
+                          metal_error_text(ctx.cb.error));
     }
     commit_cache_state(ctx.commit);
     if (ctx.cb.GPUEndTime > ctx.cb.GPUStartTime) stats.gpu_ms = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1000.0;
@@ -940,7 +1043,61 @@ bool MetalEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t 
 bool MetalEngine::render_to_drawable(const PipeState& state, id<MTLTexture> drawable_tex,
                                      PipeStats& stats, std::string& err) {
   return execute(state, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
-                 false, drawable_tex, nil, nil, stats, err);
+                 false, drawable_tex, nil, nil, stats, err, true);
+}
+
+bool MetalEngine::render_to_drawable(const PipeState& state, id<MTLTexture> drawable_tex,
+                                     bool wait_for_completion, PipeStats& stats,
+                                     std::string& err) {
+  return execute(state, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
+                 false, drawable_tex, nil, nil, stats, err, wait_for_completion);
+}
+
+bool MetalEngine::apply_async_drawable_slot(PipeStats* out_stats, std::string& err) {
+  if (!async_drawable_slot_) return true;
+  const AsyncDrawableSlot& slot = *async_drawable_slot_;
+  if (slot.failed) {
+    invalidate_cache_state();
+    err = slot.error.empty() ? std::string("Metal drawable command buffer failed") : slot.error;
+    if (out_stats) {
+      PipeStats s = *out_stats;
+      s.nan_count = UINT32_MAX;
+      s.inf_count = UINT32_MAX;
+      *out_stats = s;
+    }
+    return false;
+  }
+  // WHY: a cache commit recorded by an interactive frame is only valid for the RAW generation
+  // WHY: it was encoded against; a swapped RAW forces a clean cache instead of a stale hit.
+  if (slot.raw_generation == raw_generation_) {
+    commit_cache_state(slot.pending);
+  } else {
+    invalidate_cache_state();
+  }
+  if (out_stats) {
+    PipeStats s = *out_stats;
+    s.nan_count = slot.nan_count;
+    s.inf_count = slot.inf_count;
+    if (slot.gpu_ms > 0.0) s.gpu_ms = slot.gpu_ms;
+    if (slot.soft_proof_counters) {
+      s.soft_proof_enabled = true;
+      s.soft_proof_out_of_gamut_pixels = slot.oog_pixels;
+      s.soft_proof_total_pixels = slot.total_pixels;
+    }
+    *out_stats = s;
+  }
+  return true;
+}
+
+bool MetalEngine::wait_for_drawable_completion(PipeStats* out_stats, std::string& err) {
+  if (!async_drawable_slot_ || !drawable_gate_) return true;
+  // WHY: the gate is free only once the frame's completion handler has published its slot, so
+  // WHY: acquiring it is the host wait; releasing it immediately keeps the engine drainable.
+  dispatch_semaphore_wait(drawable_gate_, DISPATCH_TIME_FOREVER);
+  const bool ok = apply_async_drawable_slot(out_stats, err);
+  async_drawable_slot_.reset();
+  dispatch_semaphore_signal(drawable_gate_);
+  return ok;
 }
 
 const void* MetalEngine::output_pixels() const { return buf_out_pack_ ? buf_out_pack_.contents : nullptr; }

@@ -1,19 +1,23 @@
 #pragma once
 
-// Blazingtable — the ONE command surface.
-//
-// `blazingtable` is a single binary with a single dispatcher
-// (`src/cli/main.mm`). Every subcommand is an adapter in this directory:
-//
-//   blazingtable render  ...   src/cli/render_cli.mm
-//   blazingtable batch   ...   src/cli/batch_cli.mm
-//   blazingtable agent   ...   src/cli/agent_cli.mm
-//   blazingtable cull    ...   src/cli/main.mm
-//   blazingtable bench   ...   src/cli/bench_cli.mm
-//   blazingtable schema|docs|list-ai-models|version|help   src/cli/main.mm
-//
-// Every adapter shares the same exit-code contract, the same sidecar extension
-// and the same JSON diagnostics, so no invocation can drift from the others.
+//! Blazingtable — the ONE command surface.
+//!
+//! `blazingtable` is a single binary with a single dispatcher
+//! (`src/cli/main.mm`). Every subcommand is an adapter in this directory:
+//!
+//!   blazingtable render  ...   src/cli/render_cli.mm
+//!   blazingtable batch   ...   src/cli/batch_cli.mm
+//!   blazingtable agent   ...   src/cli/agent_cli.mm
+//!   blazingtable cull    ...   src/cli/main.mm
+//!   blazingtable bench   ...   src/cli/bench_cli.mm
+//!   blazingtable match   ...   src/cli/match_cli.mm
+//!   blazingtable schema|docs|list-ai-models|version|help   src/cli/main.mm
+//!
+//! Every adapter shares the same exit-code contract, the same sidecar extension
+//! and the same JSON diagnostics, so no invocation can drift from the others.
+//! --sidecar btgrade|xmp|both selects the sidecar family in render, batch, cull
+//! and match: .btgrade stays the authoritative grade sidecar, .xmp is the optional
+//! portable interoperability subset and never carries the op array.
 
 #include "core/time_util.h"
 #include "core/types.h"
@@ -30,6 +34,19 @@ constexpr const char* kBinaryName = "blazingtable";
 
 // `.btgrade` sidecar suffix (never a legacy XML sidecar).
 constexpr const char* kGradeExtension = ".btgrade";
+
+/// P21: the portable .xmp subset companion (core/xmp_sidecar.h). Never replaces
+/// .btgrade and never encodes the declarative op array.
+constexpr const char* kXmpSidecarExtension = ".xmp";
+
+/// Sidecar path for a `--write-grade <path>` output when an .xmp companion is
+/// written: `<stem>.btgrade` becomes `<stem>.xmp`; any other name gets `.xmp`
+/// appended, so one grade output can never collide with its own companion.
+std::string xmp_path_for_grade_path(const std::string& grade_path);
+
+/// Blazingtable cull usage text (engine-free, shared by `cull --help` and
+/// `blazingtable help cull`).
+void print_cull_usage(FILE* out = stderr);
 
 // Exit codes shared by every subcommand.
 enum ExitCode {

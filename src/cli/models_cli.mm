@@ -1,4 +1,5 @@
-// blazingtable models — manage CoreML model weights (list / verify / install).
+/// blazingtable models — manage model weights (list / verify / install): the six CoreML bundles
+/// and the MLX Q8 hs-decide-1-flash decisional model.
 
 #include "cli/cli.h"
 #include "cli/stdout_guard.h"
@@ -34,7 +35,7 @@ static std::string json_esc(const std::string& s) {
 static void print_models_usage(FILE* out) {
   std::fprintf(
       out,
-      "blazingtable models — fail-loud CoreML model manager\n"
+      "blazingtable models — fail-loud model manager (CoreML bundles + the MLX decisional model)\n"
       "\n"
       "Usage:\n"
       "  blazingtable models list [--json] [--dir <path>]\n"
@@ -42,7 +43,9 @@ static void print_models_usage(FILE* out) {
       "  blazingtable models install [--model <id|all>] [--dir <path>] [--cache-dir <path>] [--python <path>] [--json]\n"
       "\n"
       "Canonical models:\n"
-      "  sam31, birefnet_v2, ansel_raw_denoise, scunet_rgb_denoise, realplksr_2x, realplksr_4x\n");
+      "  sam31, birefnet_v2, ansel_raw_denoise, scunet_rgb_denoise, realplksr_2x, realplksr_4x\n"
+      "  hs-decide-1-flash (MLX Q8 on the GPU; install needs BLAZINGTABLE_DECIDE_PYTHON or\n"
+      "  $HOME/.local/share/blazingtable/mlx-venv/bin/python with mlx, mlx-vlm, transformers)\n");
 }
 
 static std::string format_verify_json(const ModelVerifyReport& rep) {

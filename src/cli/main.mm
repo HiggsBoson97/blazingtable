@@ -21,29 +21,57 @@
 #include "cli/stdout_guard.h"
 
 #include "core/btgrade_codec.h"
+#include "core/cull_policy.h"
+#include "core/decisional_crop_styles.h"
 #include "core/module_catalog.h"
 #include "core/scene_intel.h"
+#include "core/sidecar_mode.h"
+#include "core/xmp_sidecar.h"
 #include "silicon/ane_engine.h"
 #include "silicon/ai_residency.h"
+#include "silicon/decisional_engine.h"
 #include "silicon/neural_denoise_sr.h"
 #include "silicon/model_manager.h"
 
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace bt {
 namespace cli {
+
+std::string xmp_path_for_grade_path(const std::string& grade_path) {
+  const std::string suffix = ".btgrade";
+  std::string lower = grade_path;
+  std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+  if (lower.size() > suffix.size() &&
+      lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0) {
+    return grade_path.substr(0, grade_path.size() - suffix.size()) + ".xmp";
+  }
+  return grade_path + ".xmp";
+}
 
 bool parse_bool_str(const std::string& s, bool def) {
   std::string l = s;
@@ -121,8 +149,28 @@ void print_help_subtopic(const std::string& topic) {
         "  * introspected with `blazingtable schema grade`\n"
         "\n"
         "Try: blazingtable schema grade | blazingtable render --dump-grade-json g.btgrade\n");
+  } else if (topic == "sidecar") {
+    std::printf(
+        "Sidecar modes — --sidecar btgrade|xmp|both\n"
+        "\n"
+        "  btgrade  (default) the authoritative native sidecar: JSON, versioned,\n"
+        "           content-addressed graph + ledger, full op array\n"
+        "  xmp      optional portable interoperability subset: xmp:Rating, xmp:Label,\n"
+        "           dc:subject keywords, crs:Exposure2012, crs:WhiteBalance,\n"
+        "           crs:Temperature, crs:Tint, crs:HasCrop + crop rect, crs:CropAngle\n"
+        "  both     write the .btgrade sidecar and its .xmp companion\n"
+        "\n"
+        ".xmp never replaces .btgrade and never encodes the op array. With\n"
+        "--write-grade <path> the companion is <path>.xmp, or <stem>.xmp when <path>\n"
+        "ends in .btgrade. In --sidecar xmp mode only the .xmp file is written.\n"
+        "cull writes .xmp cull metadata only into an explicit --write-sidecars <dir>; in\n"
+        "cull, --sidecar both still writes only .xmp (no .btgrade: cull is read-only).\n"
+        "\n"
+        "Try: blazingtable cull shots/ --sidecar xmp --write-sidecars out/xmp\n");
+  } else if (topic == "cull") {
+    print_cull_usage(stdout);
   } else {
-    std::printf("Unknown help topic '%s'. Try: %s help grade | icc-type | icc-intent\n",
+    std::printf("Unknown help topic '%s'. Try: %s help grade | sidecar | cull | icc-type | icc-intent\n",
                 topic.c_str(), kBinaryName);
   }
 }
@@ -136,22 +184,24 @@ void print_usage(FILE* out) {
       "  blazingtable render <input> [<grade.btgrade>] <output> [flags]\n"
       "  blazingtable batch <input...> <output_dir> [flags]\n"
       "  blazingtable agent --rpc '<json>' | --rpc-file <path> | --serve | --describe\n"
-      "  blazingtable cull <dir|file...> [--json]\n"
+      "  blazingtable cull <dir|file...> [--strictness L|M|S|E] [--cull-to-target PCT] [--decisional] [--json]\n"
       "  blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F] [--write-grades <out-dir>] [--json]\n"
-        "  blazingtable match --source <frame> --reference <anchor> [--json] [--out-grade <path>]\n"
+        "  blazingtable match --source <frame> --reference <anchor> [--style <slug>] [--out-grade <path>] [--json]\n"
       "  blazingtable bench [flags]\n"
       "  blazingtable schema [edit-spec|grade|masks|ops|all]\n"
       "  blazingtable docs [--skill|--reference <name>]\n"
       "  blazingtable models list|verify|install [flags]\n"
       "  blazingtable cache status|evict|verify|selftest|precompute [flags]\n"
       "  blazingtable list-ai-models\n"
-      "  blazingtable version | help [grade|icc-type|icc-intent]\n"
+      "  blazingtable version | help [grade|sidecar|cull|icc-type|icc-intent]\n"
       "\n"
       "Run `blazingtable <subcommand> --help` for that subcommand's full flag list.\n"
       "\n"
-      "Sidecars: Blazingtable's only sidecar is .btgrade (JSON, diffable,\n"
-      "versioned). A grade is auto-loaded from <input>.btgrade when present and no\n"
-      "explicit grade is given; disable with --no-grade-autoload.\n"
+      "Sidecars: .btgrade (JSON, diffable, versioned) is the authoritative grade\n"
+      "sidecar and is auto-loaded from <input>.btgrade when present; disable with\n"
+      "--no-grade-autoload. --sidecar btgrade|xmp|both adds an optional portable\n"
+      ".xmp interoperability subset (cull/develop metadata only — never the op\n"
+      "array, never a replacement for .btgrade). See `blazingtable help sidecar`.\n"
       "\n"
       "Exit codes:\n"
       "  0  success\n"
@@ -181,6 +231,7 @@ void print_render_usage(FILE* out) {
       "  --width N --height N --vp WxH   Output resize / viewport\n"
       "  --edit-json <file>             Apply a declarative JSON edit spec\n"
       "  --write-grade <path>           Write the resulting grade sidecar\n"
+      "  --sidecar btgrade|xmp|both     Sidecar family for --write-grade (default btgrade)\n"
       "  --ai-mask skin|subject|...     AI mask (text:<prompt>, point:x,y, box:.., exemplar:..)\n"
       "  --ai-mask-out <png>            Export the AI mask matte\n"
       "  --ai-mask-overlay <jpg|png>    Export a mask overlay preview\n"
@@ -197,28 +248,422 @@ void print_render_usage(FILE* out) {
       "Combined validation: render <in> <grade> <out> --validate --log-json validates the\n"
       "grade pre-Metal (exit 3, no output on failure) and renders with a strict JSON log.\n"
       "\n"
-      "Help topics: blazingtable render --help grade | icc-type | icc-intent\n"
+      "Help topics: blazingtable render --help grade | sidecar | icc-type | icc-intent\n"
       "\n"
       "Exit codes: 0 success | 1 IO/render failure | 2 usage | 3 grade rejected | 4 model missing\n");
 }
 
+void print_cull_usage(FILE* out) {
+  std::fprintf(
+      out,
+      "blazingtable cull — offline parallel ANE + Metal shoot culling\n"
+      "\n"
+      "Usage: blazingtable cull <dir|file...> [flags]\n"
+      "\n"
+      "Scores every supported image for eye openness, focus, luminance and\n"
+      "white-balance neutrality, runs the deterministic P21 cull policy and prints\n"
+      "the report as JSON on stdout. Sources are strictly read-only.\n"
+      "\n"
+      "Flags:\n"
+      "  --json                          Report on stdout (always the default)\n"
+      "  --strictness lenient|moderate|strict|extreme   Pick/reject thresholds (default moderate)\n"
+      "  --cull-to-target <10..60>       Non-destructive pick a percentage of the shoot\n"
+      "  --sidecar btgrade|xmp|both      Which sidecar family to write (default btgrade: none)\n"
+      "  --write-sidecars <dir>          Explicit output dir for cull .xmp sidecars (never the source dir)\n"
+      "  --decisional                    Ask hs-decide-1-flash (MLX Q8); exit 4 + [MODEL_NOT_INSTALLED] if absent\n"
+      "  --require-model                 Same as --decisional, never falls back to telemetry-only\n"
+      "  --fast                          384 px long side for the decisional helper (default 512)\n"
+      "  --crop-suggest                  Add deterministic 3-5 crop candidates per frame\n"
+      "  --auto-triggers                 Add the smart-pipeline auto-trigger plan per frame\n"
+      "  --style-suggest                 Add the 8 curated styles and the style choice question\n"
+      "  --help, -h                      This text\n"
+      "\n"
+      "Env: BLAZINGTABLE_CULL_SERIAL=1 pins the serial staging (benchmark A/B only);\n"
+      "BLAZINGTABLE_DECIDE_MODEL_DIR / BLAZINGTABLE_DECIDE_PYTHON name the helper.\n"
+      "\n"
+      "Exit codes: 0 success | 1 failure | 2 usage | 4 decisional model or runtime missing.\n");
+}
+
+namespace {
+
+bt::CullTelemetryInput telemetry_input_from(const bt::CullResult& r) {
+  bt::CullTelemetryInput in;
+  in.path = r.path;
+  in.timestamp_sec = r.timestamp_sec;
+  in.dhash_64 = r.dhash_64;
+  in.has_dhash = r.has_dhash;
+  in.raw_sharpness = r.raw_sharpness;
+  in.focus_sharpness = r.focus_sharpness;
+  in.face_count = r.face_count;
+  in.eyes_open = r.eyes_open;
+  in.eye_closed_confidence = r.eye_closed_confidence;
+  in.mean_luma = r.mean_luma;
+  in.clip_hi_pct = r.clip_hi_pct;
+  in.clip_lo_pct = r.clip_lo_pct;
+  in.iso = r.iso;
+  in.has_subject_box = r.has_subject_box;
+  for (int k = 0; k < 4; ++k) in.subject_box[k] = r.subject_box[k];
+  return in;
+}
+
+/// P21: the deterministic state packet the decisional helper reads. Telemetry
+/// only — every number comes from scene_intel, never from a guess.
+std::string decisional_state_json(const bt::CullResult& r, const std::string& frame_id) {
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\"frame\":\"" << bt::json_escape(frame_id) << "\""
+     << ",\"camera\":\"cull preview (imageio-rgb)\""
+     << ",\"telemetry\":{\"thumb_w\":" << r.thumb_w
+     << ",\"thumb_h\":" << r.thumb_h
+     << ",\"raw_sharpness\":" << r.raw_sharpness
+     << ",\"focus_sharpness\":" << r.focus_sharpness
+     << ",\"face_count\":" << r.face_count
+     << ",\"eyes_open\":" << (r.eyes_open ? "true" : "false")
+     << ",\"eye_closed_confidence\":" << r.eye_closed_confidence
+     << ",\"mean_luma\":" << r.mean_luma
+     << ",\"highlight_clip_pct\":" << r.clip_hi_pct
+     << ",\"shadow_clip_pct\":" << r.clip_lo_pct
+     << ",\"iso\":" << r.iso
+     << ",\"horizon_angle_deg\":" << r.horizon_angle_deg
+     << "}}";
+  return os.str();
+}
+
+/// P21: a downscaled JPEG of the frame as base64, the image slot the decisional
+/// helper judges. Empty means the frame could not be re-encoded.
+std::string jpeg_thumb_base64(const std::string& path, uint32_t long_side,
+                             uint32_t* out_long_side = nullptr) {
+  std::string out;
+  if (out_long_side) *out_long_side = 0;
+  @autoreleasepool {
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+    if (!src) return out;
+    NSDictionary* opts = @{
+      (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+      (id)kCGImageSourceThumbnailMaxPixelSize : @(long_side),
+      (id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+    };
+    CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!img) return out;
+    if (out_long_side) {
+      *out_long_side = std::max(uint32_t(CGImageGetWidth(img)), uint32_t(CGImageGetHeight(img)));
+    }
+    NSMutableData* data = [NSMutableData data];
+    CGImageDestinationRef dest =
+        CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, nullptr);
+    if (dest) {
+      NSDictionary* jopts = @{ (id)kCGImageDestinationLossyCompressionQuality : @0.72 };
+      CGImageDestinationAddImage(dest, img, (__bridge CFDictionaryRef)jopts);
+      if (CGImageDestinationFinalize(dest)) {
+        // SAFETY: base64EncodedStringWithOptions may return nil, and UTF8String may
+        // SAFETY: yield nullptr; never construct std::string from a null pointer.
+        NSString* b64 = [(NSData*)data base64EncodedStringWithOptions:0];
+        const char* utf8 = b64 ? [b64 UTF8String] : nullptr;
+        if (utf8) out = std::string(utf8);
+      }
+      CFRelease(dest);
+    }
+    CGImageRelease(img);
+  }
+  return out;
+}
+
+float clamp01_f(float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f; }
+
+bt::DecisionalCullScores scores_from_log(const bt::DecisionLog& log) {
+  bt::DecisionalCullScores s;
+  s.present = true;
+  s.has_decision_meta = true;
+  s.model_commit = log.checkpoint_commit;
+  s.latency_ms = log.latency_ms;
+  for (const auto& a : log.answers) {
+    if (a.question_id == "blur") s.blur_noul = clamp01_f(float(a.noul));
+    else if (a.question_id == "underexposed") s.under_noul = clamp01_f(float(a.noul));
+    else if (a.question_id == "highlights_clipped") s.hiclip_noul = clamp01_f(float(a.noul));
+    else if (a.question_id == "noisy") s.denoise_noul = clamp01_f(float(a.noul));
+    else if (a.question_id == "keeper") {
+      // WHY: helper levels are 0..9; the report and the policy speak 1..10.
+      const double level = std::isfinite(a.score) ? std::clamp(a.score, 0.0, 9.0) : 0.0;
+      s.keeper_score_1_10 = float(level + 1.0);
+      s.choice_confidence = clamp01_f(float(a.confidence));
+    }
+  }
+  return s;
+}
+
+std::string crop_candidates_json(const bt::CullResult& r) {
+  bt::CropCandidateRequest creq;
+  creq.image_w = int(r.thumb_w);
+  creq.image_h = int(r.thumb_h);
+  creq.horizon_angle_deg = r.horizon_angle_deg;
+  if (r.has_subject_box) {
+    creq.has_subject_box = true;
+    for (int k = 0; k < 4; ++k) creq.subject_box[k] = r.subject_box[k];
+    if (r.face_count > 0) {
+      creq.face_boxes.push_back({r.subject_box[0], r.subject_box[1], r.subject_box[2], r.subject_box[3]});
+    }
+  }
+  const std::vector<bt::CropCandidate> cands = bt::generate_crop_candidates(creq);
+  if (cands.empty()) return std::string();
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(4);
+  os << "[";
+  for (size_t i = 0; i < cands.size(); ++i) {
+    const bt::CropCandidate& c = cands[i];
+    if (i) os << ",";
+    os << "{\"id\":\"" << bt::json_escape(c.id) << "\""
+       << ",\"label\":\"" << bt::json_escape(c.label) << "\""
+       << ",\"rect\":[" << c.rect.x0 << "," << c.rect.y0 << "," << c.rect.x1 << "," << c.rect.y1 << "]"
+       << ",\"aspect\":\"" << bt::json_escape(c.aspect) << "\""
+       << ",\"aspect_ratio\":" << c.aspect_ratio
+       << ",\"safe_margin_score\":" << c.safe_margin_score
+       << ",\"horizon_straightened\":" << (c.horizon_straightened ? "true" : "false")
+       << ",\"applied_angle_deg\":" << c.applied_angle_deg
+       << ",\"rationale\":\"" << bt::json_escape(c.rationale) << "\""
+       << ",\"crop_op\":" << (c.crop_op_json.empty() ? std::string("{}") : c.crop_op_json) << "}";
+  }
+  os << "]";
+  return os.str();
+}
+
+std::string auto_triggers_json(const bt::CullResult& r, const bt::DecisionalCullScores& d) {
+  bt::AutoTriggerInput in;
+  in.iso = r.iso;
+  in.mean_luma = r.mean_luma;
+  in.clip_hi_pct = r.clip_hi_pct;
+  in.clip_lo_pct = r.clip_lo_pct;
+  in.has_subject_box = r.has_subject_box;
+  for (int k = 0; k < 4; ++k) in.subject_box[k] = r.subject_box[k];
+  in.horizon_angle_deg = r.horizon_angle_deg;
+  in.has_decisional = d.present;
+  in.denoise_noul = d.denoise_noul;
+  in.hiclip_noul = d.hiclip_noul;
+  in.under_noul = d.under_noul;
+  in.blur_noul = d.blur_noul;
+  const bt::AutoTriggerPlan plan = bt::evaluate_auto_triggers(in);
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(4);
+  os << "{\"ansel_raw_denoise\":" << (plan.ansel_raw_denoise ? "true" : "false")
+     << ",\"ansel_raw_denoise_strength\":" << plan.ansel_raw_denoise_strength
+     << ",\"highlight_recovery\":" << (plan.highlight_recovery ? "true" : "false")
+     << ",\"highlight_recovery_ev\":" << plan.highlight_recovery_ev
+     << ",\"subject_lift\":" << (plan.subject_lift ? "true" : "false")
+     << ",\"subject_lift_ev\":" << plan.subject_lift_ev
+     << ",\"horizon_straighten\":" << (plan.horizon_straighten ? "true" : "false")
+     << ",\"horizon_straighten_deg\":" << plan.horizon_straighten_deg
+     << ",\"reasons\":[";
+  for (size_t i = 0; i < plan.reasons.size(); ++i) {
+    if (i) os << ",";
+    os << "\"" << bt::json_escape(plan.reasons[i]) << "\"";
+  }
+  os << "],\"ops\":" << (plan.ops_array_json.empty() ? std::string("[]") : plan.ops_array_json)
+     << ",\"edit_spec\":" << (plan.edit_spec_json.empty() ? std::string("{\"ops\":[]}") : plan.edit_spec_json)
+     << "}";
+  return os.str();
+}
+
+std::string style_suggest_json(const bt::CullResult& r) {
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\"styles\":[";
+  const auto& styles = bt::curated_styles();
+  for (size_t i = 0; i < styles.size(); ++i) {
+    const bt::CuratedStyle& s = styles[i];
+    if (i) os << ",";
+    os << "{\"slug\":\"" << bt::json_escape(s.slug) << "\""
+       << ",\"name\":\"" << bt::json_escape(s.name) << "\""
+       << ",\"description\":\"" << bt::json_escape(s.description) << "\""
+       << ",\"scene_tags\":[";
+    for (size_t k = 0; k < s.scene_tags.size(); ++k) {
+      if (k) os << ",";
+      os << "\"" << bt::json_escape(s.scene_tags[k]) << "\"";
+    }
+    os << "],\"match_skin_weight\":" << s.match_skin_weight
+       << ",\"match_normalize_temperature\":" << (s.match_normalize_temperature ? "true" : "false") << "}";
+  }
+  const std::string question = bt::build_style_choice_question_json(r.path, "style");
+  os << "],\"question\":" << (question.empty() ? std::string("{}") : question) << "}";
+  return os.str();
+}
+
+/// P21 Wave 3: the one decisional request for a frame, shared by the serial and the
+/// pipelined staging so both ask the helper the exact same question. The requested
+/// long side is clamped to the thumbnail the request really carries, so the audit
+/// record never names pixels the model never saw.
+bool decisional_request_for(const bt::CullResult& r, const std::string& thumb_b64,
+                            uint32_t thumb_edge, bool fast_long_side,
+                            bt::DecisionRequest& req, std::string& err) {
+  const uint32_t edge = thumb_edge > 0 ? thumb_edge : std::max(r.thumb_w, r.thumb_h);
+  const uint32_t long_side = std::clamp<uint32_t>(edge, 64u, 2048u);
+  // WHY: the helper rejects an image asset no text names, so the state packet
+  // WHY: carries the same "frame-0" id the asset slot is registered under.
+  bt::DecisionRequestBuilder builder(decisional_state_json(r, "frame-0"));
+  builder.add_image_base64("frame-0", thumb_b64);
+  builder.set_fast(fast_long_side);
+  builder.set_long_side(int(long_side));
+  builder.add_noul("blur",
+                   "Is the photo blurred by camera shake or missed focus? Judge the image itself, "
+                   "not the telemetry.",
+                   "the photo has crisp focus and sharp detail",
+                   "the photo is soft, out of focus, or smeared by motion blur");
+  builder.add_score("keeper", "Rate the photo as a keeper for a client gallery on a 1 to 10 scale.",
+                    {"1 = reject", "2 = poor", "3 = below average", "4 = average", "5 = decent",
+                     "6 = good", "7 = strong", "8 = very good", "9 = excellent",
+                     "10 = portfolio-grade keeper"});
+  builder.add_noul("underexposed",
+                   "Is the photo underexposed by at least one stop (too dark, shadow detail crushed)?");
+  builder.add_noul("highlights_clipped",
+                   "Are the highlights clipped so that bright detail cannot be recovered?");
+  builder.add_noul("noisy", "Is the photo visibly noisy or grainy from high ISO?");
+  if (!builder.ok() || !builder.build(req, err)) {
+    if (!builder.error().empty()) err = builder.error();
+    return false;
+  }
+  return true;
+}
+
+/// P21 Wave 3: one frame handed from the decode/Vision workers to the MLX consumer.
+/// The state packet carries no burst_id (burst grouping needs every frame's
+/// timestamp), so a frame can be judged before the burst pass has run.
+struct ReadyFrame {
+  bt::CullResult result;
+  std::string thumb_b64;
+  uint32_t thumb_edge = 0;
+};
+
+/// P21 Wave 3: bounded hand-off between the decode/Vision workers and the single MLX
+/// consumer. Bounded so a slow model cannot pile the whole shoot up in resident
+/// thumbnails; cancel() unblocks both sides when the model fails, so no thread hangs.
+class ReadyQueue {
+ public:
+  explicit ReadyQueue(size_t capacity) : capacity_(capacity == 0 ? 1 : capacity) {}
+
+  void push(ReadyFrame frame) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] { return cancelled_ || items_.size() < capacity_; });
+    if (cancelled_) return;
+    items_.push_back(std::move(frame));
+    cv_.notify_all();
+  }
+
+  /// The next ready frame, or false once the producers finished or were cancelled.
+  bool pop(ReadyFrame& out) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] { return cancelled_ || done_ || !items_.empty(); });
+    if (cancelled_ || items_.empty()) return false;
+    out = std::move(items_.front());
+    items_.pop_front();
+    cv_.notify_all();
+    return true;
+  }
+
+  void finish() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    done_ = true;
+    cv_.notify_all();
+  }
+
+  void cancel() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cancelled_ = true;
+    done_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  size_t capacity_;
+  std::deque<ReadyFrame> items_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool done_ = false;
+  bool cancelled_ = false;
+};
+
+}  // namespace
+
 int run_cull(int argc, char** argv) {
   std::vector<std::string> targets;
   bool json_out = false;
+  bt::CullPolicyOptions policy_opts;
+  bool decisional = false;
+  bool fast_long_side = false;
+  bool crop_suggest = false;
+  bool auto_triggers = false;
+  bool style_suggest = false;
+  bt::SidecarMode sidecar_mode = bt::SidecarMode::BtGrade;
+  std::string sidecar_out_dir;
+
+  auto usage_err = [](const std::string& code, const std::string& msg) {
+    std::fprintf(stderr, "error[%s]: %s\n", code.c_str(), msg.c_str());
+    return kExitUsage;
+  };
+
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help" || a == "-h") {
-      std::printf(
-          "blazingtable cull — offline parallel ANE + Metal shoot culling\n"
-          "\n"
-          "Usage: blazingtable cull <dir|file...> [--json]\n"
-          "\n"
-          "Scores every supported image for eye openness, focus, luminance and\n"
-          "white-balance neutrality and prints the ranking as JSON on stdout.\n");
+      print_cull_usage(stdout);
       return kExitOk;
     }
     if (a == "--json") {
       json_out = true;
+      continue;
+    }
+    if (a == "--decisional" || a == "--require-model") {
+      decisional = true;
+      continue;
+    }
+    if (a == "--fast") {
+      fast_long_side = true;
+      continue;
+    }
+    if (a == "--crop-suggest") {
+      crop_suggest = true;
+      continue;
+    }
+    if (a == "--auto-triggers") {
+      auto_triggers = true;
+      continue;
+    }
+    if (a == "--style-suggest") {
+      style_suggest = true;
+      continue;
+    }
+    auto need = [&](std::string& dst) -> bool {
+      if (i + 1 >= argc) return false;
+      dst = argv[++i];
+      return true;
+    };
+    std::string val;
+    if (a == "--strictness") {
+      if (!need(val)) return usage_err("MISSING_ARG", "--strictness requires lenient|moderate|strict|extreme");
+      if (!bt::parse_cull_strictness(val, policy_opts.strictness)) {
+        return usage_err("INVALID_ARG", "--strictness accepts only lenient|moderate|strict|extreme");
+      }
+      continue;
+    }
+    if (a == "--cull-to-target") {
+      if (!need(val)) return usage_err("MISSING_ARG", "--cull-to-target requires a percent in [10, 60]");
+      std::string perr;
+      if (!bt::parse_cull_target_pct(val, policy_opts.cull_to_target_pct, perr)) {
+        return usage_err("INVALID_ARG",
+                         perr.empty() ? std::string("--cull-to-target accepts only 10..60") : perr);
+      }
+      continue;
+    }
+    if (a == "--sidecar") {
+      if (!need(val)) return usage_err("MISSING_ARG", "--sidecar requires btgrade|xmp|both");
+      if (!bt::parse_sidecar_mode(val, sidecar_mode)) {
+        return usage_err("INVALID_ARG", "--sidecar accepts only btgrade|xmp|both");
+      }
+      continue;
+    }
+    if (a == "--write-sidecars") {
+      if (!need(val) || val.empty()) {
+        return usage_err("MISSING_ARG", "--write-sidecars requires an output directory");
+      }
+      sidecar_out_dir = val;
       continue;
     }
     if (!a.empty() && a[0] == '-') {
@@ -235,14 +680,259 @@ int run_cull(int argc, char** argv) {
     std::fprintf(stderr, "error[NO_IMAGES]: no supported images found\n");
     return kExitUsage;
   }
+  // WHY: cull is read-only on grades, so a sidecar request must name its destination;
+  // WHY: a bare --sidecar xmp never drops files beside the camera RAW.
+  if (sidecar_mode != bt::SidecarMode::BtGrade && sidecar_out_dir.empty()) {
+    return usage_err("MISSING_ARG",
+                     "--sidecar xmp|both in cull needs --write-sidecars <dir> (cull never writes into the source folder)");
+  }
+  if (!sidecar_out_dir.empty() && sidecar_mode == bt::SidecarMode::BtGrade) {
+    return usage_err("INVALID_ARG",
+                     "cull writes no .btgrade (read-only); combine --write-sidecars with --sidecar xmp|both");
+  }
+
   double cull_ms = 0.0;
   // cull's stdout is always the JSON report, so isolate fd 1 for the whole scan:
   // CoreML / VectorKit diagnostics must never corrupt a machine-readable run.
   StdoutJsonGuard json_guard(true);
-  auto res = bt::cull_images(targets, cull_ms);
-  json_guard.write_json(bt::format_cull_json(res, cull_ms));
+
+  const double t_work0 = now_ms();
+  bt::CullPipelineStats pipeline;
+  std::vector<bt::CullResult> res;
+  std::map<std::string, bt::DecisionalCullScores> scores_by_path;
+  const uint32_t decisional_long_side =
+      fast_long_side ? uint32_t(bt::DecisionalEngine::kFastLongSide)
+                     : uint32_t(bt::DecisionalEngine::kDefaultLongSide);
+  // WHY: BLAZINGTABLE_CULL_SERIAL=1 is a benchmark toggle, not a CLI flag: it keeps the
+  // WHY: Wave 2 serial staging (telemetry, then model start, then one decode per frame
+  // WHY: right before its inference) so an A/B run compares the two pipelines fairly.
+  bool cull_serial = false;
+  if (const char* s = std::getenv("BLAZINGTABLE_CULL_SERIAL"); s && s[0]) {
+    cull_serial = std::string(s) == "1";
+  }
+
+  if (!decisional) {
+    pipeline.mode = "telemetry_only";
+    res = bt::cull_images(targets, cull_ms);
+    pipeline.telemetry_ms = cull_ms;
+  } else {
+    bt::DecisionalEngine::Config cfg;
+    if (const char* md = std::getenv("BLAZINGTABLE_DECIDE_MODEL_DIR"); md && md[0]) cfg.model_dir = md;
+    auto& engine = bt::DecisionalEngine::shared();
+
+    if (cull_serial) {
+      pipeline.mode = "serial";
+      res = bt::cull_images(targets, cull_ms);
+      pipeline.telemetry_ms = cull_ms;
+      std::string serr;
+      const double t_start = now_ms();
+      if (!engine.start(cfg, serr)) {
+        std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", serr.c_str());
+        return kExitBackendUnavailable;
+      }
+      pipeline.model_start_ms = now_ms() - t_start;
+      for (size_t i = 0; i < res.size(); ++i) {
+        const bt::CullResult& r = res[i];
+        if (!r.ok) continue;
+        uint32_t thumb_edge = 0;
+        const std::string b64 = jpeg_thumb_base64(r.path, decisional_long_side, &thumb_edge);
+        if (b64.empty()) continue;
+        bt::DecisionRequest req;
+        std::string berr;
+        if (!decisional_request_for(r, b64, thumb_edge, fast_long_side, req, berr)) {
+          engine.stop();
+          std::fprintf(stderr, "error[DECISION_FAILED]: %s\n", berr.c_str());
+          return kExitFailure;
+        }
+        bt::DecisionOutcome outcome;
+        const double t_infer = now_ms();
+        const bool inferred = engine.infer(req, outcome);
+        pipeline.infer_total_ms += now_ms() - t_infer;
+        if (!inferred) {
+          engine.stop();
+          const bool missing = outcome.code == "MODEL_NOT_INSTALLED";
+          std::fprintf(stderr, "error[%s]: %s\n", outcome.code.c_str(), outcome.err.c_str());
+          return missing ? kExitBackendUnavailable : kExitFailure;
+        }
+        scores_by_path[r.path] = scores_from_log(outcome.log);
+      }
+      engine.stop();
+    } else {
+      pipeline.mode = "pipelined";
+      /// P21 Wave 3: the cold hs-decide-1-flash load/quantize must not sit behind the
+      /// RAW decode phase, so the helper spawns on its own thread while the frames are
+      /// decoded and measured on the Vision workers; the consumer then judges each
+      /// frame the moment it lands, overlapped with the remaining decodes.
+      std::string start_err;
+      std::atomic<bool> start_ok{false};
+      std::thread starter([&engine, &cfg, &start_err, &start_ok, &pipeline] {
+        const double t_start = now_ms();
+        start_ok.store(engine.start(cfg, start_err));
+        pipeline.model_start_ms = now_ms() - t_start;
+      });
+
+      ReadyQueue queue(2);
+      std::thread producer([&] {
+        bt::CullStreamOptions opts;
+        opts.thumb_long_side = decisional_long_side;
+        opts.on_ready = [&queue](size_t, const bt::CullResult& r, std::string b64, uint32_t edge) {
+          queue.push(ReadyFrame{r, std::move(b64), edge});
+        };
+        res = bt::cull_images_streaming(targets, opts, cull_ms);
+        queue.finish();
+      });
+
+      starter.join();
+      if (!start_ok.load()) {
+        // WHY: the decode workers must be released before the error path returns, so
+        // WHY: the queue is cancelled and the producer joined -- never a hung thread.
+        queue.cancel();
+        producer.join();
+        std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", start_err.c_str());
+        return kExitBackendUnavailable;
+      }
+
+      ReadyFrame frame;
+      while (queue.pop(frame)) {
+        const bt::CullResult& r = frame.result;
+        if (!r.ok || frame.thumb_b64.empty()) continue;
+        bt::DecisionRequest req;
+        std::string berr;
+        if (!decisional_request_for(r, frame.thumb_b64, frame.thumb_edge, fast_long_side, req,
+                                    berr)) {
+          queue.cancel();
+          producer.join();
+          engine.stop();
+          std::fprintf(stderr, "error[DECISION_FAILED]: %s\n", berr.c_str());
+          return kExitFailure;
+        }
+        bt::DecisionOutcome outcome;
+        const double t_infer = now_ms();
+        const bool inferred = engine.infer(req, outcome);
+        pipeline.infer_total_ms += now_ms() - t_infer;
+        if (!inferred) {
+          queue.cancel();
+          producer.join();
+          engine.stop();
+          const bool missing = outcome.code == "MODEL_NOT_INSTALLED";
+          std::fprintf(stderr, "error[%s]: %s\n", outcome.code.c_str(), outcome.err.c_str());
+          return missing ? kExitBackendUnavailable : kExitFailure;
+        }
+        scores_by_path[r.path] = scores_from_log(outcome.log);
+      }
+      producer.join();
+      pipeline.telemetry_ms = cull_ms;
+      engine.stop();
+    }
+  }
+
+  // WHY: the results are ranked by cull_score, so a score is looked up by path and
+  // WHY: never by the order a frame happened to finish in.
+  std::vector<bt::DecisionalCullScores> scores(res.size());
+  for (size_t i = 0; i < res.size(); ++i) {
+    auto it = scores_by_path.find(res[i].path);
+    if (it != scores_by_path.end()) scores[i] = it->second;
+  }
+
+  std::vector<bt::CullTelemetryInput> frames;
+  frames.reserve(res.size());
+  for (const auto& r : res) frames.push_back(telemetry_input_from(r));
+
+  const std::vector<bt::CullDecisionOutput> decisions =
+      bt::evaluate_cull_policy(frames, scores, policy_opts);
+
+  std::map<std::string, bt::CullFrameExtras> extras;
+  for (size_t i = 0; i < res.size(); ++i) {
+    const bt::DecisionalCullScores& d = scores[i];
+    bt::CullFrameExtras ex;
+    ex.has_decisional = d.present;
+    ex.keeper_score_1_10 = d.keeper_score_1_10;
+    ex.blur_noul = d.blur_noul;
+    ex.under_noul = d.under_noul;
+    ex.hiclip_noul = d.hiclip_noul;
+    ex.denoise_noul = d.denoise_noul;
+    if (res[i].ok && crop_suggest) ex.crop_candidates_json = crop_candidates_json(res[i]);
+    if (res[i].ok && auto_triggers) ex.auto_triggers_json = auto_triggers_json(res[i], d);
+    if (res[i].ok && style_suggest) ex.style_suggest_json = style_suggest_json(res[i]);
+    if (d.present || !ex.crop_candidates_json.empty() || !ex.auto_triggers_json.empty() ||
+        !ex.style_suggest_json.empty()) {
+      extras.emplace(res[i].path, std::move(ex));
+    }
+  }
+
+  bool sidecars_written = false;
+  std::string sidecar_err;
+  if (!sidecar_out_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(sidecar_out_dir, ec);
+    if (ec) {
+      sidecar_err =
+          bt::format_xmp_error("XMP_WRITE_FAILED", ec.message() + " (" + sidecar_out_dir + ")");
+    }
+    // WHY: every .xmp is validated and its output path resolved before the first write,
+    // WHY: so a validation failure never leaves a half-written output directory.
+    std::vector<std::pair<std::string, bt::XmpSidecarData>> sidecar_plan;
+    std::set<std::string> taken_names;
+    const std::filesystem::path out_root(sidecar_out_dir);
+    for (size_t i = 0; i < res.size() && sidecar_err.empty(); ++i) {
+      const bt::CullDecisionOutput& d = decisions[i];
+      bt::XmpSidecarData xmp;
+      // WHY: cull policy marks a reject "Red" with a 1|2 star rating, but the XMP
+      // WHY: contract keeps a rejected frame at zero stars (written as xmp:Rating="-1").
+      xmp.rating = (d.flag == "reject")
+                       ? 0
+                       : std::clamp(d.star_rating, bt::kXmpRatingMin, bt::kXmpRatingMax);
+      xmp.label = d.color_label;
+      xmp.pick_flag = d.flag == "pick" ? "pick" : (d.flag == "reject" ? "reject" : "unflagged");
+      xmp.keywords = d.reasons;
+      std::string verr;
+      if (!bt::validate_xmp_data(xmp, verr)) {
+        sidecar_err = bt::format_xmp_error("XMP_WRITE_FAILED", res[i].path + ": " + verr);
+        break;
+      }
+      // EXT: `<filename>.xmp` matches batch --sidecar xmp, never `<stem>.xmp`.
+      const std::string out_name =
+          std::filesystem::path(res[i].path).filename().string() + bt::kXmpSidecarExtension;
+      std::string name_key = out_name;
+      std::transform(name_key.begin(), name_key.end(), name_key.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (!taken_names.insert(name_key).second) {
+        sidecar_err = bt::format_xmp_error(
+            "XMP_WRITE_FAILED",
+            "duplicate sidecar filename \"" + out_name + "\" in " + sidecar_out_dir);
+        break;
+      }
+      sidecar_plan.emplace_back((out_root / out_name).string(), std::move(xmp));
+    }
+    if (sidecar_err.empty()) {
+      for (const auto& entry : sidecar_plan) {
+        std::string werr;
+        if (!bt::write_xmp_file(entry.first, entry.second, werr)) {
+          sidecar_err = werr;
+          break;
+        }
+        sidecars_written = true;
+      }
+    }
+  }
+
+  pipeline.wall_ms = now_ms() - t_work0;
+  if (!sidecar_err.empty()) {
+    // WHY: a failed sidecar write must never report "ok": true on stdout.
+    json_guard.write_json("{\"ok\":false,\"code\":\"XMP_WRITE_FAILED\",\"error\":\"" +
+                          bt::json_escape(sidecar_err) + "\"}\n");
+    json_guard.restore();
+    std::fprintf(stderr, "error[XMP_WRITE_FAILED]: %s\n", sidecar_err.c_str());
+    return kExitFailure;
+  }
+  json_guard.write_json(
+      bt::format_cull_report_json(res, cull_ms, decisions, policy_opts, extras, &pipeline));
   json_guard.restore();
-  if (!json_out) std::fprintf(stderr, "culled %zu image(s) in %.1f ms\n", targets.size(), cull_ms);
+  if (!json_out) {
+    std::fprintf(stderr, "culled %zu image(s) in %.1f ms (%s%s)\n", targets.size(), cull_ms,
+                 bt::cull_strictness_name(policy_opts.strictness),
+                 sidecars_written ? ", .xmp sidecars written" : "");
+  }
   return kExitOk;
 }
 
@@ -314,9 +1004,12 @@ std::string docs_agent_brief() {
   std::ostringstream os;
   os << "# blazingtable " << BLAZINGTABLE_VERSION << "\n"
      << "\n"
-     << "One binary: `blazingtable`. One sidecar: `.btgrade`. One module catalog:\n"
-     << "`blazingtable schema ops`. There is no second CLI, no second skill and no\n"
-     << "foreign sidecar format.\n"
+     << "One binary: `blazingtable`. One authoritative sidecar: `.btgrade`. One module\n"
+     << "catalog: `blazingtable schema ops`. `--sidecar btgrade|xmp|both` adds an\n"
+     << "optional portable `.xmp` interoperability subset (rating, label, keywords,\n"
+     << "crs:Exposure2012 / WhiteBalance / Temperature / Tint / crop) that never\n"
+     << "replaces `.btgrade` and never encodes the op array. There is no second CLI,\n"
+     << "no second skill and no foreign sidecar format.\n"
      << "\n"
      << "## Render\n"
      << "\n"
@@ -349,6 +1042,11 @@ std::string docs_agent_brief() {
      << "blazingtable agent --serve            # warm session / streaming JSON-RPC\n"
      << "blazingtable agent --describe         # method + field catalogue\n"
      << "blazingtable cull <dir|file...>       # eye/focus/EV/WB ranking\n"
+     << "  [--strictness lenient|moderate|strict|extreme] [--cull-to-target 10..60]\n"
+     << "  [--decisional|--require-model] [--fast] [--crop-suggest] [--auto-triggers]\n"
+     << "  [--style-suggest] [--sidecar btgrade|xmp|both --write-sidecars <dir>]\n"
+     << "blazingtable match --source F --reference R [--style <slug>]  # inverse grade\n"
+     << "blazingtable match --list-styles      # the 8 curated parametric styles\n"
      << "blazingtable models list|verify|install # CoreML model manager (fail-loud exit 4)\n"
      << "blazingtable bench                   # roofline + export benchmark\n"
      << "```\n"

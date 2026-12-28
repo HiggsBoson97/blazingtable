@@ -18,26 +18,25 @@ namespace mc_detail {
 
 /// IEEE-754 finiteness predicates.
 ///
-/// This translation unit is compiled with -ffast-math, which enables
-/// -ffinite-math-only: the compiler may then assume that no NaN/Inf can ever reach
-/// any operation and folds std::isfinite()/std::isnan() to constants. It is even
-/// aggressive enough to constant-fold a plain integer bit test, because the value it
-/// reads is assumed finite. Both effects silently disabled every non-finite guard in
-/// this codec: a `1e100` JSON literal became +Inf inside PipeState and was then
-/// printed verbatim as the non-JSON token `inf`, so `--dump-grade-json` emitted
-/// documents that no JSON parser accepts. Forcing the value through a volatile
-/// round-trip makes the read opaque to the optimizer, so the bit pattern that is
-/// actually stored is the one tested. This is the only reliable finiteness test
-/// available in a -ffast-math translation unit.
+/// Host TUs compile without finiteness assumptions, so std::isfinite() executes,
+/// but this codec keeps its own bit-level test so the answer never
+/// depends on the optimizer's floating-point assumptions: forcing the value
+/// through a volatile round-trip makes the read opaque, so the bit pattern that
+/// is actually stored is the one tested. Pre-1.0 builds that told the compiler to
+/// assume every floating-point value was finite folded std::isfinite() — and even
+/// a plain integer bit test — to constants, silently disabling every guard: a
+/// `1e100` JSON literal became +Inf inside PipeState and was printed verbatim as
+/// the non-JSON token `inf`, so `--dump-grade-json` emitted documents no JSON
+/// parser accepts. The volatile bit test below is what keeps that from regressing.
 
 uint32_t fp_bits(float v) {
-  volatile float opaque = v;  // defeat -ffinite-math-only value propagation
+  volatile float opaque = v;  // opaque read: keeps the bit test valid under any FP flags
   const uint32_t b = [](float f) { uint32_t t = 0; std::memcpy(&t, &f, sizeof(t)); return t; }(opaque);
   return b;
 }
 
 uint64_t fp_bits(double v) {
-  volatile double opaque = v;  // defeat -ffinite-math-only value propagation
+  volatile double opaque = v;  // opaque read: keeps the bit test valid under any FP flags
   const uint64_t b = [](double d) { uint64_t t = 0; std::memcpy(&t, &d, sizeof(t)); return t; }(opaque);
   return b;
 }

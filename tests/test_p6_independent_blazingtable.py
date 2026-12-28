@@ -39,7 +39,8 @@ CLI = btio.CLI
 GEN = btio.GEN
 APP = btio.APP
 NO_FORBIDDEN = r"gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord"
-LEGACY_TOKENS = re.compile(r"\b(xmp|mcp)\b", re.I)
+# WHY: P21 added approved .xmp sidecar interop (`--sidecar btgrade|xmp|both`); `mcp` stays forbidden.
+LEGACY_TOKENS = re.compile(r"\b(mcp)\b", re.I)
 
 
 # --------------------------------------------------------------------------- #

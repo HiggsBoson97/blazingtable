@@ -59,9 +59,23 @@ def run(cmd, timeout: int = 600, env=None):
     return p.returncode, p.stdout, p.stderr
 
 
+# WHY: these suites exercise only the six CoreML bundles; hs-decide-1-flash is MLX-served.
+CORE_ML_MODEL_IDS = (
+    "sam31",
+    "birefnet_v2",
+    "ansel_raw_denoise",
+    "scunet_rgb_denoise",
+    "realplksr_2x",
+    "realplksr_4x",
+)
+
+
 def models_installed() -> bool:
-    rc, _, _ = run([CLI, "models", "verify", "--model", "all", "--json"], timeout=120)
-    return rc == 0
+    for mid in CORE_ML_MODEL_IDS:
+        rc, _, _ = run([CLI, "models", "verify", "--model", mid, "--json"], timeout=120)
+        if rc != 0:
+            return False
+    return True
 
 
 def make_dng(folder: Path, name: str, w: int = 384, h: int = 288) -> Path:

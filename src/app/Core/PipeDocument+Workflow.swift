@@ -6,6 +6,93 @@ import UniformTypeIdentifiers
 
 /// MARK: - PipeDocument · Workflow (JSON/engine sync, scopes, soft proof, files, culling, export)
 
+
+/// P21 Track B — Foundation-only bridge between `CullPhotoItem` primitives and the survey model.
+/// P21 SURVEY BRIDGE BEGIN
+public struct SurveyTriageUpdate: Equatable, Sendable {
+    public var path: String
+    public var pickFlag: String
+    public var rating: Int
+    public var colorLabel: SurveyColorLabel
+
+    public init(path: String, pickFlag: String, rating: Int, colorLabel: SurveyColorLabel) {
+        self.path = path
+        self.pickFlag = pickFlag
+        self.rating = rating
+        self.colorLabel = colorLabel
+    }
+}
+
+public enum SurveyPhotoBridge {
+    public static func flag(fromPickFlag token: String) -> SurveyFlag {
+        switch token.lowercased() {
+        case "pick":   return .pick
+        case "review": return .review
+        case "reject": return .reject
+        default:       return .unflagged
+        }
+    }
+
+    public static func pickFlag(from flag: SurveyFlag) -> String {
+        switch flag {
+        case .pick:      return "pick"
+        case .review:    return "review"
+        case .reject:    return "reject"
+        case .unflagged: return "unflagged"
+        }
+    }
+
+    /// WHY: live photo telemetry carries no decisional model output, so the mode stays honest.
+    public static func frame(
+        path: String,
+        fileName: String,
+        pickFlag: String,
+        cullScore: Double,
+        focusSharpness: Double,
+        eyesOpen: Bool,
+        rating: Int,
+        colorLabel: SurveyColorLabel
+    ) -> SurveyFrame {
+        SurveyFrame(
+            path: path,
+            fileName: fileName,
+            compositeScore: cullScore,
+            focusSharpness: focusSharpness,
+            eyesOpen: eyesOpen,
+            decisionMode: SurveyDecisionMode.telemetryOnly,
+            flag: flag(fromPickFlag: pickFlag),
+            starRating: rating,
+            colorLabel: colorLabel
+        )
+    }
+
+    public static func triageUpdates(from state: SurveySessionState) -> [SurveyTriageUpdate] {
+        state.frames.map { frame in
+            SurveyTriageUpdate(
+                path: frame.path,
+                pickFlag: pickFlag(from: frame.flag),
+                rating: min(5, max(0, frame.starRating)),
+                colorLabel: frame.colorLabel
+            )
+        }
+    }
+
+    /// WHY: a decoded report owns AI telemetry and `decision_mode`; the live document owns triage.
+    public static func reconcile(report: [SurveyFrame], over live: [SurveyFrame]) -> [SurveyFrame] {
+        var liveByPath: [String: SurveyFrame] = [:]
+        for frame in live where liveByPath[frame.path] == nil { liveByPath[frame.path] = frame }
+        return report.map { decoded in
+            guard let current = liveByPath[decoded.path] else { return decoded }
+            var merged = decoded
+            merged.flag = current.flag
+            merged.starRating = current.starRating
+            merged.colorLabel = current.colorLabel
+            return merged
+        }
+    }
+}
+/// P21 SURVEY BRIDGE END
+
 @MainActor
 extension PipeDocument {
 
@@ -612,6 +699,105 @@ extension PipeDocument {
         var saved = UserDefaults.standard.dictionary(forKey: "BlazingtableCullDecisions") as? [String: [String: Any]] ?? [:]
         saved[photo.url.absoluteString] = ["flag": photo.pickFlag, "rating": photo.rating]
         UserDefaults.standard.set(saved, forKey: "BlazingtableCullDecisions")
+    }
+
+    /// MARK: - P21 Track B — Survey Mode Bridge (read-only document projection + triage write-back)
+
+    /// WHY: `CullPhotoItem` carries only probe telemetry, so frames projected from it are always
+    /// WHY: honest `telemetry_only`; decisional fields arrive only from a decoded cull report.
+    public func surveyFramesFromPhotos() -> [SurveyFrame] {
+        photos.map { photo in
+            SurveyPhotoBridge.frame(
+                path: photo.url.path,
+                fileName: photo.filename,
+                pickFlag: photo.pickFlag,
+                cullScore: photo.cullScore,
+                focusSharpness: photo.focusSharpness,
+                eyesOpen: photo.eyesOpen,
+                rating: photo.rating,
+                colorLabel: colorLabel(for: photo.url)
+            )
+        }
+    }
+
+    /// WHY: a decoded `blazingtable cull --json` payload supplies decisional telemetry while the
+    /// WHY: live document stays the source of truth for pick/reject/review, stars and colour labels.
+    public func surveyFrames(fromReportJSON data: Data) -> [SurveyFrame] {
+        let live = surveyFramesFromPhotos()
+        guard let decoded = try? decodeCullReportJSON(data), !decoded.isEmpty else { return live }
+        return SurveyPhotoBridge.reconcile(report: decoded, over: live)
+    }
+
+    /// WHY: every survey triage mutation lands on the document's own mutators so a flag or star
+    /// WHY: is written once (with its cull-decision record) instead of mirrored in a second store.
+    public func applySurveyTriage(_ state: SurveySessionState) {
+        let updates = SurveyPhotoBridge.triageUpdates(from: state)
+        var touched = 0
+        for update in updates {
+            guard let photo = photos.first(where: { $0.url.path == update.path }) else { continue }
+            if photo.pickFlag != update.pickFlag {
+                setPickFlag(update.pickFlag, for: photo.url)
+                touched += 1
+            }
+            if photo.rating != update.rating {
+                setRating(update.rating, for: photo.url)
+                touched += 1
+            }
+            if colorLabel(for: photo.url) != update.colorLabel {
+                setColorLabel(update.colorLabel, for: photo.url, announce: false)
+                touched += 1
+            }
+        }
+        if touched > 0 {
+            showToast("Survey triage applied to \(touched) field\(touched == 1 ? "" : "s")")
+        }
+    }
+
+    /// WHY: the survey action drawer hands back one frame; flushing that frame keeps the document
+    /// WHY: current without discarding the view's uncommitted session for every other frame.
+    public func applySurveyFrameTriage(_ frame: SurveyFrame) {
+        guard let photo = photos.first(where: { $0.url.path == frame.path }) else { return }
+        let flag = SurveyPhotoBridge.pickFlag(from: frame.flag)
+        if photo.pickFlag != flag { setPickFlag(flag, for: photo.url) }
+        if photo.rating != frame.starRating { setRating(frame.starRating, for: photo.url) }
+        if colorLabel(for: photo.url) != frame.colorLabel {
+            setColorLabel(frame.colorLabel, for: photo.url, announce: false)
+        }
+    }
+
+    /// P21 Track B — colour label is user triage metadata stored beside the cull decision.
+    public func colorLabel(for url: URL) -> SurveyColorLabel {
+        let saved = UserDefaults.standard.dictionary(forKey: Self.surveyColorLabelKey) as? [String: String] ?? [:]
+        guard let raw = saved[url.absoluteString] else { return .none }
+        return SurveyColorLabel(rawValue: raw) ?? .none
+    }
+
+    public func setColorLabel(_ label: SurveyColorLabel, for url: URL? = nil, announce: Bool = true) {
+        guard let target = url ?? currentPhotoURL else { return }
+        var saved = UserDefaults.standard.dictionary(forKey: Self.surveyColorLabelKey) as? [String: String] ?? [:]
+        if label == .none {
+            saved.removeValue(forKey: target.absoluteString)
+        } else {
+            saved[target.absoluteString] = label.rawValue
+        }
+        UserDefaults.standard.set(saved, forKey: Self.surveyColorLabelKey)
+        if announce {
+            showToast("\(target.lastPathComponent) labelled \(label.displayLabel)")
+        }
+    }
+
+    private static let surveyColorLabelKey = "BlazingtableSurveyColorLabels"
+
+    /// P21 Track B / Wave 3 — cooperative render-pause gate for decisional inference. The C ABI
+    /// forwards into `DecisionalEngine::set_interactive_scrubbing`, so SwiftUI scrubbing keeps
+    /// MLX off the GPU while the darkroom renders 120 Hz RAW frames.
+    @MainActor private static var scrubbingGateActive = false
+
+    public static var interactiveScrubbingActive: Bool { scrubbingGateActive }
+
+    public static func setInteractiveScrubbing(_ active: Bool) {
+        scrubbingGateActive = active
+        bt_set_interactive_scrubbing(active)
     }
 
     public func stepPhoto(_ delta: Int) {

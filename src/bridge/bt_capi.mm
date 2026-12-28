@@ -6,6 +6,7 @@
 #include "core/module_catalog.h"
 #import "metal/metal_engine.h"
 #import "silicon/media_export.h"
+#include "silicon/decisional_engine.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -94,11 +95,14 @@ static void commit_state(bt_engine_t* eng, bt::PipeState&& next) {
 static bool render_state_to_texture(bt_engine_t* eng,
                                     const bt::PipeState& state,
                                     void* mtl_texture,
-                                    bt_stats_c* out_stats) {
+                                    bt_stats_c* out_stats,
+                                    bool wait_for_completion = true) {
   id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
   bt::PipeStats stats;
   std::string err;
-  if (!eng->engine.render_to_drawable(state, tex, stats, err)) return false;
+  // WHY: P21 Wave 3 — every synchronous caller (app draw + pixel readback tests) keeps the
+  // WHY: host wait; only bt_render_to_texture_async() opts into the interactive commit.
+  if (!eng->engine.render_to_drawable(state, tex, wait_for_completion, stats, err)) return false;
   fill_stats(out_stats, stats);
   return true;
 }
@@ -268,6 +272,44 @@ bool bt_render_original_to_texture(bt_engine_t* eng,
   orig.colorout.display_p3 = true;
   preserve_display_options(eng->state, orig, true);
   return render_state_to_texture(eng, orig, mtl_texture, out_stats);
+}
+
+bool bt_render_to_texture_async(bt_engine_t* eng,
+                                void* mtl_texture,
+                                bt_stats_c* out_stats) {
+  if (!eng || !mtl_texture) return false;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  if (!eng->engine.has_raw()) return false;
+  // WHY: P21 Wave 3 — the interactive commit returns with commit-time telemetry only; the GPU
+  // WHY: counters land in the async slot and stay unread until bt_wait_for_drawable_completion.
+  return render_state_to_texture(eng, eng->state, mtl_texture, out_stats, false);
+}
+
+bool bt_wait_for_drawable_completion(bt_engine_t* eng,
+                                     bt_stats_c* out_stats,
+                                     char* err_buf,
+                                     int err_len) {
+  if (!eng) return false;
+  std::lock_guard<std::mutex> lk(eng->mu);
+  bt::PipeStats drained{};
+  std::string err;
+  const bool ok = eng->engine.wait_for_drawable_completion(&drained, err);
+  if (out_stats) {
+    // WHY: only the slot-owned fields are folded in, so the geometry/dispatch counts reported
+    // WHY: at commit time stay intact.
+    out_stats->nan_count = drained.nan_count;
+    out_stats->inf_count = drained.inf_count;
+    if (drained.gpu_ms > 0.0) out_stats->gpu_ms = drained.gpu_ms;
+  }
+  if (!ok) {
+    set_err(err_buf, err_len, err.empty() ? std::string("Metal drawable command buffer failed") : err);
+    return false;
+  }
+  return true;
+}
+
+void bt_set_interactive_scrubbing(bool active) {
+  bt::DecisionalEngine::set_interactive_scrubbing(active);
 }
 
 bool bt_export_full(bt_engine_t* eng,

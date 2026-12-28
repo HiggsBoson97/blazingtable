@@ -45,7 +45,10 @@ CANONICAL_MODEL_IDS = {
     "scunet_rgb_denoise",
     "realplksr_2x",
     "realplksr_4x",
+    "hs-decide-1-flash",
 }
+
+CORE_ML_MODEL_IDS = tuple(sorted(CANONICAL_MODEL_IDS - {"hs-decide-1-flash"}))
 
 FORBIDDEN_LEGACY_TOKENS = (
     "apple_vision",
@@ -490,21 +493,38 @@ def main() -> int:
     # -------------------------------------------------------------------------
     models_env = {"BLAZINGTABLE_MODELS": str(models_dir)}
     rc_ml, out_ml, err_ml, _ = run_nice([str(cli), "models", "list", "--json"], env=models_env)
-    rc_mv, out_mv, err_mv, _ = run_nice([str(cli), "models", "verify", "--json"], env=models_env)
     low_ml = out_ml.lower()
     legacy_hits = [tok for tok in FORBIDDEN_LEGACY_TOKENS if tok in low_ml]
     jm_list = json.loads(out_ml) if rc_ml == 0 and out_ml.strip().startswith("{") else {}
-    jm_ver = json.loads(out_mv) if out_mv.strip().startswith("{") else {}
     listed_ids = {m.get("id") for m in jm_list.get("models", [])}
     check(
         "G2a_models_list_canonical_zero_legacy",
         rc_ml == 0 and listed_ids == CANONICAL_MODEL_IDS and not legacy_hits,
         f"ids={sorted(listed_ids)} legacy_hits={legacy_hits}",
     )
+    coreml_bad = []
+    for mid in CORE_ML_MODEL_IDS:
+        rc_cm, out_cm, err_cm, _ = run_nice(
+            [str(cli), "models", "verify", "--model", mid, "--json"], env=models_env
+        )
+        jm_cm = json.loads(out_cm) if out_cm.strip().startswith("{") else {}
+        if not (rc_cm == 0 and jm_cm.get("ok") is True):
+            coreml_bad.append(f"{mid}:rc={rc_cm},ok={jm_cm.get('ok')}")
+    rc_dec, out_dec, err_dec, _ = run_nice(
+        [str(cli), "models", "verify", "--model", "hs-decide-1-flash", "--json"], env=models_env
+    )
+    jm_dec = json.loads(out_dec) if out_dec.strip().startswith("{") else {}
+    decide_ok = rc_dec == 0 and jm_dec.get("ok") is True
+    decide_fail_loud = (
+        rc_dec == 4
+        and jm_dec.get("ok") is False
+        and jm_dec.get("code") == "MODEL_NOT_INSTALLED"
+    )
     check(
         "G2b_models_verify_ok",
-        rc_mv == 0 and jm_ver.get("ok") is True,
-        f"rc={rc_mv} ok={jm_ver.get('ok')} err={jm_ver.get('error', '')}",
+        not coreml_bad and (decide_ok or decide_fail_loud),
+        f"coreml_bad={coreml_bad} hs-decide rc={rc_dec} ok={jm_dec.get('ok')} "
+        f"code={jm_dec.get('code', '')} err={jm_dec.get('error', err_dec.strip()[:80])}",
     )
 
     # -------------------------------------------------------------------------

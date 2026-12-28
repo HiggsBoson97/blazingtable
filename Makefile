@@ -40,7 +40,13 @@ PY_SUITES_FAST := \
 	tests/test_p20_session_host.py \
 	tests/test_p20_multi_instance_fusion.py \
 	tests/test_p20_mmap_fpn_cache.py \
-	tests/test_ci_and_comment_gate.py
+	tests/test_ci_and_comment_gate.py \
+	tests/test_p21_survey_ui.py \
+	tests/test_p21_cull_crop_styles.py \
+	tests/test_p21_xmp_and_p20_fixes.py \
+	tests/test_p21_decide_runtime.py \
+	tests/test_p21_120hz_and_ui_wiring.py \
+	tests/test_p21_cli_e2e.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \

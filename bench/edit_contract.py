@@ -260,9 +260,20 @@ class Contract:
     def check_reference(self):
         text = REFERENCE.read_text()
         documented = {}
+        # WHY: the reference carries non-op tables (error codes, XMP fields, P21 cull keys);
+        # WHY: only rows under an `op` table header document engine ops.
+        in_op_table = False
         for line in text.splitlines():
-            cells = [c.strip() for c in line.strip().strip('|').split('|')]
-            if len(cells) < 2 or not cells[0].startswith('`') or cells[0] == '`op`': continue
+            stripped = line.strip()
+            if not stripped.startswith('|'):
+                in_op_table = False
+                continue
+            cells = [c.strip() for c in stripped.strip('|').split('|')]
+            if cells[0] in ('op', '`op`'):
+                in_op_table = True
+                continue
+            if not in_op_table: continue
+            if len(cells) < 2 or not cells[0].startswith('`'): continue
             ops = re.findall(r'`([a-z0-9_]+)`', cells[0])
             keys = set(re.findall(r'`([A-Za-z0-9_]+)`', cells[1]))
             for op in ops: documented[op] = keys

@@ -19,6 +19,8 @@
 #include "core/module_catalog.h"
 #include "core/raw_loader.h"
 #include "core/scene_intel.h"
+#include "core/sidecar_mode.h"
+#include "core/xmp_sidecar.h"
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"
@@ -168,6 +170,9 @@ int run_render(int argc, char** argv) {
     bool auto_grade = false;
     float look_impact = 1.0f;
     std::string cli_write_grade;
+    bt::SidecarMode sidecar_mode = bt::SidecarMode::BtGrade;
+    std::string written_btgrade_path;
+    std::string written_xmp_path;
     bool cli_hdr_gainmap = false;
     bool cli_hdr_pq = false;
     float cli_hdr_headroom = 2.5f;
@@ -396,6 +401,11 @@ int run_render(int argc, char** argv) {
         look_impact = float(impact);
       } else if (a == "--write-grade") {
         if (!next_val(cli_write_grade)) return fail_fast(kExitUsage, "MISSING_ARG", "--write-grade requires an output .btgrade path");
+    } else if (a == "--sidecar") {
+        std::string v;
+        if (!next_val(v)) return fail_fast(kExitUsage, "MISSING_ARG", "--sidecar requires btgrade|xmp|both");
+        if (!bt::parse_sidecar_mode(v, sidecar_mode))
+          return fail_fast(kExitUsage, "INVALID_ARG", "--sidecar accepts only btgrade|xmp|both");
       } else if (a == "--hdr-gainmap") {
         cli_hdr_gainmap = true;
       } else if (a == "--hdr-pq") {
@@ -710,6 +720,7 @@ int run_render(int argc, char** argv) {
           << ",\"auto_lens\":" << (cli_auto_lens ? "true" : "false")
           << ",\"export_masks\":" << (export_masks ? "true" : "false")
           << ",\"write_grade\":\"" << bt::json_escape(cli_write_grade) << "\""
+          << ",\"sidecar_mode\":\"" << bt::sidecar_mode_name(sidecar_mode) << "\""
           << ",\"match_refs\":\"" << bt::json_escape(mlrefs.str()) << "\""
           << ",\"look_impact\":" << look_impact
           << ",\"force_match\":" << (force_match ? "true" : "false")
@@ -953,10 +964,21 @@ int run_render(int argc, char** argv) {
       }
 
       if (!cli_write_grade.empty()) {
-        const bt::BtGradeMeta out_meta =
-            bt::make_btgrade_meta(info, output_path, int(std::round(jpeg_quality * 100.0f)), (output_path.find(".png") != std::string::npos ? png_bpp : tiff_bpp));
-        if (!bt::write_btgrade_file(cli_write_grade, state, out_meta, err))
-          return fail_fast(kExitFailure, "WRITE_GRADE_FAILED", err);
+        if (sidecar_mode != bt::SidecarMode::Xmp) {
+          const bt::BtGradeMeta out_meta =
+              bt::make_btgrade_meta(info, output_path, int(std::round(jpeg_quality * 100.0f)), (output_path.find(".png") != std::string::npos ? png_bpp : tiff_bpp));
+          if (!bt::write_btgrade_file(cli_write_grade, state, out_meta, err))
+            return fail_fast(kExitFailure, "WRITE_GRADE_FAILED", err);
+          written_btgrade_path = cli_write_grade;
+        }
+        if (sidecar_mode != bt::SidecarMode::BtGrade) {
+          const std::string xmp_path = xmp_path_for_grade_path(cli_write_grade);
+          const bt::XmpSidecarData xmp = bt::xmp_from_pipe_state(state, nullptr);
+          std::string xerr;
+          if (!bt::write_xmp_file(xmp_path, xmp, xerr))
+            return fail_fast(kExitFailure, "WRITE_SIDECAR_FAILED", xerr);
+          written_xmp_path = xmp_path;
+        }
       }
 
       int bpp_hint = png_bpp;
@@ -1156,6 +1178,9 @@ int run_render(int argc, char** argv) {
            << ",\"exposure_instances\":" << std::max<size_t>(state.exposure_instances.size(), state.exposure.enabled ? 1 : 0)
            << ",\"colorbalancergb_instances\":" << std::max<size_t>(state.colorbalancergb_instances.size(), state.colorbalancergb.enabled ? 1 : 0)
            << ",\"rasterfiles\":" << state.rasterfiles.size()
+           << ",\"sidecar\":{\"mode\":\"" << bt::sidecar_mode_name(sidecar_mode)
+           << "\",\"btgrade\":\"" << bt::json_escape(written_btgrade_path)
+           << "\",\"xmp\":\"" << bt::json_escape(written_xmp_path) << "\"}"
            << ",\"warnings\":[";
         for (size_t wi = 0; wi < cli_diags.size(); ++wi) {
           if (wi) os << ",";

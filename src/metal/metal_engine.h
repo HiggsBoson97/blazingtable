@@ -15,6 +15,7 @@
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 #endif
 
 namespace bt {
@@ -151,6 +152,17 @@ class MetalEngine {
                           id<MTLTexture> drawable_tex,
                           PipeStats& stats,
                           std::string& err);
+  /// WHY: P21 Wave 2 — `wait_for_completion=false` commits an interactive drawable frame and
+  /// WHY: returns without the host stall; CPU-readback callers (export, pixel tests) keep the
+  /// WHY: synchronous 4-argument form above.
+  bool render_to_drawable(const PipeState& state,
+                          id<MTLTexture> drawable_tex,
+                          bool wait_for_completion,
+                          PipeStats& stats,
+                          std::string& err);
+  /// WHY: P21 Wave 2 — waits for the last non-waiting drawable frame, applies its cache commit
+  /// WHY: and reports its GPU telemetry; safe to call when no frame is in flight.
+  bool wait_for_drawable_completion(PipeStats* out_stats, std::string& err);
 
   const void* output_pixels() const;
   const float* linear_hdr_pixels() const;
@@ -165,7 +177,13 @@ class MetalEngine {
   uint32_t output_height() const { return cur_h_; }
 
   // Forces a full replay of the sensor/demosaic + spatial stages on the next render.
-  void invalidate_demosaic_cache() { invalidate_cache_state(); }
+  void invalidate_demosaic_cache() {
+    if (async_drawable_slot_) {
+      std::string drain_err;
+      wait_for_drawable_completion(nullptr, drain_err);
+    }
+    invalidate_cache_state();
+  }
 
   void set_raster_root_override(const std::string& root) { raster_root_override_ = root; }
 
@@ -195,7 +213,25 @@ class MetalEngine {
                id<MTLBuffer> custom_out_buf,
                void (^on_done)(const PipeStats&),
                PipeStats& stats,
-               std::string& err);
+               std::string& err,
+               bool wait_for_completion = true);
+  /// WHY: P21 Wave 2 — interactive drawable frames publish telemetry through this shared slot
+  /// WHY: so the completion handler never touches `this`.
+  struct AsyncDrawableSlot {
+    CacheCommit pending{};
+    uint64_t raw_generation = 0;
+    uint32_t nan_count = 0;
+    uint32_t inf_count = 0;
+    uint32_t oog_pixels = 0;
+    uint32_t total_pixels = 0;
+    bool soft_proof_counters = false;
+    double gpu_ms = 0.0;
+    bool failed = false;
+    std::string error;
+  };
+  bool apply_async_drawable_slot(PipeStats* out_stats, std::string& err);
+  dispatch_semaphore_t drawable_gate_ = nullptr;
+  std::shared_ptr<AsyncDrawableSlot> async_drawable_slot_;
   bool ensure_buffers(uint32_t full_w, uint32_t full_h, uint32_t work_w, uint32_t work_h);
   void commit_cache_state(const CacheCommit& c);
   void invalidate_cache_state();
@@ -504,6 +540,7 @@ class MetalEngine {
   id<MTLBuffer> buf_hdr_gainmap_u8_ = nil;
   id<MTLBuffer> buf_out_pack_ = nil;
   id<MTLBuffer> buf_sr_out_ = nil;
+  id<MTLBuffer> buf_borders_f4_ = nil;
 
   // 1/4-res Tone Equalizer guided map
   uint32_t te_map_w_ = 0, te_map_h_ = 0;

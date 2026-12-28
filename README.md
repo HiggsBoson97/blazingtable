@@ -1,15 +1,16 @@
 # Blazingtable
 
-**One binary, one sidecar, 100% Apple Silicon native.** Blazingtable is a from-scratch RAW and RGB
-image engine built directly on Metal 4 FP32 compute, Apple Silicon CoreML / ANE (`SAM 3.1 + BiRefNet v2`,
-`Ansel` Bayer+X-Trans RAW denoise, `SCUNet` RGB denoise, `RealPLKSR` 2×/4× print-safe SR), and the
-hardware Media Engine — with zero third-party editor code, zero cheap fallbacks, zero legacy UI toolkits,
-and zero ONNX Runtime.
+**One binary, one authoritative sidecar, 100% Apple Silicon native.** Blazingtable is a from-scratch RAW
+and RGB image engine built directly on Metal 4 FP32 compute, Apple Silicon CoreML / ANE (`SAM 3.1 + BiRefNet v2`,
+`Ansel` Bayer+X-Trans RAW denoise, `SCUNet` RGB denoise, `RealPLKSR` 2×/4× print-safe SR), the hardware Media
+Engine, and `hs-decide-1-flash` (MLX Q8, 0 generated tokens, resident helper `tools/decide_worker.py`; the ANE
+path is blocked — see `impossible/ane-full-hs-decide-1-flash.md`) — with zero third-party editor code, zero cheap
+fallbacks, zero legacy UI toolkits, and zero ONNX Runtime.
 
 - **Engine version:** `0.9.6` (P0/P1 hardening: host TUs compile `-fno-fast-math` so IEEE-754 `std::isfinite()` guards execute and `.cube` LUT NaN/Inf entries are rejected, `batch --parallel >= 2` honors `ai_upscale` with scale-aware ring buffers, zero workstation paths in the shipped binaries, canonical `ciraw` backend enum, `StdoutJsonGuard` on `cull` and `models --json`, float `hdr_headroom` in the warm session, automated `scripts/check_repo_parity.py` gate in `make audit`, `.github/workflows/ci.yml` + `make check-fast`)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
-- **Sidecar:** `.btgrade` (JSON, versioned, diffable) — Blazingtable has no other sidecar format
+- **Sidecar:** `.btgrade` (JSON, versioned, diffable) is the authoritative native sidecar; `--sidecar btgrade|xmp|both` adds an optional portable `.xmp` interoperability subset (rating, label, keywords, crs develop fields) that never replaces it and never encodes the op array
 - **Dependencies:** vendored static `LibRaw 0.23+` (native Sony `ILCE-7M5` `ARW 6.0` / compression `32766`),
   `jpeg-turbo`, Apple frameworks (Metal, MetalKit, CoreML, CoreImage, ImageIO, ColorSync, Accelerate,
   Vision for offline `cull` sharpness/blink scoring only)
@@ -42,8 +43,10 @@ make install-skill  # skills/blazingtable -> ~/.empryo/skills/blazingtable
 blazingtable render   <input> [<grade.btgrade>] <output> [flags]   # single image
 blazingtable batch    <input...> <output_dir> [flags]              # 3-stage async pipeline
 blazingtable agent    --rpc '<json>' | --rpc-file <path> | --serve | --describe
-blazingtable cull     <dir|file...> [--json]                       # read-only shoot culling
+blazingtable cull     <dir|file...> [flags]                       # read-only shoot culling + decisional policy
 blazingtable dust-detect <dir|file...> [--min-frames N] [--json]   # cross-photo sensor dust radar
+blazingtable match   --source <frame> --reference <anchor> [--style <slug>]   # inverse grading
+blazingtable match   --list-styles                                 # the 8 curated parametric styles
 blazingtable bench    [--frames N] [--json] [--out-dir DIR]        # scrub + roofline + export
 blazingtable schema   [edit-spec|grade|masks|ops|all]              # machine-readable contracts
 blazingtable docs     [--skill] [--reference <name>]               # engine-generated agent docs
@@ -131,6 +134,8 @@ with `[MODEL_NOT_INSTALLED]` (exit `4`).
 ```bash
 blazingtable batch shots/*.dng ./out --out-ext jpg --quality 92 --parallel 4 --json
 blazingtable cull shots/ --json
+blazingtable cull shots/ --strictness strict --cull-to-target 25 --crop-suggest --auto-triggers
+blazingtable cull shots/ --decisional --fast --sidecar xmp --write-sidecars out/xmp
 ```
 
 `batch` runs a byte-bounded 3-stage streaming pipeline (N-thread decode, two alternating Metal queues,
@@ -141,6 +146,17 @@ for throttling proofs; each input uses its own `<input>.btgrade`. `cull` is stri
 source tree): parallel ANE face/eye + focus + histogram scoring, ranked JSON output, and every file
 that cannot be decoded is reported with a typed `error` instead of aborting the run. The
 `shoot.cull` RPC method adds `read_only: true` to the same report.
+
+`cull` carries the P21 decisional policy (`src/core/cull_policy.*`): `--strictness
+lenient|moderate|strict|extreme` (default `moderate`), `--cull-to-target <10..60>`, burst winner /
+`star_rating` / `color_label` / `flag` / `reasons` / `review_notes` per frame, `--crop-suggest`
+(deterministic 3-5 crop candidates), `--auto-triggers` (ISO/noise-gated smart-pipeline plan) and
+`--style-suggest` (the 8 curated styles). `--decisional` (or `--require-model`) asks
+`hs-decide-1-flash` through the resident `tools/decide_worker.py` helper (MLX Q8, 0 generated
+tokens) and fails loudly with `[MODEL_NOT_INSTALLED]` (exit `4`) when the weights or the MLX
+runtime are missing — there is no text-only or Vision fallback. Legacy report keys (`cull_score`,
+`pick_flag`, `eyes_open`, `focus_sharpness`, `raw_sharpness`, `face_count`, `burst_id`) are
+unchanged; the new telemetry adds `dhash_64`, `iso`, `horizon_angle_deg` and `subject_box`.
 
 ### `schema` / `docs` — zero doc drift
 
@@ -158,6 +174,15 @@ documented op or parameter drifts from the engine, or if an engine op is undocum
 ---
 
 ## `.btgrade` — the native sidecar
+
+`.btgrade` is the ONE authoritative grade sidecar. P21 adds an optional portable `.xmp` subset
+(`src/core/xmp_sidecar.*`, selected with `--sidecar btgrade|xmp|both` in `render`, `batch`, `cull` and
+`match`): `xmp:Rating`, `xmp:Label`, `bt:PickFlag`, `dc:subject` keywords, `crs:Exposure2012`,
+`crs:WhiteBalance`, `crs:Temperature`, `crs:Tint`, `crs:HasCrop` + crop rect and `crs:CropAngle`. It
+never replaces `.btgrade`, never encodes the op array, and no third-party catalog or config is read or
+shipped. With `--write-grade <path>` the companion is `<path>.xmp` (`<stem>.xmp` when `<path>` ends in
+`.btgrade`); `--sidecar xmp` writes only the `.xmp`, `both` writes the pair, and an invalid
+`--sidecar` value exits `2`.
 
 ```json
 {
@@ -193,7 +218,7 @@ are addressed by `instance` (unlimited compiled layer DAG). Boundary diagnostics
 | **Masks** | Parametric (`hz` strictly `[0.0, 1.0]` = `deg/360`), drawn (circle/ellipse/gradient/`brush` with `width`/`rx`/`radius` + default half-width `0.01`/closed-polygon `path`, `mask.space: "upright"|"sensor"` across EXIF 1/3/6/8), strict fail-loud `INVALID_MASK_*` validation before coercion, oriented `rasterfile` (`path` full path + `space: "sensor"|"upright"`), and 12-mode CoreML AI masking (`subject|background|sky|skin|hair|eyes|teeth|clothes|point|box|text|exemplar`) with `combine_ai_and_drawn_mask_f32` composition |
 | **Pro retouch, colour & scopes** | Non-destructive `retouch` (cosine `clone`, Poisson `heal`, deterministic on-device PatchMatch `remove` + `blazingtable dust-detect` sensor dust radar), the scene-referred Pro Color Engine (`curves` monotone/periodic spline LUT, `colorslice` with Subtractive Dye Density, 3D `skinuniformity`, physical `halation` + bloom) before the view transform, and display-space live GPU Pro Scopes (Vectorscope with the 123° I-line, Luma Waveform, RGB Parade) + ColorSync ICC soft proofing with an out-of-gamut overlay |
 | **Fusion** | Precompiled `MTLFunctionConstantValues` specialisation of one AIR shader-graph kernel per stage/mask bitmask (zero runtime MSL JIT); DAG + dirty-region caching drives interactive scrubbing |
-| **AI (Zero Fallbacks)** | Native CoreML (`~/.local/share/blazingtable/models/` via `blazingtable models install`): `SAM 3.1 + BiRefNet v2` (`coreml_sam31_birefnet_gpu`), `Ansel` Bayer+X-Trans RAW denoise (`coreml_ansel_raw_ane`), `SCUNet` RGB denoise (`coreml_scunet_rgb_gpu`), `RealPLKSR` 2×/4× print-safe SR (`coreml_realplksr_2x_gpu`/`4x`). Missing weights fail loudly with `[MODEL_NOT_INSTALLED]` (exit `4`) |
+| **AI (Zero Fallbacks)** | Native CoreML (`~/.local/share/blazingtable/models/` via `blazingtable models install`): `SAM 3.1 + BiRefNet v2` (`coreml_sam31_birefnet_gpu`), `Ansel` Bayer+X-Trans RAW denoise (`coreml_ansel_raw_ane`), `SCUNet` RGB denoise (`coreml_scunet_rgb_gpu`), `RealPLKSR` 2×/4× print-safe SR (`coreml_realplksr_2x_gpu`/`4x`). Decisional culling adds `hs-decide-1-flash` (`MLX Q8`, resident `tools/decide_worker.py` helper, 0 generated tokens, single forward pass per typed `[Qn]` request; ANE blocked per `impossible/ane-full-hs-decide-1-flash.md`). Missing weights or runtime fail loudly with `[MODEL_NOT_INSTALLED]` (exit `4`) |
 | **Export** | Media Engine HEIC, NEON jpeg-turbo, ARM64 NEON + parallel RFC 1951 fast-Huffman 8/16-bit PNG, TIFF, ColorSync ICC embedding, EXIF/IPTC passthrough |
 | **Studio Kernel** | `grade_graph` (schema v3) + hash-chained `edit_ledger` + atomic content-addressed `studio_store`, shared by CLI, RPC and the SwiftUI app through one C ABI |
 
@@ -235,7 +260,10 @@ peak RSS.
    (`RealPLKSR`) require the canonical CoreML packages installed and SHA-256 verified via
    `blazingtable models install|verify|list`. Missing or tampered weights fail loudly with
    `[MODEL_NOT_INSTALLED]` (exit `4` / JSON-RPC `42205`) and never fall back to a non-neural path.
-   (`Vision.framework` is linked only for offline `cull` sharpness/blink scoring, never AI masking.)
+   (`Vision.framework` is linked only for offline `cull` sharpness/blink, horizon and saliency
+   telemetry, never AI masking.) `hs-decide-1-flash` runs `MLX Q8` on the GPU through
+   `tools/decide_worker.py`; the ANE path is blocked per `impossible/ane-full-hs-decide-1-flash.md`, so
+   `blazingtable cull --decisional` fails loudly instead of substituting a text-only heuristic.
 4. **Op coverage is the catalog, not the universe.** `blazingtable schema ops` lists exactly what
    renders; anything else is rejected with a typed diagnostic rather than approximated.
 5. **HEIC/HDR gain maps** require hardware and macOS support; other containers fall back to

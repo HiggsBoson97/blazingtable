@@ -19,6 +19,8 @@
 #include "core/btgrade_codec.h"
 #include "core/module_catalog.h"
 #include "core/raw_loader.h"
+#include "core/sidecar_mode.h"
+#include "core/xmp_sidecar.h"
 #include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/media_export.h"
@@ -55,6 +57,7 @@ struct Job {
   int wf_idx = 0;
   std::string raw_path;
   std::string grade_path;   // empty == unedited camera baseline
+  std::string xmp_path;     // portable .xmp subset used when no .btgrade was found
   std::string out_path;
 };
 
@@ -271,6 +274,10 @@ void batch_usage(FILE* out) {
       "  --quality N                   JPEG/HEIC quality 1..100 (default 90)\n"
       "  --bpp 8|16                    PNG/TIFF bit depth (default: 16)\n"
       "  --no-grade-autoload           Ignore <input>.btgrade sidecars\n"
+      "  --sidecar btgrade|xmp|both    Sidecar family to auto-load (default btgrade). .btgrade\n"
+      "                                stays authoritative; .xmp is the portable subset and is\n"
+      "                                only read for its bounded develop fields (exposure,\n"
+      "                                white balance, crop, crop angle).\n"
       "  --ai-cache-mb N               Warm-AI CoreML residency budget in MiB (default 2048)\n"
       "  --ai-idle-sec N               evict a resident CoreML model idle for N s (default 600)\n"
       "  --budget-mb N                 force the decode/export ByteBudget cap in MiB (throttling test)\n"
@@ -295,6 +302,7 @@ int run_batch(int argc, char** argv) {
     int bpp = 16;
     bool autoload = true;
     bool json_out = false;
+    bt::SidecarMode sidecar_mode = bt::SidecarMode::BtGrade;
     bool ane_wf4 = false;
     long long ai_cache_mb = -1;      // < 0 = keep the Warm-AI default budget
     long long ai_idle_sec = -1;      // < 0 = keep the Warm-AI default idle TTL
@@ -375,6 +383,14 @@ int run_batch(int argc, char** argv) {
         continue;
       }
       if (a == "--no-grade-autoload") { autoload = false; continue; }
+      if (a == "--sidecar") {
+        const char* v = next("--sidecar");
+        if (!bt::parse_sidecar_mode(v, sidecar_mode)) {
+          std::fprintf(stderr, "blazingtable batch: --sidecar accepts only btgrade|xmp|both\n");
+          return kExitUsage;
+        }
+        continue;
+      }
       if (a == "--json") { json_out = true; continue; }
       if (a == "--ane-wf4") { ane_wf4 = true; continue; }
       if (!a.empty() && a[0] == '-') {
@@ -426,8 +442,14 @@ int run_batch(int argc, char** argv) {
       const std::filesystem::path p(files[i]);
       j.out_path = out_dir + p.stem().string() + "." + ext;
       if (autoload) {
-        const std::string cand = files[i] + bt::kBtGradeExtension;
-        if (std::filesystem::exists(cand)) j.grade_path = cand;
+        if (sidecar_mode != bt::SidecarMode::Xmp) {
+          const std::string cand = files[i] + bt::kBtGradeExtension;
+          if (std::filesystem::exists(cand)) j.grade_path = cand;
+        }
+        if (j.grade_path.empty() && sidecar_mode != bt::SidecarMode::BtGrade) {
+          const std::string cand = files[i] + bt::kXmpSidecarExtension;
+          if (std::filesystem::exists(cand)) j.xmp_path = cand;
+        }
       }
       // Validate/lower EVERY grade before Metal init: one bad sidecar must not
       // cost eleven good exports.
@@ -438,6 +460,14 @@ int run_batch(int argc, char** argv) {
           std::fprintf(stderr, "error[GRADE_REJECTED] %s: %s\n", j.grade_path.c_str(), gerr.c_str());
           return kExitGradeRejected;
         }
+      } else if (!j.xmp_path.empty()) {
+        bt::XmpSidecarData xmp;
+        std::string xerr;
+        if (!bt::load_xmp_file(j.xmp_path, xmp, xerr)) {
+          std::fprintf(stderr, "error[GRADE_REJECTED] %s: %s\n", j.xmp_path.c_str(), xerr.c_str());
+          return kExitGradeRejected;
+        }
+        (void)bt::apply_xmp_to_pipe_state(xmp, parsed_states[i]);
       }
       parsed_states[i].enable_fusion = true;
       if (ane_wf4 && i % 5 == 3) {
@@ -967,12 +997,13 @@ int run_batch(int argc, char** argv) {
     std::printf(
         "{\n"
         "  \"photos_ok\": %d, \"photos_total\": %zu, \"workers\": %d, \"export_ext\": \"%s\",\n"
+        "  \"sidecar_mode\": \"%s\",\n"
         "  \"wall_total_ms\": %.1f, \"wall_total_s\": %.3f, \"amortized_ms_per_photo\": %.2f, \"photos_per_sec\": %.2f,\n"
         "  \"avg_load_ms\": %.2f, \"avg_gpu_ms\": %.2f, \"avg_pipe_ms\": %.2f, \"avg_export_ms\": %.2f,\n"
         "  \"peak_rss_mb\": %.1f,\n"
         "  \"ai_cache\": %s,\n"
         "  \"workflows\": [\n",
-        ok_cnt, jobs.size(), parallel_workers, ext.c_str(),
+        ok_cnt, jobs.size(), parallel_workers, ext.c_str(), bt::sidecar_mode_name(sidecar_mode),
         wall_total_ms, wall_total_ms / 1000.0,
         ok_cnt ? wall_total_ms / ok_cnt : 0.0, photos_per_sec,
         ok_cnt ? sum_load / ok_cnt : 0.0, ok_cnt ? sum_gpu / ok_cnt : 0.0,
