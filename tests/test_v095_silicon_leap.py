@@ -207,7 +207,7 @@ class TestV095SiliconLeap(unittest.TestCase):
         self.assertEqual(run_p.returncode, 0, run_p.stderr)
         capi_ops = json.loads(run_p.stdout)
 
-        self.assertEqual(len(capi_ops), 48, f"Expected 48 ops, got {len(capi_ops)}")
+        self.assertEqual(len(capi_ops), 53, f"Expected 53 ops, got {len(capi_ops)}")
         self.assertEqual(capi_ops, desc_ops, "bt_get_op_catalog_json() drifted from agent --describe")
         self.assertEqual(capi_ops, schema_ops, "bt_get_op_catalog_json() drifted from schema ops")
 
