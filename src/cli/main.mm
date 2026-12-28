@@ -38,19 +38,24 @@
 #import <ImageIO/ImageIO.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace bt {
@@ -271,6 +276,9 @@ void print_cull_usage(FILE* out) {
       "  --style-suggest                 Add the 8 curated styles and the style choice question\n"
       "  --help, -h                      This text\n"
       "\n"
+      "Env: BLAZINGTABLE_CULL_SERIAL=1 pins the serial staging (benchmark A/B only);\n"
+      "BLAZINGTABLE_DECIDE_MODEL_DIR / BLAZINGTABLE_DECIDE_PYTHON name the helper.\n"
+      "\n"
       "Exit codes: 0 success | 1 failure | 2 usage | 4 decisional model or runtime missing.\n");
 }
 
@@ -321,8 +329,10 @@ std::string decisional_state_json(const bt::CullResult& r, const std::string& fr
 
 /// P21: a downscaled JPEG of the frame as base64, the image slot the decisional
 /// helper judges. Empty means the frame could not be re-encoded.
-std::string jpeg_thumb_base64(const std::string& path, uint32_t long_side) {
+std::string jpeg_thumb_base64(const std::string& path, uint32_t long_side,
+                             uint32_t* out_long_side = nullptr) {
   std::string out;
+  if (out_long_side) *out_long_side = 0;
   @autoreleasepool {
     NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
@@ -335,6 +345,9 @@ std::string jpeg_thumb_base64(const std::string& path, uint32_t long_side) {
     CGImageRef img = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
     CFRelease(src);
     if (!img) return out;
+    if (out_long_side) {
+      *out_long_side = std::max(uint32_t(CGImageGetWidth(img)), uint32_t(CGImageGetHeight(img)));
+    }
     NSMutableData* data = [NSMutableData data];
     CGImageDestinationRef dest =
         CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, nullptr);
@@ -469,6 +482,99 @@ std::string style_suggest_json(const bt::CullResult& r) {
   return os.str();
 }
 
+/// P21 Wave 3: the one decisional request for a frame, shared by the serial and the
+/// pipelined staging so both ask the helper the exact same question. The requested
+/// long side is clamped to the thumbnail the request really carries, so the audit
+/// record never names pixels the model never saw.
+bool decisional_request_for(const bt::CullResult& r, const std::string& thumb_b64,
+                            uint32_t thumb_edge, bool fast_long_side,
+                            bt::DecisionRequest& req, std::string& err) {
+  const uint32_t edge = thumb_edge > 0 ? thumb_edge : std::max(r.thumb_w, r.thumb_h);
+  const uint32_t long_side = std::clamp<uint32_t>(edge, 64u, 2048u);
+  // WHY: the helper rejects an image asset no text names, so the state packet
+  // WHY: carries the same "frame-0" id the asset slot is registered under.
+  bt::DecisionRequestBuilder builder(decisional_state_json(r, "frame-0"));
+  builder.add_image_base64("frame-0", thumb_b64);
+  builder.set_fast(fast_long_side);
+  builder.set_long_side(int(long_side));
+  builder.add_noul("blur",
+                   "Is the photo blurred by camera shake or missed focus? Judge the image itself, "
+                   "not the telemetry.",
+                   "the photo has crisp focus and sharp detail",
+                   "the photo is soft, out of focus, or smeared by motion blur");
+  builder.add_score("keeper", "Rate the photo as a keeper for a client gallery on a 1 to 10 scale.",
+                    {"1 = reject", "2 = poor", "3 = below average", "4 = average", "5 = decent",
+                     "6 = good", "7 = strong", "8 = very good", "9 = excellent",
+                     "10 = portfolio-grade keeper"});
+  builder.add_noul("underexposed",
+                   "Is the photo underexposed by at least one stop (too dark, shadow detail crushed)?");
+  builder.add_noul("highlights_clipped",
+                   "Are the highlights clipped so that bright detail cannot be recovered?");
+  builder.add_noul("noisy", "Is the photo visibly noisy or grainy from high ISO?");
+  if (!builder.ok() || !builder.build(req, err)) {
+    if (!builder.error().empty()) err = builder.error();
+    return false;
+  }
+  return true;
+}
+
+/// P21 Wave 3: one frame handed from the decode/Vision workers to the MLX consumer.
+/// The state packet carries no burst_id (burst grouping needs every frame's
+/// timestamp), so a frame can be judged before the burst pass has run.
+struct ReadyFrame {
+  bt::CullResult result;
+  std::string thumb_b64;
+  uint32_t thumb_edge = 0;
+};
+
+/// P21 Wave 3: bounded hand-off between the decode/Vision workers and the single MLX
+/// consumer. Bounded so a slow model cannot pile the whole shoot up in resident
+/// thumbnails; cancel() unblocks both sides when the model fails, so no thread hangs.
+class ReadyQueue {
+ public:
+  explicit ReadyQueue(size_t capacity) : capacity_(capacity == 0 ? 1 : capacity) {}
+
+  void push(ReadyFrame frame) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] { return cancelled_ || items_.size() < capacity_; });
+    if (cancelled_) return;
+    items_.push_back(std::move(frame));
+    cv_.notify_all();
+  }
+
+  /// The next ready frame, or false once the producers finished or were cancelled.
+  bool pop(ReadyFrame& out) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] { return cancelled_ || done_ || !items_.empty(); });
+    if (cancelled_ || items_.empty()) return false;
+    out = std::move(items_.front());
+    items_.pop_front();
+    cv_.notify_all();
+    return true;
+  }
+
+  void finish() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    done_ = true;
+    cv_.notify_all();
+  }
+
+  void cancel() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cancelled_ = true;
+    done_ = true;
+    cv_.notify_all();
+  }
+
+ private:
+  size_t capacity_;
+  std::deque<ReadyFrame> items_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool done_ = false;
+  bool cancelled_ = false;
+};
+
 }  // namespace
 
 int run_cull(int argc, char** argv) {
@@ -583,68 +689,148 @@ int run_cull(int argc, char** argv) {
   // cull's stdout is always the JSON report, so isolate fd 1 for the whole scan:
   // CoreML / VectorKit diagnostics must never corrupt a machine-readable run.
   StdoutJsonGuard json_guard(true);
-  auto res = bt::cull_images(targets, cull_ms);
+
+  const double t_work0 = now_ms();
+  bt::CullPipelineStats pipeline;
+  std::vector<bt::CullResult> res;
+  std::map<std::string, bt::DecisionalCullScores> scores_by_path;
+  const uint32_t decisional_long_side =
+      fast_long_side ? uint32_t(bt::DecisionalEngine::kFastLongSide)
+                     : uint32_t(bt::DecisionalEngine::kDefaultLongSide);
+  // WHY: BLAZINGTABLE_CULL_SERIAL=1 is a benchmark toggle, not a CLI flag: it keeps the
+  // WHY: Wave 2 serial staging (telemetry, then model start, then one decode per frame
+  // WHY: right before its inference) so an A/B run compares the two pipelines fairly.
+  bool cull_serial = false;
+  if (const char* s = std::getenv("BLAZINGTABLE_CULL_SERIAL"); s && s[0]) {
+    cull_serial = std::string(s) == "1";
+  }
+
+  if (!decisional) {
+    pipeline.mode = "telemetry_only";
+    res = bt::cull_images(targets, cull_ms);
+    pipeline.telemetry_ms = cull_ms;
+  } else {
+    bt::DecisionalEngine::Config cfg;
+    if (const char* md = std::getenv("BLAZINGTABLE_DECIDE_MODEL_DIR"); md && md[0]) cfg.model_dir = md;
+    auto& engine = bt::DecisionalEngine::shared();
+
+    if (cull_serial) {
+      pipeline.mode = "serial";
+      res = bt::cull_images(targets, cull_ms);
+      pipeline.telemetry_ms = cull_ms;
+      std::string serr;
+      const double t_start = now_ms();
+      if (!engine.start(cfg, serr)) {
+        std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", serr.c_str());
+        return kExitBackendUnavailable;
+      }
+      pipeline.model_start_ms = now_ms() - t_start;
+      for (size_t i = 0; i < res.size(); ++i) {
+        const bt::CullResult& r = res[i];
+        if (!r.ok) continue;
+        uint32_t thumb_edge = 0;
+        const std::string b64 = jpeg_thumb_base64(r.path, decisional_long_side, &thumb_edge);
+        if (b64.empty()) continue;
+        bt::DecisionRequest req;
+        std::string berr;
+        if (!decisional_request_for(r, b64, thumb_edge, fast_long_side, req, berr)) {
+          engine.stop();
+          std::fprintf(stderr, "error[DECISION_FAILED]: %s\n", berr.c_str());
+          return kExitFailure;
+        }
+        bt::DecisionOutcome outcome;
+        const double t_infer = now_ms();
+        const bool inferred = engine.infer(req, outcome);
+        pipeline.infer_total_ms += now_ms() - t_infer;
+        if (!inferred) {
+          engine.stop();
+          const bool missing = outcome.code == "MODEL_NOT_INSTALLED";
+          std::fprintf(stderr, "error[%s]: %s\n", outcome.code.c_str(), outcome.err.c_str());
+          return missing ? kExitBackendUnavailable : kExitFailure;
+        }
+        scores_by_path[r.path] = scores_from_log(outcome.log);
+      }
+      engine.stop();
+    } else {
+      pipeline.mode = "pipelined";
+      /// P21 Wave 3: the cold hs-decide-1-flash load/quantize must not sit behind the
+      /// RAW decode phase, so the helper spawns on its own thread while the frames are
+      /// decoded and measured on the Vision workers; the consumer then judges each
+      /// frame the moment it lands, overlapped with the remaining decodes.
+      std::string start_err;
+      std::atomic<bool> start_ok{false};
+      std::thread starter([&engine, &cfg, &start_err, &start_ok, &pipeline] {
+        const double t_start = now_ms();
+        start_ok.store(engine.start(cfg, start_err));
+        pipeline.model_start_ms = now_ms() - t_start;
+      });
+
+      ReadyQueue queue(2);
+      std::thread producer([&] {
+        bt::CullStreamOptions opts;
+        opts.thumb_long_side = decisional_long_side;
+        opts.on_ready = [&queue](size_t, const bt::CullResult& r, std::string b64, uint32_t edge) {
+          queue.push(ReadyFrame{r, std::move(b64), edge});
+        };
+        res = bt::cull_images_streaming(targets, opts, cull_ms);
+        queue.finish();
+      });
+
+      starter.join();
+      if (!start_ok.load()) {
+        // WHY: the decode workers must be released before the error path returns, so
+        // WHY: the queue is cancelled and the producer joined -- never a hung thread.
+        queue.cancel();
+        producer.join();
+        std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", start_err.c_str());
+        return kExitBackendUnavailable;
+      }
+
+      ReadyFrame frame;
+      while (queue.pop(frame)) {
+        const bt::CullResult& r = frame.result;
+        if (!r.ok || frame.thumb_b64.empty()) continue;
+        bt::DecisionRequest req;
+        std::string berr;
+        if (!decisional_request_for(r, frame.thumb_b64, frame.thumb_edge, fast_long_side, req,
+                                    berr)) {
+          queue.cancel();
+          producer.join();
+          engine.stop();
+          std::fprintf(stderr, "error[DECISION_FAILED]: %s\n", berr.c_str());
+          return kExitFailure;
+        }
+        bt::DecisionOutcome outcome;
+        const double t_infer = now_ms();
+        const bool inferred = engine.infer(req, outcome);
+        pipeline.infer_total_ms += now_ms() - t_infer;
+        if (!inferred) {
+          queue.cancel();
+          producer.join();
+          engine.stop();
+          const bool missing = outcome.code == "MODEL_NOT_INSTALLED";
+          std::fprintf(stderr, "error[%s]: %s\n", outcome.code.c_str(), outcome.err.c_str());
+          return missing ? kExitBackendUnavailable : kExitFailure;
+        }
+        scores_by_path[r.path] = scores_from_log(outcome.log);
+      }
+      producer.join();
+      pipeline.telemetry_ms = cull_ms;
+      engine.stop();
+    }
+  }
+
+  // WHY: the results are ranked by cull_score, so a score is looked up by path and
+  // WHY: never by the order a frame happened to finish in.
+  std::vector<bt::DecisionalCullScores> scores(res.size());
+  for (size_t i = 0; i < res.size(); ++i) {
+    auto it = scores_by_path.find(res[i].path);
+    if (it != scores_by_path.end()) scores[i] = it->second;
+  }
 
   std::vector<bt::CullTelemetryInput> frames;
   frames.reserve(res.size());
   for (const auto& r : res) frames.push_back(telemetry_input_from(r));
-
-  std::vector<bt::DecisionalCullScores> scores(res.size());
-  if (decisional) {
-    bt::DecisionalEngine::Config cfg;
-    if (const char* md = std::getenv("BLAZINGTABLE_DECIDE_MODEL_DIR"); md && md[0]) cfg.model_dir = md;
-    std::string serr;
-    auto& engine = bt::DecisionalEngine::shared();
-    if (!engine.start(cfg, serr)) {
-      std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", serr.c_str());
-      return kExitBackendUnavailable;
-    }
-    const uint32_t long_side = fast_long_side ? uint32_t(bt::DecisionalEngine::kFastLongSide)
-                                              : uint32_t(bt::DecisionalEngine::kDefaultLongSide);
-    for (size_t i = 0; i < res.size(); ++i) {
-      const bt::CullResult& r = res[i];
-      if (!r.ok) continue;
-      const std::string b64 = jpeg_thumb_base64(r.path, long_side);
-      if (b64.empty()) continue;
-      // WHY: the helper rejects an image asset no text names, so the state packet
-      // WHY: carries the same "frame-0" id the asset slot is registered under.
-      bt::DecisionRequestBuilder builder(decisional_state_json(r, "frame-0"));
-      builder.add_image_base64("frame-0", b64);
-      builder.set_fast(fast_long_side);
-      builder.set_long_side(int(long_side));
-      builder.add_noul("blur",
-                       "Is the photo blurred by camera shake or missed focus? Judge the image itself, "
-                       "not the telemetry.",
-                       "the photo has crisp focus and sharp detail",
-                       "the photo is soft, out of focus, or smeared by motion blur");
-      builder.add_score("keeper", "Rate the photo as a keeper for a client gallery on a 1 to 10 scale.",
-                        {"1 = reject", "2 = poor", "3 = below average", "4 = average", "5 = decent",
-                         "6 = good", "7 = strong", "8 = very good", "9 = excellent",
-                         "10 = portfolio-grade keeper"});
-      builder.add_noul("underexposed",
-                       "Is the photo underexposed by at least one stop (too dark, shadow detail crushed)?");
-      builder.add_noul("highlights_clipped",
-                       "Are the highlights clipped so that bright detail cannot be recovered?");
-      builder.add_noul("noisy", "Is the photo visibly noisy or grainy from high ISO?");
-      bt::DecisionRequest req;
-      std::string berr;
-      if (!builder.ok() || !builder.build(req, berr)) {
-        engine.stop();
-        std::fprintf(stderr, "error[DECISION_FAILED]: %s\n",
-                     builder.error().empty() ? berr.c_str() : builder.error().c_str());
-        return kExitFailure;
-      }
-      bt::DecisionOutcome outcome;
-      if (!engine.infer(req, outcome)) {
-        engine.stop();
-        const bool missing = outcome.code == "MODEL_NOT_INSTALLED";
-        std::fprintf(stderr, "error[%s]: %s\n", outcome.code.c_str(), outcome.err.c_str());
-        return missing ? kExitBackendUnavailable : kExitFailure;
-      }
-      scores[i] = scores_from_log(outcome.log);
-    }
-    engine.stop();
-  }
 
   const std::vector<bt::CullDecisionOutput> decisions =
       bt::evaluate_cull_policy(frames, scores, policy_opts);
@@ -692,7 +878,9 @@ int run_cull(int argc, char** argv) {
     }
   }
 
-  json_guard.write_json(bt::format_cull_report_json(res, cull_ms, decisions, policy_opts, extras));
+  pipeline.wall_ms = now_ms() - t_work0;
+  json_guard.write_json(
+      bt::format_cull_report_json(res, cull_ms, decisions, policy_opts, extras, &pipeline));
   json_guard.restore();
   if (!sidecar_err.empty()) {
     std::fprintf(stderr, "error[XMP_WRITE_FAILED]: %s\n", sidecar_err.c_str());

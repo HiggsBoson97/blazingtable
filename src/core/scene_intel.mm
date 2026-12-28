@@ -442,7 +442,71 @@ static float compute_frame_raw_sharpness(const std::vector<float>& luma, uint32_
   return 0.40f * center + 0.15f * (tl + tr + bl + br);
 }
 
-static CullResult analyze_one_cull(const std::string& path) {
+/// P21 Wave 3: JPEG (q=0.72, the quality the decisional helper thumbnail always
+/// used) of an RGBA8 buffer already in memory, shrunk to `long_side` on the long edge
+/// and never enlarged. `out_long_side` is the long edge the packet really carries.
+static std::string encode_rgba8_jpeg_base64(const uint8_t* rgba, uint32_t w, uint32_t h,
+                                            uint32_t long_side, uint32_t& out_long_side) {
+  out_long_side = 0;
+  std::string out;
+  if (!rgba || w == 0 || h == 0 || long_side == 0) return out;
+  @autoreleasepool {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) return out;
+    CGDataProviderRef prov =
+        CGDataProviderCreateWithData(nullptr, rgba, size_t(w) * h * 4, nullptr);
+    CGImageRef src = prov ? CGImageCreate(w, h, 8, 32, size_t(w) * 4, cs,
+                                          kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+                                          prov, nullptr, false, kCGRenderingIntentDefault)
+                          : nullptr;
+    if (prov) CGDataProviderRelease(prov);
+    if (!src) { CGColorSpaceRelease(cs); return out; }
+
+    CGImageRef packet = src;
+    CGContextRef ctx = nullptr;
+    const uint32_t long_edge = std::max(w, h);
+    if (long_edge > long_side) {
+      const double scale = double(long_side) / double(long_edge);
+      const uint32_t tw = std::max(1u, uint32_t(std::lround(double(w) * scale)));
+      const uint32_t th = std::max(1u, uint32_t(std::lround(double(h) * scale)));
+      ctx = CGBitmapContextCreate(nullptr, tw, th, 8, size_t(tw) * 4, cs,
+                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+      if (ctx) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, double(tw), double(th)), src);
+        CGImageRef shrunk = CGBitmapContextCreateImage(ctx);
+        if (shrunk) {
+          packet = shrunk;
+          out_long_side = std::max(tw, th);
+        }
+      }
+    } else {
+      out_long_side = long_edge;
+    }
+
+    NSMutableData* data = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, nullptr);
+    if (dest) {
+      NSDictionary* jopts = @{ (id)kCGImageDestinationLossyCompressionQuality : @0.72 };
+      CGImageDestinationAddImage(dest, packet, (__bridge CFDictionaryRef)jopts);
+      if (CGImageDestinationFinalize(dest)) {
+        out = std::string([[(NSData*)data base64EncodedStringWithOptions:0] UTF8String]);
+      }
+      CFRelease(dest);
+    }
+    if (packet != src) CGImageRelease(packet);
+    CGImageRelease(src);
+    if (ctx) CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+  }
+  if (out.empty()) out_long_side = 0;
+  return out;
+}
+
+static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_side = 0,
+                                   std::string* out_thumb_b64 = nullptr,
+                                   uint32_t* out_thumb_long_side = nullptr) {
   CullResult r;
   r.path = path;
   const double t0 = now_ms();
@@ -696,6 +760,14 @@ static CullResult analyze_one_cull(const std::string& path) {
   else if (!r.suspect_reasons.empty()) r.pick_flag = "review";
   else if (r.cull_score >= 75.0f) r.pick_flag = "pick";
   else r.pick_flag = "review";
+
+  /// P21 Wave 3: the decisional helper's JPEG is encoded from the preview buffer this
+  /// frame already decoded, so a cull never opens or decodes the RAW a second time.
+  if (thumb_long_side > 0 && out_thumb_b64 != nullptr) {
+    uint32_t edge = 0;
+    *out_thumb_b64 = encode_rgba8_jpeg_base64(rgba.data(), w, h, thumb_long_side, edge);
+    if (out_thumb_long_side != nullptr) *out_thumb_long_side = edge;
+  }
 
   r.wall_ms = now_ms() - t0;
   r.cpu_ms = thread_cpu_ms() - c0;
@@ -962,16 +1034,31 @@ static void populate_pipestate_from_look(const LookParams& p,
 
 }  // namespace
 
-std::vector<CullResult> cull_images(const std::vector<std::string>& paths, double& out_total_ms) {
+std::vector<CullResult> cull_images_streaming(const std::vector<std::string>& paths,
+                                              const CullStreamOptions& opts,
+                                              double& out_total_ms) {
   const double t0 = now_ms();
   std::vector<CullResult> results(paths.size());
   const size_t count = paths.size();
   auto* res_ptr = results.data();
   const auto* path_ptr = paths.data();
+  const CullStreamOptions* opts_ptr = &opts;
+  const uint32_t thumb_long_side = opts.thumb_long_side;
+  const bool wants_thumb = thumb_long_side > 0;
+  const bool wants_stream = static_cast<bool>(opts.on_ready);
 
   dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
     @autoreleasepool {
-      res_ptr[idx] = analyze_one_cull(path_ptr[idx]);
+      std::string thumb_b64;
+      uint32_t thumb_edge = 0;
+      res_ptr[idx] = analyze_one_cull(path_ptr[idx], thumb_long_side,
+                                      wants_thumb ? &thumb_b64 : nullptr,
+                                      wants_thumb ? &thumb_edge : nullptr);
+      /// P21 Wave 3: hand the frame to the consumer the instant its telemetry is ready,
+      /// so the model judges frame 0 while the remaining frames are still decoding.
+      if (wants_stream) {
+        opts_ptr->on_ready(idx, res_ptr[idx], std::move(thumb_b64), thumb_edge);
+      }
     }
   });
 
@@ -984,6 +1071,10 @@ std::vector<CullResult> cull_images(const std::vector<std::string>& paths, doubl
   });
   out_total_ms = now_ms() - t0;
   return results;
+}
+
+std::vector<CullResult> cull_images(const std::vector<std::string>& paths, double& out_total_ms) {
+  return cull_images_streaming(paths, CullStreamOptions{}, out_total_ms);
 }
 
 namespace {
@@ -1113,7 +1204,8 @@ std::string format_cull_json(const std::vector<CullResult>& results, double tota
 std::string format_cull_report_json(const std::vector<CullResult>& results, double total_ms,
                                     const std::vector<CullDecisionOutput>& decisions,
                                     const CullPolicyOptions& opts,
-                                    const std::map<std::string, CullFrameExtras>& extras_by_path) {
+                                    const std::map<std::string, CullFrameExtras>& extras_by_path,
+                                    const CullPipelineStats* pipeline) {
   int picks = 0, reviews = 0, rejects = 0, unresolved_cnt = 0, hybrid = 0;
   for (const auto& d : decisions) {
     if (d.flag == "pick") ++picks;
@@ -1153,8 +1245,22 @@ std::string format_cull_report_json(const std::vector<CullResult>& results, doub
      << "  \"summary\": {\"picks\": " << legacy_picks << ", \"reviews\": " << legacy_reviews
      << ", \"rejects\": " << legacy_rejects << "},\n"
      << "  \"policy_summary\": {\"picks\": " << picks << ", \"reviews\": " << reviews
-     << ", \"rejects\": " << rejects << ", \"unresolved\": " << unresolved_cnt << "},\n"
-     << "  \"items\": [\n";
+     << ", \"rejects\": " << rejects << ", \"unresolved\": " << unresolved_cnt << "},\n";
+  if (pipeline != nullptr) {
+    /// P21 Wave 3: measured throughput of the pipeline that produced this report. Fixed
+    /// key set and fixed precision so an A/B comparison needs no schema guessing.
+    const double wall_ms = std::max(0.0, pipeline->wall_ms);
+    const double photos_per_sec =
+       wall_ms > 0.0 ? double(results.size()) * 1000.0 / wall_ms : 0.0;
+    os << "  \"pipeline\": {\"mode\": \"" << json_escape(pipeline->mode) << "\""
+      << ", \"count\": " << results.size()
+      << ", \"telemetry_ms\": " << pipeline->telemetry_ms
+      << ", \"model_start_ms\": " << pipeline->model_start_ms
+      << ", \"infer_total_ms\": " << pipeline->infer_total_ms
+      << ", \"wall_ms\": " << wall_ms
+      << ", \"photos_per_sec\": " << photos_per_sec << "},\n";
+  }
+  os << "  \"items\": [\n";
   for (size_t i = 0; i < results.size(); ++i) {
     if (i) os << ",\n";
     const CullDecisionOutput* decision = nullptr;
