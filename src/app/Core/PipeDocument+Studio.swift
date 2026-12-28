@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// MARK: - Studio Kernel Sync (single source of truth for history, branches & the AI Edit Ledger)
 ///
@@ -33,6 +34,129 @@ public struct StudioRefreshResult: Equatable, Sendable {
 
     /// True only when every read in this pass succeeded.
     public var succeeded: Bool { error == nil && branchesLoaded && ledgerLoaded && verificationLoaded }
+}
+
+/// MARK: - Decisional Residency (P23-C)
+
+/// Honest, UI-readable residency state of the process-wide `hs-decide-1-flash` resident helper.
+/// There is no "pretend" case: a missing bundle is `.notInstalled` with the exact install command,
+/// never a text heuristic and never a banned substitute model.
+public enum DecisionalWarmState: Equatable, Sendable {
+    /// Nothing has asked for the model yet.
+    case idle
+    /// The kernel is starting the resident helper and loading the MX weights off the main thread.
+    case warming
+    /// Running, resident and ready to infer.
+    case warm
+    /// Resident but held by the cooperative render-pause gate while the UI scrubs.
+    case paused
+    /// `[MODEL_NOT_INSTALLED]`: the model bundle or its MLX runtime is absent.
+    case notInstalled
+    /// Any other kernel failure; the message is the kernel's own description.
+    case error(String)
+
+    /// Short badge text for the shoot / survey chrome.
+    public var badgeText: String {
+        switch self {
+        case .idle: return "decisional idle"
+        case .warming: return "decisional warming"
+        case .warm: return "decisional warm"
+        case .paused: return "decisional paused"
+        case .notInstalled: return "decisional not installed"
+        case .error: return "decisional error"
+        }
+    }
+
+    /// True only while the model can actually answer.
+    public var isReady: Bool { self == .warm }
+}
+
+/// P23-C — process-wide residency coordinator for `hs-decide-1-flash`.
+/// WHY: the Studio Kernel owns ONE resident helper per process (`DecisionalEngine::shared()`), so
+/// WHY: residency is a process singleton and `PipeDocument` only projects it for the UI; a document
+/// WHY: open/close can never start, reload or evict another document's weights.
+@MainActor
+@Observable
+public final class DecisionalResidency {
+    public static let shared = DecisionalResidency()
+
+    public private(set) var state: DecisionalWarmState = .idle
+    /// Exact install command shown while the model bundle is absent; nil in every other state.
+    public private(set) var installHint: String?
+
+    /// WHY: a cold start is one-shot work per session, so a second trigger must reuse it instead of
+    /// WHY: racing a second `bt_studio_decisional_warm()` on the same helper.
+    private var coldStartInFlight = false
+
+    private init() {}
+
+    /// Starts the resident helper and loads the weights OFF the main thread.
+    /// WHY: the cold start blocks on MLX weight load, so it may never touch the 120 Hz render thread
+    /// WHY: or app launch; the state flips to `.warming` first so the badge stays honest meanwhile.
+    public func warm(using studio: StudioKernelClient) {
+        guard !coldStartInFlight else { return }
+        if let status = studio.decisionalStatus(), status.resident {
+            installHint = nil
+            state = status.pausedForScrub ? .paused : .warm
+            return
+        }
+        coldStartInFlight = true
+        installHint = nil
+        state = .warming
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                try studio.decisionalWarm()
+                await self?.finishWarm(studio)
+            } catch {
+                await self?.finishFailure(error)
+            }
+        }
+    }
+
+    /// Mirrors the cooperative render-pause gate onto the resident helper, keeping `.paused` honest.
+    public func syncScrubbing(_ active: Bool, using studio: StudioKernelClient) {
+        guard studio.setDecisionalScrubbing(active) else { return }
+        switch state {
+        case .warm where active: state = .paused
+        case .paused where !active: state = .warm
+        default: break
+        }
+    }
+
+    /// Releases the resident MX weights without blocking the caller (helper process stays alive, so
+    /// the next warm reloads instead of respawning). `.warming` is left alone: it owns the helper.
+    public func evict(using studio: StudioKernelClient) {
+        guard state == .warm || state == .paused else { return }
+        state = .idle
+        installHint = nil
+        Task.detached(priority: .utility) {
+            _ = try? studio.decisionalEvict()
+        }
+    }
+
+    private func finishWarm(_ studio: StudioKernelClient) {
+        coldStartInFlight = false
+        installHint = nil
+        // WHY: a helper held by the scrub gate is reported as `.paused`, never as ready to infer.
+        let status = studio.decisionalStatus()
+        state = status?.pausedForScrub == true ? .paused : .warm
+    }
+
+    private func finishFailure(_ error: Error) {
+        coldStartInFlight = false
+        if let kernelError = error as? StudioKernelError, kernelError.isModelNotInstalled {
+            // WHY: never fall back to a banned model or a text heuristic — surface the install hint.
+            state = .notInstalled
+            installHint = StudioKernelClient.decisionalInstallCommand
+        } else {
+            state = .error(Self.message(of: error))
+            installHint = nil
+        }
+    }
+
+    private static func message(of error: Error) -> String {
+        (error as? StudioKernelError)?.description ?? error.localizedDescription
+    }
 }
 
 @MainActor
@@ -408,5 +532,38 @@ extension PipeDocument {
     public var studioViewOptions: StudioViewOptions {
         StudioViewOptions(edr: edrEnabled, zebras: clippingZebras, softProof: false,
                           softProofColorSpace: softProofCS, zoom: Float(zoomScale))
+    }
+
+    /// MARK: Decisional Residency (P23-C)
+
+    /// Honest, UI-readable residency state of `hs-decide-1-flash`
+    /// (`idle | warming | warm | paused | notInstalled | error(String)`). Projected from the
+    /// process-wide coordinator because the kernel owns exactly one resident helper per process.
+    public var decisionalWarmState: DecisionalWarmState { DecisionalResidency.shared.state }
+
+    /// Exact install command to surface while the model bundle is absent; nil in every other state.
+    public var decisionalInstallHint: String? { DecisionalResidency.shared.installHint }
+
+    /// Starts `hs-decide-1-flash` residency off the main thread when Survey Mode / shoot culling opens.
+    /// WHY: never blocks the 120 Hz UI thread or app launch, and is a no-op while a cold start runs.
+    public func warmDecisionalModel() {
+        guard let studio else { return }
+        DecisionalResidency.shared.warm(using: studio)
+    }
+
+    /// Mirrors the cooperative render-pause gate onto the Studio Kernel's decisional helper.
+    /// WHY: the gate is process-global while holders are per document, so this pushes the union truth
+    /// WHY: (`PipeDocument.interactiveScrubbingActive`): one gesture's release can never resume MLX
+    /// WHY: under another document's or another holder's live drag.
+    public func syncDecisionalScrubbing() {
+        guard let studio else { return }
+        let active = isInteractiveScrubbing || PipeDocument.interactiveScrubbingActive
+        DecisionalResidency.shared.syncScrubbing(active, using: studio)
+    }
+
+    /// Releases the resident MX weights without blocking exit or the UI thread.
+    public func releaseDecisionalModel() {
+        guard let studio else { return }
+        DecisionalResidency.shared.evict(using: studio)
     }
 }

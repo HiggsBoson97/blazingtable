@@ -77,6 +77,13 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     /// WHY: is folded back by bt_wait_for_drawable_completion() on the final non-interactive frame.
     public var interactiveScrubbing: Bool = false
     private var pendingAsyncDrawable = false
+    /// WHY: P22 advisory #1 — the drained async slot folds ONLY nan/inf/gpu_ms into the caller's
+    /// WHY: struct (bt_capi.h R2 #8), so the drain must be seeded from the last frame whose telemetry
+    /// WHY: was actually published instead of a zeroed bt_stats_c().
+    private var lastCommittedStats: bt_stats_c?
+    /// Commit-time telemetry of the interactive frame that owns the async slot, so a canvas that has
+    /// only scrubbed since the RAW loaded still has real geometry to seed the drain from.
+    private var pendingAsyncStats: bt_stats_c?
     public private(set) var lastDrawableError: String?
     /// Reports an async drawable frame that failed when it was drained.
     public var onDrawableError: ((String) -> Void)?
@@ -344,6 +351,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
         if renderOriginalOnly || isHoldingOriginal || compareMode == .holdOriginal {
             if bt_render_original_to_texture(eng, dstPtr, &stats) {
                 drawable.present()
+                lastCommittedStats = stats
                 if !renderOriginalOnly {
                     onStats?(stats)
                 }
@@ -356,6 +364,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             if splitPx >= dstTex.width {
                 if bt_render_original_to_texture(eng, dstPtr, &stats) {
                     drawable.present()
+                    lastCommittedStats = stats
                     onStats?(stats)
                 }
                 return
@@ -385,12 +394,14 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
                     blit.endEncoding()
                     cb.present(drawable)
                     cb.commit()
+                    lastCommittedStats = stats
                     onStats?(stats)
                     return
                 }
             }
 
             drawable.present()
+            lastCommittedStats = stats
             onStats?(stats)
             return
         }
@@ -401,6 +412,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             // WHY: here — the drained slot publishes the authoritative nan/inf/gpu_ms (bt_capi.h).
             if bt_render_to_texture_async(eng, dstPtr, &stats) {
                 pendingAsyncDrawable = true
+                pendingAsyncStats = stats
                 drawable.present()
             }
             return
@@ -408,6 +420,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
 
         if bt_render_to_texture(eng, dstPtr, &stats) {
             drawable.present()
+            lastCommittedStats = stats
             onStats?(stats)
         }
     }
@@ -417,7 +430,13 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     private func drainPendingDrawable(eng: OpaquePointer) {
         guard pendingAsyncDrawable else { return }
         pendingAsyncDrawable = false
-        var drainStats = bt_stats_c()
+        let pendingStats = pendingAsyncStats
+        pendingAsyncStats = nil
+        // WHY: P22 advisory #1 — bt_wait_for_drawable_completion() folds ONLY nan/inf/gpu_ms into the
+        // WHY: caller's struct (R2 #8, bt_capi.h), so a fresh zeroed bt_stats_c() here would publish a
+        // WHY: fake frame with 0 geometry, 0 dispatches and 0 wall_ms. Seed from the last known frame.
+        let seed = lastCommittedStats ?? pendingStats
+        var drainStats = seed ?? bt_stats_c()
         var errBuf = [CChar](repeating: 0, count: 512)
         guard bt_wait_for_drawable_completion(eng, &drainStats, &errBuf, Int32(errBuf.count)) else {
             let message = PipeDocument.decodeCBuffer(errBuf)
@@ -425,6 +444,12 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             onDrawableError?(message)
             return
         }
+        // WHY: with no known frame, or when the slot had nothing to fold, there is no honest telemetry
+        // WHY: to publish — a zeroed struct must never reach onStats / document.refreshHistogram().
+        guard let seed,
+              drainStats.nan_count != seed.nan_count || drainStats.inf_count != seed.inf_count
+                  || drainStats.gpu_ms != seed.gpu_ms else { return }
+        lastCommittedStats = drainStats
         // WHY: the drained slot owns the last interactive frame's telemetry, so it is published once
         // WHY: the GPU has actually completed that frame.
         onStats?(drainStats)
@@ -463,6 +488,7 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             drainPendingDrawable(eng: eng)
         }
         pendingAsyncDrawable = false
+        pendingAsyncStats = nil
         interactiveScrubbing = false
     }
 
@@ -657,9 +683,11 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         view.onDirectScrub = { dx, dy, ended in
             if ended {
                 document.endInteractiveScrubbing(directHolder)
+                document.syncDecisionalScrubbing()
                 document.endCoalescedEdit()
             } else {
                 document.beginInteractiveScrubbing(directHolder)
+                document.syncDecisionalScrubbing()
                 document.beginCoalescedEdit()
                 let curExp = document.paramDouble(op: "exposure", key: "exposure", fallback: 0.0)
                 let curContrast = document.paramDouble(op: "colorbalancergb", key: "contrast", fallback: 0.08)
@@ -672,9 +700,11 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         view.onSpeedEditGesture = { began in
             if began {
                 document.beginInteractiveScrubbing(speedHolder)
+                document.syncDecisionalScrubbing()
                 document.beginCoalescedEdit()
             } else {
                 document.endInteractiveScrubbing(speedHolder)
+                document.syncDecisionalScrubbing()
                 document.endCoalescedEdit()
             }
         }
@@ -1093,6 +1123,7 @@ private struct CropStraightenOverlay: View {
         guard !cropDragActive else { return }
         cropDragActive = true
         doc.beginInteractiveScrubbing(cropDragHolder)
+        doc.syncDecisionalScrubbing()
         doc.beginCoalescedEdit()
     }
 
@@ -1100,6 +1131,7 @@ private struct CropStraightenOverlay: View {
         guard cropDragActive else { return }
         cropDragActive = false
         doc.endInteractiveScrubbing(cropDragHolder)
+        doc.syncDecisionalScrubbing()
         doc.endCoalescedEdit()
     }
 
@@ -1107,6 +1139,7 @@ private struct CropStraightenOverlay: View {
         guard !straightenDragActive else { return }
         straightenDragActive = true
         doc.beginInteractiveScrubbing(straightenHolder)
+        doc.syncDecisionalScrubbing()
         doc.beginCoalescedEdit()
     }
 
@@ -1114,6 +1147,7 @@ private struct CropStraightenOverlay: View {
         guard straightenDragActive else { return }
         straightenDragActive = false
         doc.endInteractiveScrubbing(straightenHolder)
+        doc.syncDecisionalScrubbing()
         doc.endCoalescedEdit()
     }
 
@@ -1133,6 +1167,7 @@ private struct CropStraightenOverlay: View {
             wasEditing = true
             doc.endInteractiveScrubbing(straightenHolder)
         }
+        if wasEditing { doc.syncDecisionalScrubbing() }
         if wasEditing { doc.endCoalescedEdit() }
     }
 
