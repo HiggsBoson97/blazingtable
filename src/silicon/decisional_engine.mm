@@ -513,6 +513,7 @@ void DecisionalEngine::Helper::read_lines(int fd, bool is_stdout, pid_t child) {
       std::lock_guard<std::mutex> lock(mutex);
       if (is_stdout) {
         lines.push_back(std::move(line));
+        cv.notify_all();
       } else {
         stderr_tail += line;
         stderr_tail.push_back('\n');
