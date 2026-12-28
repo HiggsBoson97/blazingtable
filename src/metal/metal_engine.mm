@@ -1089,7 +1089,9 @@ bool MetalEngine::apply_async_drawable_slot(PipeStats* out_stats, std::string& e
   return true;
 }
 
-bool MetalEngine::wait_for_drawable_completion(PipeStats* out_stats, std::string& err) {
+bool MetalEngine::wait_for_drawable_completion(PipeStats* out_stats, std::string& err,
+                                               bool* out_had_frame) {
+  if (out_had_frame) *out_had_frame = false;
   if (!async_drawable_slot_ || !drawable_gate_) return true;
   // WHY: the gate is free only once the frame's completion handler has published its slot, so
   // WHY: acquiring it is the host wait; releasing it immediately keeps the engine drainable.
@@ -1097,7 +1099,17 @@ bool MetalEngine::wait_for_drawable_completion(PipeStats* out_stats, std::string
   const bool ok = apply_async_drawable_slot(out_stats, err);
   async_drawable_slot_.reset();
   dispatch_semaphore_signal(drawable_gate_);
+  if (out_had_frame) *out_had_frame = true;
   return ok;
+}
+
+void MetalEngine::drain_async_drawable_slot() {
+  if (!async_drawable_slot_) return;
+  std::string drain_err;
+  // WHY: a failed in-flight frame invalidates the cache on its own and the caller invalidates it
+  // WHY: too, so the drain exists purely for ordering: the frame must finish before its RAW
+  // WHY: buffers, caches and generation counter are swapped out from under it.
+  wait_for_drawable_completion(nullptr, drain_err);
 }
 
 const void* MetalEngine::output_pixels() const { return buf_out_pack_ ? buf_out_pack_.contents : nullptr; }
