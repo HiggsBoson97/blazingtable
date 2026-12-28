@@ -872,6 +872,138 @@ std::string ModelManager::default_mlx_python() {
   return {};
 }
 
+static std::string as_existing_path(const std::string& p) {
+  std::error_code ec;
+  if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(fs::path(p), ec).string();
+  return p;
+}
+
+const std::vector<std::string>& ModelManager::mlx_runtime_modules() {
+  static const std::vector<std::string> kModules = {"mlx", "mlx_vlm", "transformers", "PIL", "numpy"};
+  return kModules;
+}
+
+const std::vector<std::string>& ModelManager::mlx_runtime_packages() {
+  static const std::vector<std::string> kPackages = {"mlx", "mlx-vlm", "transformers", "pillow", "numpy"};
+  return kPackages;
+}
+
+std::string ModelManager::mlx_venv_dir(const std::string& dir_override) {
+  if (const char* env_v = std::getenv("BLAZINGTABLE_MLX_VENV"); env_v && env_v[0]) return env_v;
+  if (!dir_override.empty()) {
+    // WHY: a clean --dir override owns its sibling venv, but a parent that is the filesystem root
+    // WHY: (or unresolvable) is never written into, so the packaged HOME venv stays the fallback.
+    std::error_code ec;
+    fs::path root(dir_override);
+    if (root.is_relative()) root = fs::absolute(root, ec);
+    const fs::path parent = root.has_parent_path() ? root.parent_path() : fs::path();
+    if (!parent.empty() && parent.string() != parent.root_path().string()) {
+      return (parent / "mlx-venv").string();
+    }
+  }
+  if (const char* home = std::getenv("HOME"); home && home[0]) {
+    return (fs::path(home) / ".local" / "share" / "blazingtable" / "mlx-venv").string();
+  }
+  return "/tmp/blazingtable/mlx-venv";
+}
+
+std::string ModelManager::resolve_mlx_python(const std::string& explicit_python,
+                                             const std::string& dir_override) {
+  if (!explicit_python.empty()) return as_existing_path(explicit_python);
+  if (const char* env_py = std::getenv("BLAZINGTABLE_DECIDE_PYTHON"); env_py && env_py[0]) {
+    return as_existing_path(env_py);
+  }
+  if (!dir_override.empty()) {
+    std::error_code ec;
+    const fs::path candidate = fs::path(mlx_venv_dir(dir_override)) / "bin" / "python";
+    if (fs::is_regular_file(candidate, ec)) return fs::weakly_canonical(candidate, ec).string();
+  }
+  return default_mlx_python();
+}
+
+// WHY: an interpreter that exists but lacks mlx / mlx-vlm would install weights the helper can
+// WHY: never serve, so the runtime is probed by real imports instead of trusted by path.
+static const char* kMlxProbeScript =
+    "import importlib.util, sys\n"
+    "missing = []\n"
+    "for name in sys.argv[1:]:\n"
+    "    try:\n"
+    "        spec = importlib.util.find_spec(name)\n"
+    "    except Exception:\n"
+    "        spec = None\n"
+    "    if spec is None:\n"
+    "        missing.append(name)\n"
+    "sys.stdout.write('MLX_PROBE_MISSING=' + ','.join(missing) + '\\n')\n";
+
+static std::string pip_name_for_module(const std::string& module) {
+  if (module == "mlx_vlm") return "mlx-vlm";
+  if (module == "PIL") return "pillow";
+  return module;
+}
+
+static std::vector<std::string> split_csv(const std::string& s) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char c : s) {
+    if (c == ',') {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+    } else if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+      cur.push_back(c);
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+
+bool ModelManager::probe_mlx_runtime(const std::string& python,
+                                     std::vector<std::string>& missing_modules,
+                                     std::string& err) {
+  missing_modules.clear();
+  if (python.empty()) {
+    err = "[MLX_RUNTIME_MISSING] No MLX Python interpreter resolved.";
+    return false;
+  }
+  std::error_code ec;
+  if (python.find('/') != std::string::npos && !fs::is_regular_file(python, ec)) {
+    err = "[MLX_RUNTIME_MISSING] MLX Python interpreter '" + python + "' does not exist.";
+    return false;
+  }
+  std::vector<std::string> args = {"-c", kMlxProbeScript};
+  for (const auto& m : mlx_runtime_modules()) args.push_back(m);
+  std::string out;
+  int rc = -1;
+  std::string launch_err;
+  if (!run_subprocess(python, args, out, rc, launch_err)) {
+    err = "[MLX_RUNTIME_MISSING] Cannot run MLX Python interpreter '" + python + "': " + launch_err;
+    return false;
+  }
+  const std::string marker = "MLX_PROBE_MISSING=";
+  const size_t pos = out.find(marker);
+  if (rc != 0 || pos == std::string::npos) {
+    err = "[MLX_RUNTIME_INVALID] MLX Python interpreter '" + python + "' failed the import probe (exit " +
+          std::to_string(rc) + "): " + out;
+    return false;
+  }
+  std::string line = out.substr(pos + marker.size());
+  const size_t nl = line.find('\n');
+  if (nl != std::string::npos) line = line.substr(0, nl);
+  missing_modules = split_csv(line);
+  if (missing_modules.empty()) return true;
+  std::string mods;
+  std::string pkgs;
+  for (const auto& m : missing_modules) {
+    if (!mods.empty()) mods += ", ";
+    mods += m;
+    if (!pkgs.empty()) pkgs += " ";
+    pkgs += pip_name_for_module(m);
+  }
+  err = "[MLX_RUNTIME_INCOMPLETE] MLX Python interpreter '" + python +
+        "' is missing required modules: " + mods +
+        ". Install them with: '" + python + "' -m pip install " + pkgs;
+  return false;
+}
+
 std::string ModelManager::format_model_not_installed_error(const std::string& model_id,
                                                            const std::string& task,
                                                            const std::string& models_dir) {
@@ -976,9 +1108,11 @@ bool ModelManager::resolve_compiled_model(const std::string& model_id,
   return true;
 }
 
-ModelListReport ModelManager::list_models(const std::string& dir_override) {
+ModelListReport ModelManager::list_models(const std::string& dir_override,
+                                          const std::string& python_override) {
   ModelListReport report;
   report.models_dir = dir_override.empty() ? default_models_dir() : dir_override;
+  report.mlx_python = resolve_mlx_python(python_override, dir_override);
 
   const ManifestContext ctx = load_manifest_context(fs::path(report.models_dir));
   for (const auto& spec : canonical_models()) {
@@ -990,9 +1124,11 @@ ModelListReport ModelManager::list_models(const std::string& dir_override) {
 }
 
 ModelVerifyReport ModelManager::verify_models(const std::string& model_filter,
-                                              const std::string& dir_override) {
+                                              const std::string& dir_override,
+                                              const std::string& python_override) {
   ModelVerifyReport report;
   report.models_dir = dir_override.empty() ? default_models_dir() : dir_override;
+  report.mlx_python = resolve_mlx_python(python_override, dir_override);
 
   const bool all = model_filter.empty() || model_filter == "all";
   if (!all && !find_canonical_model(model_filter)) {
@@ -1018,41 +1154,85 @@ ModelVerifyReport ModelManager::verify_models(const std::string& model_filter,
   return report;
 }
 
-bool ModelManager::install_models(const std::string& model_filter,
-                                  const std::string& dir_override,
-                                  const std::string& cache_dir,
-                                  const std::string& converter_python,
-                                  std::string& log_out,
-                                  std::string& err) {
+// WHY: the download / digest / manifest body runs unchanged for real installs; the MLX runtime
+// WHY: preflight, venv bootstrap and the --dry-run plan live in ModelManager::install_models.
+// WHY: hs-decide-1-flash needs a Python runtime the installer can hand to the resident helper,
+// WHY: so one command leaves a working mlx-venv instead of failing on a missing interpreter.
+static bool bootstrap_mlx_venv(const std::string& venv_dir,
+                               const std::string& venv_python,
+                               std::ostringstream& log,
+                               std::string& err) {
+  const fs::path vdir(venv_dir);
+  std::error_code ec;
+  fs::create_directories(vdir.parent_path(), ec);
+  if (ec) {
+    err = "[MLX_VENV_BOOTSTRAP_FAILED] Cannot create " + vdir.parent_path().string() + ": " + ec.message();
+    return false;
+  }
+  std::string bootstrap_py = "python3";
+  if (const char* env_bp = std::getenv("BLAZINGTABLE_BOOTSTRAP_PYTHON"); env_bp && env_bp[0]) {
+    bootstrap_py = env_bp;
+  }
+  log << "[mlx] Creating venv: " << bootstrap_py << " -m venv " << venv_dir << "\n";
+  std::string out;
+  int rc = -1;
+  if (!run_subprocess(bootstrap_py, {"-m", "venv", venv_dir}, out, rc, err)) {
+    err = "[MLX_VENV_BOOTSTRAP_FAILED] " + err;
+    return false;
+  }
+  if (rc != 0) {
+    err = "[MLX_VENV_BOOTSTRAP_FAILED] '" + bootstrap_py + " -m venv " + venv_dir + "' exited " +
+          std::to_string(rc) + ": " + out;
+    return false;
+  }
+  if (!fs::is_regular_file(venv_python, ec)) {
+    err = "[MLX_VENV_BOOTSTRAP_FAILED] venv interpreter missing after creation: " + venv_python;
+    return false;
+  }
+  std::vector<std::string> pip_args = {"-m", "pip", "install", "--disable-pip-version-check", "--no-input"};
+  log << "[mlx] Installing runtime packages: " << venv_python;
+  for (const auto& pkg : ModelManager::mlx_runtime_packages()) {
+    pip_args.push_back(pkg);
+    log << " " << pkg;
+  }
+  log << "\n";
+  out.clear();
+  rc = -1;
+  if (!run_subprocess(venv_python, pip_args, out, rc, err)) {
+    err = "[MLX_VENV_BOOTSTRAP_FAILED] " + err;
+    return false;
+  }
+  if (rc != 0) {
+    err = "[MLX_VENV_BOOTSTRAP_FAILED] '" + venv_python + " -m pip install' exited " +
+          std::to_string(rc) + ": " + out;
+    return false;
+  }
+  log << "[mlx] Installed runtime packages into " << venv_dir << "\n";
+  return true;
+}
+
+static bool install_models_core(const std::string& model_filter,
+                                const std::string& dir_override,
+                                const std::string& cache_dir,
+                                const std::string& converter_python,
+                                std::string& log_out,
+                                std::string& err) {
   std::ostringstream log;
-  const std::string root_str = dir_override.empty() ? default_models_dir() : dir_override;
+  const std::string root_str = dir_override.empty() ? ModelManager::default_models_dir() : dir_override;
   const fs::path root(root_str);
   const fs::path cache(cache_dir);
   const bool all = model_filter.empty() || model_filter == "all";
 
   std::vector<const CanonicalModelSpec*> targets;
   if (all) {
-    for (const auto& m : canonical_models()) targets.push_back(&m);
+    for (const auto& m : ModelManager::canonical_models()) targets.push_back(&m);
   } else {
-    const CanonicalModelSpec* spec = find_canonical_model(model_filter);
+    const CanonicalModelSpec* spec = ModelManager::find_canonical_model(model_filter);
     if (!spec) {
       err = "Unknown model id '" + model_filter + "'";
       return false;
     }
     targets.push_back(spec);
-  }
-
-  // WHY: the MLX decisional model is served by a Python interpreter with mlx + mlx-vlm;
-  // WHY: installing its weights without that runtime would be a silent no-op at inference time.
-  for (const CanonicalModelSpec* spec : targets) {
-    if (spec->backend != "mlx-q8") continue;
-    if (default_mlx_python().empty()) {
-      err = "MLX runtime missing for '" + spec->id +
-            "': no interpreter at $HOME/.local/share/blazingtable/mlx-venv/bin/python and "
-            "BLAZINGTABLE_DECIDE_PYTHON is unset. Create the venv with mlx, mlx-vlm, transformers, "
-            "pillow and numpy, or install only CoreML models with --model <id>.";
-      return false;
-    }
   }
 
   std::error_code ec;
@@ -1281,7 +1461,7 @@ bool ModelManager::install_models(const std::string& model_filter,
           return false;
         }
         std::string hex, herr;
-        if (sha256_file(dst_e.string(), hex, herr)) {
+        if (ModelManager::sha256_file(dst_e.string(), hex, herr)) {
           artifact_hashes[entry] = hex;
         }
       }
@@ -1319,8 +1499,132 @@ bool ModelManager::install_models(const std::string& model_filter,
   return true;
 }
 
-std::string format_models_list_json(const std::string& dir_override) {
-  const ModelListReport rep = ModelManager::list_models(dir_override);
+bool ModelManager::install_models(const std::string& model_filter,
+                                  const ModelInstallOptions& options,
+                                  ModelInstallReport& report) {
+  report = ModelInstallReport{};
+  report.dry_run = options.dry_run;
+  report.skip_venv = options.skip_venv;
+  report.models_dir = options.dir_override.empty() ? default_models_dir() : options.dir_override;
+  report.mlx_venv_dir = mlx_venv_dir(options.dir_override);
+  report.mlx_python = resolve_mlx_python(options.python_override, options.dir_override);
+  report.install_cmd = "blazingtable models install --model " + model_filter;
+  if (!options.dir_override.empty()) report.install_cmd += " --dir " + options.dir_override;
+  if (options.dry_run) report.install_cmd += " --dry-run";
+  if (options.skip_venv) report.install_cmd += " --skip-venv";
+  const std::string venv_python = (fs::path(report.mlx_venv_dir) / "bin" / "python").string();
+  report.venv_bootstrap_cmd = "python3 -m venv " + report.mlx_venv_dir + " && " + venv_python + " -m pip install";
+  for (const auto& pkg : mlx_runtime_packages()) report.venv_bootstrap_cmd += " " + pkg;
+
+  const bool all = model_filter.empty() || model_filter == "all";
+  std::vector<const CanonicalModelSpec*> targets;
+  if (all) {
+    for (const auto& m : canonical_models()) targets.push_back(&m);
+  } else {
+    const CanonicalModelSpec* spec = find_canonical_model(model_filter);
+    if (!spec) {
+      report.error = "Unknown model id '" + model_filter + "'";
+      return false;
+    }
+    targets.push_back(spec);
+  }
+  bool mlx_target = false;
+  for (const CanonicalModelSpec* spec : targets) {
+    if (spec->backend == "mlx-q8") mlx_target = true;
+  }
+
+  auto append_download_plan = [&](std::ostringstream& os) {
+    for (const CanonicalModelSpec* spec : targets) {
+      const ModelInstallRecipe* recipe = find_recipe(spec->id);
+      if (!recipe) {
+        os << "[" << spec->id << "] no install recipe found\n";
+        continue;
+      }
+      if (recipe->uses_converter) os << "[" << spec->id << "] would download " << recipe->raw_weight_url << "\n";
+      for (const auto& pkg : recipe->packages) {
+        for (const auto& blob : pkg.files) {
+          os << "[" << spec->id << "] would download " << blob.url << "\n";
+        }
+      }
+      for (const auto& aux : recipe->aux_files) {
+        os << "[" << spec->id << "] would download " << aux.url << "\n";
+      }
+    }
+    os << "would write manifest: " << (fs::path(report.models_dir) / "manifest.json").string() << "\n";
+  };
+
+  if (options.dry_run) {
+    std::ostringstream plan;
+    plan << "dry-run: no network, no disk writes\n";
+    plan << "mlx-venv: " << report.mlx_venv_dir << "\n";
+    if (!mlx_target) {
+      plan << "mlx: not needed (no MLX model in this install)\n";
+    } else if (options.skip_venv) {
+      plan << "mlx: --skip-venv, pinned weights only, runtime validation skipped\n";
+    } else if (report.mlx_python.empty()) {
+      plan << "mlx: would run " << report.venv_bootstrap_cmd << "\n";
+    } else {
+      plan << "mlx: would probe " << report.mlx_python << " for modules:";
+      for (const auto& m : mlx_runtime_modules()) plan << " " << m;
+      plan << "\n";
+    }
+    append_download_plan(plan);
+    report.log = plan.str();
+    std::istringstream lines(report.log);
+    std::string row;
+    while (std::getline(lines, row)) {
+      if (!row.empty()) report.planned.push_back(row);
+    }
+    report.ok = true;
+    return true;
+  }
+
+  std::ostringstream pre;
+  if (mlx_target) {
+    if (options.skip_venv) {
+      pre << "[mlx] --skip-venv: installing pinned weights only; venv at " << report.mlx_venv_dir
+          << " is left untouched\n";
+      if (!report.mlx_python.empty()) {
+        std::vector<std::string> missing;
+        std::string probe_err;
+        if (!probe_mlx_runtime(report.mlx_python, missing, probe_err)) {
+          pre << "[mlx] warning: " << probe_err << "\n";
+        }
+      }
+    } else if (!report.mlx_python.empty()) {
+      std::vector<std::string> missing;
+      if (!probe_mlx_runtime(report.mlx_python, missing, report.error)) {
+        report.log = pre.str();
+        return false;
+      }
+      pre << "[mlx] Runtime OK: " << report.mlx_python << "\n";
+    } else {
+      if (!bootstrap_mlx_venv(report.mlx_venv_dir, venv_python, pre, report.error)) {
+        report.log = pre.str();
+        return false;
+      }
+      report.mlx_python = as_existing_path(venv_python);
+      report.venv_bootstrapped = true;
+      std::vector<std::string> missing;
+      if (!probe_mlx_runtime(report.mlx_python, missing, report.error)) {
+        report.log = pre.str();
+        return false;
+      }
+      pre << "[mlx] Runtime OK: " << report.mlx_python << "\n";
+    }
+  }
+
+  std::string core_log;
+  const bool ok = install_models_core(model_filter, options.dir_override, options.cache_dir,
+                                      options.python_override, core_log, report.error);
+  report.log = pre.str() + core_log;
+  report.ok = ok;
+  return ok;
+}
+
+std::string format_models_list_json(const std::string& dir_override,
+                                    const std::string& python_override) {
+  const ModelListReport rep = ModelManager::list_models(dir_override, python_override);
 
   auto find_installed = [&](const std::string& id) -> bool {
     for (const auto& m : rep.models) {
@@ -1340,6 +1644,7 @@ std::string format_models_list_json(const std::string& dir_override) {
      << "  \"onnx_runtime\": false,\n"
      << "  \"apple_silicon_native\": true,\n"
      << "  \"models_dir\": \"" << json_esc(rep.models_dir) << "\",\n"
+     << "  \"mlx_python\": \"" << json_esc(rep.mlx_python) << "\",\n"
      << "  \"models\": [\n";
   for (size_t i = 0; i < rep.models.size(); ++i) {
     const auto& m = rep.models[i];
