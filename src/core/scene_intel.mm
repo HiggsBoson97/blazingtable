@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 
 namespace bt {
 
@@ -493,7 +494,11 @@ static std::string encode_rgba8_jpeg_base64(const uint8_t* rgba, uint32_t w, uin
       NSDictionary* jopts = @{ (id)kCGImageDestinationLossyCompressionQuality : @0.72 };
       CGImageDestinationAddImage(dest, packet, (__bridge CFDictionaryRef)jopts);
       if (CGImageDestinationFinalize(dest)) {
-        out = std::string([[(NSData*)data base64EncodedStringWithOptions:0] UTF8String]);
+        // SAFETY: base64EncodedStringWithOptions may return nil, and UTF8String may
+        // SAFETY: yield nullptr; never construct std::string from a null pointer.
+        NSString* b64 = [(NSData*)data base64EncodedStringWithOptions:0];
+        const char* utf8 = b64 ? [b64 UTF8String] : nullptr;
+        if (utf8) out = std::string(utf8);
       }
       CFRelease(dest);
     }
@@ -1260,16 +1265,18 @@ std::string format_cull_report_json(const std::vector<CullResult>& results, doub
       << ", \"wall_ms\": " << wall_ms
       << ", \"photos_per_sec\": " << photos_per_sec << "},\n";
   }
+  // WHY: the decisions vector is not in frame order, so a linear scan per frame
+  // WHY: is O(N^2) on a full shoot. This index resolves each frame in O(1) and
+  // WHY: emplace keeps the first decision declared per path, as the scan did.
+  std::unordered_map<std::string, const CullDecisionOutput*> decision_by_path;
+  decision_by_path.reserve(decisions.size() + 1);
+  for (const auto& d : decisions) decision_by_path.emplace(d.path, &d);
   os << "  \"items\": [\n";
   for (size_t i = 0; i < results.size(); ++i) {
     if (i) os << ",\n";
     const CullDecisionOutput* decision = nullptr;
-    for (const auto& d : decisions) {
-      if (d.path == results[i].path) {
-        decision = &d;
-        break;
-      }
-    }
+    auto dit = decision_by_path.find(results[i].path);
+    if (dit != decision_by_path.end()) decision = dit->second;
     const CullFrameExtras* extras = nullptr;
     auto it = extras_by_path.find(results[i].path);
     if (it != extras_by_path.end()) extras = &it->second;
