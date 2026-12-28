@@ -14,7 +14,17 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public var splitPosition: CGFloat = 0.5
     /// Mutually exclusive canvas gesture owner. `isHoldingOriginal`, `compareMode`,
     /// `splitPosition`, `isSpeedEditing` and zoom/pan are orthogonal display toggles.
-    public var interactionMode: CanvasInteractionMode = .none
+    public var interactionMode: CanvasInteractionMode = .none {
+        didSet {
+            // WHY: P22-C — a mode switch mid-scrub must close the direct-scrub gesture it interrupts,
+            // WHY: so its gate holder and coalesced edit never outlive the drag.
+            if interactionMode != .directScrub, directScrubGestureActive {
+                directScrubGestureActive = false
+                lastScrubPoint = nil
+                onDirectScrub?(0, 0, true)
+            }
+        }
+    }
     public var needsRender: Bool = true
     public var lastRenderTick: UInt64 = 0
 
@@ -34,7 +44,16 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
 
     /// Set by the SwiftUI bridge whenever a Speed Edit key is held; drag/scroll is then
     /// routed to the parameter instead of panning or zooming the canvas.
-    public var isSpeedEditing: Bool = false
+    public var isSpeedEditing: Bool = false {
+        didSet {
+            // WHY: P22-C — releasing the Speed Edit key mid-drag ends the gesture here, so its gate
+            // WHY: holder and coalesced edit cannot survive until the view leaves its window.
+            if !isSpeedEditing, speedEditGestureActive || speedMouseDown {
+                speedMouseDown = false
+                endSpeedEditGesture()
+            }
+        }
+    }
 
     private var lastSpeedDragY: CGFloat?
     private var speedScrollEnd: DispatchWorkItem?
@@ -231,14 +250,15 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     }
 
     public override func mouseUp(with event: NSEvent) {
-        if isSpeedEditing {
-            speedMouseDown = false
+        speedMouseDown = false
+        // WHY: P22-C — end whichever gesture is still active, not only the one the current mode says
+        // WHY: is live: the Speed Edit key or the interaction mode may have switched mid-drag.
+        if speedEditGestureActive {
             endSpeedEditGesture()
-            return
         }
-        if interactionMode == .directScrub && lastScrubPoint != nil {
-            lastScrubPoint = nil
+        if directScrubGestureActive {
             directScrubGestureActive = false
+            lastScrubPoint = nil
             onDirectScrub?(0, 0, true)
         }
         dragStartPoint = nil

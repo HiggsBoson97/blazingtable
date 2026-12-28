@@ -329,8 +329,20 @@ def scrub_gate_checks():
     check("canvas_scroll_timer_yields_to_mouse_drag",
           "private func finishScrollSpeedEdit()" in canvas
           and "guard !speedMouseDown else { return }" in canvas)
-    check("canvas_speed_edit_release_cancels_timer",
-          "endSpeedEditGesture()" in block_of(canvas, "    public override func mouseUp(with event: NSEvent) {", "        if interactionMode == .directScrub"))
+    speed_key = block_of(canvas, "    public var isSpeedEditing: Bool = false {", "    private var lastSpeedDragY")
+    check("canvas_speed_edit_key_release_ends_gesture",
+          "didSet {" in speed_key
+          and "if !isSpeedEditing, speedEditGestureActive || speedMouseDown {" in speed_key
+          and "endSpeedEditGesture()" in speed_key, "mid-drag key release")
+    mode = block_of(canvas, "    public var interactionMode: CanvasInteractionMode = .none {", "    public var needsRender")
+    check("canvas_interaction_mode_change_ends_direct_scrub",
+          "didSet {" in mode
+          and "if interactionMode != .directScrub, directScrubGestureActive {" in mode
+          and "onDirectScrub?(0, 0, true)" in mode, "mid-drag mode switch")
+    up = block_of(canvas, "    public override func mouseUp(with event: NSEvent) {", "    /// Open the speed-edit gesture once")
+    check("canvas_mouse_up_ends_any_active_gesture",
+          "if speedEditGestureActive {" in up and "if directScrubGestureActive {" in up
+          and "endSpeedEditGesture()" in up and "onDirectScrub?(0, 0, true)" in up)
 
     check("prototype_impact_slider_gates_drag",
           "doc.beginInteractiveScrubbing(PipeDocument.shootImpactScrubHolder)" in proto
