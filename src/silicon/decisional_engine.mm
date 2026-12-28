@@ -721,6 +721,7 @@ bool DecisionalEngine::send_and_receive(const std::string& command_json,
 }
 
 bool DecisionalEngine::start(const Config& cfg, std::string& err) {
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
   err.clear();
   const auto cold_t0 = std::chrono::steady_clock::now();
   cold_start_ms_.store(0.0);
@@ -729,37 +730,43 @@ bool DecisionalEngine::start(const Config& cfg, std::string& err) {
     std::lock_guard<std::mutex> lock(io_mutex_);
     restart = running_.load() || helper_ != nullptr;
   }
-  if (restart) stop();
-  cfg_ = cfg;
-  if (cfg_.bits != 8 && cfg_.bits != 4) {
+  if (restart || idle_thread_.joinable()) stop_locked();
+
+  const Config local_cfg = cfg;
+  if (local_cfg.bits != 8 && local_cfg.bits != 4) {
     err = "decisional bits must be 8 or 4";
     return false;
   }
-  bits_ = cfg_.bits;
-  const std::string models_root = models_root_of(cfg_.models_dir);
-
-  if (cfg_.model_dir.empty()) {
+  const std::string models_root = models_root_of(local_cfg.models_dir);
+  std::string model_dir;
+  if (local_cfg.model_dir.empty()) {
     ModelBundlePaths bundle;
-    if (!ModelManager::resolve_model_bundle(kModelId, kTask, bundle, err, cfg_.models_dir)) return false;
-    model_dir_ = bundle.bundle_dir;
+    if (!ModelManager::resolve_model_bundle(kModelId, kTask, bundle, err, local_cfg.models_dir)) return false;
+    model_dir = bundle.bundle_dir;
   } else {
-    model_dir_ = cfg_.model_dir;
+    model_dir = local_cfg.model_dir;
   }
-
-  helper_script_ = cfg_.helper_script.empty() ? find_decide_worker_script() : cfg_.helper_script;
-  if (helper_script_.empty()) {
+  const std::string helper_script =
+      local_cfg.helper_script.empty() ? find_decide_worker_script() : local_cfg.helper_script;
+  if (helper_script.empty()) {
     err = ModelManager::format_model_not_installed_error(kModelId, kTask, models_root) +
           " (tools/decide_worker.py not found; set BLAZINGTABLE_DECIDE_WORKER)";
     return false;
   }
-  helper_python_ = cfg_.helper_python.empty() ? ModelManager::default_mlx_python() : cfg_.helper_python;
-  if (helper_python_.empty()) helper_python_ = "python3";
+  std::string helper_python =
+      local_cfg.helper_python.empty() ? ModelManager::default_mlx_python() : local_cfg.helper_python;
+  if (helper_python.empty()) helper_python = "python3";
 
+  std::unique_lock<std::mutex> io(io_mutex_);
+  cfg_ = local_cfg;
+  bits_ = local_cfg.bits;
+  model_dir_ = model_dir;
+  helper_script_ = helper_script;
+  helper_python_ = helper_python;
   if (!spawn_helper(err)) return false;
 
   bool ready = false;
   {
-    std::lock_guard<std::mutex> lock(io_mutex_);
     std::string line;
     bool at_eof = false;
     if (!helper_->next_line(kStartTimeoutMs, line, at_eof)) {
@@ -790,7 +797,8 @@ bool DecisionalEngine::start(const Config& cfg, std::string& err) {
     }
   }
   if (!ready) {
-    stop();
+    io.unlock();
+    stop_locked();
     return false;
   }
   running_.store(true);
@@ -801,6 +809,7 @@ bool DecisionalEngine::start(const Config& cfg, std::string& err) {
                            .count());
   last_used_ms_.store(now_ms());
   stop_idle_.store(false);
+  io.unlock();
   idle_thread_ = std::thread(&DecisionalEngine::idle_loop, this);
   return true;
 }
@@ -836,6 +845,11 @@ void DecisionalEngine::terminate_helper_locked(int grace_ms) {
 }
 
 void DecisionalEngine::stop() {
+  std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+  stop_locked();
+}
+
+void DecisionalEngine::stop_locked() {
   stop_idle_.store(true);
   idle_cv_.notify_all();
   if (idle_thread_.joinable()) idle_thread_.join();
@@ -953,6 +967,116 @@ std::string policy_json(const DecisionCalibration& calibration) {
   return out;
 }
 
+DecisionOutcome decode_infer_payload(const JsonVal& root, const DecisionRequest& req,
+                                     const DecisionCalibration& calibration, int long_side,
+                                     const std::string& models_dir) {
+  DecisionOutcome out;
+  auto fail = [&out](const std::string& code, const std::string& message) {
+    out.ok = false;
+    out.code = code;
+    out.err = message;
+    out.log = DecisionLog{};
+    out.log.checkpoint_commit = DecisionalEngine::kCheckpointCommit;
+    return out;
+  };
+  if (!root.get_b("ok", false)) {
+    const std::string helper_code = root.get_s("code", "DECISION_FAILED");
+    const std::string helper_err = root.get_s("error");
+    if (helper_code == "MODEL_NOT_INSTALLED") {
+      return fail("MODEL_NOT_INSTALLED",
+                  ModelManager::format_model_not_installed_error(DecisionalEngine::kModelId,
+                                                                 DecisionalEngine::kTask,
+                                                                 models_root_of(models_dir)) +
+                      " (" + helper_err + ")");
+    }
+    return fail(helper_code, helper_err.empty() ? "helper refused the request" : helper_err);
+  }
+
+  DecisionLog log;
+  log.model_id = root.get_s("model", DecisionalEngine::kModelId);
+  log.checkpoint_commit = root.get_s("checkpoint_commit", DecisionalEngine::kCheckpointCommit);
+  log.long_side = int(root.get_i("long_side", long_side));
+  log.latency_ms = root.get_num("latency_ms", 0.0);
+  log.weights_mb = root.get_num("weights_mb", 0.0);
+  log.peak_metal_mb = root.get_num("peak_metal_mb", 0.0);
+  if (const JsonVal* usage = root.get("usage"); usage && usage->is_obj()) {
+    log.input_tokens = usage->get_i("input_tokens", 0);
+    log.output_tokens = usage->get_i("output_tokens", -1);
+    log.image_tokens = usage->get_i("image_tokens", 0);
+  } else {
+    log.output_tokens = -1;
+  }
+  if (log.output_tokens != 0) {
+    return fail("DECISION_FAILED",
+                "helper reported " + std::to_string(log.output_tokens) +
+                    " output tokens; the single-pass contract allows only 0");
+  }
+
+  const JsonVal* answers = root.get("answers");
+  if (answers == nullptr || !answers->is_obj()) {
+    return fail("DECISION_FAILED", "helper response has no answers object");
+  }
+  const JsonVal* routes = root.get("routes");
+  bool any_review = false;
+  for (const DecisionQuestion& question : req.questions) {
+    const JsonVal* answer = answers->get(question.id);
+    if (answer == nullptr || !answer->is_obj()) {
+      return fail("DECISION_FAILED", "helper response has no answer for '" + question.id + "'");
+    }
+    DecisionAnswer entry;
+    entry.question_id = question.id;
+    entry.kind = question.kind;
+    entry.option_keys = question.options;
+    entry.probabilities.assign(question.options.size(), 0.0);
+    if (question.kind == DecisionKind::Noul) {
+      entry.noul = answer->get_num("noul", 0.0);
+      entry.confidence = entry.noul;
+      if (entry.probabilities.size() == 2) {
+        entry.probabilities[1] = entry.noul;
+        entry.probabilities[0] = 1.0 - entry.noul;
+      }
+    } else if (question.kind == DecisionKind::Score) {
+      entry.score = answer->get_num("score", 0.0);
+      entry.confidence = answer->get_num("confidence", 0.0);
+      if (const JsonVal* probabilities = answer->get("probabilities"); probabilities && probabilities->is_obj()) {
+        for (size_t level = 0; level < entry.probabilities.size(); ++level) {
+          entry.probabilities[level] = probabilities->get_num(std::to_string(level), 0.0);
+        }
+      }
+    } else {
+      entry.choice = answer->get_s("choice");
+      entry.confidence = answer->get_num("confidence", 0.0);
+      if (const JsonVal* probabilities = answer->get("probabilities"); probabilities && probabilities->is_obj()) {
+        for (size_t option = 0; option < entry.option_keys.size(); ++option) {
+          entry.probabilities[option] = probabilities->get_num(entry.option_keys[option], 0.0);
+        }
+      }
+    }
+    entry.route = DecisionRoute{};
+    const JsonVal* route = routes && routes->is_obj() ? routes->get(question.id) : nullptr;
+    if (route && route->is_obj() && route->get("route")) {
+      entry.route.route = route->get_s("route", "accept");
+      entry.route.unresolved = route->get_b("unresolved", false);
+      entry.route.reason = route->get_s("reason");
+      entry.route.confidence = route->get_num("confidence", entry.confidence);
+      if (const JsonVal* threshold = route->get("threshold"); threshold && threshold->is_obj()) {
+        entry.route.low = threshold->get_num("low", 0.0);
+        entry.route.high = threshold->get_num("high", 0.0);
+        entry.route.min_confidence = threshold->get_num("min_confidence", 0.0);
+      }
+    } else {
+      route_decision_answer(question.kind, entry.probabilities, entry.confidence, calibration, entry.route);
+    }
+    if (entry.route.route == "review") any_review = true;
+    log.answers.push_back(std::move(entry));
+  }
+  log.route = root.get_s("route", any_review ? "review" : "accept");
+  if (any_review) log.route = "review";
+  out.ok = true;
+  out.log = std::move(log);
+  return out;
+}
+
 }  // namespace
 
 bool DecisionalEngine::infer(const DecisionRequest& req, DecisionOutcome& out) {
@@ -1010,116 +1134,219 @@ bool DecisionalEngine::infer(const DecisionRequest& req, DecisionOutcome& out) {
     return fail("DECISION_FAILED", "malformed helper response" +
                                        (parse_err.empty() ? std::string() : ": " + parse_err));
   }
-  if (!root.get_b("ok", false)) {
-    const std::string helper_code = root.get_s("code", "DECISION_FAILED");
-    const std::string helper_err = root.get_s("error");
+  out = decode_infer_payload(root, req, calibration, long_side, cfg_.models_dir);
+  if (!out.ok) {
     ++errors_;
-    if (helper_code == "MODEL_NOT_INSTALLED") {
-      const std::string models_root = models_root_of(cfg_.models_dir);
-      return fail("MODEL_NOT_INSTALLED",
-                  ModelManager::format_model_not_installed_error(kModelId, kTask, models_root) + " (" +
-                      helper_err + ")");
-    }
-    return fail(helper_code.c_str(), helper_err.empty() ? "helper refused the request" : helper_err);
+    return false;
   }
-
-  DecisionLog log;
-  log.model_id = root.get_s("model", kModelId);
-  log.checkpoint_commit = root.get_s("checkpoint_commit", kCheckpointCommit);
-  log.long_side = int(root.get_i("long_side", long_side));
-  log.latency_ms = root.get_num("latency_ms", 0.0);
-  log.weights_mb = root.get_num("weights_mb", 0.0);
-  log.peak_metal_mb = root.get_num("peak_metal_mb", 0.0);
-  if (const JsonVal* usage = root.get("usage"); usage && usage->is_obj()) {
-    log.input_tokens = usage->get_i("input_tokens", 0);
-    log.output_tokens = usage->get_i("output_tokens", -1);
-    log.image_tokens = usage->get_i("image_tokens", 0);
-  } else {
-    log.output_tokens = -1;
-  }
-  if (log.output_tokens != 0) {
-    ++errors_;
-    return fail("DECISION_FAILED",
-                "helper reported " + std::to_string(log.output_tokens) +
-                    " output tokens; the single-pass contract allows only 0");
-  }
-
-  const JsonVal* answers = root.get("answers");
-  if (answers == nullptr || !answers->is_obj()) {
-    ++errors_;
-    return fail("DECISION_FAILED", "helper response has no answers object");
-  }
-  const JsonVal* routes = root.get("routes");
-  bool any_review = false;
-  for (const DecisionQuestion& question : req.questions) {
-    const JsonVal* answer = answers->get(question.id);
-    if (answer == nullptr || !answer->is_obj()) {
-      ++errors_;
-      return fail("DECISION_FAILED", "helper response has no answer for '" + question.id + "'");
-    }
-    DecisionAnswer entry;
-    entry.question_id = question.id;
-    entry.kind = question.kind;
-    entry.option_keys = question.options;
-    entry.probabilities.assign(question.options.size(), 0.0);
-    if (question.kind == DecisionKind::Noul) {
-      entry.noul = answer->get_num("noul", 0.0);
-      entry.confidence = entry.noul;
-      if (entry.probabilities.size() == 2) {
-        entry.probabilities[1] = entry.noul;
-        entry.probabilities[0] = 1.0 - entry.noul;
-      }
-    } else if (question.kind == DecisionKind::Score) {
-      entry.score = answer->get_num("score", 0.0);
-      entry.confidence = answer->get_num("confidence", 0.0);
-      if (const JsonVal* probabilities = answer->get("probabilities"); probabilities && probabilities->is_obj()) {
-        for (size_t level = 0; level < entry.probabilities.size(); ++level) {
-          entry.probabilities[level] = probabilities->get_num(std::to_string(level), 0.0);
-        }
-      }
-    } else {
-      entry.choice = answer->get_s("choice");
-      entry.confidence = answer->get_num("confidence", 0.0);
-      if (const JsonVal* probabilities = answer->get("probabilities"); probabilities && probabilities->is_obj()) {
-        for (size_t option = 0; option < entry.option_keys.size(); ++option) {
-          entry.probabilities[option] = probabilities->get_num(entry.option_keys[option], 0.0);
-        }
-      }
-    }
-    entry.route = DecisionRoute{};
-    const JsonVal* route = routes && routes->is_obj() ? routes->get(question.id) : nullptr;
-    if (route && route->is_obj() && route->get("route")) {
-      entry.route.route = route->get_s("route", "accept");
-      entry.route.unresolved = route->get_b("unresolved", false);
-      entry.route.reason = route->get_s("reason");
-      entry.route.confidence = route->get_num("confidence", entry.confidence);
-      if (const JsonVal* threshold = route->get("threshold"); threshold && threshold->is_obj()) {
-        entry.route.low = threshold->get_num("low", 0.0);
-        entry.route.high = threshold->get_num("high", 0.0);
-        entry.route.min_confidence = threshold->get_num("min_confidence", 0.0);
-      }
-    } else {
-      route_decision_answer(question.kind, entry.probabilities, entry.confidence, calibration, entry.route);
-    }
-    if (entry.route.route == "review") any_review = true;
-    log.answers.push_back(std::move(entry));
-  }
-  log.route = root.get_s("route", any_review ? "review" : "accept");
-  if (any_review) log.route = "review";
-
   ++requests_;
   ++warm_infer_count_;
-  last_latency_ms_ = log.latency_ms;
-  last_weights_mb_ = log.weights_mb;
-  last_peak_metal_mb_ = log.peak_metal_mb;
+  last_latency_ms_ = out.log.latency_ms;
+  last_weights_mb_ = out.log.weights_mb;
+  last_peak_metal_mb_ = out.log.peak_metal_mb;
   last_used_ms_.store(now_ms());
   {
     std::lock_guard<std::mutex> log_lock(log_mutex_);
-    last_log_json_ = log.to_json();
+    last_log_json_ = out.log.to_json();
   }
-  out.log = std::move(log);
-  out.ok = true;
   return true;
+}
+
+bool DecisionalEngine::batch_infer(const std::vector<DecisionRequest>& requests,
+                                   std::vector<DecisionOutcome>& outcomes) {
+  outcomes.assign(requests.size(), DecisionOutcome{});
+  if (requests.empty()) return true;
+  std::vector<char> finalized(requests.size(), 0);
+  auto fill_failure = [&](size_t idx, const std::string& code, const std::string& message) {
+    if (finalized[idx]) return;
+    DecisionOutcome failed;
+    failed.ok = false;
+    failed.code = code;
+    failed.err = message;
+    failed.log = DecisionLog{};
+    failed.log.checkpoint_commit = kCheckpointCommit;
+    outcomes[idx] = std::move(failed);
+    finalized[idx] = 1;
+  };
+
+  const DecisionCalibration calibration = this->calibration();
+  bool all_ok = true;
+  size_t fallback_from = requests.size();
+  for (size_t base = 0; base < requests.size(); base += kMaxBatchItems) {
+    const size_t remaining = requests.size() - base;
+    const size_t count = remaining < kMaxBatchItems ? remaining : kMaxBatchItems;
+    std::string gate_err;
+    if (!wait_for_scrub_gate(gate_err)) {
+      for (size_t i = base; i < requests.size(); ++i) {
+        fill_failure(i, "DECISION_PAUSED", gate_err);
+      }
+      all_ok = false;
+      break;
+    }
+
+    std::vector<size_t> pending;
+    std::string items_json;
+    for (size_t i = base; i < base + count; ++i) {
+      const DecisionRequest& req = requests[i];
+      const int long_side = req.fast ? kFastLongSide : req.long_side;
+      if (long_side < 64 || long_side > 2048) {
+        ++errors_;
+        fill_failure(i, "BAD_REQUEST", "long_side must be between 64 and 2048");
+        all_ok = false;
+        continue;
+      }
+      if (!pending.empty()) items_json += ",";
+      items_json += "{\"id\":" + json_quote("bt-" + std::to_string(i)) +
+                    ",\"long_side\":" + std::to_string(long_side) +
+                    ",\"fast\":" + (req.fast ? "true" : "false") +
+                    ",\"request\":" + request_json(req) + "}";
+      pending.push_back(i);
+    }
+    if (pending.empty()) continue;
+
+    const std::string command = "{\"cmd\":\"batch_infer\",\"policy\":" + policy_json(calibration) +
+                                ",\"items\":[" + items_json + "]}";
+    std::string line;
+    std::string io_err;
+    std::string models_dir;
+    bool timed_out = false;
+    {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      models_dir = cfg_.models_dir;
+      if (!running_.load() || helper_ == nullptr) {
+        ++errors_;
+        for (size_t i = base; i < requests.size(); ++i) {
+          fill_failure(i, "DECISION_FAILED", "decisional engine is not started");
+        }
+        all_ok = false;
+        break;
+      }
+      if (!send_and_receive(command, line, kInferTimeoutMs, io_err, &timed_out)) {
+        if (timed_out) {
+          // WHY: a timed-out helper still holds the MLX weights; reap it before a later start
+          // WHY: could leave an orphaned resident process behind.
+          terminate_helper_locked(0);
+        } else {
+          running_.store(false);
+          resident_.store(false);
+        }
+        ++errors_;
+        for (size_t i = base; i < requests.size(); ++i) {
+          fill_failure(i, "DECISION_FAILED", io_err);
+        }
+        all_ok = false;
+        break;
+      }
+    }
+
+    JsonVal root;
+    std::string parse_err;
+    JsonParser parser(line);
+    if (!parser.parse(root, parse_err) || !root.is_obj()) {
+      ++errors_;
+      const std::string message = "malformed helper response" +
+                                  (parse_err.empty() ? std::string() : ": " + parse_err);
+      for (size_t i = base; i < requests.size(); ++i) {
+        fill_failure(i, "DECISION_FAILED", message);
+      }
+      all_ok = false;
+      break;
+    }
+    if (!root.get_b("ok", false)) {
+      const std::string helper_code = root.get_s("code", "DECISION_FAILED");
+      const std::string helper_err = root.get_s("error");
+      if (helper_code == "BAD_REQUEST" && helper_err.find("unknown command") != std::string::npos &&
+          helper_err.find("batch_infer") != std::string::npos) {
+        // WHY: an older helper has no batch_infer command; the same resident helper still answers
+        // WHY: single-photo infer, so the protocol downgrades per item instead of failing the shoot.
+        fallback_from = base;
+        break;
+      }
+      ++errors_;
+      const std::string message =
+          helper_code == "MODEL_NOT_INSTALLED"
+              ? ModelManager::format_model_not_installed_error(kModelId, kTask, models_root_of(models_dir)) +
+                    " (" + helper_err + ")"
+              : (helper_err.empty() ? std::string("helper refused the request") : helper_err);
+      for (size_t i = base; i < requests.size(); ++i) {
+        fill_failure(i, helper_code, message);
+      }
+      all_ok = false;
+      break;
+    }
+
+    const JsonVal* items = root.get("items");
+    if (items == nullptr || !items->is_arr()) {
+      ++errors_;
+      for (size_t i = base; i < requests.size(); ++i) {
+        fill_failure(i, "DECISION_FAILED", "helper response has no items array");
+      }
+      all_ok = false;
+      break;
+    }
+    std::vector<char> chunk_done(pending.size(), 0);
+    for (const JsonVal& item : items->arr) {
+      if (!item.is_obj()) continue;
+      const int32_t echoed = item.get_i("index", -1);
+      size_t pos = pending.size();
+      if (echoed >= 0 && size_t(echoed) < pending.size() && !chunk_done[size_t(echoed)]) {
+        pos = size_t(echoed);
+      } else {
+        for (size_t p = 0; p < pending.size(); ++p) {
+          if (!chunk_done[p]) {
+            pos = p;
+            break;
+          }
+        }
+      }
+      if (pos >= pending.size()) continue;
+      chunk_done[pos] = 1;
+      const size_t idx = pending[pos];
+      const int item_long_side = requests[idx].fast ? kFastLongSide : requests[idx].long_side;
+      DecisionOutcome decoded =
+          decode_infer_payload(item, requests[idx], calibration, item_long_side, models_dir);
+      if (!decoded.ok) {
+        ++errors_;
+        all_ok = false;
+      } else {
+        ++requests_;
+        ++warm_infer_count_;
+        last_latency_ms_ = decoded.log.latency_ms;
+        last_weights_mb_ = decoded.log.weights_mb;
+        last_peak_metal_mb_ = decoded.log.peak_metal_mb;
+        last_used_ms_.store(now_ms());
+        std::lock_guard<std::mutex> log_lock(log_mutex_);
+        last_log_json_ = decoded.log.to_json();
+      }
+      outcomes[idx] = std::move(decoded);
+      finalized[idx] = 1;
+    }
+    for (size_t i = base; i < base + count; ++i) {
+      if (!finalized[i]) {
+        ++errors_;
+        fill_failure(i, "DECISION_FAILED", "helper response is missing a batch item result");
+        all_ok = false;
+      }
+    }
+  }
+
+  if (fallback_from < requests.size()) {
+    for (size_t i = fallback_from; i < requests.size(); ++i) {
+      if (finalized[i]) continue;
+      DecisionOutcome single;
+      if (!infer(requests[i], single)) all_ok = false;
+      outcomes[i] = std::move(single);
+      finalized[i] = 1;
+    }
+  }
+  for (size_t i = 0; i < requests.size(); ++i) {
+    if (!finalized[i]) {
+      fill_failure(i, "DECISION_FAILED", "batch inference left this item unanswered");
+      all_ok = false;
+    }
+    if (!outcomes[i].ok) all_ok = false;
+  }
+  return all_ok;
 }
 
 bool DecisionalEngine::evict(std::string* err_out) {

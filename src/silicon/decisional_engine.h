@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -194,6 +195,8 @@ class DecisionalEngine {
   static constexpr int kMaxScrubWaitMs = 2000;
   static constexpr int kStartTimeoutMs = 120000;
   static constexpr int kInferTimeoutMs = 30000;
+  /// Batch RPC item cap mirroring tools/decide_worker.py MAX_BATCH_ITEMS.
+  static constexpr std::size_t kMaxBatchItems = 4;
 
   struct Config {
     /// Bundle dir; empty resolves through ModelManager under models_dir.
@@ -225,6 +228,11 @@ class DecisionalEngine {
 
   /// One request through the resident helper; never generates tokens.
   bool infer(const DecisionRequest& req, DecisionOutcome& out);
+  /// Answers requests in bounded chunks of kMaxBatchItems per helper RPC. outcomes keeps
+  /// input order, per-item failures stay isolated, and a scrub pause marks pending items
+  /// DECISION_PAUSED. Returns true only when every request answered ok.
+  bool batch_infer(const std::vector<DecisionRequest>& requests,
+                   std::vector<DecisionOutcome>& outcomes);
   /// Releases the MX weights (idle timer or an explicit user eviction); next infer reloads.
   bool evict(std::string* err_out = nullptr);
   /// Round-trips {"cmd":"ping"}; the helper JSON is returned verbatim.
@@ -255,11 +263,15 @@ class DecisionalEngine {
   bool spawn_helper(std::string& err);
   bool wait_for_scrub_gate(std::string& err);
   void idle_loop();
+  void stop_locked();
   bool send_and_receive(const std::string& command_json, std::string& response_json,
                         int timeout_ms, std::string& err, bool* timed_out = nullptr);
   void terminate_helper_locked(int grace_ms);
 
   Config cfg_;
+  /// Serializes start()/stop() and every cfg_/bits_/model_dir_/helper_*/idle_thread_ mutation.
+  /// Lock order: lifecycle_mutex_ -> io_mutex_ -> helper_->mutex; io_mutex_ -> log_mutex_.
+  std::mutex lifecycle_mutex_;
   mutable std::mutex io_mutex_;
   Helper* helper_ = nullptr;
   std::thread idle_thread_;

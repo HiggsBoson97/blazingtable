@@ -531,35 +531,42 @@ std::string StudioKernel::Impl::handle_core(RpcCall& c) {
       const std::vector<bt::CullResult> results = bt::cull_images_streaming(targets, copts, cull_ms);
       pipeline.telemetry_ms = cull_ms;
       std::map<std::string, bt::DecisionalCullScores> scores_by_path;
-      for (const auto& rr : results) {
+      std::vector<std::string> request_paths;
+        std::vector<bt::DecisionRequest> requests;
+        for (const auto& rr : results) {
         if (!rr.ok) continue;
         auto it = thumbs.find(rr.path);
         if (it == thumbs.end() || it->second.first.empty()) continue;
         bt::DecisionRequest dreq;
-        std::string berr;
+          std::string berr;
         if (!decisional_request_for(rr, it->second.first, it->second.second, fast, dreq, berr)) {
-          return fail(RpcError::Internal, "DECISION_FAILED: " + berr);
+            return fail(RpcError::Internal, "DECISION_FAILED: " + berr);
         }
-        bt::DecisionOutcome outcome;
+        request_paths.push_back(rr.path);
+        requests.push_back(std::move(dreq));
+        }
+        std::vector<bt::DecisionOutcome> outcomes;
         const double t_infer = now_ms();
-        const bool inferred = engine.infer(dreq, outcome);
+        (void)engine.batch_infer(requests, outcomes);
         pipeline.infer_total_ms += now_ms() - t_infer;
-        if (!inferred) {
+        for (size_t i = 0; i < request_paths.size(); ++i) {
+          const bt::DecisionOutcome& outcome = outcomes[i];
+          if (!outcome.ok) {
           if (outcome.code == "MODEL_NOT_INSTALLED") {
-            return fail(RpcError::ModelNotInstalled, not_installed_message(outcome.err));
-          }
-          const std::string code = outcome.code.empty() ? std::string("DECISION_FAILED") : outcome.code;
-          if (code == "DECISION_PAUSED") {
-            return fail(RpcError::RenderFailed, "DECISION_PAUSED: " + outcome.err,
-                        {"finish interactive scrubbing, then retry; inference resumes when scrub ends"});
-          }
-          const std::string msg =
+              return fail(RpcError::ModelNotInstalled, not_installed_message(outcome.err));
+            }
+            const std::string code = outcome.code.empty() ? std::string("DECISION_FAILED") : outcome.code;
+            if (code == "DECISION_PAUSED") {
+              return fail(RpcError::RenderFailed, "DECISION_PAUSED: " + outcome.err,
+                          {"finish interactive scrubbing, then retry; inference resumes when scrub ends"});
+            }
+            const std::string msg =
               outcome.err.find("[" + code + "]") != std::string::npos
                   ? outcome.err
                   : "[" + code + "] " + outcome.err;
           return fail(RpcError::RenderFailed, msg);
         }
-        scores_by_path[rr.path] = decisional_scores_from_log(outcome.log);
+        scores_by_path[request_paths[i]] = decisional_scores_from_log(outcome.log);
       }
       std::vector<bt::DecisionalCullScores> scores(results.size());
       for (size_t i = 0; i < results.size(); ++i) {
