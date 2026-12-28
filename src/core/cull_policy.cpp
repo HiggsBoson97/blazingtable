@@ -95,7 +95,7 @@ Thresholds thresholds_for(CullStrictness s) {
   return {58.0f, 28.0f, false};
 }
 
-// Telemetry sub-score 0..100. Unknown signals stay neutral, never punitive.
+// WHY: Telemetry sub-score 0..100. Unknown signals stay neutral, never punitive.
 float telemetry_score_100(const CullTelemetryInput& f) {
   const float focus_sharpness = finite_or(f.focus_sharpness, 0.0f);
   const float raw_sharpness = finite_or(f.raw_sharpness, 0.0f);
@@ -124,7 +124,7 @@ float telemetry_score_100(const CullTelemetryInput& f) {
   return clamp01(s) * 100.0f;
 }
 
-// Measured discriminator (12/12 on controlled pairs): keeper_score - 5*blur - 5*under.
+// WHY: Measured discriminator (12/12 on controlled pairs): keeper_score - 5*blur - 5*under.
 float decision_score_100(const DecisionalCullScores& d) {
   const float keeper = clampf(finite_or(d.keeper_score_1_10, 0.0f), 0.0f, 10.0f);
   const float blur = clamp01(finite_or(d.blur_noul, 0.0f));
@@ -164,8 +164,8 @@ struct Work {
 
 bool better_frame(const Work& a, const std::string& pa, const Work& b, const std::string& pb) {
   if (a.composite != b.composite) return a.composite > b.composite;
-  // Deterministic telemetry tie-break: sharper focus, then cleaner eyes, then
-  // cleaner highlights, then exposure closest to middle grey, then path order.
+  // WHY: Deterministic telemetry tie-break: sharper focus, then cleaner eyes, then
+  // WHY: cleaner highlights, then exposure closest to middle grey, then path order.
   if (a.focus_sharpness != b.focus_sharpness) return a.focus_sharpness > b.focus_sharpness;
   if (a.raw_sharpness != b.raw_sharpness) return a.raw_sharpness > b.raw_sharpness;
   if (a.eye_closed_confidence != b.eye_closed_confidence)
@@ -389,9 +389,9 @@ std::vector<CullDecisionOutput> evaluate_cull_policy(
     if (have_dec) {
       const DecisionalCullScores& d = decisional[i];
       const float decision = decision_score_100(d);
-      // 0.80 decisional (the verified keeper_score - 5*blur - 5*under discriminator)
-      // + 0.20 telemetry keeps the verified ordering while letting focus/exposure
-      // break near-ties deterministically.
+      // WHY: 0.80 decisional (the verified keeper_score - 5*blur - 5*under discriminator)
+      // WHY: + 0.20 telemetry keeps the verified ordering while letting focus/exposure
+      // WHY: break near-ties deterministically.
       base = 0.80f * decision + 0.20f * telemetry;
       if (in_band(d.blur_noul)) {
         w.band_unresolved = true;
@@ -447,8 +447,8 @@ std::vector<CullDecisionOutput> evaluate_cull_policy(
     w.unresolved = w.band_unresolved || w.near_uniform || w.low_confidence;
   }
 
-  // Deterministic telemetry tie-break is logged for every unresolved burst so a
-  // human reviewer sees exactly which telemetry decided the provisional order.
+  // WHY: Deterministic telemetry tie-break is logged for every unresolved burst so a
+  // WHY: human reviewer sees exactly which telemetry decided the provisional order.
   for (size_t g = 0; g < groups.size(); ++g) {
     if (ranked[g].empty()) continue;
     const size_t win = ranked[g][0];
@@ -492,9 +492,9 @@ std::vector<CullDecisionOutput> evaluate_cull_policy(
       if (a.best != b.best) return a.best > b.best;
       return a.first_path < b.first_path;
     });
-    // Round-robin passes: burst rank #1 of every strong burst before any burst
-    // rank #2, then #3, ... and only then the weak bursts. Unresolved frames are
-    // never hard-picked and simply yield their slot to the next eligible frame.
+    // WHY: Round-robin passes: burst rank #1 of every strong burst before any burst
+    // WHY: rank #2, then #3, ... and only then the weak bursts. Unresolved frames are
+    // WHY: never hard-picked and simply yield their slot to the next eligible frame.
     size_t max_depth = 0;
     for (const auto& info : infos) max_depth = std::max(max_depth, info.order.size());
     size_t picked = 0;
@@ -563,7 +563,7 @@ std::vector<CullDecisionOutput> evaluate_cull_policy(
         o.reasons.push_back("composite_below_reject_threshold");
       }
     } else {
-      // A non-winner never outranks its burst winner: it is review or reject.
+      // WHY: A non-winner never outranks its burst winner: it is review or reject.
       if (w.composite >= th.reject_max) {
         flag = "review";
         o.reasons.push_back("burst_runner_up_review");

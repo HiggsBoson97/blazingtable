@@ -12,8 +12,8 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// Step 0 hs-decide-1-flash (MLX Q8) unresolved noul band (kept local so this TU
-// stays free of any cull_policy.h dependency).
+// WHY: Step 0 hs-decide-1-flash (MLX Q8) unresolved noul band (kept local so this TU
+// WHY: stays free of any cull_policy.h dependency).
 constexpr float kNoulBandLow = 0.35f;
 constexpr float kNoulBandHigh = 0.65f;
 
@@ -89,7 +89,7 @@ struct Box {
   bool valid() const { return x1 - x0 > 1e-4f && y1 - y0 > 1e-4f; }
 };
 
-// Normalizes an x/y/w/h box into [0,1]; returns false when it carries no area.
+// WHY: Normalizes an x/y/w/h box into [0,1]; returns false when it carries no area.
 bool sanitize_box(const float* xywh, Box& out) {
   if (xywh == nullptr) return false;
   const float x = finite_or(xywh[0], 0.0f);
@@ -146,11 +146,11 @@ std::string aspect_label(float ar) {
   return std::string(buf);
 }
 
-// Largest same-aspect safe rectangle inside a frame rotated by tilt_deg:
-// guarantees zero black corners after straightening. For a crop a x b mapped
-// into the rotated source, a*c + b*s <= W and a*s + b*c <= H. With the frame
-// aspect r = W/H and fx = fy = f (fractions of W and H) this gives
-//   f <= r / (r*c + s)  and  f <= 1 / (r*s + c).
+// WHY: Largest same-aspect safe rectangle inside a frame rotated by tilt_deg:
+// WHY: guarantees zero black corners after straightening. For a crop a x b mapped
+// WHY: into the rotated source, a*c + b*s <= W and a*s + b*c <= H. With the frame
+// WHY: aspect r = W/H and fx = fy = f (fractions of W and H) this gives
+// WHY: f <= r / (r*c + s)  and  f <= 1 / (r*s + c).
 Box inscribed_safe_box(float tilt_deg, float frame_aspect) {
   if (tilt_deg <= 0.0f) return Box{0.0f, 0.0f, 1.0f, 1.0f};
   const double th = static_cast<double>(tilt_deg) * kPi / 180.0;
@@ -162,9 +162,9 @@ Box inscribed_safe_box(float tilt_deg, float frame_aspect) {
   return Box{0.5f - 0.5f * ff, 0.5f - 0.5f * ff, 0.5f + 0.5f * ff, 0.5f + 0.5f * ff};
 }
 
-// Places an aspect_ar crop inside the safe box, anchored so the focus box sits
-// at (anchor_x, anchor_y) of the crop, growing the zoom just enough that faces
-// fit with a safety margin.
+// WHY: Places an aspect_ar crop inside the safe box, anchored so the focus box sits
+// WHY: at (anchor_x, anchor_y) of the crop, growing the zoom just enough that faces
+// WHY: fit with a safety margin.
 CropRect place_crop(float aspect_ar, float zoom, float anchor_x, float anchor_y,
                     const Box& focus, const Box& safe, float W, float H) {
   const float safe_w_px = std::max(1.0f, (safe.x1 - safe.x0) * W);
@@ -261,8 +261,8 @@ std::vector<CropCandidate> generate_crop_candidates(const CropCandidateRequest& 
   const float frame_aspect = W / H;
   const bool landscape = W >= H;
 
-  // Focus box: union of face boxes when present, else the subject box, else a
-  // neutral centre box so composition candidates still exist.
+  // WHY: Focus box: union of face boxes when present, else the subject box, else a
+  // WHY: neutral centre box so composition candidates still exist.
   Box focus;
   bool have_focus = false;
   if (!req.face_boxes.empty()) {
@@ -299,7 +299,7 @@ std::vector<CropCandidate> generate_crop_candidates(const CropCandidateRequest& 
   }
   const Box& subj = have_subject ? subject : focus;
 
-  // Horizon straighten: bounded counter-rotation and its inscribed safe frame.
+  // WHY: Horizon straighten: bounded counter-rotation and its inscribed safe frame.
   const float angle_deg = finite_or(req.horizon_angle_deg, 0.0f);
   const float correction = horizon_straighten_correction_deg(angle_deg);
   const float tilt = std::fabs(correction);
@@ -326,13 +326,13 @@ std::vector<CropCandidate> generate_crop_candidates(const CropCandidateRequest& 
     out.push_back(std::move(c));
   };
 
-  // 1. Original framing (re-leveled inside the inscribed safe rect when tilted).
+  // WHY: 1. Original framing (re-leveled inside the inscribed safe rect when tilted).
   emit("original_leveled", "Original framing (leveled)", frame_aspect, 1.0f, 0.5f, 0.5f,
        aspect_label(frame_aspect),
        leveled ? "full original framing re-leveled inside the inscribed safe rectangle"
                : "full original framing kept untouched");
 
-  // 2. Rule-of-thirds subject placement.
+  // WHY: 2. Rule-of-thirds subject placement.
   {
     const float aspect_ar = landscape ? 3.0f / 2.0f : 2.0f / 3.0f;
     const float ax = subj_cx < 0.5f ? 1.0f / 3.0f : 2.0f / 3.0f;
@@ -342,7 +342,7 @@ std::vector<CropCandidate> generate_crop_candidates(const CropCandidateRequest& 
          "subject anchored on the nearest rule-of-thirds intersection");
   }
 
-  // 3. Tight portrait / hero crop (grows the zoom until faces fit with margin).
+  // WHY: 3. Tight portrait / hero crop (grows the zoom until faces fit with margin).
   {
     const float aspect_ar = landscape ? 4.0f / 3.0f : 4.0f / 5.0f;
     const bool has_faces = !req.face_boxes.empty();
@@ -352,7 +352,7 @@ std::vector<CropCandidate> generate_crop_candidates(const CropCandidateRequest& 
                    : "tight crop centred on the subject with a safety margin");
   }
 
-  // 4. Orientation-matched editorial crop: 16:9 wide or classic 4:5.
+  // WHY: 4. Orientation-matched editorial crop: 16:9 wide or classic 4:5.
   if (landscape) {
     emit("wide_editorial_16x9", "Wide editorial 16:9", 16.0f / 9.0f, 0.95f, 0.5f, 0.46f, "16:9",
          "cinematic 16:9 editorial frame with headroom above the subject");
@@ -361,7 +361,7 @@ std::vector<CropCandidate> generate_crop_candidates(const CropCandidateRequest& 
          "classic 4:5 portrait frame centred on the subject");
   }
 
-  // 5. Square social crop only when a subject box was supplied (3–5 candidates).
+  // WHY: 5. Square social crop only when a subject box was supplied (3–5 candidates).
   if (have_subject) {
     emit("square_social_1x1", "Square social 1:1", 1.0f, 0.88f, 0.5f, 0.5f, "1:1",
          "square 1:1 social frame centred on the given subject box");
@@ -429,9 +429,6 @@ std::string build_crop_choice_question_json(const std::string& frame_id,
   return os;
 }
 
-// ---------------------------------------------------------------------------
-// Curated parametric style library.
-// ---------------------------------------------------------------------------
 
 const std::vector<CuratedStyle>& curated_styles() {
   static const std::vector<CuratedStyle> styles = {
@@ -652,9 +649,6 @@ AdaptiveStylePlan plan_adaptive_style(const std::string& choice, const std::stri
   return plan;
 }
 
-// ---------------------------------------------------------------------------
-// Smart pipeline auto-triggers.
-// ---------------------------------------------------------------------------
 
 AutoTriggerPlan evaluate_auto_triggers(const AutoTriggerInput& in) {
   AutoTriggerPlan plan;
@@ -665,9 +659,9 @@ AutoTriggerPlan evaluate_auto_triggers(const AutoTriggerInput& in) {
     return v >= kNoulBandLow - 1e-6f && v <= kNoulBandHigh + 1e-6f;
   };
 
-  // --- Ansel raw denoise: the ISO/noise telemetry gate. The decisional head is
-  // flat (0.13-0.17) across ISO 320-25,600 on 512 px thumbs, so it only
-  // reinforces outside the unresolved band and never gates on its own below it.
+  // WHY: Ansel raw denoise: the ISO/noise telemetry gate. The decisional head is
+  // WHY: flat (0.13-0.17) across ISO 320-25,600 on 512 px thumbs, so it only
+  // WHY: reinforces outside the unresolved band and never gates on its own below it.
   bool fire_denoise = false;
   float strength = 0.0f;
   const int32_t iso = std::max<int32_t>(0, in.iso);
@@ -701,8 +695,8 @@ AutoTriggerPlan evaluate_auto_triggers(const AutoTriggerInput& in) {
     plan.ansel_raw_denoise_strength = clampf(strength, 0.10f, 0.90f);
   }
 
-  // --- Highlight recovery: clipping telemetry gate, decisional hiclip as a
-  // reinforced pull only outside the unresolved band.
+  // WHY: Highlight recovery: clipping telemetry gate, decisional hiclip as a
+  // WHY: reinforced pull only outside the unresolved band.
   const float clip_hi = std::max(0.0f, finite_or(in.clip_hi_pct, 0.0f));
   bool fire_hl = false;
   float ev_pull = 0.0f;
@@ -730,7 +724,7 @@ AutoTriggerPlan evaluate_auto_triggers(const AutoTriggerInput& in) {
     plan.highlight_recovery_ev = clampf(ev_pull, -1.5f, -0.10f);
   }
 
-  // --- Subject lift: underexposed mean luma with a subject box.
+  // WHY: Subject lift: underexposed mean luma with a subject box.
   const float luma = finite_or(in.mean_luma, 0.0f);
   bool fire_lift = false;
   float lift_ev = 0.0f;
@@ -758,7 +752,7 @@ AutoTriggerPlan evaluate_auto_triggers(const AutoTriggerInput& in) {
     plan.subject_lift_ev = clampf(lift_ev, 0.10f, 0.80f);
   }
 
-  // --- Horizon straighten: bounded counter-rotation when the tilt clears 0.4 deg.
+  // WHY: Horizon straighten: bounded counter-rotation when the tilt clears 0.4 deg.
   const float horizon_angle = finite_or(in.horizon_angle_deg, 0.0f);
   const float correction = horizon_straighten_correction_deg(horizon_angle);
   if (correction != 0.0f) {
@@ -770,7 +764,7 @@ AutoTriggerPlan evaluate_auto_triggers(const AutoTriggerInput& in) {
     plan.reasons.push_back("horizon_tilt_telemetry_gate:angle_deg=" + fmt3(horizon_angle));
   }
 
-  // --- Declarative op array for the triggered actions.
+  // WHY: Declarative op array for the triggered actions.
   std::string arr = "[";
   bool first = true;
   auto add = [&](const std::string& s) {

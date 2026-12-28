@@ -671,9 +671,7 @@ def run_driver(binary: Path) -> dict | None:
     return doc
 
 
-# ---------------------------------------------------------------------------
-# Live catalog oracle (binary schema ops, else module_catalog source parse).
-# ---------------------------------------------------------------------------
+# WHY: Live catalog oracle (binary schema ops, else module_catalog source parse).
 
 def catalog_from_binary() -> dict | None:
     candidates = [ROOT / "build" / "blazingtable", Path.home() / ".local" / "bin" / "blazingtable"]
@@ -723,7 +721,7 @@ def catalog_from_source() -> dict:
     for i, (pos, name) in enumerate(op_starts):
         end = op_starts[i + 1][0] if i + 1 < len(op_starts) else len(src)
         catalog[name] = {"params": harvest(src[pos:end])}
-    # colorequal builds its parameter table after the main specs array.
+    # WHY: colorequal builds its parameter table after the main specs array.
     if "colorequal" in catalog:
         params = harvest(src[src.find('"colorequal"'):])
         catalog["colorequal"] = {"params": params}
@@ -731,8 +729,8 @@ def catalog_from_source() -> dict:
     def find_engine_op(name: str) -> dict | None:
         return catalog.get("cacorrectrgb" if name == "cacorrect" else name)
 
-    # resolve aliases declared via alias_of in ParamSpec entries is not needed:
-    # BT_F keys are the canonical keys, which is what the curated styles use.
+    # WHY: resolve aliases declared via alias_of in ParamSpec entries is not needed:
+    # WHY: BT_F keys are the canonical keys, which is what the curated styles use.
     return catalog
 
 
@@ -775,7 +773,7 @@ def validate_ops(ops: list, catalog: dict, label: str) -> list[str]:
                         f"{label}[{i}]: '{op}.{key}' needs array of {count}, got {value!r}")
             elif isinstance(value, (list, dict)):
                 errors.append(f"{label}[{i}]: '{op}.{key}' must be scalar")
-        # unknown top-level keys other than op/enabled/params/mask/instance are rejected
+        # WHY: unknown top-level keys other than op/enabled/params/mask/instance are rejected
         allowed = {"op", "enabled", "params", "mask", "instance", "multi_name", "multi_priority"}
         for key in op_obj:
             if key not in allowed:
@@ -863,7 +861,7 @@ def test_target(doc: dict) -> None:
         check(f"target_{pct}pct_all_blue", entry["blue"] == entry["picks"] and entry["green"] == 0)
         check(f"target_{pct}pct_total", entry["picks"] + entry["reviews"] + entry["rejects"] == n)
         picks = [d for d in entry["decisions"] if d["flag"] == "pick"]
-        # at least one pick per strong burst before any 2nd pick when target <= 5
+        # WHY: at least one pick per strong burst before any 2nd pick when target <= 5
         if pct in (10, 25):
             burst_picks = {}
             for d in picks:
@@ -958,7 +956,7 @@ def test_crops(doc: dict) -> None:
         else:
             check(f"crop_{name}_not_leveled", all(not x["horizon_straightened"] for x in cands))
             check(f"crop_{name}_identity_angle", all(abs(x["applied_angle_deg"]) < 1e-6 for x in cands))
-        # faces inside the tight crop when faces are present
+        # WHY: faces inside the tight crop when faces are present
         if name in ("landscape_subject", "landscape_tilt_7_5"):
             fx0, fy0, fw, fh = 0.68, 0.35, 0.10, 0.12
             tight = next(x for x in cands if x["id"] == "tight_portrait_or_hero")
@@ -988,7 +986,6 @@ def test_crops(doc: dict) -> None:
             if not check_ok:
                 check(f"crop_{name}_op_snippet_{x['id']}", False, str(op))
 
-    # ---- Jev crop choice question ----
     cc = doc["crop_choice"]
     q = cc["question"]
     check("crop_choice_stable", cc["stable"] is True)
@@ -1047,7 +1044,6 @@ def test_styles(doc: dict, catalog: dict, catalog_src: str) -> None:
             all_errors.append(f"{s['slug']}: skin weight out of range")
     check("styles_ops_valid_in_catalog", not all_errors, f"[{catalog_src}] " + "; ".join(all_errors[:4]))
 
-    # style choice question
     sc = doc["style_choice"]["question"]
     sc_nohint = doc["style_choice"]["question_no_hint"]
     opts = sc["options"]
@@ -1067,7 +1063,6 @@ def test_styles(doc: dict, catalog: dict, catalog_src: str) -> None:
                   for cr in o.get("criteria", [])) for o in opts[:-1]))
     check("style_choice_options_carry_ops", all(o.get("ops") for o in opts[:-1]))
 
-    # adaptive plans
     plans = doc["style_plans"]
     warm = plans["warm"]
     check("plan_warm_slug", warm["chosen_style_slug"] == "warm-editorial" and not warm["escaped_none"])
