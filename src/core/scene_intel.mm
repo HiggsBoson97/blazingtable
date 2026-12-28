@@ -36,6 +36,11 @@ static double thread_cpu_ms() {
   return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) / 1e6;
 }
 
+// WHY: CGImageAlphaInfo and CGBitmapInfo are distinct enums, so OR-ing them directly is a deprecated enum-enum conversion.
+static constexpr CGBitmapInfo kRgba8BitmapInfo =
+    static_cast<CGBitmapInfo>(static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+                              static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+
 // "YYYY:MM:DD HH:MM:SS" (EXIF) -> Unix epoch seconds. Returns false if absent.
 static bool parse_exif_datetime(const std::string& s, double& out_epoch) {
   if (s.size() < 19) return false;
@@ -285,8 +290,7 @@ static bool load_fast_rgba8(const std::string& path,
     out_rgba.assign(size_t(out_w) * out_h * 4, 0);
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = CGBitmapContextCreate(
-        out_rgba.data(), out_w, out_h, 8, size_t(out_w) * 4, cs,
-        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        out_rgba.data(), out_w, out_h, 8, size_t(out_w) * 4, cs, kRgba8BitmapInfo);
     CGColorSpaceRelease(cs);
     if (!ctx) { CGImageRelease(img); return false; }
     CGContextDrawImage(ctx, CGRectMake(0, 0, out_w, out_h), img);
@@ -455,8 +459,7 @@ static std::string encode_rgba8_jpeg_base64(const uint8_t* rgba, uint32_t w, uin
     if (!cs) return out;
     CGDataProviderRef prov =
         CGDataProviderCreateWithData(nullptr, rgba, size_t(w) * h * 4, nullptr);
-    CGImageRef src = prov ? CGImageCreate(w, h, 8, 32, size_t(w) * 4, cs,
-                                          kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+    CGImageRef src = prov ? CGImageCreate(w, h, 8, 32, size_t(w) * 4, cs, kRgba8BitmapInfo,
                                           prov, nullptr, false, kCGRenderingIntentDefault)
                           : nullptr;
     if (prov) CGDataProviderRelease(prov);
@@ -469,8 +472,7 @@ static std::string encode_rgba8_jpeg_base64(const uint8_t* rgba, uint32_t w, uin
       const double scale = double(long_side) / double(long_edge);
       const uint32_t tw = std::max(1u, uint32_t(std::lround(double(w) * scale)));
       const uint32_t th = std::max(1u, uint32_t(std::lround(double(h) * scale)));
-      ctx = CGBitmapContextCreate(nullptr, tw, th, 8, size_t(tw) * 4, cs,
-                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+      ctx = CGBitmapContextCreate(nullptr, tw, th, 8, size_t(tw) * 4, cs, kRgba8BitmapInfo);
       if (ctx) {
         CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
         CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, double(tw), double(th)), src);
@@ -597,8 +599,7 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
   @autoreleasepool {
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGDataProviderRef prov = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
-    CGImageRef cg = CGImageCreate(w, h, 8, 32, size_t(w) * 4, cs,
-                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+    CGImageRef cg = CGImageCreate(w, h, 8, 32, size_t(w) * 4, cs, kRgba8BitmapInfo,
                                   prov, nullptr, false, kCGRenderingIntentDefault);
     CGDataProviderRelease(prov);
     CGColorSpaceRelease(cs);
@@ -674,8 +675,7 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
     @autoreleasepool {
       CGColorSpaceRef hcs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
       CGDataProviderRef hprov = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
-      CGImageRef hcg = CGImageCreate(w, h, 8, 32, size_t(w) * 4, hcs,
-                                     kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+      CGImageRef hcg = CGImageCreate(w, h, 8, 32, size_t(w) * 4, hcs, kRgba8BitmapInfo,
                                      hprov, nullptr, false, kCGRenderingIntentDefault);
       CGDataProviderRelease(hprov);
       CGColorSpaceRelease(hcs);
