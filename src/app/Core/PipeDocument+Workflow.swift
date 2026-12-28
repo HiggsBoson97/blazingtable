@@ -147,8 +147,10 @@ extension PipeDocument {
         return str
     }
 
-    public func pushToEngine() {
-        guard let eng = engine else { return }
+    /// Push the declarative op array to the engine; false when `bt_apply_json` rejected it.
+    @discardableResult
+    public func pushToEngine() -> Bool {
+        guard let eng = engine else { return false }
         let json = serializeOpsJSON(suppressCrop: cropModeActive)
         var errBuf = [CChar](repeating: 0, count: 512)
         let baseDir = currentPhotoURL?.deletingLastPathComponent().path ?? "."
@@ -165,6 +167,7 @@ extension PipeDocument {
         } else {
             lastError = Self.decodeCBuffer(errBuf)
         }
+        return ok
     }
 
     public func pullFromEngine() {
@@ -376,6 +379,8 @@ extension PipeDocument {
         cropModeActive = false
         lastError = nil
 
+        // WHY: a newly loaded frame carries its own sidecar ops, so no curated style is applied.
+        appliedCuratedStyleSlug = ""
         let sidecar = gradePath ?? (url.path + ".btgrade")
         var sidecarLoaded = false
         if FileManager.default.fileExists(atPath: sidecar) {
@@ -823,6 +828,7 @@ extension PipeDocument {
         recordUndoSnapshotIfNeeded()
         bt_reset_state(eng)
         ops = Self.defaultOps()
+        appliedCuratedStyleSlug = ""
         cropModeActive = false
         pushToEngine()
         showToast("Reset edits to neutral")
@@ -866,5 +872,106 @@ extension PipeDocument {
         }
         endCoalescedEdit()
         pushToEngine()
+    }
+}
+
+
+extension SurveyStyleParam {
+    /// Declarative engine value for one curated-style parameter.
+    var jsonValue: JSONVal {
+        switch self {
+        case .number(let value): return .double(value)
+        case .numbers(let values): return .array(values.map { JSONVal.double($0) })
+        }
+    }
+}
+
+/// P22-C — live grade application of the 8 curated styles (src/core/decisional_crop_styles.cpp).
+@MainActor
+extension PipeDocument {
+
+    /// The 8 curated style slugs the survey style picker offers, in library order.
+    public static var curatedStyleSlugs: [String] { SurveyCuratedStyle.all.map(\.slug) }
+
+    /// Apply one curated style as a live, undoable grade edit and return whether it landed.
+    /// WHY: the style's own ops array is the declarative contract, but it only owns the params it
+    /// WHY: declares — user-set params it never mentions, geometry (crop), masked layers and the AgX
+    /// WHY: display tone map belong to the document and survive so the frame never goes flat.
+    @discardableResult
+    public func applyCuratedStyle(slug: String) -> Bool {
+        guard let style = SurveyCuratedStyle.style(forSlug: slug) else {
+            let message = slug == SurveyCuratedStyle.escapeSlug
+                ? "Kept the current look (no curated style)"
+                : "Unknown curated style: \(slug)"
+            showToast(message)
+            return false
+        }
+        guard engine != nil else { return false }
+
+        let previous = SurveyCuratedStyle.style(forSlug: appliedCuratedStyleSlug)
+        let before = ops
+        let beforeSlug = appliedCuratedStyleSlug
+        beginCoalescedEdit()
+        // WHY: the recorded slug is the provenance of the live look, so a style switch retires the
+        // WHY: previous style even after a user slider tweak or an FP32 round-trip moved its params.
+        applyCuratedStylePlan(CuratedStyleOpPlanner.applyPlan(
+            style: style, previous: previous, slots: curatedStyleOpSlots()
+        ))
+        appliedCuratedStyleSlug = style.slug
+        guard pushToEngine() else {
+            // WHY: the engine rejected the grade, so the op list, the applied slug and the kernel must
+            // WHY: never record a look that did not render; roll back and re-sync the engine instead.
+            let message = lastError ?? "engine rejected the curated style"
+            ops = before
+            appliedCuratedStyleSlug = beforeSlug
+            pushToEngine()
+            endCoalescedEdit()
+            showToast("Style failed: \(message)")
+            return false
+        }
+        endCoalescedEdit()
+        showToast("Style · \(style.name)")
+        return true
+    }
+
+    /// Project the live op list into the Foundation-only planner snapshot (numeric params only).
+    /// WHY: engine params are FP32 after `pullFromEngine()` and `exposure#0` may be a masked
+    /// WHY: imported layer, so the planner needs both the mask flag and float32-safe comparisons.
+    private func curatedStyleOpSlots() -> [CuratedStyleOpSlot] {
+        ops.map { item in
+            var projected: [String: SurveyStyleParam] = [:]
+            for (key, value) in item.params {
+                if let scalar = value.doubleValue {
+                    projected[key] = .number(scalar)
+                } else if let array = value.arrayValue {
+                    let numbers = array.compactMap { $0.doubleValue }
+                    if numbers.count == array.count { projected[key] = .numbers(numbers) }
+                }
+            }
+            return CuratedStyleOpSlot(
+                op: item.op,
+                instance: item.instance,
+                enabled: item.enabled,
+                masked: item.mask != nil,
+                params: projected
+            )
+        }
+    }
+
+    /// Apply the planner's index-aligned in-place edits and append the new global style ops.
+    /// WHY: the style only owns the params it declares, so merge them over undeclared user params
+    /// WHY: instead of replacing the params dict; masked ops are already skipped by the plan.
+    private func applyCuratedStylePlan(_ plan: CuratedStyleApplyPlan) {
+        for edit in plan.edits where ops.indices.contains(edit.index) {
+            for key in edit.removeParams { ops[edit.index].params.removeValue(forKey: key) }
+            for (key, value) in edit.setParams { ops[edit.index].params[key] = value.jsonValue }
+            if edit.disable { ops[edit.index].enabled = false }
+            if edit.enable { ops[edit.index].enabled = true }
+        }
+        for slot in plan.appended {
+            var params: [String: JSONVal] = [:]
+            for (key, value) in slot.params { params[key] = value.jsonValue }
+            ops.append(PipeOpInstance(op: slot.op, enabled: true, instance: slot.instance, params: params))
+        }
     }
 }

@@ -841,3 +841,669 @@ private extension SurveySessionState {
         }
     }
 }
+
+/// MARK: - Curated Style Library (P22-C, verbatim parity with src/core/decisional_crop_styles.cpp)
+
+/// Parametric value of one curated-style op: the exact declarative JSON value the engine accepts.
+public enum SurveyStyleParam: Equatable, Sendable {
+    case number(Double)
+    case numbers([Double])
+}
+
+/// One op of a curated style: the catalogue op name plus its declared params.
+public struct SurveyStyleOp: Equatable, Sendable {
+    public let op: String
+    public let params: [String: SurveyStyleParam]
+
+    public init(op: String, params: [String: SurveyStyleParam]) {
+        self.op = op
+        self.params = params
+    }
+}
+
+/// One of the 8 curated parametric styles shared with the decisional model and the CLI.
+/// WHY: slug, name, description and ops are transcribed verbatim from `curated_styles()` so the
+/// WHY: native style picker can never drift from the CLI `--style` vocabulary.
+public struct SurveyCuratedStyle: Identifiable, Equatable, Sendable {
+    public let slug: String
+    public let name: String
+    public let description: String
+    public let sceneTags: [String]
+    public let skinWeight: Double
+    public let normalizesTemperature: Bool
+    public let ops: [SurveyStyleOp]
+
+    public var id: String { slug }
+
+    public init(
+        slug: String,
+        name: String,
+        description: String,
+        sceneTags: [String],
+        skinWeight: Double,
+        normalizesTemperature: Bool,
+        ops: [SurveyStyleOp]
+    ) {
+        self.slug = slug
+        self.name = name
+        self.description = description
+        self.sceneTags = sceneTags
+        self.skinWeight = skinWeight
+        self.normalizesTemperature = normalizesTemperature
+        self.ops = ops
+    }
+
+    /// The library in declaration order (8 styles, real catalogue ops/params only).
+    public static let all: [SurveyCuratedStyle] = [
+        SurveyCuratedStyle(
+            slug: "clean-natural",
+            name: "Clean Natural",
+            description: "True-to-life colour with a gentle vibrance lift and light capture sharpening.",
+            sceneTags: ["portrait", "landscape", "editorial", "golden"],
+            skinWeight: 0.5,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.05)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.06),
+                        "vibrance": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.22),
+                        "threshold": .number(0.45)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "warm-editorial",
+            name: "Warm Editorial",
+            description: "Warm highlights, cool shadows and a muted contrast curve for editorial portraits.",
+            sceneTags: ["portrait", "editorial", "golden"],
+            skinWeight: 0.55,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "highlights_Y": .number(0.03),
+                        "highlights_C": .number(0.04),
+                        "highlights_H": .number(45.0),
+                        "midtones_C": .number(0.03),
+                        "midtones_H": .number(38.0),
+                        "contrast": .number(0.08),
+                        "vibrance": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "splittoning",
+                    params: [
+                        "shadow_hue": .number(0.6),
+                        "shadow_saturation": .number(0.08),
+                        "highlight_hue": .number(0.12),
+                        "highlight_saturation": .number(0.14),
+                        "balance": .number(0.55)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.2),
+                        "threshold": .number(0.45)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "crisp-bw",
+            name: "Crisp Black & White",
+            description: "Neutral monochrome with local contrast, crisp sharpening and fine grain.",
+            sceneTags: ["bw", "portrait", "editorial"],
+            skinWeight: 0.45,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.05)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "monochrome",
+                    params: [
+                        "a": .number(0.0),
+                        "b": .number(0.0)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.18)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "contrastntexture",
+                    params: [
+                        "gain_coarse": .number(1.08),
+                        "gain_fine": .number(1.06)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.35),
+                        "threshold": .number(0.35)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "grain",
+                    params: [
+                        "strength": .number(14.0),
+                        "scale": .number(1600.0),
+                        "midtones_bias": .number(1.0)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "moody-cinema",
+            name: "Moody Cinema",
+            description: "Low-key contrast, cool shadows, warm highlights and a subtle vignette.",
+            sceneTags: ["night", "portrait", "editorial"],
+            skinWeight: 0.5,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(-0.15)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.22),
+                        "brilliance_shadows": .number(-0.06),
+                        "brilliance_highlights": .number(0.04),
+                        "saturation_global": .number(-0.08),
+                        "chroma_shadows": .number(-0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "splittoning",
+                    params: [
+                        "shadow_hue": .number(0.6),
+                        "shadow_saturation": .number(0.12),
+                        "highlight_hue": .number(0.11),
+                        "highlight_saturation": .number(0.1),
+                        "balance": .number(0.5)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "vignette",
+                    params: [
+                        "scale": .number(75.0),
+                        "falloff_scale": .number(55.0),
+                        "brightness": .number(-1.0)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "grain",
+                    params: [
+                        "strength": .number(18.0),
+                        "scale": .number(1400.0),
+                        "midtones_bias": .number(0.8)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "bright-airy",
+            name: "Bright & Airy",
+            description: "Open shadows, lifted exposure and gentle contrast for luminous portraits.",
+            sceneTags: ["portrait", "landscape", "editorial"],
+            skinWeight: 0.55,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.35)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "toneequal",
+                    params: [
+                        "ev": .numbers([0.12, 0.12, 0.1, 0.08, 0.05, 0.02, 0.0, 0.0, 0.0])
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.06),
+                        "brilliance_highlights": .number(0.08),
+                        "vibrance": .number(0.1),
+                        "saturation_global": .number(0.04)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.18),
+                        "threshold": .number(0.5)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "golden-hour",
+            name: "Golden Hour",
+            description: "Warm highlight tint, gentle sky density and soft halation bloom.",
+            sceneTags: ["golden", "landscape", "portrait"],
+            skinWeight: 0.5,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "highlights_Y": .number(0.04),
+                        "highlights_C": .number(0.05),
+                        "highlights_H": .number(42.0),
+                        "midtones_C": .number(0.04),
+                        "midtones_H": .number(38.0),
+                        "vibrance": .number(0.16),
+                        "contrast": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "splittoning",
+                    params: [
+                        "shadow_hue": .number(0.64),
+                        "shadow_saturation": .number(0.06),
+                        "highlight_hue": .number(0.12),
+                        "highlight_saturation": .number(0.18),
+                        "balance": .number(0.6)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "graduatednd",
+                    params: [
+                        "density": .number(0.6),
+                        "hardness": .number(30.0),
+                        "rotation": .number(10.0),
+                        "offset": .number(35.0)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "halation",
+                    params: [
+                        "halation_strength": .number(0.25),
+                        "bloom_strength": .number(0.1),
+                        "threshold": .number(0.82),
+                        "halation_radius": .number(10.0),
+                        "halation_hue": .number(14.0),
+                        "bloom_radius": .number(20.0)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "vivid-landscape",
+            name: "Vivid Landscape",
+            description: "Punchy greens and blues, crisp texture and a subtle corner vignette.",
+            sceneTags: ["landscape", "golden"],
+            skinWeight: 0.25,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.05)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.16),
+                        "vibrance": .number(0.25),
+                        "saturation_global": .number(0.06),
+                        "brilliance_shadows": .number(0.05)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorequal",
+                    params: [
+                        "sat": .numbers([1.05, 1.04, 1.05, 1.1, 1.06, 1.08, 1.0, 1.0])
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "contrastntexture",
+                    params: [
+                        "gain_coarse": .number(1.06),
+                        "gain_fine": .number(1.04)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.4),
+                        "threshold": .number(0.35)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "vignette",
+                    params: [
+                        "scale": .number(85.0),
+                        "falloff_scale": .number(45.0),
+                        "brightness": .number(-1.0)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "film-matte",
+            name: "Film Matte",
+            description: "Lifted toe, rolled shoulder, soft halation and tactile grain for a matte print look.",
+            sceneTags: ["editorial", "portrait", "golden", "night"],
+            skinWeight: 0.5,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.02)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.1),
+                        "brilliance_shadows": .number(0.1),
+                        "saturation_global": .number(-0.1),
+                        "chroma_global": .number(0.04)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "curves",
+                    params: [
+                        "luma": .numbers([0.03, 0.1, 0.2, 0.33, 0.5, 0.66, 0.78, 0.87, 0.94])
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "halation",
+                    params: [
+                        "halation_strength": .number(0.18),
+                        "bloom_strength": .number(0.12),
+                        "threshold": .number(0.8),
+                        "halation_radius": .number(14.0),
+                        "halation_hue": .number(16.0),
+                        "bloom_radius": .number(26.0)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "grain",
+                    params: [
+                        "strength": .number(22.0),
+                        "scale": .number(1200.0),
+                        "midtones_bias": .number(0.9)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "vignette",
+                    params: [
+                        "scale": .number(82.0),
+                        "falloff_scale": .number(50.0),
+                        "brightness": .number(-1.0)
+                    ]
+                )
+            ]
+        )
+    ]
+
+    /// WHY: the CLI escape option (`none`) keeps the current look, so it is never a stand-in style.
+    public static let escapeSlug = "none"
+    public static let defaultSlug = "clean-natural"
+
+    /// Look up a curated style by its CLI slug; nil for an unknown slug or the `none` escape.
+    public static func style(forSlug slug: String) -> SurveyCuratedStyle? {
+        guard slug != escapeSlug else { return nil }
+        return all.first { $0.slug == slug }
+    }
+}
+
+/// MARK: - Curated Style Op Planning (P22-C)
+
+/// Foundation-only snapshot of one live pipeline op the curated-style planner reasons about.
+/// WHY: the engine keys layers by `(op, instance)` and rejects any duplicate pair
+/// WHY: (`[LAYER_DAG_DUPLICATE_PRIORITY]`), while `pullFromEngine()` round-trips every param
+/// WHY: through FP32. Keeping slot selection and retirement pure lets the survey gate prove both
+/// WHY: contracts in a compiled harness without AppKit or Metal.
+public struct CuratedStyleOpSlot: Equatable, Sendable {
+    public var op: String
+    public var instance: Int
+    public var enabled: Bool
+    public var masked: Bool
+    /// Live scalar/array values of the params a curated style may declare.
+    public var params: [String: SurveyStyleParam]
+
+    public init(
+        op: String,
+        instance: Int,
+        enabled: Bool = true,
+        masked: Bool = false,
+        params: [String: SurveyStyleParam] = [:]
+    ) {
+        self.op = op
+        self.instance = instance
+        self.enabled = enabled
+        self.masked = masked
+        self.params = params
+    }
+}
+
+/// Foundation-only plan for one curated-style apply: index-aligned in-place edits for the live op
+/// list plus the new global (unmasked) ops to append after it.
+public struct CuratedStyleApplyPlan: Equatable, Sendable {
+    public struct Edit: Equatable, Sendable {
+        public var index: Int
+        public var disable: Bool
+        public var enable: Bool
+        public var removeParams: [String]
+        public var setParams: [String: SurveyStyleParam]
+
+        public init(
+            index: Int,
+            disable: Bool = false,
+            enable: Bool = false,
+            removeParams: [String] = [],
+            setParams: [String: SurveyStyleParam] = [:]
+        ) {
+            self.index = index
+            self.disable = disable
+            self.enable = enable
+            self.removeParams = removeParams
+            self.setParams = setParams
+        }
+    }
+
+    public var edits: [Edit]
+    public var appended: [CuratedStyleOpSlot]
+
+    public init(edits: [Edit] = [], appended: [CuratedStyleOpSlot] = []) {
+        self.edits = edits
+        self.appended = appended
+    }
+}
+
+/// Pure op planner behind `PipeDocument.applyCuratedStyle(slug:)`.
+public enum CuratedStyleOpPlanner {
+    /// FP32 round-trip tolerance: `pullFromEngine()` turns every Double into a Float, so exact
+    /// `Double ==` misreads a still-installed style as uninstalled and skips retirement.
+    public static let paramTolerance: Double = 1e-4
+
+    /// Float32-safe match of one declared style param against a live value.
+    public static func matches(_ declared: SurveyStyleParam, _ actual: SurveyStyleParam?) -> Bool {
+        switch (declared, actual) {
+        case let (.number(expected), .number(got)?):
+            return abs(expected - got) <= paramTolerance
+        case let (.numbers(expected), .numbers(got)?):
+            guard expected.count == got.count else { return false }
+            return zip(expected, got).allSatisfy { abs($0 - $1) <= paramTolerance }
+        default:
+            return false
+        }
+    }
+
+    /// Index of the unmasked global slot a style op owns: instance 0 when it is unmasked, else the
+    /// lowest unmasked instance of that op. A masked instance belongs to an imported grade and is
+    /// never a style target; nil means the style op must be appended on `nextInstance(for:in:)`.
+    public static func reuseIndex(for op: String, in slots: [CuratedStyleOpSlot]) -> Int? {
+        if let zero = slots.firstIndex(where: { $0.op == op && $0.instance == 0 && !$0.masked }) {
+            return zero
+        }
+        var best: (index: Int, instance: Int)?
+        for (index, slot) in slots.enumerated() where slot.op == op && !slot.masked {
+            if best == nil || slot.instance < best!.instance {
+                best = (index, slot.instance)
+            }
+        }
+        return best?.index
+    }
+
+    /// Lowest instance number unused by EVERY op of this name — masked layers included, so a masked
+    /// `exposure#0` can never be shadowed by a duplicate `exposure#0`.
+    public static func nextInstance(for op: String, in slots: [CuratedStyleOpSlot]) -> Int {
+        let used = Set(slots.filter { $0.op == op }.map(\.instance))
+        var instance = 0
+        while used.contains(instance) { instance += 1 }
+        return instance
+    }
+
+    /// Index of the live op the retired style owns: first the unmasked instance whose declared
+    /// params still match (float32-safe), else the first unmasked op of that name because a user
+    /// slider tweak breaks the value match while the style still owns the slot. Masked layers are
+    /// never style-owned, so an imported masked grade always survives a style switch.
+    public static func ownedIndex(for entry: SurveyStyleOp, in slots: [CuratedStyleOpSlot]) -> Int? {
+        if let matched = slots.firstIndex(where: { slot in
+            slot.op == entry.op && slot.enabled && !slot.masked
+                && entry.params.allSatisfy { key, value in matches(value, slot.params[key]) }
+        }) {
+            return matched
+        }
+        return slots.firstIndex { $0.op == entry.op && !$0.masked }
+    }
+
+    /// Plan one `applyCuratedStyle(slug:)`: retire the previous look when the slug changes, then
+    /// install every declared op on its global unmasked slot.
+    public static func applyPlan(
+        style: SurveyCuratedStyle,
+        previous: SurveyCuratedStyle?,
+        slots: [CuratedStyleOpSlot]
+    ) -> CuratedStyleApplyPlan {
+        var working = slots
+        var edits: [CuratedStyleApplyPlan.Edit] = []
+        var appended: [CuratedStyleOpSlot] = []
+
+        func editIndex(for slotIndex: Int) -> Int {
+            if let existing = edits.firstIndex(where: { $0.index == slotIndex }) { return existing }
+            edits.append(CuratedStyleApplyPlan.Edit(index: slotIndex))
+            return edits.count - 1
+        }
+
+        if let previous, previous.slug != style.slug {
+            for entry in previous.ops {
+                guard let idx = ownedIndex(for: entry, in: working) else { continue }
+                if let nextEntry = style.ops.first(where: { $0.op == entry.op }) {
+                    let remove = entry.params.keys.filter { nextEntry.params[$0] == nil }.sorted()
+                    guard !remove.isEmpty else { continue }
+                    let e = editIndex(for: idx)
+                    edits[e].removeParams = Array(Set(edits[e].removeParams).union(remove)).sorted()
+                    for key in remove { working[idx].params.removeValue(forKey: key) }
+                } else {
+                    let e = editIndex(for: idx)
+                    edits[e].disable = true
+                    let remove = entry.params.keys.sorted()
+                    edits[e].removeParams = Array(Set(edits[e].removeParams).union(remove)).sorted()
+                    working[idx].enabled = false
+                    for key in remove { working[idx].params.removeValue(forKey: key) }
+                }
+            }
+        }
+
+        for entry in style.ops {
+            if let idx = reuseIndex(for: entry.op, in: working) {
+                let e = editIndex(for: idx)
+                edits[e].enable = true
+                for (key, value) in entry.params { edits[e].setParams[key] = value }
+                working[idx].enabled = true
+                for (key, value) in entry.params { working[idx].params[key] = value }
+            } else {
+                let instance = nextInstance(for: entry.op, in: working)
+                let slot = CuratedStyleOpSlot(
+                    op: entry.op, instance: instance, enabled: true, masked: false, params: entry.params
+                )
+                working.append(slot)
+                appended.append(slot)
+            }
+        }
+        return CuratedStyleApplyPlan(edits: edits, appended: appended)
+    }
+}
+
+/// MARK: - Interactive Scrub Gate (P22-C)
+
+/// Named-holder gate that pauses background decisional inference while any live gesture renders
+/// RAW frames. Named holders (not a reference count) keep the repeated gesture-start callbacks of
+/// the canvas scroll/speed-edit paths idempotent, keep overlapping gestures from resuming
+/// inference under a still-live drag, and expose a reset that clears every holder so a cancelled
+/// gesture can never leave the gate stuck active.
+public struct SurveyScrubGate: Equatable, Sendable {
+    public private(set) var holders: Set<String> = []
+
+    public init() {}
+
+    public var isActive: Bool { !holders.isEmpty }
+
+    /// Insert a holder; returns true when this call newly added it (repeats are idempotent).
+    @discardableResult
+    public mutating func begin(_ holder: String) -> Bool {
+        holders.insert(holder).inserted
+    }
+
+    /// Remove a holder; returns true when this call released the last one.
+    @discardableResult
+    public mutating func end(_ holder: String) -> Bool {
+        guard holders.remove(holder) != nil else { return false }
+        return holders.isEmpty
+    }
+
+    /// Drop every holder; returns true when the gate had been active.
+    @discardableResult
+    public mutating func reset() -> Bool {
+        guard !holders.isEmpty else { return false }
+        holders.removeAll()
+        return true
+    }
+}
