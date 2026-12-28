@@ -9,8 +9,10 @@ Every assertion runs the shipped binary (no C++ driver, no mocked engine):
   * `--cull-to-target 10` selects fewer frames than `60` and `5`/`61`/`abc` exit `2`;
   * `--crop-suggest` yields 3-5 candidates per frame, each rect inside [0,1];
   * `--auto-triggers` and `--style-suggest` emit their plans;
+  * `cull --json` carries the additive `pipeline` throughput block and repeats
+    byte-identically once the wall-clock fields are dropped;
   * `--decisional` with a missing models dir exits `4` + `[MODEL_NOT_INSTALLED]`
-    (fail-loud, zero telemetry-only substitution);
+    (fail-loud, zero telemetry-only substitution, no hung worker threads);
   * `render --write-grade ... --sidecar btgrade|xmp|both` writes the requested
     sidecars (`xmp:Rating`, `crs:Exposure2012` in the XML, no `.btgrade` in `xmp`
     mode, both files in `both` mode, invalid value exits `2`);
@@ -29,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -216,6 +219,49 @@ def test_suggestions(shoot: Path) -> None:
     check("style_suggest_eight_styles", styles_ok and bool(items))
 
 
+def deterministic_projection(doc: dict) -> dict:
+    """The report minus wall-clock fields: identical inputs must produce identical JSON."""
+    timing = {"cpu_ms", "wall_ms", "ms", "total_ms", "ms_per_image", "cpu_ms_total"}
+    out = {k: v for k, v in doc.items() if k not in timing and k != "pipeline"}
+    out["items"] = [{k: v for k, v in it.items() if k not in timing} for it in doc["items"]]
+    return out
+
+
+def test_pipeline_telemetry(shoot: Path) -> None:
+    rc, doc, err = cull_json(["cull", str(shoot), "--json"])
+    check("pipeline_run_ok", rc == 0 and isinstance(doc, dict), err[-200:])
+    if not isinstance(doc, dict):
+        return
+    pipe = doc.get("pipeline")
+    check("pipeline_block_present", isinstance(pipe, dict), str(sorted(doc.keys())))
+    if not isinstance(pipe, dict):
+        return
+    check("pipeline_keys",
+          all(k in pipe for k in ("mode", "count", "telemetry_ms", "model_start_ms",
+                                  "infer_total_ms", "wall_ms", "photos_per_sec")),
+          str(sorted(pipe)))
+    check("pipeline_telemetry_only_mode",
+          pipe["mode"] == "telemetry_only" and pipe["model_start_ms"] == 0.0
+          and pipe["infer_total_ms"] == 0.0, str(pipe))
+    check("pipeline_count_matches_report",
+          int(pipe["count"]) == int(doc["count"]) == 7, str(pipe["count"]))
+    check("pipeline_wall_covers_telemetry",
+          pipe["wall_ms"] >= pipe["telemetry_ms"] - 1e-6, str(pipe))
+    check("pipeline_photos_per_sec_math",
+          pipe["wall_ms"] > 0 and abs(pipe["photos_per_sec"] - 7 * 1000.0 / pipe["wall_ms"]) <= 0.01,
+          str(pipe))
+    check("pipeline_keys_never_legacy",
+          not any(k in doc for k in ("pipeline_ms", "serial", "pipelined")))
+
+    rc2, doc2, err2 = cull_json(["cull", str(shoot), "--json"])
+    check("pipeline_repeat_runs", rc2 == 0 and isinstance(doc2, dict), err2[-200:])
+    if not isinstance(doc2, dict):
+        return
+    check("pipeline_repeat_keys_identical", sorted(doc2.get("pipeline", {})) == sorted(pipe))
+    check("pipeline_repeat_json_deterministic",
+          deterministic_projection(doc) == deterministic_projection(doc2))
+
+
 def test_cull_xmp_sidecars(shoot: Path, tmp: Path) -> None:
     out_dir = tmp / "cull_xmp"
     rc, doc, err = cull_json(["cull", str(shoot), "--json", "--sidecar", "xmp",
@@ -236,16 +282,29 @@ def test_cull_xmp_sidecars(shoot: Path, tmp: Path) -> None:
     rc, _, _ = run([CLI, "cull", str(shoot), "--json", "--sidecar", "nope"])
     check("cull_invalid_sidecar_exit_2", rc == 2, f"rc={rc}")
 
+    both_dir = tmp / "cull_both"
+    rc, doc, err = cull_json(["cull", str(shoot), "--json", "--sidecar", "both",
+                              "--write-sidecars", str(both_dir)])
+    both_written = sorted(p.name for p in both_dir.glob("*.xmp")) if both_dir.is_dir() else []
+    check("cull_both_sidecar_writes_xmp_only",
+          rc == 0 and isinstance(doc, dict) and len(both_written) == 7
+          and not list(both_dir.glob("*.btgrade")) and not list(shoot.glob("*.btgrade"))
+          and isinstance(doc.get("pipeline"), dict),
+          f"rc={rc} {err[-200:]}")
+
 
 def test_decisional_fail_loud(shoot: Path, tmp: Path) -> None:
     missing = tmp / "no-models-here"
+    started = time.monotonic()
     rc, out, err = run([CLI, "cull", str(shoot), "--json", "--decisional", "--fast"],
                        env={"BLAZINGTABLE_MODELS": str(missing),
                             "BLAZINGTABLE_DECIDE_MODEL_DIR": str(missing)})
+    elapsed = time.monotonic() - started
     check("decisional_missing_exit_4", rc == 4, f"rc={rc} err={err[-200:]}")
     check("decisional_missing_model_not_installed",
           "[MODEL_NOT_INSTALLED]" in err, err[-300:])
     check("decisional_missing_no_fake_report", out.strip() == "", out[-200:])
+    check("decisional_missing_no_hung_threads", elapsed < 120.0, f"elapsed={elapsed:.1f}s")
 
 
 def test_render_sidecar(tmp: Path) -> None:
@@ -426,6 +485,36 @@ def test_optional_live_decisional(shoot: Path, tmp: Path) -> None:
     check("live_decisional_no_fake_fallback",
           "[MODEL_NOT_INSTALLED]" not in err and math.isfinite(float(item["composite_score"])))
 
+    pipe = doc.get("pipeline", {})
+    check("live_pipeline_pipelined_model",
+          isinstance(pipe, dict) and pipe.get("mode") == "pipelined"
+          and pipe.get("model_start_ms", 0.0) > 0.0 and pipe.get("infer_total_ms", 0.0) > 0.0,
+          str(pipe))
+
+    serial_env = dict(env, BLAZINGTABLE_CULL_SERIAL="1")
+    cmd_serial = [CLI, "cull", str(frame), "--json", "--decisional", "--fast"]
+    if lock:
+        cmd_serial = [lock, "blazingtable-render", "300", "--", "nice", "-n", "10", *cmd_serial]
+    rc_s, out_s, err_s = run(cmd_serial, timeout=900, env=serial_env)
+    serial_doc = None
+    try:
+        serial_doc = json.loads(out_s)
+    except json.JSONDecodeError:
+        pass
+    if rc_s == 0 and isinstance(serial_doc, dict):
+        s_item = serial_doc["items"][0]
+        check("live_pipeline_serial_mode",
+              serial_doc.get("pipeline", {}).get("mode") == "serial",
+              str(serial_doc.get("pipeline")))
+        check("live_serial_pipelined_same_decision",
+              all(s_item.get(k) == item.get(k)
+                  for k in ("path", "burst_id", "flag", "star_rating", "color_label"))
+              and abs(float(s_item["keeper_score_1to10"]) - float(item["keeper_score_1to10"])) <= 1.0,
+              f"serial={s_item.get('flag')}/{s_item.get('keeper_score_1to10')} "
+              f"pipelined={item.get('flag')}/{item.get('keeper_score_1to10')}")
+    else:
+        check("live_pipeline_serial_mode", False, f"rc={rc_s} {err_s[-200:]}")
+
 
 def main() -> int:
     if not CLI.is_file() or not GEN.is_file():
@@ -439,6 +528,7 @@ def main() -> int:
         test_strictness(shoot)
         test_cull_to_target(shoot)
         test_suggestions(shoot)
+        test_pipeline_telemetry(shoot)
         test_cull_xmp_sidecars(shoot, tmp)
         test_decisional_fail_loud(shoot, tmp)
         test_render_sidecar(tmp)
