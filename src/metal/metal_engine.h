@@ -161,8 +161,11 @@ class MetalEngine {
                           PipeStats& stats,
                           std::string& err);
   /// WHY: P21 Wave 2 — waits for the last non-waiting drawable frame, applies its cache commit
-  /// WHY: and reports its GPU telemetry; safe to call when no frame is in flight.
-  bool wait_for_drawable_completion(PipeStats* out_stats, std::string& err);
+  /// WHY: and reports its GPU telemetry; safe to call when no frame is in flight. With nothing in
+  /// WHY: flight it returns true, leaves out_stats untouched and reports *out_had_frame = false,
+  /// WHY: so a caller can never mistake "no frame" for an honest zero NaN/Inf count.
+  bool wait_for_drawable_completion(PipeStats* out_stats, std::string& err,
+                                    bool* out_had_frame = nullptr);
 
   const void* output_pixels() const;
   const float* linear_hdr_pixels() const;
@@ -230,6 +233,9 @@ class MetalEngine {
     std::string error;
   };
   bool apply_async_drawable_slot(PipeStats* out_stats, std::string& err);
+  /// WHY: P22 R2 #10 — an in-flight interactive drawable frame was encoded against the current
+  /// WHY: RAW buffers, so every RAW/cache swap drains it before the state is replaced.
+  void drain_async_drawable_slot();
   dispatch_semaphore_t drawable_gate_ = nullptr;
   std::shared_ptr<AsyncDrawableSlot> async_drawable_slot_;
   bool ensure_buffers(uint32_t full_w, uint32_t full_h, uint32_t work_w, uint32_t work_h);

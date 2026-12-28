@@ -170,6 +170,7 @@ bool MetalEngine::init_shared(id<MTLDevice> dev, id<MTLCommandQueue> shared_q,
 }
 
 bool MetalEngine::load_raw(const std::string& path, std::string& err) {
+  drain_async_drawable_slot();
   invalidate_cache_state();
   raster_cache_.clear();
   if (!load_raw_zero_copy(device_, path, raw_, err)) return false;
@@ -178,6 +179,7 @@ bool MetalEngine::load_raw(const std::string& path, std::string& err) {
 }
 
 void MetalEngine::set_preloaded_raw(LoadedRaw&& raw) {
+  drain_async_drawable_slot();
   invalidate_cache_state();
   raster_cache_.clear();
   raw_ = std::move(raw);

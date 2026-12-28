@@ -293,10 +293,12 @@ bool bt_wait_for_drawable_completion(bt_engine_t* eng,
   std::lock_guard<std::mutex> lk(eng->mu);
   bt::PipeStats drained{};
   std::string err;
-  const bool ok = eng->engine.wait_for_drawable_completion(&drained, err);
-  if (out_stats) {
-    // WHY: only the slot-owned fields are folded in, so the geometry/dispatch counts reported
-    // WHY: at commit time stay intact.
+  bool had_frame = false;
+  const bool ok = eng->engine.wait_for_drawable_completion(&drained, err, &had_frame);
+  if (out_stats && had_frame) {
+    // WHY: P22 R2 #8 — only the slot-owned fields of a frame that actually existed are folded
+    // WHY: in, so the geometry/dispatch counts reported at commit time stay intact and a call
+    // WHY: with nothing in flight leaves the caller's nan/inf/gpu_ms telemetry untouched.
     out_stats->nan_count = drained.nan_count;
     out_stats->inf_count = drained.inf_count;
     if (drained.gpu_ms > 0.0) out_stats->gpu_ms = drained.gpu_ms;
