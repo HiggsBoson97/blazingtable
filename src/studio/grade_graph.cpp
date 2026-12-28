@@ -22,8 +22,9 @@ namespace studio {
 namespace {
 
 // ---- float32 bit helpers -------------------------------------------------
-// NOTE: the build uses -ffast-math, so std::isfinite()/x != x can be optimized
-// away. All non-finiteness checks therefore inspect the raw IEEE-754 bits.
+// WHY: all non-finiteness checks here inspect the raw IEEE-754 bits instead of
+// WHY: relying on std::isfinite()/x != x, so the codec stays correct in any
+// WHY: translation unit regardless of the optimizer's FP assumptions.
 inline uint32_t f32_bits(float v) {
   uint32_t bits = 0;
   std::memcpy(&bits, &v, sizeof(bits));

@@ -192,10 +192,11 @@ MLMultiArray* unpack_multiarray_from_bytes(uint32_t rank,
   size_t total_elems = 1;
   for (uint32_t d = 0; d < rank; ++d) {
     if (dims[d] == 0) return nil;
+    if (total_elems > SIZE_MAX / size_t(dims[d])) return nil;
     total_elems *= size_t(dims[d]);
     [shape addObject:@(dims[d])];
   }
-  if (total_elems * elem_sz != byte_len) return nil;
+  if (total_elems > SIZE_MAX / elem_sz || total_elems * elem_sz != byte_len) return nil;
 
   NSError* nserr = nil;
   MLMultiArray* arr = [[MLMultiArray alloc] initWithShape:shape dataType:dt error:&nserr];

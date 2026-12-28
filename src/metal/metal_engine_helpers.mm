@@ -138,7 +138,10 @@ ExposureFold fold_exposure_stack(const std::vector<ExposureParams>& list, bool e
     ev_acc = ev_acc + ep.ev;
     ++n;
   }
-  if (n < 2 || !std::isfinite(b_acc) || !std::isfinite(ev_acc) || !(s_acc > 0.0f)) return out;
+  if (n < 2 || !std::isfinite(b_acc) || !std::isfinite(ev_acc) || !std::isfinite(s_acc) ||
+      !(s_acc > 0.0f)) {
+    return out;
+  }
   out.foldable = true;
   out.count = n;
   out.eff = list.front();
