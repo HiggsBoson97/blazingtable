@@ -328,6 +328,8 @@ public struct SoftProofControlsView: View {
                     Label("Soft Proof", systemImage: doc.softProofEnabled ? "checkmark.seal.fill" : "checkmark.seal")
                         .font(BTTheme.fontLabel)
                         .foregroundStyle(doc.softProofEnabled ? BTTheme.accentCyan : BTTheme.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(

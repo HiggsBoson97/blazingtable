@@ -251,6 +251,16 @@ def static_wiring_checks():
           "doc.surveyFramesFromPhotos()" in proto)
     check("prototype_existing_grid_preserved",
           "VelocityCullCard(" in proto and "cullShortcutBar" in proto and "burstGroups" in proto)
+    check("prototype_single_chrome_in_survey",
+          "private var isSurveyActive: Bool" in proto
+          and "if !isSurveyActive {" in proto
+          and "if stage == .cull, !isSurveyActive {" in proto
+          and "private var gridCullTools: some View" in proto
+          and 'Text(surveying ? "Cull" : item.shortTitle)' in proto)
+    check("prototype_live_survey_summary",
+          "onStateChange: { newState in surveyFrames = newState.frames }" in proto
+          and "private var surveyPendingCount: Int" in proto
+          and "surveyCommittedFrames" in proto)
 
     check("workflow_survey_projection_and_writeback",
           all(token in workflow for token in (

@@ -71,25 +71,32 @@ private enum SurveyColorTint {
 /// through callbacks without touching `PipeDocument`.
 public struct SurveyModeView: View {
     @State private var state: SurveySessionState
+    /// WHY: uncommitted triage is measured against the frame triage the last commit (or the
+    /// WHY: initial report) established, so picking/rejecting/rating shows live pending feedback.
+    @State private var triageBaseline: [SurveyFrame]
     @FocusState private var isKeyFocused: Bool
 
     private let onApplyCropCandidate: (SurveyFrame) -> Void
     private let onApplyStyle: (SurveyFrame) -> Void
     private let onOpenLoupe: (SurveyFrame) -> Void
     private let onCommitTriage: (SurveySessionState) -> Void
+    private let onStateChange: ((SurveySessionState) -> Void)?
 
     public init(
         initialState: SurveySessionState = SurveySessionState(),
         onApplyCropCandidate: @escaping (SurveyFrame) -> Void = { _ in },
         onApplyStyle: @escaping (SurveyFrame) -> Void = { _ in },
         onOpenLoupe: @escaping (SurveyFrame) -> Void = { _ in },
-        onCommitTriage: @escaping (SurveySessionState) -> Void = { _ in }
+        onCommitTriage: @escaping (SurveySessionState) -> Void = { _ in },
+        onStateChange: ((SurveySessionState) -> Void)? = nil
     ) {
         _state = State(initialValue: initialState)
+        _triageBaseline = State(initialValue: initialState.frames)
         self.onApplyCropCandidate = onApplyCropCandidate
         self.onApplyStyle = onApplyStyle
         self.onOpenLoupe = onOpenLoupe
         self.onCommitTriage = onCommitTriage
+        self.onStateChange = onStateChange
     }
 
     public var body: some View {
@@ -111,6 +118,7 @@ public struct SurveyModeView: View {
         .focused($isKeyFocused)
         .onKeyPress { press in handleKeyPress(press) }
         .task { isKeyFocused = true }
+        .onChange(of: state) { _, newState in onStateChange?(newState) }
         .animation(.easeOut(duration: 0.14), value: state.isScrubbingActive)
     }
 
@@ -257,15 +265,50 @@ public struct SurveyModeView: View {
         .background(BTTheme.panelSurface)
     }
 
+    private var pendingTriageCount: Int {
+        var baseline: [String: SurveyFrame] = [:]
+        for frame in triageBaseline { baseline[frame.id] = frame }
+        return state.frames.reduce(into: 0) { total, frame in
+            guard let committed = baseline[frame.id] else {
+                total += 1
+                return
+            }
+            if committed.flag != frame.flag || committed.starRating != frame.starRating
+                || committed.colorLabel != frame.colorLabel {
+                total += 1
+            }
+        }
+    }
+
+    private var selectionPosition: String {
+        let filtered = state.filteredFrames
+        guard let index = filtered.firstIndex(where: { $0.id == state.selectedFrameId }) else {
+            return "\(filtered.count) in view"
+        }
+        return "\(index + 1)/\(filtered.count)"
+    }
+
+    private func commitTriage() {
+        onCommitTriage(state)
+        triageBaseline = state.frames
+    }
+
     private var drawerHeader: some View {
         HStack(spacing: BTSpace.sm) {
             Text("Triage")
                 .font(BTTheme.fontSection)
                 .foregroundStyle(BTTheme.textSecondary)
             DarkroomBadge(
-                "\(state.filteredFrames.count)/\(state.frames.count)",
+                selectionPosition,
                 tint: BTTheme.textSecondary
             )
+            if pendingTriageCount > 0 {
+                DarkroomBadge(
+                    "\(pendingTriageCount) pending",
+                    tint: BTTheme.accentAmber,
+                    filled: true
+                )
+            }
             Spacer(minLength: 0)
             DarkroomPillButton(
                 "Undo",
@@ -310,8 +353,8 @@ public struct SurveyModeView: View {
                 frame.keeperScore1to10.map { String(format: "%.1f / 10", $0) } ?? "—"
             )
             telemetryRow("Focus", String(format: "%.1f", frame.focusSharpness))
-            telemetryRow("Blur noul", frame.blurNoul.map { String(format: "%.2f", $0) } ?? "—")
-            telemetryRow("Under noul", frame.underNoul.map { String(format: "%.2f", $0) } ?? "—")
+            telemetryRow("Blur risk", frame.blurNoul.map { String(format: "%.2f", $0) } ?? "—")
+            telemetryRow("Underexp.", frame.underNoul.map { String(format: "%.2f", $0) } ?? "—")
             telemetryRow("Faces", faceSummary(frame))
             telemetryRow("ISO", frame.iso > 0 ? "\(frame.iso)" : "—")
             telemetryRow("Burst", frame.isBurstWinner ? "\(frame.burstId) · winner" : frame.burstId)
@@ -414,7 +457,7 @@ public struct SurveyModeView: View {
                 accent: BTTheme.accentAmber,
                 compact: false
             ) {
-                onCommitTriage(state)
+                commitTriage()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -425,11 +468,11 @@ public struct SurveyModeView: View {
             Text("Keyboard")
                 .font(BTTheme.fontSection)
                 .foregroundStyle(BTTheme.textSecondary)
-            Text("P Pick · X Reject · U Review · 1–5 Stars · 6–9 Color · Space Loupe · Z Undo")
+            Text("P\u{00A0}Pick · X\u{00A0}Reject · U\u{00A0}Review · 1–5\u{00A0}Stars · 6–9\u{00A0}Color · Space\u{00A0}Loupe · Z\u{00A0}Undo")
                 .font(BTTheme.fontCaption)
                 .foregroundStyle(BTTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("←/→ Step · [ ] Burst · C Compare · Tab Next burst")
+            Text("←/→\u{00A0}Step · [ ]\u{00A0}Burst · C\u{00A0}Compare · Tab\u{00A0}Next burst")
                 .font(BTTheme.fontCaption)
                 .foregroundStyle(BTTheme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -494,21 +537,22 @@ private struct SurveyFrameTile: View {
     }
 
     private var preview: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.canvasWell)
-            if let thumbnail {
-                Image(nsImage: thumbnail)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .clipShape(RoundedRectangle(cornerRadius: BTRadius.md))
-            } else {
-                Image(systemName: "photo")
-                    .font(.system(size: 22, weight: .light))
-                    .foregroundStyle(BTTheme.textMuted)
+        Color.clear
+            .frame(maxWidth: .infinity, minHeight: 164, maxHeight: 164)
+            .overlay {
+                if let thumbnail {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundStyle(BTTheme.textMuted)
+                }
             }
-        }
-        .frame(height: 164)
-        .overlay(alignment: .topLeading) { flagBadge }
+            .background(BTTheme.canvasWell)
+            .clipShape(RoundedRectangle(cornerRadius: BTRadius.md))
+            .overlay(alignment: .topLeading) { flagBadge }
         .overlay(alignment: .topTrailing) { unresolvedBadge }
         .overlay(
             RoundedRectangle(cornerRadius: BTRadius.md)
@@ -596,13 +640,15 @@ private struct SurveyFrameTile: View {
     }
 
     private var stars: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 3) {
             ForEach(0..<5, id: \.self) { index in
                 Circle()
                     .fill(index < frame.starRating ? BTTheme.accentAmber : BTTheme.controlSurface)
-                    .frame(width: 5, height: 5)
+                    .frame(width: 6, height: 6)
             }
         }
+        .fixedSize()
+        .padding(.trailing, 2)
     }
 
     private var eyePill: some View {
