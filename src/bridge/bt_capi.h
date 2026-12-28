@@ -83,9 +83,11 @@ bool bt_render_to_texture_async(bt_engine_t* eng,
                                 void* mtl_texture,
                                 bt_stats_c* out_stats);
 
-// WHY: waits for the last async drawable frame and folds its telemetry into out_stats, or
-// WHY: returns false with err_buf set when that frame's command buffer failed; safe when
-// WHY: nothing is in flight.
+// WHY: waits for the last async drawable frame and folds its telemetry into out_stats. Returns
+// WHY: false with err_buf set when that frame's command buffer failed, in which case out_stats
+// WHY: carries the UINT32_MAX nan/inf sentinel. Safe when nothing is in flight: returns true and
+// WHY: leaves every field of *out_stats untouched (a frame that does not exist can never
+// WHY: fabricate an honest looking nan_count == 0 / inf_count == 0).
 bool bt_wait_for_drawable_completion(bt_engine_t* eng,
                                      bt_stats_c* out_stats,
                                      char* err_buf,

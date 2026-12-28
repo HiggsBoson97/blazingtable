@@ -8,6 +8,7 @@
 
 #include "core/types.h"
 #include "metal/metal_engine.h"
+#include "silicon/decisional_engine.h"
 #include "studio/studio_kernel.h"
 
 #import <Metal/Metal.h>
@@ -187,6 +188,58 @@ uint64_t bt_studio_decode_count(bt_studio_t* studio) {
 char* bt_studio_describe(bt_studio_t* studio) {
   if (!studio || !studio->ready) return nullptr;
   return dup_str(studio->kernel.describe_json());
+}
+
+bool bt_studio_decisional_status(bt_studio_t* studio, bt_studio_decisional_status_c* out) {
+  if (!out) return false;
+  std::memset(out, 0, sizeof(*out));
+  if (!studio || !studio->ready) return false;
+  const bt::DecisionalStatus st = bt::DecisionalEngine::shared().status();
+  out->running = st.running;
+  out->resident = st.resident;
+  out->paused_for_scrub = st.paused_for_scrub;
+  std::snprintf(out->model_id, sizeof(out->model_id), "%s", st.model_id.c_str());
+  out->cold_start_ms = st.cold_start_ms;
+  out->warm_infer_count = st.warm_infer_count;
+  out->valid = true;
+  return true;
+}
+
+bool bt_studio_decisional_warm(bt_studio_t* studio, char* err_buf, int err_len) {
+  if (!studio || !studio->ready) {
+    set_err(err_buf, err_len, "studio kernel not initialized");
+    return false;
+  }
+  bt::DecisionalEngine& engine = bt::DecisionalEngine::shared();
+  if (engine.running() && engine.resident()) return true;
+  if (engine.running()) engine.stop();
+  std::string err;
+  if (!engine.start(bt::DecisionalEngine::config_from_env(), err)) {
+    set_err(err_buf, err_len, err.empty()
+                                 ? std::string("[MODEL_NOT_INSTALLED] hs-decide-1-flash runtime unavailable")
+                                 : err);
+    return false;
+  }
+  return true;
+}
+
+bool bt_studio_decisional_evict(bt_studio_t* studio, char* err_buf, int err_len) {
+  if (!studio || !studio->ready) {
+    set_err(err_buf, err_len, "studio kernel not initialized");
+    return false;
+  }
+  std::string err;
+  if (!bt::DecisionalEngine::shared().evict(&err)) {
+    set_err(err_buf, err_len, err);
+    return false;
+  }
+  return true;
+}
+
+bool bt_studio_decisional_set_scrubbing(bt_studio_t* studio, bool active) {
+  if (!studio || !studio->ready) return false;
+  bt::DecisionalEngine::set_interactive_scrubbing(active);
+  return true;
 }
 
 void bt_studio_free_string(char* s) { std::free(s); }

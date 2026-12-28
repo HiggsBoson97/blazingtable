@@ -118,6 +118,28 @@ uint64_t bt_studio_decode_count(bt_studio_t* studio);
 // Kernel descriptor JSON (version, GPU, methods). Free with bt_studio_free_string.
 char* bt_studio_describe(bt_studio_t* studio);
 
+/// P22-A — warm hs-decide-1-flash residency control. The kernel owns the single
+/// process-wide helper; callers poll the lightweight status and only pay the cold
+/// start once per session.
+typedef struct bt_studio_decisional_status_c {
+  bool running;
+  bool resident;
+  bool paused_for_scrub;
+  char model_id[64];
+  double cold_start_ms;
+  uint64_t warm_infer_count;
+  bool valid;
+} bt_studio_decisional_status_c;
+
+bool bt_studio_decisional_status(bt_studio_t* studio, bt_studio_decisional_status_c* out);
+/// Starts the resident helper and loads the weights; fails loudly with
+/// [MODEL_NOT_INSTALLED] in err_buf when the bundle or MLX runtime is absent.
+bool bt_studio_decisional_warm(bt_studio_t* studio, char* err_buf, int err_len);
+/// Releases the MX weights while keeping the helper process alive (next infer reloads).
+bool bt_studio_decisional_evict(bt_studio_t* studio, char* err_buf, int err_len);
+/// Cooperative render-pause gate: inference waits/stays paused while scrubbing is active.
+bool bt_studio_decisional_set_scrubbing(bt_studio_t* studio, bool active);
+
 void bt_studio_free_string(char* s);
 
 #ifdef __cplusplus

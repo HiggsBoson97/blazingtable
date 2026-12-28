@@ -8,10 +8,41 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p19` (built on `main @ 6b74a24`, post-PR #22),
-  merging P19 Track A (`feat/p19-track-a-fpn-cache` @ `65411b8`), Track B
-  (`feat/p19-track-b-layer-dag` @ `db9251d`), and Track C (`feat/p19-track-c-diff-grading` @
-  `10e89be`).
+- **Branch/worktree for this package:** `integ-p22` (built on `main @ 61024eb`, post-PR #25),
+  merging Issues `#26` (`bfbb320`, P22-A warm residency), `#27` (`92649c2`, P22-B MLX batching &
+  100-ARW bench + R2 #7/#9), `#28` (`a449fd4`, P22-C Survey live wiring + R2 #3), and `#29`
+  (`2f775a8`, P22-D async drawable safety R2 #8/#10 + `bench-smoke` root-cause).
+
+## P22 Unified Integration (`integ-p22`, closes `#26`, `#27`, `#28`, `#29`)
+
+- **P22-A — Warm `hs-decide-1-flash` residency (`#26`):** `SessionHost` and Studio Kernel gain
+  `decisional.status|warm|evict|scrub` RPCs and `bt_studio_decisional_status/warm/evict/set_scrubbing`
+  C ABI backed by the shared `DecisionalEngine` (`BLAZINGTABLE_DECIDE_IDLE_EVICT_SEC`, default `300s`).
+  Repeated session warms and `shoot.cull` (`decisional=true`) reuse one helper (`model_start_ms == 0.0`
+  on second cull); cooperative scrub pause returns `DECISION_PAUSED` after `~2.02s` wait and resumes
+  after scrub end; missing weights/runtime fail loudly with `[MODEL_NOT_INSTALLED]` (no telemetry
+  fallback). Tests: `tests/test_p22_warm_residency.py` (40/40).
+- **P22-B — Multi-photo MLX batching, 100-ARW benchmark & R2 `#7`/`#9` (`#27`):** `tools/decide_worker.py`
+  adds `batch_infer` (26/26 batch calls on 100 Sony A7 II ARWs, peak Metal `~1.9 GB`, `batched-512`
+  `max|dp|=0.0157` vs `0.02` bound, keeper agreement `0.990` at 512 px / `0.890` at 384 px; throughput
+  is flat at `3.01` vs `2.97` photos/s @ 512 px and `3.75` vs `3.68` @ 384 px, so batching amortizes
+  RPC overhead rather than speeding inference). Closes R2 `#7` (`scene_intel.mm` nil-safe JPEG base64
+  `UTF8String` guard) and R2 `#9` (`format_cull_report_json` linear `decision_by_path` map, N=8000
+  median `19.55 ms`, ×1.04). Tests: `tests/test_p22_mlx_batching_100arw.py` (106/106).
+- **P22-C — Live Survey Mode wiring & R2 `#3` (`#28`):** Wires `setInteractiveScrubbing(_:)` across
+  crop/straighten drags (`CropStraightenOverlay` per-overlay scrub holders) and Survey controls,
+  async drawable rendering, 8 curated styles selector via `CuratedStyleOpPlanner` (counts masked +
+  unmasked instances, FP32-safe `1e-4` retirement on slug switch, rejection rollback), and
+  `SurveyThumbnailLoader` post-await cancel + in-flight dedup. Tests:
+  `tests/test_p22_survey_live_wiring.py` (184/184, Swift 6 zero warnings, real binary renders).
+- **P22-D — Async drawable safety (R2 `#8`/`#10`) & `bench-smoke` (`#29`):**
+  `bt_wait_for_drawable_completion()` leaves caller stats untouched when no frame was pending
+  (`out_had_frame=false`); `drain_async_drawable_slot()` drains pending async frames before RAW swap
+  in `load_raw()` and `set_preloaded_raw()`. Root-caused `bench-smoke` `60.2 -> 110.9 ms` delta as
+  cold Metal PSO/page-in variance (`32–88 ms` bimodal), steady-state render `57.6 ms` / replay `53.2 ms`
+  (`0 LSB` byte-identical, `nan=0, inf=0`), scrub p50 `2.26 ms`. Tests:
+  `tests/test_p22_bench_smoke_and_drawable.py` (77/77).
+- **Integration wiring:** Wired all 4 `tests/test_p22_*.py` suites into `Makefile` `PY_SUITES_FAST`.
 
 ## P21 Wave 2 Track A — CLI, build & docs (p21-w2-cli-build-docs, from `integ-p21`)
 

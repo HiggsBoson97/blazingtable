@@ -125,6 +125,17 @@ struct DecisionOutcome {
   DecisionLog log;
 };
 
+/// Lightweight warm-residency snapshot polled by the session host, Studio Kernel RPC
+/// and the C ABI without serializing the full calibration/audit payload.
+struct DecisionalStatus {
+  bool running = false;
+  bool resident = false;
+  bool paused_for_scrub = false;
+  std::string model_id;
+  double cold_start_ms = 0.0;
+  uint64_t warm_infer_count = 0;
+};
+
 /// Routes one answer from its option probabilities (noul: p(true) in [low, high] is unresolved).
 void route_decision_answer(DecisionKind kind, const std::vector<double>& probabilities,
                            double confidence, const DecisionCalibration& calibration,
@@ -231,6 +242,12 @@ class DecisionalEngine {
 
   /// Compact operational status for CLI JSON and the Studio Kernel.
   std::string status_json() const;
+  /// Residency-only status snapshot (running, resident, scrub pause, cold start, infer count).
+  DecisionalStatus status() const;
+  /// JSON object carrying exactly the six lightweight residency fields.
+  std::string status_light_json() const;
+  /// Builds a Config from BLAZINGTABLE_DECIDE_* environment overrides.
+  static Config config_from_env();
 
  private:
   DecisionalEngine();
@@ -262,6 +279,8 @@ class DecisionalEngine {
   std::atomic<uint64_t> requests_{0};
   std::atomic<uint64_t> evictions_{0};
   std::atomic<uint64_t> errors_{0};
+  std::atomic<double> cold_start_ms_{0.0};
+  std::atomic<uint64_t> warm_infer_count_{0};
   double last_latency_ms_ = 0.0;
   double last_weights_mb_ = 0.0;
   double last_peak_metal_mb_ = 0.0;

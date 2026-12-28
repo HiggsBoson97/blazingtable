@@ -9,6 +9,9 @@
 // Usage: test_studio_drawable <store_dir> <raw_path>
 
 #include "studio/studio_capi.h"
+#include "bridge/bt_capi.h"
+#include "core/raw_loader.h"
+#include "metal/metal_engine.h"
 
 #import <Metal/Metal.h>
 
@@ -177,6 +180,123 @@ int main(int argc, char** argv) {
           field(render2, "pixels_sha256") + " vs " + pixels);
     check("DRAW_12_still_one_decode", bt_studio_decode_count(s) == 1,
           std::to_string(bt_studio_decode_count(s)));
+
+    // WHY: P22 R2 #8 — bt_wait_for_drawable_completion() with no frame in flight must leave the
+    // WHY: caller's telemetry untouched instead of fabricating nan_count == 0 / inf_count == 0.
+    MTLTextureDescriptor* ad = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                     width:tw
+                                    height:th
+                                 mipmapped:NO];
+    ad.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    ad.storageMode = MTLStorageModePrivate;
+    bt_engine_t* eng = bt_create(nullptr);
+    check("DRAW_13_bt_create", eng != nullptr);
+    if (eng) {
+      char eb[512] = {0};
+      check("DRAW_13a_bt_load_raw", bt_load_raw(eng, argv[2], eb, sizeof(eb)), eb);
+      id<MTLTexture> tex_async = [dev newTextureWithDescriptor:ad];
+
+      // WHY: baseline sync render from the same engine + state for the post-swap parity check.
+      bt_stats_c st_sync{};
+      const bool sync_ok = bt_render_to_texture(eng, (__bridge void*)tex_async, &st_sync);
+      check("DRAW_13b_sync_reference_render",
+            sync_ok && st_sync.nan_count == 0 && st_sync.inf_count == 0,
+            std::to_string(st_sync.nan_count) + "/" + std::to_string(st_sync.inf_count));
+      const std::string fp_sync = texture_fingerprint(tex_async, q);
+
+      // WHY: R2 #8 — no async frame pending: sentinel telemetry must survive verbatim.
+      bt_stats_c sentinel{};
+      sentinel.nan_count = 0x00C0FFEEu;
+      sentinel.inf_count = 0x0BADF00Du;
+      sentinel.gpu_ms = 42.5;
+      sentinel.dispatches = 7;
+      eb[0] = 0;
+      const bool idle_ok = bt_wait_for_drawable_completion(eng, &sentinel, eb, sizeof(eb));
+      check("DRAW_13c_no_frame_wait_leaves_stats_untouched",
+            idle_ok && sentinel.nan_count == 0x00C0FFEEu && sentinel.inf_count == 0x0BADF00Du &&
+                sentinel.gpu_ms == 42.5 && sentinel.dispatches == 7,
+            std::to_string(sentinel.nan_count) + "/" + std::to_string(sentinel.inf_count) +
+                " gpu=" + std::to_string(sentinel.gpu_ms) + " ok=" + std::to_string(int(idle_ok)));
+
+      // WHY: R2 #8 — a real in-flight frame IS folded into the caller stats.
+      bt_stats_c submit_st{};
+      const bool sub_ok = bt_render_to_texture_async(eng, (__bridge void*)tex_async, &submit_st);
+      check("DRAW_14_async_submit", sub_ok);
+      if (sub_ok) {
+        bt_stats_c drained{};
+        drained.nan_count = 0x00C0FFEEu;
+        drained.inf_count = 0x00C0FFEEu;
+        eb[0] = 0;
+        const bool drain_ok =
+            bt_wait_for_drawable_completion(eng, &drained, eb, sizeof(eb));
+        check("DRAW_14b_pending_frame_wait_folds_honest_telemetry",
+              drain_ok && drained.nan_count == 0 && drained.inf_count == 0,
+              std::to_string(drained.nan_count) + "/" + std::to_string(drained.inf_count) + " " + eb);
+      }
+
+      // WHY: R2 #10 — submit an async drawable frame, then reload the RAW underneath it.
+      // WHY: load_raw() must drain the in-flight frame before swapping buffers; the slot is
+      // WHY: consumed and the next render is clean and pixel-identical to the pre-swap drawable.
+      bt_stats_c pre_swap{};
+      const bool pre_ok = bt_render_to_texture_async(eng, (__bridge void*)tex_async, &pre_swap);
+      eb[0] = 0;
+      const bool reload_ok = bt_load_raw(eng, argv[2], eb, sizeof(eb));
+      check("DRAW_15_load_raw_drains_in_flight_drawable", pre_ok && reload_ok, eb);
+      bt_stats_c after_swap{};
+      after_swap.nan_count = 0xBEEFu;
+      after_swap.inf_count = 0xBEEFu;
+      after_swap.gpu_ms = 9.25;
+      eb[0] = 0;
+      const bool idle2 = bt_wait_for_drawable_completion(eng, &after_swap, eb, sizeof(eb));
+      check("DRAW_15b_swap_left_no_frame_in_flight",
+            idle2 && after_swap.nan_count == 0xBEEFu && after_swap.inf_count == 0xBEEFu &&
+                after_swap.gpu_ms == 9.25,
+            std::to_string(after_swap.nan_count) + "/" + std::to_string(after_swap.inf_count));
+      bt_stats_c swapped_st{};
+      const bool post_ok = bt_render_to_texture(eng, (__bridge void*)tex_async, &swapped_st);
+      const std::string fp_after = texture_fingerprint(tex_async, q);
+      check("DRAW_15c_render_after_swap_is_clean_and_pixel_exact",
+            post_ok && swapped_st.nan_count == 0 && swapped_st.inf_count == 0 &&
+                fp_after == fp_sync,
+            std::to_string(swapped_st.nan_count) + "/" + std::to_string(swapped_st.inf_count) +
+                " " + fp_after + " vs " + fp_sync);
+      bt_destroy(eng);
+    }
+
+    // WHY: P22 R2 #10 — MetalEngine::set_preloaded_raw() must drain an in-flight async drawable
+    // WHY: frame before it swaps the RAW state.
+    {
+      bt::MetalEngine swap_eng;
+      std::string merr;
+      check("DRAW_16_engine_init", swap_eng.init(bt::resolve_metallib_path(), merr), merr);
+      check("DRAW_16a_engine_load_raw", swap_eng.load_raw(argv[2], merr), merr);
+      bt::PipeState es{};
+      es.agx.enabled = true;
+      es.exposure.enabled = true;
+      es.colorout.display_p3 = true;
+      es.colorout.color_space = bt::OutputColorSpace::DisplayP3;
+      id<MTLTexture> tex_engine = [dev newTextureWithDescriptor:ad];
+      bt::PipeStats pstats{};
+      const bool asub = swap_eng.render_to_drawable(es, tex_engine, false, pstats, merr);
+      check("DRAW_16b_async_drawable_submit", asub, merr);
+      bt::LoadedRaw reloaded;
+      const bool lro = bt::load_raw_zero_copy(dev, argv[2], reloaded, merr);
+      check("DRAW_16c_second_raw_decode", lro, merr);
+      swap_eng.set_preloaded_raw(std::move(reloaded));
+      bt::PipeStats sentinel{};
+      sentinel.nan_count = 4321;
+      sentinel.inf_count = 8765;
+      bool had_frame = true;
+      const bool wok = swap_eng.wait_for_drawable_completion(&sentinel, merr, &had_frame);
+      check("DRAW_16d_set_preloaded_raw_drained_slot",
+            wok && !had_frame && sentinel.nan_count == 4321 && sentinel.inf_count == 8765,
+            std::string("had=") + (had_frame ? "1" : "0") + " " + std::to_string(sentinel.nan_count));
+      bt::PipeStats post{};
+      const bool pok = swap_eng.render_to_drawable(es, tex_engine, post, merr);
+      check("DRAW_16e_render_after_preload_swap_is_clean",
+            pok && post.nan_count == 0 && post.inf_count == 0, merr);
+    }
 
     bt_studio_destroy(s);
   }
