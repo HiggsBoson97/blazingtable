@@ -201,6 +201,11 @@ add_library(blazingtable_core STATIC
   src/core/scene_intel.mm
   # P18 Track A — cross-photo sensor dust radar
   src/core/dust_radar.mm
+  # P21 — decisional cull policy, crop/style library, portable .xmp subset + sidecar selector
+  src/core/cull_policy.cpp
+  src/core/decisional_crop_styles.cpp
+  src/core/xmp_sidecar.cpp
+  src/core/sidecar_mode.cpp
   src/studio/grade_graph.cpp
   src/studio/edit_ledger.cpp
   src/studio/studio_store.cpp
@@ -235,6 +240,8 @@ add_library(blazingtable_core STATIC
   src/silicon/neural_denoise_sr.mm
   src/silicon/media_export.mm
   src/silicon/icc_softproof.mm
+  # P21 — hs-decide-1-flash MLX Q8 decisional client (resident tools/decide_worker.py helper)
+  src/silicon/decisional_engine.mm
   src/bridge/bt_capi.mm
 )
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
@@ -249,6 +256,10 @@ set_source_files_properties(
   src/core/layer_dag.cpp    # P19 Track B: layer canonical hashing + validation must stay IEEE-754 exact
   src/core/spline_lut.cpp   # P18 Track B: monotone spline tangents must stay IEEE-754 exact
   src/core/diff_grader.cpp  # P19 Track C: finite-diff gradients + bounds must stay IEEE-754 exact
+  src/core/cull_policy.cpp  # WHY: composite scoring + noul band routing must stay IEEE-754 exact
+  src/core/decisional_crop_styles.cpp  # WHY: crop geometry + horizon correction must stay IEEE-754 exact
+  src/core/xmp_sidecar.cpp  # WHY: every bounded field is finite-checked before serialization
+  src/core/sidecar_mode.cpp
   src/silicon/neural_denoise_sr.mm
   src/silicon/icc_softproof.mm
   src/silicon/feature_cache.mm
@@ -393,7 +404,7 @@ include(GNUInstallDirs)
 install(TARGETS blazingtable
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(FILES ${METAL_LIB} tools/convert_v090_models.py
+install(FILES ${METAL_LIB} tools/convert_v090_models.py tools/decide_worker.py
   DESTINATION ${CMAKE_INSTALL_DATADIR}/blazingtable
 )
 install(DIRECTORY ${APP_BUNDLE}

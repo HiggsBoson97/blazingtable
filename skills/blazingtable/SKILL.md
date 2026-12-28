@@ -1,31 +1,36 @@
 ---
 name: blazingtable
 description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's native Apple
-  Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars, batch runner, JSONL agent
-  kernel, and shoot culling. Use for photo rendering, non-destructive grading, batch export,
-  agent-driven editing sessions, and cull ranking.
+  Silicon Metal 4 pipeline, and read/write its .btgrade grade sidecars (plus the optional portable
+  .xmp subset via --sidecar), batch runner, JSONL agent kernel, curated styles and decisional shoot
+  culling. Use for photo rendering, non-destructive grading, batch export, agent-driven editing
+  sessions, style handoff and cull ranking.
 version: 0.9.6
 ---
 
 # blazingtable
 
-One binary. One sidecar format (`.btgrade`, JSON). One op catalog shared with the engine, so the
-docs and the renderer cannot disagree.
+One binary. One authoritative sidecar (`.btgrade`, JSON) plus the optional portable `.xmp` subset
+(`--sidecar btgrade|xmp|both`). One op catalog shared with the engine, so the docs and the renderer
+cannot disagree.
 
 ```bash
 blazingtable render  <input> [<grade.btgrade>] <output> [flags]
 blazingtable batch   <input...> <output_dir> [flags]
 blazingtable agent   --rpc '<json>' | --rpc-file <path> | --serve | --describe
-blazingtable cull    <dir|file...> [--json]
+blazingtable cull    <dir|file...> [--json] [--strictness lenient|moderate|strict|extreme]
+                     [--cull-to-target 10..60] [--decisional] [--crop-suggest] [--auto-triggers]
 blazingtable dust-detect <dir|file...> [--min-frames N] [--sensitivity F] [--write-grades <dir>] [--json]
-blazingtable match   --source <frame> --reference <anchor> [--skin-weight F] [--out-grade <path>] [--json]
+blazingtable match   --source <frame> --reference <anchor> [--skin-weight F] [--style <slug>]
+                     [--out-grade <path>] [--sidecar btgrade|xmp|both] [--json]
+blazingtable match   --list-styles
 blazingtable cache   status|evict|verify|selftest|precompute [flags]
 blazingtable bench   [--frames N] [--json] [--out-dir DIR]
 blazingtable schema  [edit-spec|grade|masks|ops|all]
 blazingtable docs    [--skill] [--reference <name>]
 blazingtable models  list|verify|install [--model <id|all>] [--dir <path>] [--json]
 blazingtable list-ai-models
-blazingtable version | help [render|grade|icc-type|icc-intent]
+blazingtable version | help [render|grade|sidecar|cull|icc-type|icc-intent]
 ```
 
 `blazingtable render --help` (and `render -h`, `help render`) prints the render-specific
@@ -127,10 +132,22 @@ blazingtable render --dump-grade-json shot.btgrade          # resolved params in
 - Inverse grading: `blazingtable match --source <frame> --reference <anchor>` (Studio RPC:
   `grade.solve_match`) runs deterministic Metal FP32 projected L-BFGS to emit editable `.btgrade`
   ops (never black-box LUTs) targeting `<1.0` skin ΔE2000 lock across shoot sequences.
+  `--style <slug>` is the curated-style handoff: the style supplies skin weight and temperature
+  policy (an explicit flag wins), `--style none` escapes, an unknown slug exits `2` listing every
+  valid slug, and `--list-styles` prints the 8 curated styles as JSON.
 - Build parallelism: `make build` and `make package` automatically run CMake at `JOBS = ncpu - 1`
   (override with `make JOBS=N`) while keeping AI test suites strictly serial (`<= 2` concurrent CoreML renders).
 
 ## `.btgrade` sidecars
+
+`.btgrade` is the authoritative grade sidecar. `--sidecar btgrade|xmp|both` (default `btgrade`) adds
+an optional portable `.xmp` interoperability subset — `xmp:Rating` (reject = `-1`), `xmp:Label`,
+`bt:PickFlag`, `dc:subject` keywords, `crs:Exposure2012`, `crs:WhiteBalance`, `crs:Temperature`,
+`crs:Tint`, `crs:HasCrop` + crop rect, `crs:CropAngle` — and never encodes the op array, never
+replaces `.btgrade`, and never reads another editor's catalog. With `--write-grade <path>` /
+`--out-grade <path>` the companion is `<path>.xmp` (`<stem>.xmp` when `<path>` ends in `.btgrade`);
+`--sidecar xmp` writes only the `.xmp`, `both` writes the pair, and an invalid value exits `2`.
+`blazingtable help sidecar` is the normative text.
 
 JSON, `format: "blazingtable-grade"`, `version: 1`. `ops[]` is the same declarative array
 `--edit-json` accepts: `{"op": "...", "instance": 0, "enabled": true, "params": {...}, "mask": {...}}`.
@@ -220,9 +237,26 @@ resident across frames under `--ai-cache-mb` / `--ai-idle-sec`, reports the `ai_
 `--json`, honors `--budget-mb N` to force the decode/export ByteBudget cap (throttling proof),
 honors `--bpp 8|16`, `--quality`, ICC profile/intent, and EXIF metadata across both serial and
 parallel paths, uses each `<input>.btgrade` when present, validates every grade before Metal init,
-and names every failure in its JSON report (exit 1 if any input failed). `cull` is read-only and ranks by ANE
-face/eye + focus + exposure/WB telemetry; undecodable files appear with `ok: false` and a typed
-`error`, never a crash.
+and names every failure in its JSON report (exit 1 if any input failed). `batch --sidecar
+btgrade|xmp|both` auto-loads `<input>.btgrade` (authoritative) or, in `xmp`/`both` mode without a
+`.btgrade`, the bounded develop fields of `<input>.xmp`; an invalid value exits `2`.
+
+`cull` is read-only on sources and grades: it ranks by Vision face/eye, focus and exposure/WB
+telemetry and then runs the deterministic P21 cull policy. Flags: `--strictness
+lenient|moderate|strict|extreme` (default `moderate`), `--cull-to-target 10..60` (round-robin,
+burst-diverse, never a hard pick of an unresolved frame), `--crop-suggest` (3-5 deterministic crop
+candidates), `--auto-triggers` (ISO/noise-gated smart-pipeline plan), `--style-suggest` (the 8
+curated styles + choice question), `--fast` (384 px decisional thumb) and `--decisional` /
+`--require-model`. Every item keeps the legacy keys (`cull_score`, `pick_flag`, `eyes_open`,
+`focus_sharpness`, `raw_sharpness`, `face_count`, `burst_id`) and adds `composite_score`,
+`is_burst_winner`, `decision_mode`, `flag`, `star_rating`, `color_label`, `unresolved_review`,
+`reasons`, `review_notes`, plus `dhash_64`, `iso`, `horizon_angle_deg` and `subject_box` when
+Vision supplied one. `--decisional` drives `hs-decide-1-flash` (MLX Q8, 0 generated tokens, resident
+`tools/decide_worker.py` helper) and fails loudly with `[MODEL_NOT_INSTALLED]` (exit `4`) when the
+weights or the MLX runtime are absent — `decision_mode` never claims a model that did not answer.
+Invalid `--strictness` / `--cull-to-target` / `--sidecar` values exit `2`. `--sidecar xmp|both`
+writes per-frame cull `.xmp` sidecars only into an explicit `--write-sidecars <dir>` (never beside
+the camera RAW). Undecodable files appear with `ok: false` and a typed `error`, never a crash.
 
 ## Verification habits
 

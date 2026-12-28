@@ -13,6 +13,34 @@ Updated at the end of every merged package. It is the one file a new agent reads
   (`feat/p19-track-b-layer-dag` @ `db9251d`), and Track C (`feat/p19-track-c-diff-grading` @
   `10e89be`).
 
+## P21 Wave 2 Track A — CLI, build & docs (p21-w2-cli-build-docs, from `integ-p21`)
+
+- **Build wiring:** `CMakeLists.txt` adds `src/core/cull_policy.cpp`, `src/core/decisional_crop_styles.cpp`,
+  `src/core/xmp_sidecar.cpp`, `src/core/sidecar_mode.cpp` and `src/silicon/decisional_engine.mm` to
+  `blazingtable_core`, pins `-fno-fast-math` per TU for the four pure C++ P21 files, and installs
+  `tools/decide_worker.py` next to `convert_v090_models.py` into `share/blazingtable/`.
+  `Makefile` wires `tests/test_p21_survey_ui.py`, `tests/test_p21_cull_crop_styles.py`,
+  `tests/test_p21_xmp_and_p20_fixes.py`, `tests/test_p21_decide_runtime.py` and
+  `tests/test_p21_cli_e2e.py` into `PY_SUITES_FAST`.
+- **Real telemetry enrichment** (`src/core/scene_intel.{h,mm}`): `CullResult` now carries EXIF
+  capture `timestamp_sec`, a 64-bit 9x8 grayscale `dhash_64` (`has_dhash`), EXIF `iso`, the Apple
+  Vision face/saliency `subject_box` and `VNDetectHorizonRequest` `horizon_angle_deg` bounded to
+  `[-45, 45]`. `format_cull_json()` stays backward-compatible and emits the new fields;
+  `format_cull_report_json()` is the single `cull` emitter that merges the legacy telemetry item
+  with the `bt::evaluate_cull_policy` decision (one item emitter for both views).
+- **CLI:** `cull` gains `--strictness lenient|moderate|strict|extreme`, `--cull-to-target 10..60`,
+  `--sidecar btgrade|xmp|both`, `--write-sidecars <dir>`, `--decisional` / `--require-model`
+  (fail-loud `[MODEL_NOT_INSTALLED]`, exit `4`), `--fast`, `--crop-suggest`, `--auto-triggers`,
+  `--style-suggest` while preserving every legacy report key. `render` and `batch` gain `--sidecar`
+  (default `btgrade`), writing `<path>.xmp` / `<stem>.xmp` companions and reading `.xmp` develop
+  fields in `batch` only as a fallback to an absent `.btgrade`. `match` gains `--style <slug>`
+  (curated-style handoff through `plan_adaptive_style`, unknown slug exits `2` listing valid slugs),
+  `--list-styles` and `--sidecar`; new help topics `sidecar` and `cull`.
+- **Docs:** `AGENTS.md` (80 lines) keeps `.btgrade` authoritative and now indexes `impossible/`;
+  `README.md`, `skills/blazingtable/SKILL.md` and `references/ops-and-grade.md` document the .xmp
+  subset, the cull report keys and the `hs-decide-1-flash` MLX Q8 helper (ANE blocked, see
+  `impossible/ane-full-hs-decide-1-flash.md`). Version stays `0.9.6` for formula/version parity.
+
 ## P19 Unified Integration (integ-p19)
 
 - **Track A — Pre-ingest `.btcache/` neural feature cache** (`src/silicon/feature_cache.{h,mm}`,
