@@ -5,6 +5,9 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -881,25 +884,68 @@ bool write_xmp_file(const std::string& path, const XmpSidecarData& data, std::st
   }
   namespace fs = std::filesystem;
   std::error_code ec;
-  if (const fs::path parent = fs::path(path).parent_path(); !parent.empty()) {
+  const fs::path target(path);
+  const fs::path parent = target.parent_path();
+  if (!parent.empty()) {
     fs::create_directories(parent, ec);
-  }
-  const std::string tmp = path + ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      err = format_xmp_error("XMP_WRITE_FAILED", "cannot open " + tmp);
-      return false;
-    }
-    out << doc;
-    out.flush();
-    if (!out.good()) {
-      std::error_code ig;
-      fs::remove(tmp, ig);
-      err = format_xmp_error("XMP_WRITE_FAILED", "short write " + tmp);
+    if (ec) {
+      err = format_xmp_error("XMP_WRITE_FAILED", ec.message() + " (" + parent.string() + ")");
       return false;
     }
   }
+  // SAFETY: unique temp name opened with O_CREAT|O_EXCL|O_NOFOLLOW, so concurrent
+  // SAFETY: writers cannot race and a pre-existing symlink is never followed.
+  const std::string tmp_prefix =
+      (parent.empty() ? std::string(".") : parent.string()) + "/" +
+      target.filename().string() + ".tmp";
+  int fd = -1;
+  std::string tmp;
+  for (int attempt = 0; attempt < 128 && fd < 0; ++attempt) {
+    std::string cand =
+        tmp_prefix + "." + std::to_string(::getpid()) + "." + std::to_string(attempt);
+    fd = ::open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (fd >= 0) {
+      tmp = std::move(cand);
+    } else if (errno != EEXIST) {
+      break;
+    }
+  }
+  if (fd < 0) {
+    err = format_xmp_error("XMP_WRITE_FAILED",
+                           "cannot create temp file next to " + path + ": " +
+                               std::strerror(errno));
+    return false;
+  }
+  // SAFETY: every failure path closes the descriptor and unlinks the temp file so a
+  // SAFETY: half-written packet never reaches the target path.
+  auto drop_temp = [&](const std::string& detail) {
+    ::close(fd);
+    fd = -1;
+    std::error_code ig;
+    fs::remove(tmp, ig);
+    err = format_xmp_error("XMP_WRITE_FAILED", detail);
+    return false;
+  };
+  size_t written = 0;
+  while (written < doc.size()) {
+    const ssize_t n = ::write(fd, doc.data() + written, doc.size() - written);
+    if (n > 0) {
+      written += static_cast<size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return drop_temp("short write " + tmp + ": " + std::strerror(errno));
+    }
+  }
+  if (::close(fd) != 0) {
+    const std::string detail = "close failed " + tmp + ": " + std::strerror(errno);
+    fd = -1;
+    std::error_code ig;
+    fs::remove(tmp, ig);
+    err = format_xmp_error("XMP_WRITE_FAILED", detail);
+    return false;
+  }
+  fd = -1;
   fs::rename(tmp, path, ec);
   if (ec) {
     std::error_code ig;

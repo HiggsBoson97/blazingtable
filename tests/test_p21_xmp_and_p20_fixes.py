@@ -607,6 +607,30 @@ static void test_xmp_files(const std::string& dir) {
   expect(write_xmp_file(nested, d, err), "xmp_atomic_write_creates_parent_dirs", err);
   expect(fs::exists(nested), "xmp_atomic_nested_file_exists");
 
+  // SAFETY: a pre-existing symlink sitting on the legacy `<target>.tmp` name must
+  // SAFETY: never be followed or written through: the writer uniques its temp file.
+  std::error_code ec;
+  const std::string victim = dir + "/symlink_victim.txt";
+  const std::string link_tmp = path + ".tmp";
+  fs::remove(link_tmp, ec);
+  fs::remove(victim, ec);
+  fs::create_symlink(victim, link_tmp, ec);
+  expect(!ec && fs::is_symlink(link_tmp), "xmp_atomic_tmp_symlink_created",
+         ec ? ec.message() : "");
+  expect(write_xmp_file(path, d, err), "xmp_atomic_write_with_tmp_symlink", err);
+  expect(!fs::exists(victim), "xmp_atomic_tmp_symlink_not_followed");
+  expect(fs::is_symlink(link_tmp), "xmp_atomic_tmp_symlink_untouched");
+  XmpSidecarData after_link;
+  expect(load_xmp_file(path, after_link, err) && same(d, after_link),
+         "xmp_atomic_target_valid_after_tmp_symlink", err);
+  bool leftover_unique_tmp = false;
+  for (const auto& e : fs::directory_iterator(dir)) {
+    const std::string nm = e.path().filename().string();
+    if (nm.rfind("atomic.xmp.tmp.", 0) == 0 && nm != "atomic.xmp.tmp") leftover_unique_tmp = true;
+  }
+  expect(!leftover_unique_tmp, "xmp_atomic_no_unique_tmp_left");
+  fs::remove(link_tmp, ec);
+
   XmpSidecarData missing;
   expect(!load_xmp_file(dir + "/does-not-exist.xmp", missing, err) &&
              err_is(err, "XMP_READ_FAILED"),
