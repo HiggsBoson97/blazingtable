@@ -841,3 +841,454 @@ private extension SurveySessionState {
         }
     }
 }
+
+/// MARK: - Curated Style Library (P22-C, verbatim parity with src/core/decisional_crop_styles.cpp)
+
+/// Parametric value of one curated-style op: the exact declarative JSON value the engine accepts.
+public enum SurveyStyleParam: Equatable, Sendable {
+    case number(Double)
+    case numbers([Double])
+}
+
+/// One op of a curated style: the catalogue op name plus its declared params.
+public struct SurveyStyleOp: Equatable, Sendable {
+    public let op: String
+    public let params: [String: SurveyStyleParam]
+
+    public init(op: String, params: [String: SurveyStyleParam]) {
+        self.op = op
+        self.params = params
+    }
+}
+
+/// One of the 8 curated parametric styles shared with the decisional model and the CLI.
+/// WHY: slug, name, description and ops are transcribed verbatim from `curated_styles()` so the
+/// WHY: native style picker can never drift from the CLI `--style` vocabulary.
+public struct SurveyCuratedStyle: Identifiable, Equatable, Sendable {
+    public let slug: String
+    public let name: String
+    public let description: String
+    public let sceneTags: [String]
+    public let skinWeight: Double
+    public let normalizesTemperature: Bool
+    public let ops: [SurveyStyleOp]
+
+    public var id: String { slug }
+
+    public init(
+        slug: String,
+        name: String,
+        description: String,
+        sceneTags: [String],
+        skinWeight: Double,
+        normalizesTemperature: Bool,
+        ops: [SurveyStyleOp]
+    ) {
+        self.slug = slug
+        self.name = name
+        self.description = description
+        self.sceneTags = sceneTags
+        self.skinWeight = skinWeight
+        self.normalizesTemperature = normalizesTemperature
+        self.ops = ops
+    }
+
+    /// The library in declaration order (8 styles, real catalogue ops/params only).
+    public static let all: [SurveyCuratedStyle] = [
+        SurveyCuratedStyle(
+            slug: "clean-natural",
+            name: "Clean Natural",
+            description: "True-to-life colour with a gentle vibrance lift and light capture sharpening.",
+            sceneTags: ["portrait", "landscape", "editorial", "golden"],
+            skinWeight: 0.5,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.05)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.06),
+                        "vibrance": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.22),
+                        "threshold": .number(0.45)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "warm-editorial",
+            name: "Warm Editorial",
+            description: "Warm highlights, cool shadows and a muted contrast curve for editorial portraits.",
+            sceneTags: ["portrait", "editorial", "golden"],
+            skinWeight: 0.55,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "highlights_Y": .number(0.03),
+                        "highlights_C": .number(0.04),
+                        "highlights_H": .number(45.0),
+                        "midtones_C": .number(0.03),
+                        "midtones_H": .number(38.0),
+                        "contrast": .number(0.08),
+                        "vibrance": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "splittoning",
+                    params: [
+                        "shadow_hue": .number(0.6),
+                        "shadow_saturation": .number(0.08),
+                        "highlight_hue": .number(0.12),
+                        "highlight_saturation": .number(0.14),
+                        "balance": .number(0.55)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.2),
+                        "threshold": .number(0.45)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "crisp-bw",
+            name: "Crisp Black & White",
+            description: "Neutral monochrome with local contrast, crisp sharpening and fine grain.",
+            sceneTags: ["bw", "portrait", "editorial"],
+            skinWeight: 0.45,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.05)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "monochrome",
+                    params: [
+                        "a": .number(0.0),
+                        "b": .number(0.0)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.18)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "contrastntexture",
+                    params: [
+                        "gain_coarse": .number(1.08),
+                        "gain_fine": .number(1.06)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.35),
+                        "threshold": .number(0.35)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "grain",
+                    params: [
+                        "strength": .number(14.0),
+                        "scale": .number(1600.0),
+                        "midtones_bias": .number(1.0)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "moody-cinema",
+            name: "Moody Cinema",
+            description: "Low-key contrast, cool shadows, warm highlights and a subtle vignette.",
+            sceneTags: ["night", "portrait", "editorial"],
+            skinWeight: 0.5,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(-0.15)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.22),
+                        "brilliance_shadows": .number(-0.06),
+                        "brilliance_highlights": .number(0.04),
+                        "saturation_global": .number(-0.08),
+                        "chroma_shadows": .number(-0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "splittoning",
+                    params: [
+                        "shadow_hue": .number(0.6),
+                        "shadow_saturation": .number(0.12),
+                        "highlight_hue": .number(0.11),
+                        "highlight_saturation": .number(0.1),
+                        "balance": .number(0.5)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "vignette",
+                    params: [
+                        "scale": .number(75.0),
+                        "falloff_scale": .number(55.0),
+                        "brightness": .number(-1.0)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "grain",
+                    params: [
+                        "strength": .number(18.0),
+                        "scale": .number(1400.0),
+                        "midtones_bias": .number(0.8)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "bright-airy",
+            name: "Bright & Airy",
+            description: "Open shadows, lifted exposure and gentle contrast for luminous portraits.",
+            sceneTags: ["portrait", "landscape", "editorial"],
+            skinWeight: 0.55,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.35)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "toneequal",
+                    params: [
+                        "ev": .numbers([0.12, 0.12, 0.1, 0.08, 0.05, 0.02, 0.0, 0.0, 0.0])
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.06),
+                        "brilliance_highlights": .number(0.08),
+                        "vibrance": .number(0.1),
+                        "saturation_global": .number(0.04)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.18),
+                        "threshold": .number(0.5)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "golden-hour",
+            name: "Golden Hour",
+            description: "Warm highlight tint, gentle sky density and soft halation bloom.",
+            sceneTags: ["golden", "landscape", "portrait"],
+            skinWeight: 0.5,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "highlights_Y": .number(0.04),
+                        "highlights_C": .number(0.05),
+                        "highlights_H": .number(42.0),
+                        "midtones_C": .number(0.04),
+                        "midtones_H": .number(38.0),
+                        "vibrance": .number(0.16),
+                        "contrast": .number(0.1)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "splittoning",
+                    params: [
+                        "shadow_hue": .number(0.64),
+                        "shadow_saturation": .number(0.06),
+                        "highlight_hue": .number(0.12),
+                        "highlight_saturation": .number(0.18),
+                        "balance": .number(0.6)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "graduatednd",
+                    params: [
+                        "density": .number(0.6),
+                        "hardness": .number(30.0),
+                        "rotation": .number(10.0),
+                        "offset": .number(35.0)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "halation",
+                    params: [
+                        "halation_strength": .number(0.25),
+                        "bloom_strength": .number(0.1),
+                        "threshold": .number(0.82),
+                        "halation_radius": .number(10.0),
+                        "halation_hue": .number(14.0),
+                        "bloom_radius": .number(20.0)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "vivid-landscape",
+            name: "Vivid Landscape",
+            description: "Punchy greens and blues, crisp texture and a subtle corner vignette.",
+            sceneTags: ["landscape", "golden"],
+            skinWeight: 0.25,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.05)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.16),
+                        "vibrance": .number(0.25),
+                        "saturation_global": .number(0.06),
+                        "brilliance_shadows": .number(0.05)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorequal",
+                    params: [
+                        "sat": .numbers([1.05, 1.04, 1.05, 1.1, 1.06, 1.08, 1.0, 1.0])
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "contrastntexture",
+                    params: [
+                        "gain_coarse": .number(1.06),
+                        "gain_fine": .number(1.04)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "sharpen",
+                    params: [
+                        "amount": .number(0.4),
+                        "threshold": .number(0.35)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "vignette",
+                    params: [
+                        "scale": .number(85.0),
+                        "falloff_scale": .number(45.0),
+                        "brightness": .number(-1.0)
+                    ]
+                )
+            ]
+        ),
+        SurveyCuratedStyle(
+            slug: "film-matte",
+            name: "Film Matte",
+            description: "Lifted toe, rolled shoulder, soft halation and tactile grain for a matte print look.",
+            sceneTags: ["editorial", "portrait", "golden", "night"],
+            skinWeight: 0.5,
+            normalizesTemperature: true,
+            ops: [
+                SurveyStyleOp(
+                    op: "exposure",
+                    params: [
+                        "exposure": .number(0.02)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "colorbalancergb",
+                    params: [
+                        "contrast": .number(0.1),
+                        "brilliance_shadows": .number(0.1),
+                        "saturation_global": .number(-0.1),
+                        "chroma_global": .number(0.04)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "curves",
+                    params: [
+                        "luma": .numbers([0.03, 0.1, 0.2, 0.33, 0.5, 0.66, 0.78, 0.87, 0.94])
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "halation",
+                    params: [
+                        "halation_strength": .number(0.18),
+                        "bloom_strength": .number(0.12),
+                        "threshold": .number(0.8),
+                        "halation_radius": .number(14.0),
+                        "halation_hue": .number(16.0),
+                        "bloom_radius": .number(26.0)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "grain",
+                    params: [
+                        "strength": .number(22.0),
+                        "scale": .number(1200.0),
+                        "midtones_bias": .number(0.9)
+                    ]
+                ),
+                SurveyStyleOp(
+                    op: "vignette",
+                    params: [
+                        "scale": .number(82.0),
+                        "falloff_scale": .number(50.0),
+                        "brightness": .number(-1.0)
+                    ]
+                )
+            ]
+        )
+    ]
+
+    /// WHY: the CLI escape option (`none`) keeps the current look, so it is never a stand-in style.
+    public static let escapeSlug = "none"
+    public static let defaultSlug = "clean-natural"
+
+    /// Look up a curated style by its CLI slug; nil for an unknown slug or the `none` escape.
+    public static func style(forSlug slug: String) -> SurveyCuratedStyle? {
+        guard slug != escapeSlug else { return nil }
+        return all.first { $0.slug == slug }
+    }
+}

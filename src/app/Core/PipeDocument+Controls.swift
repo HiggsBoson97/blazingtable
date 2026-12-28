@@ -318,10 +318,19 @@ extension PipeDocument {
         )
     }
 
+    /// WHY: P22-C — every live grade slider in the panel layer funnels through this one handler, so
+    /// WHY: binding the scrub gate here pauses decisional MLX work for the whole drag and resumes it
+    /// WHY: exactly once on release (no per-slider boilerplate, no missed call site).
     public var coalesceHandler: (Bool) -> Void {
         { [weak self] editing in
             guard let self else { return }
-            if editing { self.beginCoalescedEdit() } else { self.endCoalescedEdit() }
+            if editing {
+                self.beginCoalescedEdit()
+                self.beginInteractiveScrubbing(PipeDocument.sliderScrubHolder)
+            } else {
+                self.endInteractiveScrubbing(PipeDocument.sliderScrubHolder)
+                self.endCoalescedEdit()
+            }
         }
     }
 

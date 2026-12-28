@@ -8,16 +8,46 @@ import UniformTypeIdentifiers
 actor SurveyThumbnailLoader {
     static let shared = SurveyThumbnailLoader()
 
+    /// One in-flight decode, tagged so a coalesced waiter can recognise its own request.
+    private struct InFlight {
+        let id: UInt64
+        let task: Task<Data?, Never>
+    }
+
     private var cache: [String: Data] = [:]
     private var insertionOrder: [String] = []
     private let capacity = 48
+    private var inFlight: [String: InFlight] = [:]
+    private var nextRequestId: UInt64 = 1
 
+    /// Decoded thumbnail for `(path, maxPixel)`. Concurrent requests for the same key await ONE
+    /// decode task instead of spawning duplicates, and a cancelled caller returns nil without
+    /// storing or handing back a thumbnail its view no longer shows.
     func thumbnail(for path: String, maxPixel: Int) async -> Data? {
         let key = "\(maxPixel)|\(path)"
-        if let hit = cache[key] { return hit }
-        let data = await Task.detached(priority: .utility) {
-            SurveyThumbnailLoader.decodeThumbnail(path: path, maxPixel: maxPixel)
-        }.value
+        if let hit = cache[key], !Task.isCancelled { return hit }
+
+        let request: InFlight
+        if let coalesced = inFlight[key] {
+            request = coalesced
+        } else {
+            request = InFlight(
+                id: nextRequestId,
+                task: Task.detached(priority: .utility) {
+                    SurveyThumbnailLoader.decodeThumbnail(path: path, maxPixel: maxPixel)
+                }
+            )
+            nextRequestId &+= 1
+            inFlight[key] = request
+        }
+
+        let data = await request.task.value
+        // WHY: P22-C — the coalescing slot is released before any early return, so a cancelled waiter
+        // WHY: can never strand a completed decode inside the in-flight map.
+        if inFlight[key]?.id == request.id { inFlight[key] = nil }
+        // WHY: P22-C — a stale survey tile can be cancelled while its decode is queued or finished;
+        // WHY: the post-await check keeps it from storing or returning a thumbnail it no longer needs.
+        guard !Task.isCancelled else { return nil }
         guard let data else { return nil }
         cache[key] = data
         insertionOrder.append(key)
@@ -27,6 +57,9 @@ actor SurveyThumbnailLoader {
         }
         return data
     }
+
+    /// Number of decodes currently shared between waiters (diagnostics/test surface).
+    func inFlightCount() -> Int { inFlight.count }
 
     nonisolated static func decodeThumbnail(path: String, maxPixel: Int) -> Data? {
         let url = URL(fileURLWithPath: path)
@@ -75,20 +108,24 @@ public struct SurveyModeView: View {
     /// WHY: initial report) established, so picking/rejecting/rating shows live pending feedback.
     @State private var triageBaseline: [SurveyFrame]
     @FocusState private var isKeyFocused: Bool
+    /// Curated style slug the operator selected; one of the 8 library slugs, never a stand-in.
+    @State private var selectedStyleSlug: String = SurveyCuratedStyle.defaultSlug
 
     private let onApplyCropCandidate: (SurveyFrame) -> Void
-    private let onApplyStyle: (SurveyFrame) -> Void
+    private let onApplyStyle: (SurveyFrame, String) -> Void
     private let onOpenLoupe: (SurveyFrame) -> Void
     private let onCommitTriage: (SurveySessionState) -> Void
     private let onStateChange: ((SurveySessionState) -> Void)?
+    private let onScrubbingChanged: ((Bool) -> Void)?
 
     public init(
         initialState: SurveySessionState = SurveySessionState(),
         onApplyCropCandidate: @escaping (SurveyFrame) -> Void = { _ in },
-        onApplyStyle: @escaping (SurveyFrame) -> Void = { _ in },
+        onApplyStyle: @escaping (SurveyFrame, String) -> Void = { _, _ in },
         onOpenLoupe: @escaping (SurveyFrame) -> Void = { _ in },
         onCommitTriage: @escaping (SurveySessionState) -> Void = { _ in },
-        onStateChange: ((SurveySessionState) -> Void)? = nil
+        onStateChange: ((SurveySessionState) -> Void)? = nil,
+        onScrubbingChanged: ((Bool) -> Void)? = nil
     ) {
         _state = State(initialValue: initialState)
         _triageBaseline = State(initialValue: initialState.frames)
@@ -97,6 +134,7 @@ public struct SurveyModeView: View {
         self.onOpenLoupe = onOpenLoupe
         self.onCommitTriage = onCommitTriage
         self.onStateChange = onStateChange
+        self.onScrubbingChanged = onScrubbingChanged
     }
 
     public var body: some View {
@@ -119,6 +157,7 @@ public struct SurveyModeView: View {
         .onKeyPress { press in handleKeyPress(press) }
         .task { isKeyFocused = true }
         .onChange(of: state) { _, newState in onStateChange?(newState) }
+        .onChange(of: state.isScrubbingActive) { _, active in onScrubbingChanged?(active) }
         .animation(.easeOut(duration: 0.14), value: state.isScrubbingActive)
     }
 
@@ -389,6 +428,36 @@ public struct SurveyModeView: View {
         return "\(frame.faceCount) · \(frame.eyesOpen ? "eyes open" : "eyes closed")"
     }
 
+    private var selectedStyleLabel: String {
+        SurveyCuratedStyle.style(forSlug: selectedStyleSlug)?.name ?? selectedStyleSlug
+    }
+
+    /// The 8 curated style slugs shared with `curated_styles()` in decisional_crop_styles.cpp.
+    private var curatedStyleControl: some View {
+        VStack(alignment: .leading, spacing: BTSpace.xs) {
+            HStack(spacing: BTSpace.xs) {
+                Text("Curated style")
+                    .font(BTTheme.fontSection)
+                    .foregroundStyle(BTTheme.textSecondary)
+                Spacer(minLength: 0)
+                DarkroomBadge("\(SurveyCuratedStyle.all.count) looks", tint: BTTheme.textMuted)
+            }
+            Picker("Curated style", selection: $selectedStyleSlug) {
+                ForEach(SurveyCuratedStyle.all) { style in
+                    Text(style.name).tag(style.slug)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .tint(BTTheme.accentAmber)
+            Text(SurveyCuratedStyle.style(forSlug: selectedStyleSlug)?.description ?? "")
+                .font(BTTheme.fontCaption)
+                .foregroundStyle(BTTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var quickActions: some View {
         VStack(alignment: .leading, spacing: BTSpace.sm) {
             Text("Actions")
@@ -423,6 +492,7 @@ public struct SurveyModeView: View {
                     state.handleKeyAction(.unflag)
                 }
             }
+            curatedStyleControl
             HStack(spacing: BTSpace.xs) {
                 DarkroomPillButton(
                     "Crop",
@@ -436,12 +506,15 @@ public struct SurveyModeView: View {
                 DarkroomPillButton(
                     "Style",
                     systemImage: "paintpalette",
-                    isActive: false,
+                    isActive: state.selectedFrame != nil,
                     accent: BTTheme.accentAmber,
                     compact: true
                 ) {
-                    if let frame = state.selectedFrame { onApplyStyle(frame) }
+                    if let frame = state.selectedFrame {
+                        onApplyStyle(frame, selectedStyleSlug)
+                    }
                 }
+                .help("Apply \(selectedStyleLabel)")
                 DarkroomPillButton(
                     "Loupe",
                     systemImage: "eye",

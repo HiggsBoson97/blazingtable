@@ -46,6 +46,15 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     private var dragStartPan: CGSize = .zero
     private var lastScrubPoint: CGPoint?
 
+    /// WHY: P22-C — while a live gesture scrubs, the graded draw commits through
+    /// WHY: bt_render_to_texture_async() and returns without the host wait; the engine's async slot
+    /// WHY: is folded back by bt_wait_for_drawable_completion() on the final non-interactive frame.
+    public var interactiveScrubbing: Bool = false
+    private var pendingAsyncDrawable = false
+    public private(set) var lastDrawableError: String?
+    /// Set by the SwiftUI bridge so teardown and disappear can release the document scrub gate.
+    public var onTeardown: (() -> Void)?
+
     public override init(frame frameRect: NSRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device)
         self.framebufferOnly = false
@@ -255,6 +264,11 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
     public func draw(in view: MTKView) {
         guard needsRender, let eng = engine, let drawable = currentDrawable else { return }
         needsRender = false
+        if !interactiveScrubbing {
+            // WHY: every non-interactive frame is a drain point: the interactive slot is folded back
+            // WHY: before this frame renders, so a gesture release never leaves a stale drawable.
+            drainPendingDrawable(eng: eng)
+        }
 
         var stats = bt_stats_c()
         let dstTex = drawable.texture
@@ -314,10 +328,65 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
             return
         }
 
+        if interactiveScrubbing {
+            // WHY: the interactive commit returns with commit-time telemetry only, so the host thread
+            // WHY: never stalls on the GPU while RAW frames scrub; the slot's nan/inf/gpu_ms land on
+            // WHY: the drained final frame (see bt_capi.h contract).
+            if bt_render_to_texture_async(eng, dstPtr, &stats) {
+                pendingAsyncDrawable = true
+                drawable.present()
+                onStats?(stats)
+            }
+            return
+        }
+
         if bt_render_to_texture(eng, dstPtr, &stats) {
             drawable.present()
             onStats?(stats)
         }
+    }
+
+    /// WHY: bt_wait_for_drawable_completion() is the one host wait for an async drawable frame, so
+    /// WHY: the non-interactive redraw, canvas teardown and window-disappear paths all funnel here.
+    private func drainPendingDrawable(eng: OpaquePointer) {
+        guard pendingAsyncDrawable else { return }
+        pendingAsyncDrawable = false
+        var drainStats = bt_stats_c()
+        var errBuf = [CChar](repeating: 0, count: 512)
+        if !bt_wait_for_drawable_completion(eng, &drainStats, &errBuf, Int32(errBuf.count)) {
+            lastDrawableError = PipeDocument.decodeCBuffer(errBuf)
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            // WHY: leaving the window is the disappear path — drain the in-flight async drawable and
+            // WHY: release the scrub gate so decisional inference can never stay paused.
+            releaseInteractiveState()
+        }
+    }
+
+    /// Cancel gesture work, drain the in-flight async drawable and release the document scrub gate.
+    private func releaseInteractiveState() {
+        speedScrollEnd?.cancel()
+        speedScrollEnd = nil
+        lastSpeedDragY = nil
+        lastScrubPoint = nil
+        dragStartPoint = nil
+        if let eng = engine {
+            drainPendingDrawable(eng: eng)
+        }
+        pendingAsyncDrawable = false
+        interactiveScrubbing = false
+        onTeardown?()
+    }
+
+    /// Full teardown for the representable's dismantle path: release state, drop the engine handle.
+    public func teardownCanvas() {
+        releaseInteractiveState()
+        needsRender = false
+        engine = nil
     }
 }
 
@@ -433,6 +502,10 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         configure(host)
     }
 
+    public static func dismantleNSView(_ host: CanvasWellHostNSView, coordinator: ()) {
+        host.canvasView.teardownCanvas()
+    }
+
     private func configure(_ host: CanvasWellHostNSView) {
         let view = host.canvasView
         host.imageAspectRatio = doc.displayAspectRatio
@@ -447,6 +520,13 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         view.isSpeedEditing = !renderOriginalOnly && doc.speedEditKey != nil
 
         var triggerRender = false
+        let wantsAsyncScrub = !renderOriginalOnly && doc.isInteractiveScrubbing
+        if view.interactiveScrubbing != wantsAsyncScrub {
+            view.interactiveScrubbing = wantsAsyncScrub
+            // WHY: entering or leaving the scrub gate swaps the drawable between the non-waiting
+            // WHY: interactive commit and the synchronous final frame, so one redraw is forced.
+            triggerRender = true
+        }
         if view.compareMode != doc.compareMode {
             view.compareMode = doc.compareMode
             triggerRender = true
@@ -478,6 +558,9 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         }
 
         let document = doc
+        view.onTeardown = { [weak document] in
+            document?.resetInteractiveScrubbing()
+        }
         view.onStats = { stats in
             document.stats = stats
             document.refreshHistogram()
@@ -487,8 +570,10 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         }
         view.onDirectScrub = { dx, dy, ended in
             if ended {
+                document.endInteractiveScrubbing(PipeDocument.canvasScrubHolder)
                 document.endCoalescedEdit()
             } else {
+                document.beginInteractiveScrubbing(PipeDocument.canvasScrubHolder)
                 document.beginCoalescedEdit()
                 let curExp = document.paramDouble(op: "exposure", key: "exposure", fallback: 0.0)
                 let curContrast = document.paramDouble(op: "colorbalancergb", key: "contrast", fallback: 0.08)
@@ -499,7 +584,13 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
             }
         }
         view.onSpeedEditGesture = { began in
-            if began { document.beginCoalescedEdit() } else { document.endCoalescedEdit() }
+            if began {
+                document.beginInteractiveScrubbing(PipeDocument.speedEditScrubHolder)
+                document.beginCoalescedEdit()
+            } else {
+                document.endInteractiveScrubbing(PipeDocument.speedEditScrubHolder)
+                document.endCoalescedEdit()
+            }
         }
         view.onSpeedEditDelta = { delta, fine in
             document.adjustSpeedEdit(delta: delta, fine: fine)

@@ -19,6 +19,8 @@ public final class PipeDocument {
     /// Lossless Pipeline State
     public var ops: [PipeOpInstance] = []
     public var sourceGrade: String?
+    /// P22-C — curated style slug the survey picker applied last ("" when none is applied).
+    public var appliedCuratedStyleSlug: String = ""
     public var renderTick: UInt64 = 0
 
     /// Display Options
@@ -205,6 +207,43 @@ public final class PipeDocument {
         }
         studio = nil
         activeDocId = nil
+    }
+
+    /// MARK: - Interactive Scrub Gate (P22-C)
+
+    /// Holder tokens for the interactive scrub gate, one per live gesture source.
+    public static let sliderScrubHolder = "panel-slider"
+    public static let canvasScrubHolder = "canvas-direct-scrub"
+    public static let speedEditScrubHolder = "canvas-speed-edit"
+    public static let surveyScrubHolder = "survey-scrubbing"
+    public static let shootImpactScrubHolder = "shoot-impact-slider"
+
+    /// Named holders of the cooperative render-pause gate. A set (not a counter) keeps repeated
+    /// gesture-start callbacks idempotent — the speed-edit scroll firehose and the canvas
+    /// mouse-down probe fire start more than once per drag — and keeps overlapping gestures
+    /// (a panel slider while the canvas is scrubbed) from resuming inference under a live gesture.
+    public var scrubGateHolders: Set<String> = []
+    /// True while any live gesture holds the gate and decisional inference must stay paused.
+    public var isInteractiveScrubbing: Bool { !scrubGateHolders.isEmpty }
+
+    /// Pause background decisional inference for one named gesture holder.
+    public func beginInteractiveScrubbing(_ holder: String) {
+        guard scrubGateHolders.insert(holder).inserted else { return }
+        Self.setInteractiveScrubbing(true)
+    }
+
+    /// Release one named holder; inference resumes only when the last holder lets go.
+    public func endInteractiveScrubbing(_ holder: String) {
+        guard scrubGateHolders.remove(holder) != nil else { return }
+        Self.setInteractiveScrubbing(!scrubGateHolders.isEmpty)
+    }
+
+    /// WHY: teardown, cancellation and view-disappear paths land here, so a cancelled gesture can
+    /// WHY: never leave the gate stuck true and decisional MLX work permanently paused.
+    public func resetInteractiveScrubbing() {
+        guard !scrubGateHolders.isEmpty else { return }
+        scrubGateHolders.removeAll()
+        Self.setInteractiveScrubbing(false)
     }
 
     /// MARK: - Computed Helpers

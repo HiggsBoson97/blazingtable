@@ -159,6 +159,11 @@ public struct VelocityShootPrototype: View {
                 stage = .develop
             }
         }
+        .onDisappear {
+            // WHY: P22-C — leaving the prototype cancels any live gesture, so the decisional gate must
+            // WHY: never stay stuck true with MLX paused behind a view that is gone.
+            doc.resetInteractiveScrubbing()
+        }
     }
 
     @ViewBuilder
@@ -529,10 +534,17 @@ public struct VelocityShootPrototype: View {
             SurveyModeView(
                 initialState: SurveySessionState(frames: surveyFrames),
                 onApplyCropCandidate: { frame in applySurveyCropCandidate(frame) },
-                onApplyStyle: { frame in applySurveyStyle(frame) },
+                onApplyStyle: { frame, slug in applySurveyStyle(frame, slug: slug) },
                 onOpenLoupe: { frame in openSurveyLoupe(frame) },
                 onCommitTriage: { state in commitSurveyTriage(state) },
-                onStateChange: { newState in surveyFrames = newState.frames }
+                onStateChange: { newState in surveyFrames = newState.frames },
+                onScrubbingChanged: { active in
+                    if active {
+                        doc.beginInteractiveScrubbing(PipeDocument.surveyScrubHolder)
+                    } else {
+                        doc.endInteractiveScrubbing(PipeDocument.surveyScrubHolder)
+                    }
+                }
             )
             .id(surveySeed)
         }
@@ -614,9 +626,11 @@ public struct VelocityShootPrototype: View {
         stage = .develop
     }
 
-    private func applySurveyStyle(_ frame: SurveyFrame) {
+    /// P22-C — applies the operator-selected curated style slug (one of the 8 library slugs) as a
+    /// live grade edit; the auto-grade stand-in is gone, so an unknown slug fails loudly instead.
+    private func applySurveyStyle(_ frame: SurveyFrame, slug: String) {
         surveyLoadFrame(frame)
-        doc.runAutoGrade(impact: Float(doc.autoGradeImpact))
+        guard doc.applyCuratedStyle(slug: slug) else { return }
         stage = .develop
     }
 
@@ -959,7 +973,17 @@ public struct VelocityShootPrototype: View {
                 defaultValue: 100.0,
                 unit: "%",
                 precision: 0,
-                gradient: [BTTheme.accentCyan.opacity(0.35), BTTheme.accentAmber]
+                gradient: [BTTheme.accentCyan.opacity(0.35), BTTheme.accentAmber],
+                onEditingChanged: { editing in
+                    // WHY: P22-C — a live drag on the shoot-brain Impact scrubber holds the
+                    // WHY: cooperative render-pause gate, so decisional MLX work stays off the GPU
+                    // WHY: for the whole gesture and resumes on release or cancellation.
+                    if editing {
+                        doc.beginInteractiveScrubbing(PipeDocument.shootImpactScrubHolder)
+                    } else {
+                        doc.endInteractiveScrubbing(PipeDocument.shootImpactScrubHolder)
+                    }
+                }
             )
 
             DarkroomPillButton("Sync to Picks", systemImage: "arrow.triangle.2.circlepath", isActive: pickCount > 0, accent: BTTheme.pickGreen, compact: true) {

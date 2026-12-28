@@ -376,6 +376,8 @@ extension PipeDocument {
         cropModeActive = false
         lastError = nil
 
+        // WHY: a newly loaded frame carries its own sidecar ops, so no curated style is applied.
+        appliedCuratedStyleSlug = ""
         let sidecar = gradePath ?? (url.path + ".btgrade")
         var sidecarLoaded = false
         if FileManager.default.fileExists(atPath: sidecar) {
@@ -823,6 +825,7 @@ extension PipeDocument {
         recordUndoSnapshotIfNeeded()
         bt_reset_state(eng)
         ops = Self.defaultOps()
+        appliedCuratedStyleSlug = ""
         cropModeActive = false
         pushToEngine()
         showToast("Reset edits to neutral")
@@ -866,5 +869,66 @@ extension PipeDocument {
         }
         endCoalescedEdit()
         pushToEngine()
+    }
+}
+
+
+extension SurveyStyleParam {
+    /// Declarative engine value for one curated-style parameter.
+    var jsonValue: JSONVal {
+        switch self {
+        case .number(let value): return .double(value)
+        case .numbers(let values): return .array(values.map { JSONVal.double($0) })
+        }
+    }
+}
+
+/// P22-C — live grade application of the 8 curated styles (src/core/decisional_crop_styles.cpp).
+@MainActor
+extension PipeDocument {
+
+    /// The 8 curated style slugs the survey style picker offers, in library order.
+    public static var curatedStyleSlugs: [String] { SurveyCuratedStyle.all.map(\.slug) }
+
+    /// Apply one curated style as a live, undoable grade edit and return whether it landed.
+    /// WHY: the style's own ops array is the declarative contract, so each declared op replaces its
+    /// WHY: instance-0 params wholesale; geometry (crop), masked layers and the AgX display tone map
+    /// WHY: belong to the document, not the style, and survive so the frame never goes flat.
+    @discardableResult
+    public func applyCuratedStyle(slug: String) -> Bool {
+        guard let style = SurveyCuratedStyle.style(forSlug: slug) else {
+            let message = slug == SurveyCuratedStyle.escapeSlug
+                ? "Kept the current look (no curated style)"
+                : "Unknown curated style: \(slug)"
+            showToast(message)
+            return false
+        }
+        guard engine != nil else { return false }
+
+        let declared = Set(style.ops.map(\.op))
+        let retired = SurveyCuratedStyle.style(forSlug: appliedCuratedStyleSlug)?.ops ?? []
+        beginCoalescedEdit()
+        // WHY: ops the previous curated style introduced but the new one does not declare are
+        // WHY: disabled instead of deleted, so switching styles never stacks two looks.
+        for entry in retired where !declared.contains(entry.op) {
+            if let idx = findOpIndex(entry.op, instance: 0) {
+                ops[idx].enabled = false
+            }
+        }
+        for entry in style.ops {
+            var params: [String: JSONVal] = [:]
+            for (key, value) in entry.params { params[key] = value.jsonValue }
+            if let idx = findOpIndex(entry.op, instance: 0) {
+                ops[idx].enabled = true
+                ops[idx].params = params
+            } else {
+                ops.append(PipeOpInstance(op: entry.op, enabled: true, instance: 0, params: params))
+            }
+        }
+        appliedCuratedStyleSlug = style.slug
+        pushToEngine()
+        endCoalescedEdit()
+        showToast("Style · \(style.name)")
+        return true
     }
 }
