@@ -492,9 +492,17 @@ public final class EDRCanvasNSView: MTKView, MTKViewDelegate {
         interactiveScrubbing = false
     }
 
+    /// WHY: P23-C advisory — a RAW or engine swap invalidates the frame telemetry carried from the
+    /// WHY: previous decode, so both slots drop before the next drain can seed from a stale struct.
+    public func resetFrameTelemetry() {
+        lastCommittedStats = nil
+        pendingAsyncStats = nil
+    }
+
     /// Full teardown for the representable's dismantle path: release state, drop the engine handle.
     public func teardownCanvas() {
         releaseInteractiveState()
+        resetFrameTelemetry()
         needsRender = false
         engine = nil
     }
@@ -622,7 +630,10 @@ public struct EDRMetalViewRepresentable: NSViewRepresentable {
         host.insetPadding = insetPadding
         host.layer?.backgroundColor = doc.canvasSurround.nsColor.cgColor
 
-        view.engine = doc.engine
+        if view.engine != doc.engine {
+            view.resetFrameTelemetry()
+            view.engine = doc.engine
+        }
         view.renderOriginalOnly = renderOriginalOnly
         view.rawPixelWidth = doc.uprightWidth
         view.rawPixelHeight = doc.uprightHeight

@@ -321,10 +321,10 @@ extension PipeDocument {
     /// WHY: P22-C — the panel-layer grade sliders that bind `doc.coalesceHandler` (the Workspaces and
     /// WHY: `DesignTokens.paramRow`) share this one handler, so binding the scrub gate here pauses
     /// WHY: decisional MLX work for the whole drag and resumes it once on release.
-    /// NOTE: the private `coalesceHandler` closures in `Theme/DesignTokens.swift` (`SchemaHSL8`) and
-    /// NOTE: `Theme/VisualGradingControls.swift` (`FourWayColorWheelsView`, `VisualHSLEqualizerView`)
-    /// NOTE: only begin/end the coalesced edit and bypass this gate; those Theme files are outside
-    /// NOTE: this change's ownership, so their sliders do not hold the gate yet.
+    /// WHY: P23-D — `Theme/DesignTokens.swift` (`SchemaHSL8`, `SchemaEVBands`),
+    /// WHY: `Theme/VisualGradingControls.swift` (`FourWayColorWheelsView`, `VisualHSLEqualizerView`)
+    /// WHY: and `InteractiveToneCurveView` drags now route through this same handler, so every
+    /// WHY: grading control holds the gate for the whole drag.
     public var coalesceHandler: (Bool) -> Void {
         { [weak self] editing in
             guard let self else { return }

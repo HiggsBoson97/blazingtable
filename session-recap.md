@@ -8,10 +8,37 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p22` (built on `main @ 61024eb`, post-PR #25),
-  merging Issues `#26` (`bfbb320`, P22-A warm residency), `#27` (`92649c2`, P22-B MLX batching &
-  100-ARW bench + R2 #7/#9), `#28` (`a449fd4`, P22-C Survey live wiring + R2 #3), and `#29`
-  (`2f775a8`, P22-D async drawable safety R2 #8/#10 + `bench-smoke` root-cause).
+- **Branch/worktree for this package:** `integ-p23` (built on `main @ 50eeff9`, post-PR `#30`),
+  merging Issues `#31` (P23-A one-command `hs-decide-1-flash` install), `#32` (P23-B `batch_infer`
+  cull wiring + decisional lifecycle lock), `#33` (P23-C `Blazingtable.app` live warm + honest
+  telemetry drain) and `#34` (P23-D Theme scrub gate routing + narrow `SCOPE` pill labels).
+
+## P23 Unified Integration (`integ-p23`, closes `#31`, `#32`, `#33`, `#34`)
+
+- **P23-A — One-command `hs-decide-1-flash` install (`#31`):** `blazingtable models install --model
+  hs-decide-1-flash` bootstraps the `mlx-venv` runtime it needs instead of failing on a missing Python
+  environment, so the install is a single command and still fails loudly with `[MODEL_NOT_INSTALLED]`
+  (exit `4`) when weights are absent. Tests: `tests/test_p23_models_install.py`.
+- **P23-B — `batch_infer` cull wiring & decisional lifecycle lock (`#32`):** `shoot.cull` drives the
+  resident helper's `batch_infer` path with strict batch index mapping (no silent reordering), batch
+  telemetry and idle config reads held under the decisional lifecycle lock. Tests:
+  `tests/test_p23_batch_and_engine_lock.py`.
+- **P23-C — `Blazingtable.app` live warm & honest drain (`#33`):** `DecisionalResidency` in
+  `PipeDocument+Studio.swift` warms `hs-decide-1-flash` off the main thread on open and Survey entry,
+  evicts on leave, syncs the cooperative scrub gate, and surfaces `.notInstalled` with the exact
+  `blazingtable models install --model hs-decide-1-flash` hint rather than a fake warm state.
+  `drainPendingDrawable` seeds from `lastCommittedStats` so a drained async slot never publishes a
+  zeroed `bt_stats_c()`; frame telemetry drops on an engine swap (`configure` when `view.engine`
+  changes) and in `teardownCanvas()`. Tests: `tests/test_p23_app_warm_and_drain.py`.
+- **P23-D — Theme scrub gate & narrow `SCOPE` pills (`#34`):** `SchemaHSL8` (and `SchemaEVBands`),
+  `FourWayColorWheelsView` and `VisualHSLEqualizerView` dropped their private `coalesceHandler`
+  closures and now route through `doc.coalesceHandler`, joining `InteractiveToneCurveView` drags, so
+  every `Theme/` grading control holds the P22-C interactive scrub gate. The `SCOPE` tab pills
+  (`Hist` `Vector` `Wave` `Parade`) share a `ScopePillSwitcher` with `lineLimit(1)` + `fixedSize`
+  and a `ViewThatFits` fallback, so a narrow `Cull > Loupe` sidebar never breaks a label mid-word.
+  Tests: `tests/test_p23_theme_scrub_and_scopes.py`.
+- **Integration wiring:** Wired all 4 `tests/test_p23_*.py` suites into `Makefile` `PY_SUITES_FAST`
+  (35 suites) and corrected the stale `coalesceHandler` note in `PipeDocument+Controls.swift`.
 
 ## P22 Unified Integration (`integ-p22`, closes `#26`, `#27`, `#28`, `#29`)
 

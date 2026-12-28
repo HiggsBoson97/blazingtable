@@ -50,7 +50,11 @@ PY_SUITES_FAST := \
 	tests/test_p22_warm_residency.py \
 	tests/test_p22_mlx_batching_100arw.py \
 	tests/test_p22_survey_live_wiring.py \
-	tests/test_p22_bench_smoke_and_drawable.py
+	tests/test_p22_bench_smoke_and_drawable.py \
+	tests/test_p23_models_install.py \
+	tests/test_p23_batch_and_engine_lock.py \
+	tests/test_p23_app_warm_and_drain.py \
+	tests/test_p23_theme_scrub_and_scopes.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \
