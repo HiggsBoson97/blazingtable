@@ -213,52 +213,69 @@ public struct ProScopesView: View {
     }
 
     private var header: some View {
-        HStack(spacing: BTSpace.sm) {
-            Text("SCOPE")
-                .font(BTTheme.fontSection)
-                .tracking(0.8)
-                .foregroundStyle(BTTheme.textSecondary)
-                .fixedSize()
-
-            HStack(spacing: 2) {
-                ForEach(ProScopeMode.allCases) { m in
-                    Button {
-                        mode = m
-                    } label: {
-                        Text(m.label)
-                            .font(BTTheme.fontBadge)
-                            .foregroundStyle(mode == m ? BTTheme.textPrimary : BTTheme.textMuted)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                RoundedRectangle(cornerRadius: BTRadius.sm, style: .continuous)
-                                    .fill(mode == m ? BTTheme.controlSurface : Color.clear)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(m.helpText)
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: BTSpace.sm) {
+                scopeTitle
+                pillSwitcher
+                Spacer(minLength: BTSpace.sm)
+                liveBadge
+                collapseButton
             }
-
-            Spacer(minLength: BTSpace.sm)
-
-            Text(doc.scopeLive ? "LIVE" : "IDLE")
-                .font(.system(size: 8, weight: .bold, design: .monospaced))
-                .tracking(0.6)
-                .foregroundStyle(doc.scopeLive ? BTTheme.accentCyan.opacity(0.85) : BTTheme.textMuted)
-                .fixedSize()
-
-            if let onCollapse {
-                Button(action: onCollapse) {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(BTTheme.textMuted)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: BTSpace.xs) {
+                HStack(spacing: BTSpace.sm) {
+                    scopeTitle
+                    Spacer(minLength: 0)
+                    liveBadge
+                    collapseButton
                 }
-                .buttonStyle(.plain)
-                .help("Collapse the scope")
+                pillSwitcher
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+
+    private var scopeTitle: some View {
+        Text("SCOPE")
+            .font(BTTheme.fontSection)
+            .tracking(0.8)
+            .foregroundStyle(BTTheme.textSecondary)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    private var pillSwitcher: some View {
+        ScopePillSwitcher(
+            modes: ProScopeMode.allCases,
+            selection: mode,
+            label: { $0.label },
+            help: { $0.helpText },
+            font: { _ in BTTheme.fontBadge },
+            horizontalPadding: 6,
+            verticalPadding: 3,
+            onSelect: { mode = $0 }
+        )
+    }
+
+    private var liveBadge: some View {
+        Text(doc.scopeLive ? "LIVE" : "IDLE")
+            .font(.system(size: 8, weight: .bold, design: .monospaced))
+            .tracking(0.6)
+            .foregroundStyle(doc.scopeLive ? BTTheme.accentCyan.opacity(0.85) : BTTheme.textMuted)
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private var collapseButton: some View {
+        if let onCollapse {
+            Button(action: onCollapse) {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(BTTheme.textMuted)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Collapse the scope")
         }
     }
 

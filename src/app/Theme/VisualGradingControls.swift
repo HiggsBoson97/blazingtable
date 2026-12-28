@@ -449,12 +449,6 @@ public struct FourWayColorWheelsView: View {
         }
     }
 
-    private var coalesceHandler: (Bool) -> Void {
-        { editing in
-            if editing { doc.beginCoalescedEdit() } else { doc.endCoalescedEdit() }
-        }
-    }
-
     private func number(_ zone: WheelZone, _ channel: String, _ fallback: Double) -> Double {
         doc.paramDouble(op: "colorbalancergb", instance: 0, key: "\(zone.key)_\(channel)", fallback: fallback)
     }
@@ -605,7 +599,7 @@ public struct FourWayColorWheelsView: View {
             luminance: binding(zone, "Y", 0),
             size: size,
             maxChroma: maxChroma,
-            onEditingChanged: coalesceHandler
+            onEditingChanged: doc.coalesceHandler
         )
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -867,7 +861,7 @@ public struct InteractiveToneCurveView: View {
                             lastPressTime = now
                             lastPressPoint = drag.startLocation
                             draggingBand = band
-                            doc.beginCoalescedEdit()
+                            doc.coalesceHandler(true)
                         }
                         guard !gateActive, let band = draggingBand, bands.indices.contains(band) else { return }
                         let fine = btOptionHeld()
@@ -886,7 +880,7 @@ public struct InteractiveToneCurveView: View {
                         if gateActive {
                             gateActive = false
                         } else {
-                            doc.endCoalescedEdit()
+                            doc.coalesceHandler(false)
                         }
                     }
             )
@@ -1048,12 +1042,6 @@ public struct VisualHSLEqualizerView: View {
         Color(red: 0.88, green: 0.34, blue: 0.72)
     ]
 
-    private var coalesceHandler: (Bool) -> Void {
-        { editing in
-            if editing { doc.beginCoalescedEdit() } else { doc.endCoalescedEdit() }
-        }
-    }
-
     private func key(_ channel: String, band: Int? = nil) -> String {
         let index = min(max(0, band ?? selectedBand), Self.bandKeys.count - 1)
         return "\(channel)_\(Self.bandKeys[index])"
@@ -1154,7 +1142,7 @@ public struct VisualHSLEqualizerView: View {
                 unit: "°",
                 precision: 0,
                 gradient: Self.hueShiftTrack,
-                onEditingChanged: coalesceHandler
+                onEditingChanged: doc.coalesceHandler
             )
 
             OpticalSlider(
@@ -1164,7 +1152,7 @@ public struct VisualHSLEqualizerView: View {
                 defaultValue: 1.0,
                 precision: 2,
                 gradient: Self.saturationTrack(selectedColor),
-                onEditingChanged: coalesceHandler
+                onEditingChanged: doc.coalesceHandler
             )
 
             OpticalSlider(
@@ -1174,7 +1162,7 @@ public struct VisualHSLEqualizerView: View {
                 defaultValue: 1.0,
                 precision: 2,
                 gradient: Self.luminanceTrack(selectedColor),
-                onEditingChanged: coalesceHandler
+                onEditingChanged: doc.coalesceHandler
             )
         }
     }
