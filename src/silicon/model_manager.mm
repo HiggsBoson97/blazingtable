@@ -58,6 +58,32 @@ static std::vector<DownloadBlob> hf_mlpackage_blobs(const std::string& base_url,
   };
 }
 
+// EXT: hindsight-ai/hs-decide-1-flash tag 1127, the checkpoint every digest below is pinned to.
+static const char* kDecideCommit = "209dd164ddc8a203674cd15394a6aadb5896f960";
+
+// EXT: the seven verified files of the MLX decisional model. The helper refuses any other
+// EXT: digest, and inspect_model_status re-checks them on every list/verify.
+static std::vector<DownloadBlob> decide_model_blobs() {
+  const std::string base =
+      std::string("https://huggingface.co/hindsight-ai/hs-decide-1-flash/resolve/") + kDecideCommit;
+  return {
+      {"model.safetensors", base + "/model.safetensors",
+       "ce12180edeec1a17b97f874f95d58e49cc04e7a113bc38e573f8802a467dee56"},
+      {"decision.json", base + "/decision.json",
+       "1a4e3fcb2b64768373f03406bb1e352ce40a278e6e510db7d897bf0c519be17e"},
+      {"config.json", base + "/config.json",
+       "4e5dff18564f80faec47129afb868b0a72d431488f0f59a79c2acb7cb1d2868e"},
+      {"tokenizer.json", base + "/tokenizer.json",
+       "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"},
+      {"tokenizer_config.json", base + "/tokenizer_config.json",
+       "c246f655ba11a993cdff6b9dc6619716babf95c40b0095d49b062ba0fe968e8c"},
+      {"preprocessor_config.json", base + "/preprocessor_config.json",
+       "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"},
+      {"chat_template.jinja", base + "/chat_template.jinja",
+       "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"},
+  };
+}
+
 static const std::vector<ModelInstallRecipe>& install_recipes() {
   static const std::vector<ModelInstallRecipe> kRecipes = {
       {
@@ -196,6 +222,17 @@ static const std::vector<ModelInstallRecipe>& install_recipes() {
                "https://huggingface.co/gumka/realplksr-coreml/resolve/main/LICENSE",
                ""},
           },
+      },
+        {
+            "hs-decide-1-flash",
+          false,
+          "",
+          "",
+          "",
+          "",
+          "",
+          {},
+          decide_model_blobs(),
       },
   };
   return kRecipes;
@@ -511,6 +548,20 @@ static void inspect_model_status(const CanonicalModelSpec& spec,
     }
   }
 
+  // WHY: hs-decide-1-flash has no CoreML bundle: every one of its seven files carries a pinned
+  // WHY: digest, so a model half-downloaded or swapped on disk is reported missing/invalid.
+  if (spec.id == "hs-decide-1-flash") {
+    for (const auto& blob : decide_model_blobs()) {
+      const fs::path p = bundle / blob.rel_path;
+      if (!fs::is_regular_file(p, ec)) continue;
+      std::string hex, herr;
+      if (!verify_file_sha256(p, blob.expected_sha256, blob.rel_path, hex, herr)) {
+        all_valid = false;
+        out.issues.push_back("SHA256 mismatch on " + blob.rel_path);
+      }
+    }
+  }
+
   // Check expected compiled weight.bin SHA256s for directly packaged CoreML models.
   if (const auto* recipe = find_recipe(spec.id)) {
     for (const auto& pkg : recipe->packages) {
@@ -767,6 +818,23 @@ const std::vector<CanonicalModelSpec>& ModelManager::canonical_models() {
           {"RealPLKSR-4x.mlmodelc", "LICENSE"},
           {},
       },
+        {
+            "hs-decide-1-flash",
+          "decisional_cull",
+          "hs-decide-1-flash",
+          "GPU_MLX",
+          "Apache-2.0",
+          "mlx-q8",
+          "model.safetensors",
+          {"model.safetensors",
+           "decision.json",
+           "config.json",
+           "tokenizer.json",
+           "tokenizer_config.json",
+           "preprocessor_config.json",
+           "chat_template.jinja"},
+          {},
+      },
   };
   return kCanonicalModels;
 }
@@ -786,6 +854,22 @@ std::string ModelManager::default_models_dir() {
     return (fs::path(home) / ".local" / "share" / "blazingtable" / "models").string();
   }
   return "/tmp/blazingtable/models";
+}
+
+/// Resolves the MLX interpreter that serves hs-decide-1-flash by running
+/// tools/decide_worker.py: $BLAZINGTABLE_DECIDE_PYTHON, else the packaged mlx-venv.
+std::string ModelManager::default_mlx_python() {
+  if (const char* env_py = std::getenv("BLAZINGTABLE_DECIDE_PYTHON"); env_py && env_py[0]) {
+    std::error_code ec;
+    if (fs::is_regular_file(env_py, ec)) return fs::weakly_canonical(fs::path(env_py), ec).string();
+    return env_py;
+  }
+  if (const char* home = std::getenv("HOME"); home && home[0]) {
+    std::error_code ec;
+    const fs::path candidate = fs::path(home) / ".local" / "share" / "blazingtable" / "mlx-venv" / "bin" / "python";
+    if (fs::is_regular_file(candidate, ec)) return fs::weakly_canonical(candidate, ec).string();
+  }
+  return {};
 }
 
 std::string ModelManager::format_model_not_installed_error(const std::string& model_id,
@@ -958,6 +1042,19 @@ bool ModelManager::install_models(const std::string& model_filter,
     targets.push_back(spec);
   }
 
+  // WHY: the MLX decisional model is served by a Python interpreter with mlx + mlx-vlm;
+  // WHY: installing its weights without that runtime would be a silent no-op at inference time.
+  for (const CanonicalModelSpec* spec : targets) {
+    if (spec->backend != "mlx-q8") continue;
+    if (default_mlx_python().empty()) {
+      err = "MLX runtime missing for '" + spec->id +
+            "': no interpreter at $HOME/.local/share/blazingtable/mlx-venv/bin/python and "
+            "BLAZINGTABLE_DECIDE_PYTHON is unset. Create the venv with mlx, mlx-vlm, transformers, "
+            "pillow and numpy, or install only CoreML models with --model <id>.";
+      return false;
+    }
+  }
+
   std::error_code ec;
   fs::create_directories(root, ec);
   if (ec) {
@@ -1111,7 +1208,7 @@ bool ModelManager::install_models(const std::string& model_filter,
       }
     }
 
-    // Fetch/copy auxiliary files (CLIP BPE vocab, LICENSEs)
+    // EXT: fetch/copy auxiliary files (BPE vocab, LICENSEs)
     std::vector<std::string> cache_dirs_for_aux = {spec->subdir};
     for (const auto& pkg : recipe->packages) {
       cache_dirs_for_aux.insert(cache_dirs_for_aux.end(), pkg.cache_subdirs.begin(), pkg.cache_subdirs.end());
