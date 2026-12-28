@@ -55,6 +55,35 @@ private enum VelocityFlagFilter: String, CaseIterable, Identifiable {
     }
 }
 
+/// P21 Track B — cull-stage display mode: the AI Cull Grid stays the default, Survey Mode is opt-in.
+private enum VelocityCullDisplayMode: String, CaseIterable, Identifiable {
+    case grid
+    case survey
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .grid:   return "Grid"
+        case .survey: return "Survey"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .grid:   return "square.grid.3x2"
+        case .survey: return "rectangle.split.2x1"
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .grid:   return "AI Cull Grid"
+        case .survey: return "Survey Mode — burst comparison and keyboard triage"
+        }
+    }
+}
+
 private enum VelocityFlagStyle {
     static func flagTint(_ flag: String) -> Color {
         switch flag {
@@ -89,6 +118,9 @@ public struct VelocityShootPrototype: View {
     @State private var catalogQuery: String = ""
     @State private var comparePhotos: [URL] = []
     @State private var showingFocusCompare = false
+    @State private var cullDisplayMode: VelocityCullDisplayMode = .grid
+    @State private var surveyFrames: [SurveyFrame] = []
+    @State private var surveySeed: Int = 0
 
     public init(doc: PipeDocument) {
         self.doc = doc
@@ -104,6 +136,12 @@ public struct VelocityShootPrototype: View {
             if comparePhotos.contains(where: { !urls.contains($0) }) {
                 comparePhotos = []
                 showingFocusCompare = false
+            }
+            refreshSurveyFramesFromDocument(reset: true)
+        }
+        .onChange(of: cullDisplayMode) { _, mode in
+            if mode == .survey, surveyFrames.isEmpty {
+                refreshSurveyFramesFromDocument(reset: true)
             }
         }
         .onChange(of: flagFilter) { _, newValue in
@@ -373,6 +411,102 @@ public struct VelocityShootPrototype: View {
 
     private var cullStage: some View {
         VStack(spacing: 0) {
+            cullModeBar
+            if cullDisplayMode == .survey {
+                surveyStage
+            } else {
+                cullGridStage
+            }
+        }
+    }
+
+    private var cullModeBar: some View {
+        HStack(spacing: BTSpace.sm) {
+            HStack(spacing: 2) {
+                ForEach(VelocityCullDisplayMode.allCases) { mode in
+                    cullModeChip(mode)
+                }
+            }
+            .padding(2)
+            .background(RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.chromeBase))
+            .overlay(
+                RoundedRectangle(cornerRadius: BTRadius.md)
+                    .strokeBorder(BTTheme.hairline, lineWidth: 0.75)
+            )
+            if cullDisplayMode == .survey {
+                Text(surveySummary)
+                    .font(BTTheme.fontCaption)
+                    .foregroundStyle(BTTheme.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, BTSpace.md)
+        .padding(.vertical, BTSpace.xs)
+        .background(BTTheme.panelSurface)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(BTTheme.hairline).frame(height: 1)
+        }
+    }
+
+    private func cullModeChip(_ mode: VelocityCullDisplayMode) -> some View {
+        let active = cullDisplayMode == mode
+        return Button {
+            if mode == .survey, surveyFrames.isEmpty {
+                refreshSurveyFramesFromDocument(reset: true)
+            }
+            cullDisplayMode = mode
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: mode.symbolName)
+                    .font(.system(size: 10, weight: .medium))
+                Text(mode.title)
+                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .foregroundStyle(active ? BTTheme.textPrimary : BTTheme.textSecondary)
+            .padding(.horizontal, BTSpace.sm)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: BTRadius.sm)
+                    .fill(active ? BTTheme.controlSurface : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(mode.help)
+    }
+
+    private var surveySummary: String {
+        let picks = surveyFrames.filter { $0.flag == .pick }.count
+        let review = surveyFrames.filter { $0.flag == .review }.count
+        let rejects = surveyFrames.filter { $0.flag == .reject }.count
+        let decisional = surveyFrames.first?.isDecisional ?? false
+        return "\(surveyFrames.count) frames · \(picks)P \(review)R \(rejects)X · \(decisional ? "decisional" : "telemetry")"
+    }
+
+    @ViewBuilder
+    private var surveyStage: some View {
+        if doc.photos.isEmpty {
+            emptyFolderState
+        } else {
+            // WHY: `surveySeed` changes only when the folder's photo set changes, so committing
+            // WHY: triage never rebuilds SurveyModeView and drops the operator's selection/undo.
+            SurveyModeView(
+                initialState: SurveySessionState(frames: surveyFrames),
+                onApplyCropCandidate: { frame in applySurveyCropCandidate(frame) },
+                onApplyStyle: { frame in applySurveyStyle(frame) },
+                onOpenLoupe: { frame in openSurveyLoupe(frame) },
+                onCommitTriage: { state in commitSurveyTriage(state) }
+            )
+            .id(surveySeed)
+        }
+    }
+
+    private var cullGridStage: some View {
+        VStack(spacing: 0) {
             if doc.photos.isEmpty {
                 emptyFolderState
             } else {
@@ -419,6 +553,42 @@ public struct VelocityShootPrototype: View {
                 Rectangle().fill(BTTheme.hairline).frame(height: 1)
                 cullShortcutBar
             }
+        }
+    }
+
+    private func refreshSurveyFramesFromDocument(reset: Bool) {
+        surveyFrames = doc.surveyFramesFromPhotos()
+        if reset { surveySeed &+= 1 }
+    }
+
+    private func commitSurveyTriage(_ state: SurveySessionState) {
+        doc.applySurveyTriage(state)
+        surveyFrames = state.frames
+    }
+
+    /// WHY: loupe / crop / style act on one photo, so that frame's triage is flushed and loaded first.
+    private func openSurveyLoupe(_ frame: SurveyFrame) {
+        surveyLoadFrame(frame)
+        stage = .develop
+    }
+
+    private func applySurveyCropCandidate(_ frame: SurveyFrame) {
+        surveyLoadFrame(frame)
+        doc.setCropMode(true)
+        stage = .develop
+    }
+
+    private func applySurveyStyle(_ frame: SurveyFrame) {
+        surveyLoadFrame(frame)
+        doc.runAutoGrade(impact: Float(doc.autoGradeImpact))
+        stage = .develop
+    }
+
+    private func surveyLoadFrame(_ frame: SurveyFrame) {
+        doc.applySurveyFrameTriage(frame)
+        let url = URL(fileURLWithPath: frame.path)
+        if doc.photos.contains(where: { $0.url == url }) {
+            doc.loadPhoto(url)
         }
     }
 
