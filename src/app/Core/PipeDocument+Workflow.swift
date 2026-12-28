@@ -788,15 +788,16 @@ extension PipeDocument {
 
     private static let surveyColorLabelKey = "BlazingtableSurveyColorLabels"
 
-    /// P21 Track B — cooperative render-pause gate for decisional inference. Track A binds this
-    /// to `DecisionalEngine::set_interactive_scrubbing`; the Swift side publishes the intent
-    /// here without importing `decisional_engine.h` in this track.
+    /// P21 Track B / Wave 3 — cooperative render-pause gate for decisional inference. The C ABI
+    /// forwards into `DecisionalEngine::set_interactive_scrubbing`, so SwiftUI scrubbing keeps
+    /// MLX off the GPU while the darkroom renders 120 Hz RAW frames.
     @MainActor private static var scrubbingGateActive = false
 
     public static var interactiveScrubbingActive: Bool { scrubbingGateActive }
 
     public static func setInteractiveScrubbing(_ active: Bool) {
         scrubbingGateActive = active
+        bt_set_interactive_scrubbing(active)
     }
 
     public func stepPhoto(_ delta: Int) {

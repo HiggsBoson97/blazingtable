@@ -45,6 +45,7 @@ PY_SUITES_FAST := \
 	tests/test_p21_cull_crop_styles.py \
 	tests/test_p21_xmp_and_p20_fixes.py \
 	tests/test_p21_decide_runtime.py \
+	tests/test_p21_120hz_and_ui_wiring.py \
 	tests/test_p21_cli_e2e.py
 
 PY_SUITES_AI := \

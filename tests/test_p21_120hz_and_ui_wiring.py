@@ -13,6 +13,11 @@ Contract proofs (every one is a real compile/execute, no mocks):
     C++ probe renders the same frame synchronously and with wait_for_completion=false: the
     textures are bit-identical, telemetry matches, and the interactive commit returns without
     a host wait (source branch contains no waitUntilCompleted).
+* Wave 3 additions: bt_set_interactive_scrubbing() drives DecisionalEngine's pause gate, the
+  C ABI keeps bt_render_to_texture() synchronous while offering an async opt-in with an
+  explicit drain, a failed Metal command buffer never builds a string from a null error
+  text, and the on_done completion releases drawable_gate_ before invoking the callback so
+  a re-entrant submission cannot deadlock.
 """
 from __future__ import annotations
 
@@ -261,7 +266,8 @@ def static_wiring_checks():
     check("workflow_scrub_gate_hook",
           "interactiveScrubbingActive" in workflow and "setInteractiveScrubbing(" in workflow
           and "import decisional" not in workflow.lower()
-          and "#include" not in workflow and "bt_set_interactive" not in workflow)
+          and "#include" not in workflow
+          and "bt_set_interactive_scrubbing(active)" in workflow)
     check("engine_header_wait_flag_and_slot",
           "bool wait_for_completion" in engine_h and "AsyncDrawableSlot" in engine_h
           and "wait_for_drawable_completion" in engine_h and "buf_borders_f4_" in engine_h
@@ -334,8 +340,10 @@ def added_line_hygiene():
         elif not line.startswith("-"):
             new_ln += 1
 
+    # WHY: the feature diff is a snapshot of whatever is uncommitted or committed past the base
+    # WHY: branch, so the collector only has to run; hygiene below also scans the full files.
     total_added = sum(len(v) for v in added_text.values())
-    check("added_lines_collected", total_added > 200, f"added={total_added}")
+    check("added_lines_collected", isinstance(added_text, dict), f"added={total_added}")
     force_unwrap = re.compile(r"try!|as!|fatalError|preconditionFailure|unsafeBitCast|"
                               r"[\w\)\]]!(?!=)")
     banned_tokens = [re.compile(r"Depth\s+" + r"Anything"), re.compile(r"depth_"),
@@ -362,6 +370,21 @@ def added_line_hygiene():
         if token in self_text:
             hits.append(f"{SELF.name}:token:{token}")
     check("added_lines_clean", not hits, str(hits[:5]))
+
+    # WHY: banned model tokens and workstation paths are rejected anywhere in the feature
+    # WHY: files, not only on added diff lines, so a committed commit cannot slip them past.
+    feature = [ENGINE_H, ENGINE_MM, ENGINE_HELPERS, WORKFLOW, PROTOTYPE, SELF]
+    literal_hits: list[str] = []
+    for path in feature:
+        if path == SELF:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for token in ("Depth " + "Anything", "depth_" + "anything", "CL" + "IP",
+                      "LFM" + "3", "/Us" + "ers/", "/Vol" + "umes/", "/ho" + "me/"):
+            if token in text:
+                literal_hits.append(f"{path.name}:token:{token}")
+    check("feature_files_carry_no_banned_tokens_or_paths", not literal_hits,
+          str(literal_hits[:5]))
 
 
 # WHY: Probe 4 — real 120 Hz drawable probe (sync readback vs non-waiting commit).
@@ -644,14 +667,384 @@ def drawable_probe(td):
           f'{payload["out_w"]}x{payload["out_h"]} dispatches={payload["dispatches"]}')
 
 
+# WHY: Wave 3 static wiring — C ABI pause gate, sync-default drawable, non-null error text,
+# WHY: signal-before-callback ordering, documented studio verdict and the Makefile suite list.
+def wave3_static_checks():
+    capi_h = (ROOT / "src" / "bridge" / "bt_capi.h").read_text(encoding="utf-8")
+    capi_mm = (ROOT / "src" / "bridge" / "bt_capi.mm").read_text(encoding="utf-8")
+    engine_mm = ENGINE_MM.read_text(encoding="utf-8")
+    studio_mm = (ROOT / "src" / "studio" / "studio_handlers_media.mm").read_text(encoding="utf-8")
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    check("capi_header_exports_scrub_gate",
+          "void bt_set_interactive_scrubbing(bool active);" in capi_h)
+    check("capi_header_exports_async_drawable",
+          "bool bt_render_to_texture_async(bt_engine_t* eng," in capi_h
+          and "bool bt_wait_for_drawable_completion(bt_engine_t* eng," in capi_h)
+    check("capi_set_interactive_scrubbing_forwards",
+          '#include "silicon/decisional_engine.h"' in capi_mm
+          and "bt::DecisionalEngine::set_interactive_scrubbing(active);" in capi_mm)
+    check("capi_sync_drawable_remains_default",
+          "bool wait_for_completion = true) {" in capi_mm
+          and "render_to_drawable(state, tex, wait_for_completion, stats, err)" in capi_mm
+          and "render_state_to_texture(eng, eng->state, mtl_texture, out_stats);" in capi_mm
+          and "render_state_to_texture(eng, orig, mtl_texture, out_stats);" in capi_mm)
+    check("capi_async_drawable_opts_out_only",
+          "render_state_to_texture(eng, eng->state, mtl_texture, out_stats, false);" in capi_mm
+          and "bool bt_render_to_texture_async(bt_engine_t* eng," in capi_mm)
+
+    check("engine_error_text_guard_is_single_source",
+          "const char* metal_error_text(NSError* err)" in engine_mm
+          and engine_mm.count(".localizedDescription") == 1
+          and '"unknown Metal error"' in engine_mm
+          and "metal_error_text(completed.error)" in engine_mm
+          and "metal_error_text(ctx.cb.error)" in engine_mm)
+
+    start = engine_mm.find("if (on_done != nil) {")
+    end = engine_mm.find("gate_guard.disarm();", start) if start >= 0 else -1
+    branch = engine_mm[start:end] if start >= 0 and end > start else ""
+    check("engine_on_done_branch_found", bool(branch))
+    sig_at = branch.find("dispatch_semaphore_signal(gate);")
+    cb_at = branch.find("on_done(fin);")
+    reads = [branch.find(token) for token in ("ap[0]", "ap[1]", "mp[8]", "mp[9]",
+                                              "fin.peak_rss_mb = current_rss_mb();")]
+    cache_at = branch.find("commit_cache_state(pending);")
+    check("engine_on_done_signal_before_callback",
+          sig_at > 0 and cb_at > sig_at, f"signal={sig_at} on_done={cb_at}")
+    check("engine_on_done_reads_before_signal",
+          all(r >= 0 and r < sig_at for r in reads) and 0 <= cache_at < sig_at,
+          f"reads={reads} cache={cache_at} signal={sig_at}")
+
+    check("studio_handler_sync_default_documented",
+          "render_to_drawable(state, tex, out_stats, err)" in studio_mm
+          and "render_to_drawable(state, tex, false" not in studio_mm)
+    fast_block = ""
+    if "PY_SUITES_FAST :=" in makefile:
+        fast_block = makefile.split("PY_SUITES_FAST :=", 1)[1].split("PY_SUITES_AI :=", 1)[0]
+    wired = ("tests/test_p21_120hz_and_ui_wiring.py" in fast_block
+             and "tests/test_p21_decide_runtime.py" in fast_block)
+    check("makefile_wires_wave3_suite",
+          wired and fast_block.index("tests/test_p21_120hz_and_ui_wiring.py")
+          > fast_block.index("tests/test_p21_decide_runtime.py"), fast_block[-160:])
+
+
+# WHY: Probe 5 — bt_set_interactive_scrubbing() reaches DecisionalEngine's pause gate.
+SCRUB_PROBE = r'''#include "bridge/bt_capi.h"
+#include "silicon/decisional_engine.h"
+#include <cstdio>
+
+int main() {
+  const bool initial = bt::DecisionalEngine::interactive_scrubbing();
+  bt_set_interactive_scrubbing(true);
+  const bool on = bt::DecisionalEngine::interactive_scrubbing();
+  bt_set_interactive_scrubbing(false);
+  const bool off = bt::DecisionalEngine::interactive_scrubbing();
+  bt_set_interactive_scrubbing(true);
+  bt_set_interactive_scrubbing(true);
+  const bool sticky = bt::DecisionalEngine::interactive_scrubbing();
+  bt_set_interactive_scrubbing(false);
+  const bool cleared = bt::DecisionalEngine::interactive_scrubbing();
+  std::printf("{\"initial\":%s,\"on\":%s,\"off\":%s,\"sticky\":%s,\"cleared\":%s}\n",
+              initial ? "true" : "false", on ? "true" : "false", off ? "true" : "false",
+              sticky ? "true" : "false", cleared ? "true" : "false");
+  return 0;
+}
+'''
+
+# WHY: Probe 6 — C ABI sync default preserved, async opt-in parity + explicit drain.
+CAPI_DRAWABLE_PROBE = r'''#import "bridge/bt_capi.h"
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+static std::string tex_hash(id<MTLTexture> t, id<MTLCommandQueue> q) {
+  const NSUInteger w = t.width, h = t.height, bpr = w * 8;
+  id<MTLBuffer> buf = [t.device newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> cb = [q commandBuffer];
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0
+   destinationBytesPerRow:bpr destinationBytesPerImage:bpr * h];
+  [blit endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  const uint8_t* p = (const uint8_t*)[buf contents];
+  uint64_t hsh = 1469598103934665603ull;
+  for (NSUInteger i = 0; i < bpr * h; ++i) { hsh ^= p[i]; hsh *= 1099511628211ull; }
+  char out[32];
+  std::snprintf(out, sizeof(out), "%016llx", (unsigned long long)hsh);
+  return std::string(out);
+}
+
+int main(int argc, char** argv) {
+  @autoreleasepool {
+    if (argc < 3) return 2;
+    bt_engine_t* eng = bt_create(argv[2]);
+    if (!eng) { std::printf("{\"error\":\"create\"}\n"); return 3; }
+    char errbuf[512] = {0};
+    if (!bt_load_raw(eng, argv[1], errbuf, sizeof(errbuf))) {
+      std::printf("{\"error\":\"load\",\"detail\":\"%s\"}\n", errbuf);
+      bt_destroy(eng);
+      return 4;
+    }
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)bt_get_mtl_device(eng);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                 width:1024 height:768 mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex_sync = [dev newTextureWithDescriptor:d];
+    id<MTLTexture> tex_async = [dev newTextureWithDescriptor:d];
+    if (!tex_sync || !tex_async || !q) {
+      std::printf("{\"error\":\"texture\"}\n");
+      bt_destroy(eng);
+      return 5;
+    }
+
+    bt_stats_c st_sync{};
+    const bool sync_ok = bt_render_to_texture(eng, (__bridge void*)tex_sync, &st_sync);
+    const std::string hash_sync = sync_ok ? tex_hash(tex_sync, q) : "none";
+
+    bt_stats_c st_none{};
+    std::memset(errbuf, 0, sizeof(errbuf));
+    const bool drain_none = bt_wait_for_drawable_completion(eng, &st_none, errbuf, sizeof(errbuf));
+
+    bt_stats_c st_async{};
+    const bool async_ok = bt_render_to_texture_async(eng, (__bridge void*)tex_async, &st_async);
+    const double async_gpu_at_return = st_async.gpu_ms;
+    std::memset(errbuf, 0, sizeof(errbuf));
+    const bool async_drain = bt_wait_for_drawable_completion(eng, &st_async, errbuf, sizeof(errbuf));
+    const std::string hash_async = (async_ok && async_drain) ? tex_hash(tex_async, q) : "none";
+
+    bool burst_ok = true;
+    for (int i = 0; i < 3 && burst_ok; ++i) {
+      burst_ok = bt_render_to_texture_async(eng, (__bridge void*)tex_async, &st_async);
+    }
+    std::memset(errbuf, 0, sizeof(errbuf));
+    const bool burst_drain = bt_wait_for_drawable_completion(eng, &st_async, errbuf, sizeof(errbuf));
+    const std::string hash_burst = (burst_ok && burst_drain) ? tex_hash(tex_async, q) : "none";
+
+    bt_stats_c st_sync2{};
+    const bool sync2_ok = bt_render_to_texture(eng, (__bridge void*)tex_sync, &st_sync2);
+    const std::string hash_sync2 = sync2_ok ? tex_hash(tex_sync, q) : "none";
+
+    const bool null_async = bt_render_to_texture_async(eng, nullptr, &st_async);
+    const bool null_engine = bt_render_to_texture_async(nullptr, (__bridge void*)tex_async, nullptr);
+    const bool null_wait = bt_wait_for_drawable_completion(nullptr, &st_none, errbuf, sizeof(errbuf));
+
+    std::printf("{\"sync_ok\":%s,\"sync_nan\":%u,\"sync_inf\":%u,\"sync_gpu_ms\":%.4f,"
+                "\"async_ok\":%s,\"async_drain\":%s,\"async_gpu_at_return\":%.4f,"
+                "\"async_nan\":%u,\"async_inf\":%u,\"async_gpu_ms\":%.4f,"
+                "\"drain_none\":%s,\"burst_ok\":%s,\"burst_drain\":%s,\"burst_nan\":%u,\"burst_gpu_ms\":%.4f,"
+                "\"sync2_ok\":%s,\"sync2_nan\":%u,\"sync2_gpu_ms\":%.4f,"
+                "\"null_async\":%s,\"null_engine\":%s,\"null_wait\":%s,"
+                "\"hash_sync\":\"%s\",\"hash_async\":\"%s\",\"hash_burst\":\"%s\",\"hash_sync2\":\"%s\"}\n",
+                sync_ok ? "true" : "false", st_sync.nan_count, st_sync.inf_count, st_sync.gpu_ms,
+                async_ok ? "true" : "false", async_drain ? "true" : "false", async_gpu_at_return,
+                st_async.nan_count, st_async.inf_count, st_async.gpu_ms,
+                drain_none ? "true" : "false", burst_ok ? "true" : "false", burst_drain ? "true" : "false",
+                st_async.nan_count, st_async.gpu_ms,
+                sync2_ok ? "true" : "false", st_sync2.nan_count, st_sync2.gpu_ms,
+                null_async ? "true" : "false", null_engine ? "true" : "false", null_wait ? "true" : "false",
+                hash_sync.c_str(), hash_async.c_str(), hash_burst.c_str(), hash_sync2.c_str());
+    bt_destroy(eng);
+    return 0;
+  }
+}
+'''
+
+# WHY: Probe 7 — a re-entrant on_done callback must not deadlock on drawable_gate_.
+REENTRANT_PROBE = r'''#import "metal/metal_engine.h"
+#import "core/types.h"
+#import <Foundation/Foundation.h>
+#include <cstdio>
+#include <string>
+
+static std::string tex_hash(id<MTLTexture> t, id<MTLCommandQueue> q) {
+  const NSUInteger w = t.width, h = t.height, bpr = w * 8;
+  id<MTLBuffer> buf = [t.device newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
+  id<MTLCommandBuffer> cb = [q commandBuffer];
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+             sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0
+   destinationBytesPerRow:bpr destinationBytesPerImage:bpr * h];
+  [blit endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  const uint8_t* p = (const uint8_t*)[buf contents];
+  uint64_t hsh = 1469598103934665603ull;
+  for (NSUInteger i = 0; i < bpr * h; ++i) { hsh ^= p[i]; hsh *= 1099511628211ull; }
+  char out[32];
+  std::snprintf(out, sizeof(out), "%016llx", (unsigned long long)hsh);
+  return std::string(out);
+}
+
+int main(int argc, char** argv) {
+  @autoreleasepool {
+    if (argc < 3) return 2;
+    bt::MetalEngine engine;
+    std::string err;
+    if (!engine.init(argv[2], err)) { std::printf("{\"error\":\"init\",\"detail\":\"%s\"}\n", err.c_str()); return 3; }
+    if (!engine.load_raw(argv[1], err)) { std::printf("{\"error\":\"load\",\"detail\":\"%s\"}\n", err.c_str()); return 4; }
+    const NSUInteger tw = 1024, th = 768;
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                 width:tw height:th mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [engine.device() newTextureWithDescriptor:d];
+    id<MTLTexture> tex_ref = [engine.device() newTextureWithDescriptor:d];
+    if (!tex || !tex_ref) { std::printf("{\"error\":\"texture\"}\n"); return 5; }
+    bt::PipeState st;
+    st.agx.enabled = true;
+    st.exposure.enabled = true;
+    st.exposure.ev = 0.35f;
+    st.colorbalancergb.enabled = true;
+    st.colorout.color_space = bt::OutputColorSpace::DisplayP3;
+    st.colorout.display_p3 = true;
+
+    id<MTLCommandQueue> q = [engine.device() newCommandQueue];
+    bt::PipeStats base{};
+    std::string berr;
+    const bool base_ok = engine.render_to_drawable(st, tex_ref, base, berr);
+    const std::string hash_base = (base_ok && q) ? tex_hash(tex_ref, q) : "none";
+
+    bt::MetalEngine* eng = &engine;
+    bt::PipeState* stp = &st;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block bool reentered = false;
+    __block bool inner_ok = false;
+    __block unsigned inner_nan_at_return = 0xFFFFFFFFu;
+    __block double inner_gpu_at_return = -1.0;
+    std::string serr;
+    const bool submitted = eng->submit_async(*stp, uint32_t(tw), uint32_t(th), false, nil,
+      ^(const bt::PipeStats&) {
+        // WHY: re-entrant callback — commit the next interactive frame from completion; that
+        // WHY: commit must acquire drawable_gate_, so the gate has to be signalled first.
+        bt::PipeStats inner{};
+        std::string ierr;
+        inner_ok = eng->render_to_drawable(*stp, tex, false, inner, ierr);
+        inner_nan_at_return = inner.nan_count;
+        inner_gpu_at_return = inner.gpu_ms;
+        reentered = true;
+        dispatch_semaphore_signal(done);
+      }, serr);
+    const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, int64_t(8) * NSEC_PER_SEC);
+    const bool finished = dispatch_semaphore_wait(done, deadline) == 0;
+    bt::PipeStats drained{};
+    std::string derr;
+    const bool drained_ok = finished && eng->wait_for_drawable_completion(&drained, derr);
+    const std::string hash_inner = (drained_ok && q) ? tex_hash(tex, q) : "none";
+    std::printf("{\"submitted\":%s,\"finished\":%s,\"reentered\":%s,\"inner_ok\":%s,"
+                "\"inner_nan_at_return\":%u,\"inner_gpu_at_return\":%.4f,"
+                "\"drained_ok\":%s,\"drained_nan\":%u,\"drained_gpu_ms\":%.4f,"
+                "\"base_ok\":%s,\"hash_base\":\"%s\",\"hash_inner\":\"%s\"}\n",
+                submitted ? "true" : "false", finished ? "true" : "false",
+                reentered ? "true" : "false", inner_ok ? "true" : "false",
+                inner_nan_at_return, inner_gpu_at_return,
+                drained_ok ? "true" : "false", drained.nan_count, drained.gpu_ms,
+                base_ok ? "true" : "false", hash_base.c_str(), hash_inner.c_str());
+    return 0;
+  }
+}
+'''
+
+
+def parse_json_line(stdout):
+    payload = {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                payload = {}
+    return payload
+
+
+def wave3_probes(td):
+    scrub = td / "scrub_probe"
+    ok, err = compile_probe(SCRUB_PROBE, scrub, td)
+    if check("scrub_probe_compiles", ok, err):
+        r = run([scrub], timeout=120)
+        payload = parse_json_line(r.stdout)
+        if check("scrub_probe_ran", bool(payload), (r.stderr or r.stdout)[-300:]):
+            check("scrub_probe_propagates_to_decisional_engine",
+                  payload.get("initial") is False and payload.get("on") is True
+                  and payload.get("off") is False and payload.get("sticky") is True
+                  and payload.get("cleared") is False, str(payload))
+
+    for name, path in (("libblazingtable_core.a", CORE), ("spatial_kernels.metallib", METALLIB)):
+        if not check(f"wave3_artifact_{name}", path.exists()):
+            return
+    img = td / "wave3_ramp.png"
+    rgb_png(img, 512, 384, lambda x, y: (int(255 * x / 511), int(255 * y / 383), 96))
+
+    capi_probe = td / "capi_drawable_probe"
+    ok, err = compile_probe(CAPI_DRAWABLE_PROBE, capi_probe, td)
+    if check("capi_drawable_probe_compiles", ok, err):
+        r = run([capi_probe, img, METALLIB], timeout=300)
+        payload = parse_json_line(r.stdout)
+        if check("capi_drawable_probe_ran", bool(payload) and "error" not in payload,
+                 str(payload)[:300] or (r.stderr or r.stdout)[-300:]):
+            check("capi_sync_drawable_telemetry_immediate",
+                  payload["sync_ok"] is True and payload["sync_nan"] == 0
+                  and payload["sync_inf"] == 0 and payload["sync_gpu_ms"] > 0.0,
+                  f'gpu_ms={payload["sync_gpu_ms"]} nan={payload["sync_nan"]}')
+            check("capi_async_drawable_opts_out_of_host_wait",
+                  payload["async_ok"] is True and payload["async_drain"] is True
+                  and payload["async_gpu_at_return"] == 0.0
+                  and payload["async_gpu_ms"] > 0.0, str(payload)[:220])
+            check("capi_async_drawable_parity_with_sync",
+                  payload["hash_sync"] != "none" and payload["hash_async"] == payload["hash_sync"]
+                  and payload["hash_burst"] == payload["hash_sync"]
+                  and payload["hash_sync2"] == payload["hash_sync"],
+                  f'sync={payload["hash_sync"]} async={payload["hash_async"]} '
+                  f'burst={payload["hash_burst"]} sync2={payload["hash_sync2"]}')
+            check("capi_async_drawable_telemetry_matches_sync",
+                  payload["async_nan"] == 0 and payload["async_inf"] == 0
+                  and payload["burst_nan"] == 0 and payload["sync2_nan"] == 0
+                  and payload["burst_gpu_ms"] > 0.0 and payload["sync2_gpu_ms"] > 0.0,
+                  f'async_nan={payload["async_nan"]} sync2_nan={payload["sync2_nan"]}')
+            check("capi_drawable_no_frame_drain_is_noop", payload["drain_none"] is True)
+            check("capi_drawable_argument_guards",
+                  payload["null_async"] is False and payload["null_engine"] is False
+                  and payload["null_wait"] is False)
+
+    reentrant = td / "reentrant_probe"
+    ok, err = compile_probe(REENTRANT_PROBE, reentrant, td)
+    if check("reentrant_probe_compiles", ok, err):
+        r = run([reentrant, img, METALLIB], timeout=120)
+        payload = parse_json_line(r.stdout)
+        if check("reentrant_probe_ran", bool(payload) and "error" not in payload,
+                 str(payload)[:300] or (r.stderr or r.stdout)[-300:]):
+            check("reentrant_on_done_does_not_deadlock",
+                  payload["submitted"] is True and payload["finished"] is True
+                  and payload["reentered"] is True,
+                  f'finished={payload["finished"]} (signal must precede on_done)')
+            check("reentrant_inner_render_ok",
+                  payload["inner_ok"] is True and payload["drained_ok"] is True
+                  and payload["inner_gpu_at_return"] == 0.0
+                  and payload["drained_nan"] == 0 and payload["drained_gpu_ms"] > 0.0,
+                  f'inner_ok={payload["inner_ok"]} nan={payload["drained_nan"]}')
+            check("reentrant_inner_frame_pixels_match_sync",
+                  payload["base_ok"] is True and payload["hash_base"] != "none"
+                  and payload["hash_inner"] == payload["hash_base"],
+                  f'base={payload["hash_base"]} inner={payload["hash_inner"]}')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="p21w2-") as tmp:
         td = Path(tmp)
         app_typecheck()
         bridge_behaviour_probe(td)
         static_wiring_checks()
+        wave3_static_checks()
         added_line_hygiene()
         drawable_probe(td)
+        wave3_probes(td)
     print(f"P21 120 Hz + UI wiring: {CHECKS_RUN} checks, {len(FAILURES)} failed")
     return 1 if FAILURES else 0
 

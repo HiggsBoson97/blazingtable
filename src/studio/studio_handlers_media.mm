@@ -1255,6 +1255,10 @@ bool StudioKernel::Impl::render_texture(const std::string& doc_id, const std::st
   apply_view_options(view, state);
   id<MTLTexture> tex = (__bridge id<MTLTexture>)mtl_texture;
   last_rendered_doc = d->doc_id;
+  // WHY: P21 Wave 3 — every caller of this path (bt_studio_render_to_texture from
+  // WHY: StudioKernelClient.renderToTexture, bench/test_studio_drawable.mm and the p18 pixel-hash
+  // WHY: probes) reads the drawable pixels and out_stats immediately after return, so the
+  // WHY: synchronous wait stays the default here; the interactive opt-in lives in bt_capi.
   return d->engine->render_to_drawable(state, tex, out_stats, err);
 }
 

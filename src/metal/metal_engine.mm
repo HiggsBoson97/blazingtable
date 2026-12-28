@@ -26,6 +26,18 @@ struct DrawableGateGuard {
   void disarm() { held = false; }
   ~DrawableGateGuard() { release(); }
 };
+
+  // WHY: P21 Wave 3 — a failed Metal command buffer may carry a nil NSError or a nil
+  // WHY: localizedDescription; std::string(nullptr) aborts, so every error text funnels
+  // WHY: through this non-null fallback.
+  const char* metal_error_text(NSError* err) {
+    static const char* const kUnknown = "unknown Metal error";
+    if (err == nil) return kUnknown;
+    NSString* desc = err.localizedDescription;
+    if (desc == nil) return kUnknown;
+    const char* text = desc.UTF8String;
+    return text != nullptr ? text : kUnknown;
+  }
 }  // namespace
 
 void* MetalEngine::scope_texture(int32_t kind) const {
@@ -938,8 +950,12 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
         }
         fin.wall_ms = now_ms() - t_wall0;
         fin.peak_rss_mb = current_rss_mb();
-        on_done(fin);
+        // WHY: P21 Wave 3 — every audit/metrics read above already finished into fin and the
+        // WHY: cache state was committed before this point, so release the gate BEFORE on_done:
+        // WHY: a re-entrant callback (submitting the next frame from the completion) would
+        // WHY: otherwise block forever on drawable_gate_.
         dispatch_semaphore_signal(gate);
+        on_done(fin);
       }];
       [ctx.cb commit];
       gate_guard.disarm();
@@ -964,7 +980,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       [ctx.cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         if (completed.error != nil) {
           slot->failed = true;
-          slot->error = completed.error.localizedDescription.UTF8String;
+          slot->error = metal_error_text(completed.error);
           slot->nan_count = UINT32_MAX;
           slot->inf_count = UINT32_MAX;
         } else {
@@ -993,7 +1009,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     [ctx.cb waitUntilCompleted];
     if (ctx.cb.error) {
       return abort_render(std::string("Metal command buffer error: ") +
-                          ctx.cb.error.localizedDescription.UTF8String);
+                          metal_error_text(ctx.cb.error));
     }
     commit_cache_state(ctx.commit);
     if (ctx.cb.GPUEndTime > ctx.cb.GPUStartTime) stats.gpu_ms = (ctx.cb.GPUEndTime - ctx.cb.GPUStartTime) * 1000.0;

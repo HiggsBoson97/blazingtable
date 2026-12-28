@@ -75,6 +75,26 @@ bool bt_render_original_to_texture(bt_engine_t* eng,
                                    void* mtl_texture,
                                    bt_stats_c* out_stats);
 
+// WHY: P21 Wave 3 — interactive scrub render: same zero-copy drawable path but the commit
+// WHY: returns without the host stall and publishes GPU telemetry into the engine's async
+// WHY: slot; callers must not read pixels or the final nan/inf/gpu_ms until
+// WHY: bt_wait_for_drawable_completion() drains the frame.
+bool bt_render_to_texture_async(bt_engine_t* eng,
+                                void* mtl_texture,
+                                bt_stats_c* out_stats);
+
+// WHY: waits for the last async drawable frame and folds its telemetry into out_stats, or
+// WHY: returns false with err_buf set when that frame's command buffer failed; safe when
+// WHY: nothing is in flight.
+bool bt_wait_for_drawable_completion(bt_engine_t* eng,
+                                     bt_stats_c* out_stats,
+                                     char* err_buf,
+                                     int err_len);
+
+// WHY: P21 Wave 3 — cooperative render-pause gate for decisional inference: keeps MLX off the
+// WHY: GPU while the darkroom scrubs 120 Hz RAW frames.
+void bt_set_interactive_scrubbing(bool active);
+
 // Full-res export via Apple Media Engine (HEIF/JPEG) or 8/16-bit PNG/TIFF
 bool bt_export_full(bt_engine_t* eng,
                     const char* out_path,
