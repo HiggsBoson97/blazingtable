@@ -418,6 +418,23 @@ def static_checks():
           all(token in view_text for token in (
               "onApplyCropCandidate", "onApplyStyle", "onOpenLoupe", "onCommitTriage")))
     check("survey_view_scrub_status_pill", "AI paused · 120 Hz Metal priority" in view_text)
+    check("survey_view_photo_card_fixed_frame",
+          ".frame(maxWidth: .infinity, minHeight: 164, maxHeight: 164)" in view_text
+          and ".clipShape(RoundedRectangle(cornerRadius: BTRadius.md))" in view_text
+          and "RoundedRectangle(cornerRadius: BTRadius.md).fill(BTTheme.canvasWell)" not in view_text)
+    check("survey_view_plain_photographer_labels",
+          '"Blur risk"' in view_text and '"Underexp."' in view_text
+          and "Blur noul" not in view_text and "Under noul" not in view_text)
+    check("survey_view_pending_triage_feedback",
+          "onStateChange: ((SurveySessionState) -> Void)? = nil" in view_text
+          and ".onChange(of: state)" in view_text and "onStateChange?(newState)" in view_text
+          and "private var pendingTriageCount: Int" in view_text
+          and "private var triageBaseline" in view_text)
+    check("survey_view_typography_polish",
+          "private var selectionPosition: String" in view_text
+          and "DarkroomBadge(\n                selectionPosition," in view_text
+          and 'Text("P\\u{00A0}Pick' in view_text
+          and "6–9\\u{00A0}Color" in view_text)
     check("survey_view_async_thumbnail_cache",
           "actor SurveyThumbnailLoader" in view_text and "Task.detached" in view_text)
     banned = ["Depth " + "Anything", "depth_" + "anything", "CL" + "IP",
