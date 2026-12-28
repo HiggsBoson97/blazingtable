@@ -7,6 +7,7 @@ One JSON object per stdin line, one JSON object per stdout line:
   {"cmd":"status"}                                -> residency, weights, peak Metal, request counters
   {"cmd":"evict"}                                 -> unloads the MLX weights (registry stays warm)
   {"cmd":"infer","request":{...},"long_side":512} -> one forward pass, zero generated tokens
+  {"cmd":"batch_infer","items":[{"request":{...}},...]} -> padded multi-photo pass, per-item answers
   {"cmd":"shutdown"}                              -> exits 0
 
 The request holds state, typed questions and image assets (base64, or a relative path inside a
@@ -56,6 +57,15 @@ MAX_CHOICE_OPTIONS = 255
 MIN_SCORE_LEVELS = 2
 MAX_SCORE_LEVELS = 10
 KINDS = ("noul", "score", "choice")
+
+# WHY: hs-decide-1-flash Q8 holds 1148 MB of weights (<= 1.5 GB); a padded 4-frame
+# WHY: batch at 512 px peaks near 1.95 GB Metal, and the measured 100-frame .ARW
+# WHY: max |dp| against single-photo infer is ~0.016 at 4 frames but ~0.022 at 8, so
+# WHY: the item cap stays at 4 and any over-cap batch fails loudly.
+MAX_BATCH_ITEMS = 4
+MAX_BATCH_TOKENS = 8192
+MAX_BATCH_WEIGHTS_MB = 1536.0
+PARITY_MAX_DELTA_P = 0.02
 
 NOUL_CODES = ("no", "yes")
 IM_START = "<|im_start|>"
@@ -1024,6 +1034,7 @@ class DecideRuntime:
         self.load_s = 0.0
         self.quant_s = 0.0
         self.requests = 0
+        self.batches = 0
         self.last_latency_ms = 0.0
         self.last_input_tokens = 0
         self.output_tokens_total = 0
@@ -1131,6 +1142,56 @@ class DecideRuntime:
         hidden_np = _as_numpy(slots_h.astype(mx.float32))
         rows = hidden_np @ self.cls_rows.T
         return rows.astype("float32").tolist()
+
+    def pad_token_id(self) -> int:
+        """A token id safe to right-pad a batch with: a plain embedding row, never a vision token."""
+        token = getattr(self.tokenizer, "pad_token_id", None)
+        if isinstance(token, int) and token >= 0 and token not in self.vision_ids:
+            return token
+        return 0
+
+    def forward_batch(self, prepared: list) -> list:
+        """One padded multimodal prefill for several prepared items; per-item logit rows at slots.
+
+        Each row keeps its own token ids, image mentions, slots and attention mask. Padding sits
+        to the right of the prompt with mask 0, so the RoPE positions of real tokens are the same
+        as in a single-photo forward and a causal pass never lets one row see another.
+        """
+        if len(prepared) == 1:
+            item = prepared[0]
+            return [self.forward(item["ids"], item["pixel_values"], item["grid"], item["slots"])]
+        import numpy as np
+
+        mx = self.mx
+        width = max(len(item["ids"]) for item in prepared)
+        pad_id = self.pad_token_id()
+        ids_rows = []
+        mask_rows = []
+        for item in prepared:
+            keep = len(item["ids"])
+            ids_rows.append(list(item["ids"]) + [pad_id] * (width - keep))
+            mask_rows.append([1] * keep + [0] * (width - keep))
+        pixel_values = np.concatenate(
+            [_as_numpy(item["pixel_values"]).astype("float32") for item in prepared], axis=0
+        )
+        grid = np.concatenate([_as_numpy(item["grid"]) for item in prepared], axis=0)
+        ids_mx = mx.array(ids_rows)
+        mask_mx = mx.array(mask_rows)
+        feats = self.model.get_input_embeddings(
+            ids_mx, pixel_values=mx.array(pixel_values), image_grid_thw=mx.array(grid), mask=mask_mx
+        )
+        hidden = self.model.language_model.model(
+            ids_mx, inputs_embeds=feats.inputs_embeds, position_ids=feats.position_ids
+        )
+        mx.eval(hidden)
+        out = []
+        for index, item in enumerate(prepared):
+            slots_h = hidden[index][mx.array(item["slots"])]
+            mx.eval(slots_h)
+            hidden_np = _as_numpy(slots_h.astype(mx.float32))
+            rows = hidden_np @ self.cls_rows.T
+            out.append(rows.astype("float32").tolist())
+        return out
 
 
 def prepare_inputs(runtime: DecideRuntime, request: dict, long_side: int) -> dict:
@@ -1276,9 +1337,279 @@ def infer(runtime: DecideRuntime, payload: dict, meta: dict) -> dict:
 
 
 
+def item_id(item):
+    """The caller's optional item id, echoed back so a batch answer maps to its input."""
+    if isinstance(item, dict):
+        value = item.get("id")
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def item_failure(index: int, item, code: str, message: str) -> dict:
+    """One failed batch item, shaped like a failed single-photo command and isolated from its peers."""
+    out = {"index": index, "ok": False, "code": code, "error": message}
+    ident = item_id(item)
+    if ident is not None:
+        out["id"] = ident
+    return out
+
+
+def batch_infer(runtime: DecideRuntime, payload: dict, meta: dict) -> dict:
+    """Runs several photo packets in one RPC: one padded MLX prefill, per-item answers.
+
+    Each item is a single-photo payload ({..."request":{...}}) with optional item-level
+    long_side/fast/policy; batch-level long_side/fast/policy are the defaults. A malformed
+    item fails alone with BAD_REQUEST/DECISION_FAILED and never stops the rest of the batch.
+    Every answered item carries the same keys a single-photo infer response carries, plus its
+    input index. Batch size and padded token total are capped and an over-cap batch fails loudly.
+    """
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        raise RequestError("batch_infer needs a non-empty 'items' list")
+    if len(items) > MAX_BATCH_ITEMS:
+        raise RequestError(f"{len(items)} items is over the {MAX_BATCH_ITEMS}-photo batch cap")
+    runtime.load_model()
+    if runtime.weights_mb > MAX_BATCH_WEIGHTS_MB:
+        raise RequestError(
+            f"resident weights {runtime.weights_mb:.0f} MB are over the "
+            f"{MAX_BATCH_WEIGHTS_MB:.0f} MB batch budget"
+        )
+    mx = runtime.mx
+    started = time.perf_counter()
+    mx.reset_peak_memory()
+    results: list = [None] * len(items)
+    entries: list = []
+    prep_started = time.perf_counter()
+    for index, item in enumerate(items):
+        try:
+            if not isinstance(item, dict):
+                raise RequestError("a batch item must be a JSON object")
+            request = item.get("request")
+            if not isinstance(request, dict):
+                raise RequestError("a batch item needs a 'request' object")
+            if "state" not in request:
+                raise RequestError("the request needs a 'state'")
+            item_payload = {"request": request}
+            for key in ("long_side", "fast", "policy"):
+                item_payload[key] = item.get(key) if item.get(key) is not None else payload.get(key)
+            long_side, fast_flag = resolve_long_side(item_payload)
+            policy = normalize_policy(item_payload.get("policy"))
+            prepared = prepare_inputs(runtime, request, long_side)
+        except (RequestError, ForwardError) as exc:
+            code = "BAD_REQUEST" if isinstance(exc, RequestError) else "DECISION_FAILED"
+            results[index] = item_failure(index, item, code, str(exc))
+            continue
+        entries.append(
+            {
+                "index": index,
+                "item": item,
+                "long_side": long_side,
+                "fast": fast_flag,
+                "policy": policy,
+                "prepared": prepared,
+            }
+        )
+    prep_ms = (time.perf_counter() - prep_started) * 1000
+    width = max((len(entry["prepared"]["ids"]) for entry in entries), default=0)
+    padded_tokens = width * len(entries)
+    if padded_tokens > MAX_BATCH_TOKENS:
+        mx.clear_cache()
+        raise RequestError(
+            f"a batch of {len(entries)} photos pads to {padded_tokens} tokens, over the "
+            f"{MAX_BATCH_TOKENS}-token batch cap"
+        )
+    mode = "batched" if entries else "no_valid_items"
+    fallback_error = ""
+    rows_by_index: dict = {}
+    forward_ms = 0.0
+    readout_ms_total = 0.0
+    peak_metal_mb = 0.0
+    try:
+        if entries:
+            forward_started = time.perf_counter()
+            try:
+                rows_list = runtime.forward_batch([entry["prepared"] for entry in entries])
+                rows_by_index = {entry["index"]: rows for entry, rows in zip(entries, rows_list)}
+            except MemoryError:
+                raise
+            except Exception as exc:
+                # WHY: a failed padded pass must not sink the whole shoot; re-run each
+                # WHY: prepared photo alone so one bad packet cannot poison the batch.
+                mode = "sequential_fallback"
+                fallback_error = f"{type(exc).__name__}: {exc}"
+                rows_by_index = {}
+                for entry in entries:
+                    prepared = entry["prepared"]
+                    try:
+                        rows_by_index[entry["index"]] = runtime.forward(
+                            prepared["ids"], prepared["pixel_values"], prepared["grid"], prepared["slots"]
+                        )
+                    except MemoryError:
+                        raise
+                    except (RequestError, ForwardError) as item_exc:
+                        code = "BAD_REQUEST" if isinstance(item_exc, RequestError) else "DECISION_FAILED"
+                        results[entry["index"]] = item_failure(
+                            entry["index"], entry["item"], code, str(item_exc)
+                        )
+                    except Exception as item_exc:
+                        results[entry["index"]] = item_failure(
+                            entry["index"], entry["item"], "DECISION_FAILED",
+                            f"{type(item_exc).__name__}: {item_exc}",
+                        )
+            forward_ms = (time.perf_counter() - forward_started) * 1000
+        peak_metal_mb = mx.get_peak_memory() / 1e6
+        served = max(1, len(rows_by_index))
+        for entry in entries:
+            index = entry["index"]
+            rows = rows_by_index.get(index)
+            if rows is None:
+                continue
+            prepared = entry["prepared"]
+            try:
+                readout_started = time.perf_counter()
+                answers, distributions, routes = readout(
+                    prepared["question_defs"], rows, runtime.cls_ids, entry["policy"]
+                )
+                readout_ms = (time.perf_counter() - readout_started) * 1000
+            except (RequestError, ForwardError) as exc:
+                code = "BAD_REQUEST" if isinstance(exc, RequestError) else "DECISION_FAILED"
+                results[index] = item_failure(index, entry["item"], code, str(exc))
+                continue
+            readout_ms_total += readout_ms
+            overall = "review" if any(route["route"] == "review" for route in routes.values()) else "accept"
+            # WHY: one padded pass has no per-row clock, so each item reports its amortized
+            # WHY: share of prep+forward plus its own measured readout; the batch total is above.
+            latency_ms = (prep_ms + forward_ms) / served + readout_ms
+            item_response = {
+                "index": index,
+                "ok": True,
+                "model": MODEL_ID,
+                "checkpoint_commit": meta["checkpoint_commit"],
+                "prompt_version": PROMPT_VERSION,
+                "answers": answers,
+                "distributions": distributions,
+                "routes": routes,
+                "route": overall,
+                "usage": {
+                    "input_tokens": int(prepared["input_tokens"]),
+                    "output_tokens": 0,
+                    "image_tokens": int(prepared["image_tokens"]),
+                    "text_tokens": int(prepared["text_tokens"]),
+                },
+                "long_side": entry["long_side"],
+                "fast": entry["fast"],
+                "latency_ms": round(latency_ms, 1),
+                "readout_ms": round(readout_ms, 1),
+                "weights_mb": round(runtime.weights_mb, 1),
+                "peak_metal_mb": round(max(runtime.peak_metal_mb, peak_metal_mb), 1),
+                "bits": runtime.bits,
+                "policy": entry["policy"],
+            }
+            ident = item_id(entry["item"])
+            if ident is not None:
+                item_response["id"] = ident
+            results[index] = item_response
+    finally:
+        rows_by_index = {}
+        mx.clear_cache()
+    batch_latency_ms = (time.perf_counter() - started) * 1000
+    peak_metal_mb = round(max(runtime.peak_metal_mb, peak_metal_mb), 1)
+    ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
+    total_input = sum(int(r["usage"]["input_tokens"]) for r in ok_items)
+    total_image = sum(int(r["usage"]["image_tokens"]) for r in ok_items)
+    total_text = sum(int(r["usage"]["text_tokens"]) for r in ok_items)
+    runtime.requests += len(ok_items)
+    runtime.batches += 1
+    runtime.last_latency_ms = round(batch_latency_ms, 1)
+    runtime.last_input_tokens = total_input
+    runtime.peak_metal_mb = peak_metal_mb
+    log_entry = {
+        "decide_batch": {
+            "model": MODEL_ID,
+            "checkpoint_commit": meta["checkpoint_commit"],
+            "prompt_version": PROMPT_VERSION,
+            "bits": runtime.bits,
+            "count": len(items),
+            "ok_count": len(ok_items),
+            "batch_size": len(entries),
+            "mode": mode,
+            "fallback_error": fallback_error,
+            "padded_tokens": padded_tokens,
+            "input_tokens": total_input,
+            "output_tokens": 0,
+            "latency_ms": round(batch_latency_ms, 1),
+            "per_item_ms": round(batch_latency_ms / max(1, len(items)), 1),
+            "prep_ms": round(prep_ms, 1),
+            "forward_ms": round(forward_ms, 1),
+            "readout_ms": round(readout_ms_total, 1),
+            "weights_mb": round(runtime.weights_mb, 1),
+            "peak_metal_mb": peak_metal_mb,
+            "items": [
+                {
+                    "index": r.get("index"),
+                    "id": r.get("id"),
+                    "ok": bool(r.get("ok")),
+                    "route": r.get("route"),
+                    "long_side": r.get("long_side"),
+                    "code": r.get("code"),
+                }
+                for r in results
+            ],
+        }
+    }
+    sys.stderr.write(json.dumps(log_entry, ensure_ascii=False) + "\n")
+    sys.stderr.flush()
+    return {
+        "ok": True,
+        "model": MODEL_ID,
+        "checkpoint_commit": meta["checkpoint_commit"],
+        "prompt_version": PROMPT_VERSION,
+        "count": len(items),
+        "ok_count": len(ok_items),
+        "failed_count": len(items) - len(ok_items),
+        "batch_size": len(entries),
+        "batch_mode": mode,
+        "fallback_error": fallback_error,
+        "max_batch_items": MAX_BATCH_ITEMS,
+        "max_batch_tokens": MAX_BATCH_TOKENS,
+        "padded_tokens": padded_tokens,
+        "parity_bound_p": PARITY_MAX_DELTA_P,
+        "items": results,
+        "usage": {
+            "input_tokens": total_input,
+            "output_tokens": 0,
+            "image_tokens": total_image,
+            "text_tokens": total_text,
+        },
+        "latency_ms": round(batch_latency_ms, 1),
+        "per_item_ms": round(batch_latency_ms / max(1, len(items)), 1),
+        "prep_ms": round(prep_ms, 1),
+        "forward_ms": round(forward_ms, 1),
+        "readout_ms": round(readout_ms_total, 1),
+        "weights_mb": round(runtime.weights_mb, 1),
+        "peak_metal_mb": peak_metal_mb,
+        "bits": runtime.bits,
+    }
+
+
 def emit(payload: dict) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def fail_response(runtime: DecideRuntime, exc: Exception) -> dict:
+    """Maps an escaped worker exception to the protocol error envelope, loud and typed."""
+    if isinstance(exc, RequestError):
+        return {"ok": False, "code": "BAD_REQUEST", "error": str(exc)}
+    if isinstance(exc, RuntimeUnavailable):
+        return {"ok": False, "code": "MODEL_NOT_INSTALLED", "error": str(exc)}
+    if isinstance(exc, ForwardError):
+        return {"ok": False, "code": "DECISION_FAILED", "error": str(exc)}
+    if isinstance(exc, MemoryError):
+        runtime.unload_model()
+        return {"ok": False, "code": "MODEL_NOT_INSTALLED", "error": f"MLX Metal allocation failed: {exc}"}
+    return {"ok": False, "code": "DECISION_FAILED", "error": f"{type(exc).__name__}: {exc}"}
 
 
 def handle(runtime: DecideRuntime, line: str, meta: dict) -> tuple:
@@ -1314,6 +1645,9 @@ def handle(runtime: DecideRuntime, line: str, meta: dict) -> tuple:
             "peak_metal_mb": runtime.peak_metal_mb,
             "active_metal_mb": round(mx.get_active_memory() / 1e6, 1) if mx is not None else 0.0,
             "requests": runtime.requests,
+            "batches": runtime.batches,
+            "max_batch_items": MAX_BATCH_ITEMS,
+            "max_batch_tokens": MAX_BATCH_TOKENS,
             "last_latency_ms": runtime.last_latency_ms,
             "last_input_tokens": runtime.last_input_tokens,
             "output_tokens_total": runtime.output_tokens_total,
@@ -1330,28 +1664,13 @@ def handle(runtime: DecideRuntime, line: str, meta: dict) -> tuple:
             "freed_mb": round(freed, 1),
             "weights_mb": 0.0,
         }, False
-    if command == "infer":
+    if command in ("infer", "batch_infer"):
         try:
-            return infer(runtime, payload, meta), False
-        except RequestError as exc:
-            return {"ok": False, "code": "BAD_REQUEST", "error": str(exc)}, False
-        except RuntimeUnavailable as exc:
-            return {"ok": False, "code": "MODEL_NOT_INSTALLED", "error": str(exc)}, False
-        except ForwardError as exc:
-            return {"ok": False, "code": "DECISION_FAILED", "error": str(exc)}, False
-        except MemoryError as exc:
-            runtime.unload_model()
-            return {
-                "ok": False,
-                "code": "MODEL_NOT_INSTALLED",
-                "error": f"MLX Metal allocation failed: {exc}",
-            }, False
+            if command == "infer":
+                return infer(runtime, payload, meta), False
+            return batch_infer(runtime, payload, meta), False
         except Exception as exc:
-            return {
-                "ok": False,
-                "code": "DECISION_FAILED",
-                "error": f"{type(exc).__name__}: {exc}",
-            }, False
+            return fail_response(runtime, exc), False
     if command == "shutdown":
         return {"ok": True, "shutdown": True}, True
     return {"ok": False, "code": "BAD_REQUEST", "error": f"unknown command {command!r}"}, False
