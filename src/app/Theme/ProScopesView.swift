@@ -351,7 +351,8 @@ public struct SoftProofControlsView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(width: 148)
+                    .lineLimit(1)
+                    .frame(minWidth: 72, idealWidth: 112, maxWidth: 148)
                     .disabled(!doc.softProofEnabled)
                     .help("ICC profile the soft proof simulates")
                 }
@@ -364,6 +365,8 @@ public struct SoftProofControlsView: View {
                     Label("Gamut", systemImage: doc.gamutWarningEnabled ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
                         .font(BTTheme.fontLabel)
                         .foregroundStyle(doc.gamutWarningEnabled ? BTTheme.gamutWarning : BTTheme.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(

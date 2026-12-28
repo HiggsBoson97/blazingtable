@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = ROOT / "src" / "app" / "Core" / "SurveyModels.swift"
 VIEW = ROOT / "src" / "app" / "Workspaces" / "SurveyModeView.swift"
+SCOPES = ROOT / "src" / "app" / "Theme" / "ProScopesView.swift"
 SELF = Path(__file__).resolve()
 TD = Path("/tmp/bt_w1_d")
 FAILURES: list[str] = []
@@ -434,7 +435,19 @@ def static_checks():
           "private var selectionPosition: String" in view_text
           and "DarkroomBadge(\n                selectionPosition," in view_text
           and 'Text("P\\u{00A0}Pick' in view_text
-          and "6–9\\u{00A0}Color" in view_text)
+          and "6–\\u{2060}9\\u{00A0}Color" in view_text
+          and 'Text("Cull to target")\n                .font(BTTheme.fontSection)\n'
+              '                .foregroundStyle(BTTheme.textSecondary)\n'
+              '                .lineLimit(1)\n'
+              '                .fixedSize(horizontal: true, vertical: false)' in view_text)
+    scopes_text = SCOPES.read_text(encoding="utf-8")
+    check("proscopes_gamut_single_line",
+          all(token in scopes_text for token in (
+              'Label("Gamut", systemImage:',
+              ".lineLimit(1)",
+              ".fixedSize(horizontal: true, vertical: false)",
+              ".frame(minWidth: 72, idealWidth: 112, maxWidth: 148)"))
+          and ".frame(width: 148)" not in scopes_text)
     check("survey_view_async_thumbnail_cache",
           "actor SurveyThumbnailLoader" in view_text and "Task.detached" in view_text)
     banned = ["Depth " + "Anything", "depth_" + "anything", "CL" + "IP",
