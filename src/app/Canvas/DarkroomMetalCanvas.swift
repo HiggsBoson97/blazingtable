@@ -1078,8 +1078,63 @@ private struct CropStraightenOverlay: View {
 
     @State private var selectedAspect: Double? = nil // width / height in image-normalized units, nil = free
     @State private var dragStartRect: CGRect?
+    @State private var scrubTag = UUID().uuidString
+    @State private var cropDragActive = false
+    @State private var straightenDragActive = false
 
     private let minSpan: CGFloat = 0.08
+
+    /// Per-overlay scrub-gate holders: the crop box/handles and the straighten slider hold separate
+    /// names so one gesture's release can never resume decisional inference under the other.
+    private var cropDragHolder: String { "\(PipeDocument.cropStraightenScrubHolder)#\(scrubTag)/crop" }
+    private var straightenHolder: String { "\(PipeDocument.cropStraightenScrubHolder)#\(scrubTag)/straighten" }
+
+    private func beginCropDrag() {
+        guard !cropDragActive else { return }
+        cropDragActive = true
+        doc.beginInteractiveScrubbing(cropDragHolder)
+        doc.beginCoalescedEdit()
+    }
+
+    private func endCropDrag() {
+        guard cropDragActive else { return }
+        cropDragActive = false
+        doc.endInteractiveScrubbing(cropDragHolder)
+        doc.endCoalescedEdit()
+    }
+
+    private func beginStraightenDrag() {
+        guard !straightenDragActive else { return }
+        straightenDragActive = true
+        doc.beginInteractiveScrubbing(straightenHolder)
+        doc.beginCoalescedEdit()
+    }
+
+    private func endStraightenDrag() {
+        guard straightenDragActive else { return }
+        straightenDragActive = false
+        doc.endInteractiveScrubbing(straightenHolder)
+        doc.endCoalescedEdit()
+    }
+
+    /// WHY: a cancelled gesture or a crop-mode switch can skip `onEnded`/`onEditingChanged(false)`,
+    /// WHY: so disappearance and cancellation release every holder this overlay may still own and
+    /// WHY: close the coalesced edit, leaving the scrub gate never stuck active.
+    private func releaseScrubHolders() {
+        dragStartRect = nil
+        var wasEditing = false
+        if cropDragActive {
+            cropDragActive = false
+            wasEditing = true
+            doc.endInteractiveScrubbing(cropDragHolder)
+        }
+        if straightenDragActive {
+            straightenDragActive = false
+            wasEditing = true
+            doc.endInteractiveScrubbing(straightenHolder)
+        }
+        if wasEditing { doc.endCoalescedEdit() }
+    }
 
     private var cropNormRect: CGRect {
         let cx = CGFloat(max(0.0, min(0.92, doc.paramDouble(op: "crop", key: "cx", fallback: 0.0))))
@@ -1178,7 +1233,7 @@ private struct CropStraightenOverlay: View {
                     .onChanged { drag in
                         if dragStartRect == nil {
                             dragStartRect = norm
-                            doc.beginCoalescedEdit()
+                            beginCropDrag()
                         }
                         guard let start = dragStartRect else { return }
                         let dx = drag.translation.width / max(1.0, imageRect.width)
@@ -1189,7 +1244,7 @@ private struct CropStraightenOverlay: View {
                     }
                     .onEnded { _ in
                         dragStartRect = nil
-                        doc.endCoalescedEdit()
+                        endCropDrag()
                     }
             )
 
@@ -1231,7 +1286,7 @@ private struct CropStraightenOverlay: View {
                         unit: "°",
                         precision: 1,
                         onEditingChanged: { editing in
-                            if editing { doc.beginCoalescedEdit() } else { doc.endCoalescedEdit() }
+                            if editing { beginStraightenDrag() } else { endStraightenDrag() }
                         }
                     )
                     .frame(width: 145)
@@ -1270,6 +1325,10 @@ private struct CropStraightenOverlay: View {
                 .padding(.bottom, BTSpace.md)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onDisappear { releaseScrubHolders() }
+        .onChange(of: doc.cropModeActive) { _, active in
+            if !active { releaseScrubHolders() }
         }
     }
 
@@ -1313,7 +1372,7 @@ private struct CropStraightenOverlay: View {
                     .onChanged { drag in
                         if dragStartRect == nil {
                             dragStartRect = norm
-                            doc.beginCoalescedEdit()
+                            beginCropDrag()
                         }
                         guard let start = dragStartRect else { return }
                         let dx = drag.translation.width / max(1.0, imageRect.width)
@@ -1334,7 +1393,7 @@ private struct CropStraightenOverlay: View {
                     }
                     .onEnded { _ in
                         dragStartRect = nil
-                        doc.endCoalescedEdit()
+                        endCropDrag()
                     }
             )
     }
@@ -1352,7 +1411,7 @@ private struct CropStraightenOverlay: View {
                     .onChanged { drag in
                         if dragStartRect == nil {
                             dragStartRect = norm
-                            doc.beginCoalescedEdit()
+                            beginCropDrag()
                         }
                         guard let start = dragStartRect else { return }
                         var minX = start.minX
@@ -1374,7 +1433,7 @@ private struct CropStraightenOverlay: View {
                     }
                     .onEnded { _ in
                         dragStartRect = nil
-                        doc.endCoalescedEdit()
+                        endCropDrag()
                     }
             )
     }

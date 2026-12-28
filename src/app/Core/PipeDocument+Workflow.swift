@@ -912,12 +912,11 @@ extension PipeDocument {
         let before = ops
         let beforeSlug = appliedCuratedStyleSlug
         beginCoalescedEdit()
-        if let previous, previous.slug != style.slug, curatedStyleIsInstalled(previous) {
-            retireCuratedStyle(previous, keeping: style)
-        }
-        for entry in style.ops {
-            installCuratedStyleOp(entry)
-        }
+        // WHY: the recorded slug is the provenance of the live look, so a style switch retires the
+        // WHY: previous style even after a user slider tweak or an FP32 round-trip moved its params.
+        applyCuratedStylePlan(CuratedStyleOpPlanner.applyPlan(
+            style: style, previous: previous, slots: curatedStyleOpSlots()
+        ))
         appliedCuratedStyleSlug = style.slug
         guard pushToEngine() else {
             // WHY: the engine rejected the grade, so the op list, the applied slug and the kernel must
@@ -935,50 +934,44 @@ extension PipeDocument {
         return true
     }
 
-    /// Index of the unmasked instance that carries exactly this op's declared style values.
-    private func curatedStyleInstalledIndex(for entry: SurveyStyleOp) -> Int? {
-        ops.firstIndex { item in
-            item.op == entry.op && item.enabled && item.mask == nil
-                && entry.params.allSatisfy { key, value in item.params[key] == value.jsonValue }
-        }
-    }
-
-    /// WHY: undo, redo, kernel adoption and branch checkouts can change the op list behind the
-    /// WHY: recorded slug, so retirement is gated on every declared op still being installed.
-    private func curatedStyleIsInstalled(_ style: SurveyCuratedStyle) -> Bool {
-        style.ops.allSatisfy { curatedStyleInstalledIndex(for: $0) != nil }
-    }
-
-    /// Disable the ops only the retired style declared and drop the params each style owned, so
-    /// switching looks never stacks two styles or leaves the retired look's values behind.
-    private func retireCuratedStyle(_ previous: SurveyCuratedStyle, keeping next: SurveyCuratedStyle) {
-        for entry in previous.ops {
-            guard let idx = curatedStyleInstalledIndex(for: entry) else { continue }
-            guard let nextEntry = next.ops.first(where: { $0.op == entry.op }) else {
-                ops[idx].enabled = false
-                for key in entry.params.keys { ops[idx].params.removeValue(forKey: key) }
-                continue
+    /// Project the live op list into the Foundation-only planner snapshot (numeric params only).
+    /// WHY: engine params are FP32 after `pullFromEngine()` and `exposure#0` may be a masked
+    /// WHY: imported layer, so the planner needs both the mask flag and float32-safe comparisons.
+    private func curatedStyleOpSlots() -> [CuratedStyleOpSlot] {
+        ops.map { item in
+            var projected: [String: SurveyStyleParam] = [:]
+            for (key, value) in item.params {
+                if let scalar = value.doubleValue {
+                    projected[key] = .number(scalar)
+                } else if let array = value.arrayValue {
+                    let numbers = array.compactMap { $0.doubleValue }
+                    if numbers.count == array.count { projected[key] = .numbers(numbers) }
+                }
             }
-            for key in entry.params.keys where nextEntry.params[key] == nil {
-                ops[idx].params.removeValue(forKey: key)
-            }
+            return CuratedStyleOpSlot(
+                op: item.op,
+                instance: item.instance,
+                enabled: item.enabled,
+                masked: item.mask != nil,
+                params: projected
+            )
         }
     }
 
-    /// Install one style op on the global (unmasked) instance, preserving params the style does not
-    /// declare. WHY: a masked instance-0 (an imported grade) keeps its mask, so the style's global op
-    /// lands on the next free unmasked instance instead of inside someone's mask.
-    private func installCuratedStyleOp(_ entry: SurveyStyleOp) {
-        var params: [String: JSONVal] = [:]
-        for (key, value) in entry.params { params[key] = value.jsonValue }
-        if let idx = findOpIndex(entry.op, instance: 0), ops[idx].mask == nil {
-            ops[idx].enabled = true
-            for (key, value) in params { ops[idx].params[key] = value }
-            return
+    /// Apply the planner's index-aligned in-place edits and append the new global style ops.
+    /// WHY: the style only owns the params it declares, so merge them over undeclared user params
+    /// WHY: instead of replacing the params dict; masked ops are already skipped by the plan.
+    private func applyCuratedStylePlan(_ plan: CuratedStyleApplyPlan) {
+        for edit in plan.edits where ops.indices.contains(edit.index) {
+            for key in edit.removeParams { ops[edit.index].params.removeValue(forKey: key) }
+            for (key, value) in edit.setParams { ops[edit.index].params[key] = value.jsonValue }
+            if edit.disable { ops[edit.index].enabled = false }
+            if edit.enable { ops[edit.index].enabled = true }
         }
-        let used = Set(ops.filter { $0.op == entry.op && $0.mask == nil }.map(\.instance))
-        var instance = 0
-        while used.contains(instance) { instance += 1 }
-        ops.append(PipeOpInstance(op: entry.op, enabled: true, instance: instance, params: params))
+        for slot in plan.appended {
+            var params: [String: JSONVal] = [:]
+            for (key, value) in slot.params { params[key] = value.jsonValue }
+            ops.append(PipeOpInstance(op: slot.op, enabled: true, instance: slot.instance, params: params))
+        }
     }
 }

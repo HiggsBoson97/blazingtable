@@ -1293,6 +1293,185 @@ public struct SurveyCuratedStyle: Identifiable, Equatable, Sendable {
     }
 }
 
+/// MARK: - Curated Style Op Planning (P22-C)
+
+/// Foundation-only snapshot of one live pipeline op the curated-style planner reasons about.
+/// WHY: the engine keys layers by `(op, instance)` and rejects any duplicate pair
+/// WHY: (`[LAYER_DAG_DUPLICATE_PRIORITY]`), while `pullFromEngine()` round-trips every param
+/// WHY: through FP32. Keeping slot selection and retirement pure lets the survey gate prove both
+/// WHY: contracts in a compiled harness without AppKit or Metal.
+public struct CuratedStyleOpSlot: Equatable, Sendable {
+    public var op: String
+    public var instance: Int
+    public var enabled: Bool
+    public var masked: Bool
+    /// Live scalar/array values of the params a curated style may declare.
+    public var params: [String: SurveyStyleParam]
+
+    public init(
+        op: String,
+        instance: Int,
+        enabled: Bool = true,
+        masked: Bool = false,
+        params: [String: SurveyStyleParam] = [:]
+    ) {
+        self.op = op
+        self.instance = instance
+        self.enabled = enabled
+        self.masked = masked
+        self.params = params
+    }
+}
+
+/// Foundation-only plan for one curated-style apply: index-aligned in-place edits for the live op
+/// list plus the new global (unmasked) ops to append after it.
+public struct CuratedStyleApplyPlan: Equatable, Sendable {
+    public struct Edit: Equatable, Sendable {
+        public var index: Int
+        public var disable: Bool
+        public var enable: Bool
+        public var removeParams: [String]
+        public var setParams: [String: SurveyStyleParam]
+
+        public init(
+            index: Int,
+            disable: Bool = false,
+            enable: Bool = false,
+            removeParams: [String] = [],
+            setParams: [String: SurveyStyleParam] = [:]
+        ) {
+            self.index = index
+            self.disable = disable
+            self.enable = enable
+            self.removeParams = removeParams
+            self.setParams = setParams
+        }
+    }
+
+    public var edits: [Edit]
+    public var appended: [CuratedStyleOpSlot]
+
+    public init(edits: [Edit] = [], appended: [CuratedStyleOpSlot] = []) {
+        self.edits = edits
+        self.appended = appended
+    }
+}
+
+/// Pure op planner behind `PipeDocument.applyCuratedStyle(slug:)`.
+public enum CuratedStyleOpPlanner {
+    /// FP32 round-trip tolerance: `pullFromEngine()` turns every Double into a Float, so exact
+    /// `Double ==` misreads a still-installed style as uninstalled and skips retirement.
+    public static let paramTolerance: Double = 1e-4
+
+    /// Float32-safe match of one declared style param against a live value.
+    public static func matches(_ declared: SurveyStyleParam, _ actual: SurveyStyleParam?) -> Bool {
+        switch (declared, actual) {
+        case let (.number(expected), .number(got)?):
+            return abs(expected - got) <= paramTolerance
+        case let (.numbers(expected), .numbers(got)?):
+            guard expected.count == got.count else { return false }
+            return zip(expected, got).allSatisfy { abs($0 - $1) <= paramTolerance }
+        default:
+            return false
+        }
+    }
+
+    /// Index of the unmasked global slot a style op owns: instance 0 when it is unmasked, else the
+    /// lowest unmasked instance of that op. A masked instance belongs to an imported grade and is
+    /// never a style target; nil means the style op must be appended on `nextInstance(for:in:)`.
+    public static func reuseIndex(for op: String, in slots: [CuratedStyleOpSlot]) -> Int? {
+        if let zero = slots.firstIndex(where: { $0.op == op && $0.instance == 0 && !$0.masked }) {
+            return zero
+        }
+        var best: (index: Int, instance: Int)?
+        for (index, slot) in slots.enumerated() where slot.op == op && !slot.masked {
+            if best == nil || slot.instance < best!.instance {
+                best = (index, slot.instance)
+            }
+        }
+        return best?.index
+    }
+
+    /// Lowest instance number unused by EVERY op of this name — masked layers included, so a masked
+    /// `exposure#0` can never be shadowed by a duplicate `exposure#0`.
+    public static func nextInstance(for op: String, in slots: [CuratedStyleOpSlot]) -> Int {
+        let used = Set(slots.filter { $0.op == op }.map(\.instance))
+        var instance = 0
+        while used.contains(instance) { instance += 1 }
+        return instance
+    }
+
+    /// Index of the live op the retired style owns: first the unmasked instance whose declared
+    /// params still match (float32-safe), else the first unmasked op of that name because a user
+    /// slider tweak breaks the value match while the style still owns the slot. Masked layers are
+    /// never style-owned, so an imported masked grade always survives a style switch.
+    public static func ownedIndex(for entry: SurveyStyleOp, in slots: [CuratedStyleOpSlot]) -> Int? {
+        if let matched = slots.firstIndex(where: { slot in
+            slot.op == entry.op && slot.enabled && !slot.masked
+                && entry.params.allSatisfy { key, value in matches(value, slot.params[key]) }
+        }) {
+            return matched
+        }
+        return slots.firstIndex { $0.op == entry.op && !$0.masked }
+    }
+
+    /// Plan one `applyCuratedStyle(slug:)`: retire the previous look when the slug changes, then
+    /// install every declared op on its global unmasked slot.
+    public static func applyPlan(
+        style: SurveyCuratedStyle,
+        previous: SurveyCuratedStyle?,
+        slots: [CuratedStyleOpSlot]
+    ) -> CuratedStyleApplyPlan {
+        var working = slots
+        var edits: [CuratedStyleApplyPlan.Edit] = []
+        var appended: [CuratedStyleOpSlot] = []
+
+        func editIndex(for slotIndex: Int) -> Int {
+            if let existing = edits.firstIndex(where: { $0.index == slotIndex }) { return existing }
+            edits.append(CuratedStyleApplyPlan.Edit(index: slotIndex))
+            return edits.count - 1
+        }
+
+        if let previous, previous.slug != style.slug {
+            for entry in previous.ops {
+                guard let idx = ownedIndex(for: entry, in: working) else { continue }
+                if let nextEntry = style.ops.first(where: { $0.op == entry.op }) {
+                    let remove = entry.params.keys.filter { nextEntry.params[$0] == nil }.sorted()
+                    guard !remove.isEmpty else { continue }
+                    let e = editIndex(for: idx)
+                    edits[e].removeParams = Array(Set(edits[e].removeParams).union(remove)).sorted()
+                    for key in remove { working[idx].params.removeValue(forKey: key) }
+                } else {
+                    let e = editIndex(for: idx)
+                    edits[e].disable = true
+                    let remove = entry.params.keys.sorted()
+                    edits[e].removeParams = Array(Set(edits[e].removeParams).union(remove)).sorted()
+                    working[idx].enabled = false
+                    for key in remove { working[idx].params.removeValue(forKey: key) }
+                }
+            }
+        }
+
+        for entry in style.ops {
+            if let idx = reuseIndex(for: entry.op, in: working) {
+                let e = editIndex(for: idx)
+                edits[e].enable = true
+                for (key, value) in entry.params { edits[e].setParams[key] = value }
+                working[idx].enabled = true
+                for (key, value) in entry.params { working[idx].params[key] = value }
+            } else {
+                let instance = nextInstance(for: entry.op, in: working)
+                let slot = CuratedStyleOpSlot(
+                    op: entry.op, instance: instance, enabled: true, masked: false, params: entry.params
+                )
+                working.append(slot)
+                appended.append(slot)
+            }
+        }
+        return CuratedStyleApplyPlan(edits: edits, appended: appended)
+    }
+}
+
 /// MARK: - Interactive Scrub Gate (P22-C)
 
 /// Named-holder gate that pauses background decisional inference while any live gesture renders

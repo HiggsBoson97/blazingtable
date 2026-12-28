@@ -220,6 +220,8 @@ public final class PipeDocument {
     public static let canvasScrubHolder = "canvas-direct-scrub"
     public static let speedEditScrubHolder = "canvas-speed-edit"
     public static let shootImpactScrubHolder = "shoot-impact-slider"
+    /// Per-overlay holder for `CropStraightenOverlay`'s straighten slider and crop drags.
+    public static let cropStraightenScrubHolder = "canvas-crop-straighten"
 
     /// Named-holder gate for this document (see `SurveyScrubGate`), observed by the canvas bridge.
     public private(set) var scrubGate = SurveyScrubGate()

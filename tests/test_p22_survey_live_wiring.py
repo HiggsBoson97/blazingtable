@@ -20,6 +20,13 @@ Contract proofs:
   * `@SurveyThumbnailLoader`@ coalesces concurrent decodes for one `@(path, maxPixel)`@ key onto a single
     reference-counted in-flight task and re-checks `@Task.isCancelled`@ after the await before storing
     or returning a thumbnail.
+  * `@CuratedStyleOpPlanner.applyPlan@` (Foundation-only, in `@SurveyModels.swift@`) is compiled and
+    EXERCISED by the same harness: masked `@exposure#0@` never yields a duplicate `@(op, instance)@`
+    across all 8 styles and stays untouched, and a style switch after a slider tweak + FP32
+    round-trip retires the previous look while preserving unrelated user ops and masked ops. The
+    resulting edit spec is fed to the real `@blazingtable render --edit-json@` binary (rc=0).
+  * `@CropStraightenOverlay@` straighten slider and crop box / corner / edge drags hold the scrub gate
+    and release it on end, disappear and crop-mode exit.
   * `@src/app/`@ typechecks under Swift 6 with zero warnings or errors.
 """
 from __future__ import annotations
@@ -103,6 +110,138 @@ _ = gate.begin("b")
 _ = gate.end("a")
 payload["gate_stale_holder_cannot_release_others"] = gate.isActive && gate.holders == ["b"]
 payload["gate_drain_after_overlap"] = gate.reset() && !gate.isActive
+
+// Real behavioural proof of the curated-style op planner (P22-C cold-review fixes).
+func applyPlan(style: SurveyCuratedStyle, previous: SurveyCuratedStyle?, state: inout [CuratedStyleOpSlot]) {
+    let plan = CuratedStyleOpPlanner.applyPlan(style: style, previous: previous, slots: state)
+    for edit in plan.edits {
+        for key in edit.removeParams { state[edit.index].params.removeValue(forKey: key) }
+        for (key, value) in edit.setParams { state[edit.index].params[key] = value }
+        if edit.disable { state[edit.index].enabled = false }
+        if edit.enable { state[edit.index].enabled = true }
+    }
+    state.append(contentsOf: plan.appended)
+}
+
+func styleSlotsJSON(_ state: [CuratedStyleOpSlot]) -> [[String: Any]] {
+    state.map { slot in
+        var params: [String: Any] = [:]
+        for (key, value) in slot.params { params[key] = paramValue(value) }
+        var row: [String: Any] = [
+            "op": slot.op,
+            "instance": slot.instance,
+            "enabled": slot.enabled,
+            "params": params
+        ]
+        if slot.masked {
+            row["mask"] = [
+                "shapes": [[
+                    "kind": 0, "cx": 0.5, "cy": 0.5, "rx": 0.25, "ry": 0.25,
+                    "feather": 0.08, "opacity": 100.0, "state": 3
+                ]]
+            ]
+        }
+        return row
+    }
+}
+
+func hasDuplicatePair(_ state: [CuratedStyleOpSlot]) -> Bool {
+    var seen = Set<String>()
+    for slot in state {
+        if !seen.insert("\(slot.op)#\(slot.instance)").inserted { return true }
+    }
+    return false
+}
+
+// 1) masked exposure#0 + every curated style in library order: slot selection never duplicates an
+//    (op, instance) pair and the masked imported grade stays untouched.
+var maskedState: [CuratedStyleOpSlot] = [
+    CuratedStyleOpSlot(op: "exposure", instance: 0, enabled: true, masked: true,
+                       params: ["exposure": .number(0.42)])
+]
+var previousSlug = ""
+var maskedNoDuplicates = true
+var maskedPreserved = true
+for style in SurveyCuratedStyle.all {
+    let previous = SurveyCuratedStyle.style(forSlug: previousSlug)
+    applyPlan(style: style, previous: previous, state: &maskedState)
+    previousSlug = style.slug
+    if hasDuplicatePair(maskedState) { maskedNoDuplicates = false }
+    if maskedState[0].masked != true || maskedState[0].op != "exposure"
+        || maskedState[0].instance != 0 || maskedState[0].params["exposure"] != .number(0.42) {
+        maskedPreserved = false
+    }
+}
+payload["plan_masked_style_no_duplicate_pair"] = maskedNoDuplicates
+payload["plan_masked_style_exposure0_preserved"] = maskedPreserved
+payload["plan_masked_style_op_count"] = maskedState.count
+payload["plan_dual_exposure_pair"] =
+    Set(maskedState.filter { $0.op == "exposure" }.map(\.instance)) == [0, 1]
+payload["masked_style_spec"] = styleSlotsJSON(maskedState)
+
+// 2) A style switch after a user slider tweak and an FP32 round-trip retires the previous look,
+//    while unrelated user ops and masked ops survive untouched.
+func fp32(_ value: SurveyStyleParam) -> SurveyStyleParam {
+    switch value {
+    case .number(let v): return .number(Double(Float(v)))
+    case .numbers(let vs): return .numbers(vs.map { Double(Float($0)) })
+    }
+}
+var switchState: [CuratedStyleOpSlot] = [
+    CuratedStyleOpSlot(op: "crop", instance: 0, enabled: true, masked: false,
+                       params: ["cw": .number(0.9)]),
+    CuratedStyleOpSlot(op: "splittoning", instance: 3, enabled: true, masked: true,
+                       params: ["shadow_hue": .number(0.4)])
+]
+let warmStyle = SurveyCuratedStyle.style(forSlug: "warm-editorial")!
+let crispStyle = SurveyCuratedStyle.style(forSlug: "crisp-bw")!
+applyPlan(style: warmStyle, previous: nil, state: &switchState)
+for index in switchState.indices {
+    for (key, value) in switchState[index].params { switchState[index].params[key] = fp32(value) }
+}
+if let exposureIndex = switchState.firstIndex(where: { $0.op == "exposure" && !$0.masked }) {
+    switchState[exposureIndex].params["exposure"] = .number(0.45)
+}
+applyPlan(style: crispStyle, previous: warmStyle, state: &switchState)
+
+@MainActor func slot(_ op: String, instance: Int, masked: Bool = false) -> CuratedStyleOpSlot {
+    switchState.first { $0.op == op && $0.instance == instance && $0.masked == masked }
+        ?? CuratedStyleOpSlot(op: "", instance: -1)
+}
+let warmSplit = slot("splittoning", instance: 0)
+let crispBalance = slot("colorbalancergb", instance: 0)
+let switchedExposure = slot("exposure", instance: 0)
+let userCrop = slot("crop", instance: 0)
+let maskedSplit = slot("splittoning", instance: 3, masked: true)
+
+payload["plan_switch_retires_tweaked_previous_op"] = warmSplit.op == "splittoning" && !warmSplit.enabled
+payload["plan_switch_retire_strips_previous_params"] = warmSplit.params.isEmpty
+payload["plan_switch_drops_retired_style_keys"] =
+    crispBalance.params["contrast"].map { CuratedStyleOpPlanner.matches(.number(0.18), $0) } == true
+    && crispBalance.params["highlights_Y"] == nil
+    && crispBalance.params["highlights_C"] == nil
+    && crispBalance.params["midtones_C"] == nil
+    && crispBalance.params["vibrance"] == nil
+payload["plan_switch_installs_next_exposure_after_tweak"] =
+    switchedExposure.enabled && switchedExposure.params["exposure"].map {
+        CuratedStyleOpPlanner.matches(.number(0.05), $0)
+    } == true
+payload["plan_switch_preserves_unrelated_user_op"] =
+    userCrop.enabled && !userCrop.masked && userCrop.params["cw"].map {
+        CuratedStyleOpPlanner.matches(.number(0.9), $0)
+    } == true
+payload["plan_switch_preserves_masked_op"] =
+    maskedSplit.op == "splittoning" && maskedSplit.enabled && maskedSplit.masked
+    && maskedSplit.params["shadow_hue"].map {
+        CuratedStyleOpPlanner.matches(.number(0.4), $0)
+    } == true
+payload["plan_switch_no_duplicate_pair"] = !hasDuplicatePair(switchState)
+payload["plan_fp32_tolerance_matches"] =
+    CuratedStyleOpPlanner.matches(.number(0.1), .number(Double(Float(0.1))))
+    && !CuratedStyleOpPlanner.matches(.number(0.1), .number(0.1005))
+    && CuratedStyleOpPlanner.matches(.numbers([0.12, 0.5]), .numbers([Double(Float(0.12)), 0.5]))
+    && !CuratedStyleOpPlanner.matches(.numbers([0.12, 0.5]), .numbers([0.12]))
+payload["switch_style_spec"] = styleSlotsJSON(switchState)
 
 if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
    let text = String(data: data, encoding: .utf8) {
@@ -195,7 +334,7 @@ def swift_harness(td: Path, cpp_styles: list[dict]):
     r = run(["swiftc", "-swift-version", "6", MODEL, src, "-o", exe], timeout=420)
     if not check("survey_models_compile_for_probe", r.returncode == 0,
                  (r.stderr or r.stdout)[-1200:]):
-        return
+        return {}
     r = run([exe], timeout=120)
     payload = {}
     for line in r.stdout.splitlines():
@@ -206,10 +345,21 @@ def swift_harness(td: Path, cpp_styles: list[dict]):
             except json.JSONDecodeError:
                 payload = {}
     if not check("survey_harness_emits_json", bool(payload), (r.stderr or r.stdout)[-400:]):
-        return
+        return {}
     check("survey_harness_exit_zero", r.returncode == 0, f"rc={r.returncode}")
     for name in sorted(k for k in payload if k.startswith("gate_")):
         check("harness_" + name, payload.get(name) is True, str(payload.get(name)))
+    for name in sorted(k for k in payload
+                       if k.startswith("plan_") and isinstance(payload.get(k), bool)):
+        check("harness_" + name, payload.get(name) is True, str(payload.get(name)))
+    check("plan_harness_covered_all_semantics",
+          all(payload.get(k) is True for k in (
+              "plan_masked_style_no_duplicate_pair", "plan_masked_style_exposure0_preserved",
+              "plan_dual_exposure_pair", "plan_switch_retires_tweaked_previous_op",
+              "plan_switch_retire_strips_previous_params", "plan_switch_drops_retired_style_keys",
+              "plan_switch_installs_next_exposure_after_tweak",
+              "plan_switch_preserves_unrelated_user_op", "plan_switch_preserves_masked_op",
+              "plan_switch_no_duplicate_pair", "plan_fp32_tolerance_matches")), "planner semantics")
     check("gate_harness_covered_all_semantics",
           all(payload.get(k) is True for k in (
               "gate_initially_inactive", "gate_begin_returns_new",
@@ -256,6 +406,50 @@ def swift_harness(td: Path, cpp_styles: list[dict]):
               f"{[o['op'] for o in found['ops']]} != {[o['op'] for o in expected['ops']]}")
         check(f"style_lookup_{slug}", payload.get("lookup_" + slug) == slug,
               str(payload.get("lookup_" + slug)))
+    return payload
+
+
+def engine_style_spec_checks(td: Path, payload: dict):
+    """Feed the compiled planner's masked-layer style spec to the real engine binary."""
+    spec = payload.get("masked_style_spec")
+    if not check("plan_masked_style_spec_emitted", isinstance(spec, list) and bool(spec),
+                 str(type(spec))):
+        return
+    pairs = [(row.get("op"), row.get("instance")) for row in spec if isinstance(row, dict)]
+    duplicates = sorted({p for p in pairs if pairs.count(p) > 1})
+    check("plan_masked_style_spec_pairs_unique", not duplicates, str(duplicates[:3]))
+    check("plan_masked_style_spec_keeps_masked_exposure_zero",
+          any(row.get("op") == "exposure" and row.get("instance") == 0 and "mask" in row
+              for row in spec))
+    check("plan_masked_style_spec_adds_unmasked_exposure_one",
+          any(row.get("op") == "exposure" and row.get("instance") == 1 and "mask" not in row
+              for row in spec))
+    switch_spec = payload.get("switch_style_spec") or []
+    switch_pairs = [(row.get("op"), row.get("instance")) for row in switch_spec
+                    if isinstance(row, dict)]
+    check("plan_switch_style_spec_pairs_unique",
+          bool(switch_pairs) and len(switch_pairs) == len(set(switch_pairs)),
+          str(switch_pairs[:6]))
+    cli = ROOT / "build" / "blazingtable"
+    gen = ROOT / "build" / "gen_torture_dng"
+    if not check("p22_engine_binary_present", cli.exists() and gen.exists(), str(cli)):
+        return
+    dng = td / "style_fixture.dng"
+    if dng.exists():
+        dng.unlink()
+    r = run([gen, dng, "96", "64"], timeout=120)
+    if not check("p22_style_fixture_generated", r.returncode == 0, (r.stderr or "")[-300:]):
+        return
+    for label, ops in (("masked", spec), ("switch", switch_spec)):
+        if not ops:
+            continue
+        spec_path = td / f"{label}_style_spec.json"
+        spec_path.write_text(json.dumps({"ops": ops}), encoding="utf-8")
+        out = td / f"{label}_style_out.png"
+        r = run([cli, "render", dng, out, "--edit-json", spec_path, "--overwrite",
+                 "--no-grade-autoload"], timeout=240)
+        check(f"p22_engine_accepts_{label}_style_spec", r.returncode == 0,
+              ((r.stderr or "") + (r.stdout or ""))[-600:])
 
 
 def scrub_gate_checks():
@@ -344,6 +538,40 @@ def scrub_gate_checks():
           "if speedEditGestureActive {" in up and "if directScrubGestureActive {" in up
           and "endSpeedEditGesture()" in up and "onDirectScrub?(0, 0, true)" in up)
 
+    overlay = block_of(canvas, "private struct CropStraightenOverlay: View {",
+                       "// MARK: - AI Mask Point Pins Overlay")
+    check("canvas_crop_overlay_gates_straighten_slider",
+          "if editing { beginStraightenDrag() } else { endStraightenDrag() }" in overlay
+          and "doc.beginInteractiveScrubbing(straightenHolder)" in overlay
+          and "doc.endInteractiveScrubbing(straightenHolder)" in overlay
+          and "guard !straightenDragActive else { return }" in overlay,
+          "straighten slider")
+    check("canvas_crop_overlay_gates_crop_drags",
+          overlay.count("beginCropDrag()") >= 3 and overlay.count("endCropDrag()") >= 3
+          and "doc.beginInteractiveScrubbing(cropDragHolder)" in overlay
+          and "doc.endInteractiveScrubbing(cropDragHolder)" in overlay
+          and "guard !cropDragActive else { return }" in overlay,
+          overlay.count("beginCropDrag()"))
+    check("canvas_crop_overlay_holders_are_per_view",
+          'private var cropDragHolder: String { "\\(PipeDocument.cropStraightenScrubHolder)#\\(scrubTag)/crop" }' in canvas
+          and 'private var straightenHolder: String { "\\(PipeDocument.cropStraightenScrubHolder)#\\(scrubTag)/straighten" }' in canvas
+          and "@State private var scrubTag = UUID().uuidString" in canvas
+          and 'public static let cropStraightenScrubHolder = "canvas-crop-straighten"' in doc)
+    check("canvas_crop_overlay_releases_on_disappear_and_mode_change",
+          ".onDisappear { releaseScrubHolders() }" in overlay
+          and ".onChange(of: doc.cropModeActive) { _, active in" in overlay
+          and "if !active { releaseScrubHolders() }" in overlay
+          and "private func releaseScrubHolders()" in overlay
+          and "doc.endInteractiveScrubbing(cropDragHolder)" in overlay
+          and "doc.endInteractiveScrubbing(straightenHolder)" in overlay
+          and "if wasEditing { doc.endCoalescedEdit() }" in overlay)
+    check("controls_comment_states_theme_bypass_honestly",
+          "every live grade slider in the panel layer funnels through this one handler" not in controls
+          and "the private `coalesceHandler` closures in `Theme/DesignTokens.swift`" in controls
+          and "`Theme/VisualGradingControls.swift`" in controls
+          and "bypass this gate" in controls,
+          "coalesceHandler comment")
+
     check("prototype_impact_slider_gates_drag",
           "doc.beginInteractiveScrubbing(PipeDocument.shootImpactScrubHolder)" in proto
           and "doc.endInteractiveScrubbing(PipeDocument.shootImpactScrubHolder)" in proto)
@@ -430,7 +658,7 @@ def survey_style_wiring_checks():
     apply = block_of(workflow, "    public func applyCuratedStyle(slug: String) -> Bool {", "\n    }\n")
     check("workflow_applies_curated_style_live",
           "guard let style = SurveyCuratedStyle.style(forSlug: slug) else {" in apply
-          and "installCuratedStyleOp(entry)" in apply
+          and "CuratedStyleOpPlanner.applyPlan(" in apply
           and "guard pushToEngine() else {" in apply)
     check("workflow_rolls_back_rejected_grade",
           "let before = ops" in apply and "ops = before" in apply
@@ -439,20 +667,30 @@ def survey_style_wiring_checks():
           and "return false" in apply)
     check("workflow_push_reports_engine_rejection",
           "public func pushToEngine() -> Bool {" in workflow and "return ok" in workflow)
-    check("workflow_retires_previous_style_only_when_installed",
-          "private func curatedStyleIsInstalled(_ style: SurveyCuratedStyle) -> Bool" in workflow
-          and "if let previous, previous.slug != style.slug, curatedStyleIsInstalled(previous) {" in apply)
+    planner = block_of(model, "public enum CuratedStyleOpPlanner {",
+                       "/// MARK: - Interactive Scrub Gate")
+    check("workflow_retires_previous_style_on_recorded_slug_switch",
+          "private func curatedStyleIsInstalled" not in workflow
+          and "let previous = SurveyCuratedStyle.style(forSlug: appliedCuratedStyleSlug)" in apply
+          and "applyCuratedStylePlan(CuratedStyleOpPlanner.applyPlan(" in apply
+          and "style: style, previous: previous, slots: curatedStyleOpSlots()" in apply
+          and "if let previous, previous.slug != style.slug {" in planner)
     check("workflow_retire_drops_retired_style_params",
-          "ops[idx].enabled = false" in workflow
-          and "for key in entry.params.keys { ops[idx].params.removeValue(forKey: key) }" in workflow
-          and "for key in entry.params.keys where nextEntry.params[key] == nil" in workflow)
-    install = block_of(workflow, "    private func installCuratedStyleOp(_ entry: SurveyStyleOp) {", "\n    }\n")
+          "edits[e].disable = true" in planner
+          and "for key in remove { working[idx].params.removeValue(forKey: key) }" in planner
+          and "entry.params.keys.filter { nextEntry.params[$0] == nil }.sorted()" in planner,
+          "retire plan")
     check("workflow_style_install_preserves_undeclared_params",
-          "ops[idx].params[key] = value" in install
-          and "ops[idx].params = params" not in install, "wholesale param replacement")
-    check("workflow_style_install_skips_masked_instance_zero",
-          "if let idx = findOpIndex(entry.op, instance: 0), ops[idx].mask == nil {" in install
-          and "while used.contains(instance) { instance += 1 }" in install)
+          "for (key, value) in edit.setParams { ops[edit.index].params[key] = value.jsonValue }" in workflow
+          and "ops[edit.index].params = params" not in workflow, "wholesale param replacement")
+    check("planner_style_install_skips_masked_instance_zero",
+          "if let zero = slots.firstIndex(where: { $0.op == op && $0.instance == 0 && !$0.masked })" in planner
+          and "let used = Set(slots.filter { $0.op == op }.map(\\.instance))" in planner
+          and "while used.contains(instance) { instance += 1 }" in planner, "masked instance zero")
+    check("planner_retire_uses_float32_tolerance_not_exact_equality",
+          "public static let paramTolerance: Double = 1e-4" in planner
+          and "abs(expected - got) <= paramTolerance" in planner
+          and "item.params[key] == value.jsonValue" not in workflow)
     check("workflow_style_slug_cleared_on_load_reset_and_history",
           workflow.count('appliedCuratedStyleSlug = ""') >= 2
           and read(DOC).count('appliedCuratedStyleSlug = ""') >= 2,
@@ -532,7 +770,9 @@ def main():
     survey_style_wiring_checks()
     thumbnail_dedup_checks()
     hygiene_checks()
-    swift_harness(TD, cpp_styles)
+    payload = swift_harness(TD, cpp_styles)
+    if payload:
+        engine_style_spec_checks(TD, payload)
     view_typecheck_probe()
     print(f"P22-C survey live wiring: {CHECKS_RUN} checks, {len(FAILURES)} failed")
     return 1 if FAILURES else 0
