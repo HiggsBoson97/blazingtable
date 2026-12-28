@@ -153,13 +153,22 @@ def sample_request():
 
 
 def make_png_bytes(size=(64, 48)) -> bytes:
-    import io
+    import struct
+    import zlib
 
-    from PIL import Image
+    width, height = size
+    rows = b"".join(b"\x00" + bytes((180, 150, 120)) * width for _ in range(height))
 
-    buffer = io.BytesIO()
-    Image.new("RGB", size, (180, 150, 120)).save(buffer, format="PNG")
-    return buffer.getvalue()
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    png += chunk(b"sRGB", b"\x00")
+    png += chunk(b"IDAT", zlib.compress(rows, 6))
+    png += chunk(b"IEND", b"")
+    return png
 
 
 def test_prompt_rendering(worker) -> None:
