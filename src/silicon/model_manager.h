@@ -63,6 +63,10 @@ class ModelManager {
   // Resolves $BLAZINGTABLE_MODELS (if non-empty) else $HOME/.local/share/blazingtable/models.
   static std::string default_models_dir();
 
+  /// The MLX Python interpreter that serves hs-decide-1-flash: $BLAZINGTABLE_DECIDE_PYTHON when
+  /// set, else $HOME/.local/share/blazingtable/mlx-venv/bin/python when it exists, else "".
+  static std::string default_mlx_python();
+
   // Exact typed fail-loud diagnostic string (never silently falls back).
   static std::string format_model_not_installed_error(const std::string& model_id,
                                                       const std::string& task,
