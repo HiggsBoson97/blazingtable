@@ -270,6 +270,40 @@ master pixel (`ViewOptions` is display-only).
 can be fed straight back to `render --edit-json`, `render --validate`,
 `render --dump-grade-json` and `grade.*` RPC methods without translation.
 
+### The portable `.xmp` subset (`--sidecar btgrade|xmp|both`)
+
+`.btgrade` stays the ONE authoritative grade sidecar. `--sidecar` (default
+`btgrade`, `render` / `batch` / `cull` / `match`; anything else exits `2`) adds an
+optional portable packet emitted by `core/xmp_sidecar.*`:
+
+| Field | Range / values |
+|---|---|
+| `xmp:Rating` | `0..5`; a rejected frame writes Adobe's `-1` |
+| `xmp:Label` | `Red\|Yellow\|Green\|Blue\|Purple` |
+| `bt:PickFlag` | `pick\|reject\|unflagged` (Blazingtable namespace only) |
+| `dc:subject` | `<rdf:Bag>` keywords, order preserved |
+| `crs:Exposure2012` | `-16..16` EV |
+| `crs:WhiteBalance` | `As Shot\|Auto\|Custom` |
+| `crs:Temperature`, `crs:Tint` | `1500..50000` K, `-150..150` |
+| `crs:HasCrop` + `CropTop/Left/Bottom/Right` | `0..1`, `right > left`, `bottom > top` |
+| `crs:CropAngle` | `-45..45` deg |
+
+Rules the engine enforces:
+
+* the `.xmp` packet never encodes `ops[]` and never replaces `.btgrade`;
+* with `--write-grade <path>` / `--out-grade <path>` the companion path is
+  `<path>.xmp`, or `<stem>.xmp` when `<path>` ends in `.btgrade`; `--sidecar xmp`
+  writes only the `.xmp` (no `.btgrade` at all), `both` writes the pair;
+* `batch` auto-loads `<input>.btgrade` first and only falls back to
+  `<input>.xmp` in `xmp`/`both` mode, applying nothing that the packet does not
+  carry (`crs:Temperature`/`crs:Tint` need the camera as-shot multipliers, so they
+  round-trip but are not invented);
+* unknown elements and other editors' namespaces are ignored on read, never
+  preserved, and no third-party catalog or config is opened;
+* parse rejects XXE (`<!DOCTYPE` / `<!ENTITY`), unbalanced XML, unknown entities,
+  non-finite numbers and out-of-range values with `XMP_*` codes; writes are atomic
+  and never truncate an existing packet on a failure path.
+
 ### Mask object
 
 `schema masks` publishes the mask contract:
@@ -320,3 +354,40 @@ can be fed straight back to `render --edit-json`, `render --validate`,
 | `UPSCALE_HIGH_ISO_NO_DENOISE` | runtime warning (`stderr` + JSON `warnings[]`) when `--ai-upscale 4` runs on `ISO >= 1600` RAW without active denoise |
 | `OPTICS_PROFILE_UNAVAILABLE` | runtime warning (`stderr` + JSON `warnings[]`) when `--auto-lens` runs on a RAW without embedded DNG/Sony SubIFD optics |
 | `MODEL_NOT_INSTALLED` | required CoreML weight missing (CLI exit `4`, RPC code `42205`; run `blazingtable models install`) |
+| `UNKNOWN_STYLE` | `blazingtable match --style <slug>` named a slug outside the 8 curated styles (exit `2`, lists the valid slugs) |
+
+### P21 decisional cull report (`blazingtable cull`)
+
+`cull` is read-only on sources and grades. Every item keeps the legacy telemetry keys
+(`path`, `ok`, `backend`, `error`, `burst_id`, `cull_score`, `pick_flag`, `raw_sharpness`,
+`focus_sharpness`, `face_count`, `eyes_open`, `eyes_detected_count`, `eyes_closed_count`,
+`eye_closed_confidence`, `min_eye_aspect_ratio`, `mean_luma`, `clip_hi_pct`, `clip_lo_pct`,
+`dynamic_range_stops`, `suggested_ev`, `suggested_wb_r`, `suggested_wb_b`, `reject_reasons`,
+`suspect_reasons`, `cpu_ms`, `wall_ms`, `ms`) and adds:
+
+| Key | Meaning |
+|---|---|
+| `dhash_64` | 64-bit 9x8 grayscale difference hash, decimal string so no client rounds it |
+| `timestamp_sec` | EXIF capture epoch seconds (`0` = unknown) |
+| `iso` | EXIF ISO speed (`0` = not present) |
+| `horizon_angle_deg` | Vision horizon tilt, bounded `[-45, 45]` |
+| `subject_box` | `[x, y, w, h]` normalized top-left box, only when Vision found a face or salient object |
+| `composite_score` | the policy composite `0..100` (legacy `cull_score` stays) |
+| `burst_policy_id` | the policy burst id (`burst-001`); legacy `burst_id` keeps the `burst_NNN` form |
+| `is_burst_winner` | one winner per burst group |
+| `decision_mode` | `telemetry_only` or `hybrid_decisional` (only when the model actually answered) |
+| `flag`, `star_rating`, `color_label` | `pick\|review\|reject`, `0..5`, `""\|Green\|Yellow\|Red\|Blue` |
+| `unresolved_review` | a noul answer inside the measured `[0.35, 0.65]` band or a near-uniform burst tie |
+| `reasons`, `review_notes` | machine reason codes and the human tie-break notes |
+| `keeper_score_1to10`, `blur_noul`, `under_noul`, `hiclip_noul`, `denoise_noul` | only when `--decisional` produced a verdict |
+| `crop_candidates`, `auto_triggers`, `style_suggest` | only with `--crop-suggest` / `--auto-triggers` / `--style-suggest` |
+
+Top level: `ok`, `policy` (`p21-decisional-cull`), `strictness`, `decision_mode`, `count`,
+`total_ms`, `ms_per_image`, `cpu_ms_total`, `cull_to_target {pct, target, selected}`, the legacy
+`summary` (counted from `pick_flag`) and `policy_summary` (counted from `flag` plus `unresolved`).
+
+`--decisional` / `--require-model` drives `hs-decide-1-flash` (MLX Q8, one forward pass, 0
+generated tokens) through the resident `tools/decide_worker.py` helper; missing weights or a
+missing MLX runtime exit `4` with `[MODEL_NOT_INSTALLED]` and no telemetry-only substitution.
+`--sidecar xmp|both` writes per-frame cull `.xmp` sidecars only into an explicit
+`--write-sidecars <dir>` (never beside the camera RAW); `cull` never writes a `.btgrade`.

@@ -1,6 +1,9 @@
 #pragma once
 
+#include "core/cull_policy.h"
 #include "core/types.h"
+#include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -29,6 +32,17 @@ struct CullResult {
   int32_t eyes_detected_count = 0;
   int32_t eyes_closed_count = 0;
   float eye_closed_confidence = 0.0f;  // 0 (open) .. 1 (clearly closed)
+
+  /// P21 decisional telemetry: the deterministic state packet the cull policy and
+  /// the hs-decide-1-flash helper both read. Unknown values stay at their sentinel
+  /// (0 / false) instead of a guess.
+  double timestamp_sec = 0.0;      // EXIF capture epoch seconds; 0 == unknown
+  uint64_t dhash_64 = 0;           // 9x8 grayscale difference hash, one bit per pair
+  bool has_dhash = false;
+  int32_t iso = 0;                 // EXIF ISO speed; 0 == not present
+  bool has_subject_box = false;
+  float subject_box[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // x, y, w, h normalized [0,1]
+  float horizon_angle_deg = 0.0f;  // Vision horizon tilt, bounded [-45, 45]
 
   // 256-bin exposure / WB telemetry
   float mean_luma = 0.0f;
@@ -83,6 +97,30 @@ std::vector<CullResult> cull_images(const std::vector<std::string>& paths, doubl
 
 // Formats culling results as machine-readable JSON (ranked best-first).
 std::string format_cull_json(const std::vector<CullResult>& results, double total_ms);
+
+/// P21: per-frame extras the CLI appends to a cull report item. Each field is a
+/// ready JSON value ("" == omitted), so the emitter never re-parses them.
+struct CullFrameExtras {
+  bool has_decisional = false;
+  float keeper_score_1_10 = 0.0f;
+  float blur_noul = 0.0f;
+  float under_noul = 0.0f;
+  float hiclip_noul = 0.0f;
+  float denoise_noul = 0.0f;
+  std::string crop_candidates_json;  // "[{...}]" JSON array text, "" == omitted
+  std::string auto_triggers_json;    // "{...}" JSON object text, "" == omitted
+  std::string style_suggest_json;    // "{...}" JSON object text, "" == omitted
+};
+
+/// P21: the single cull report = the legacy telemetry items merged with the
+/// decisions from bt::evaluate_cull_policy (burst winner, flag, stars, colour
+/// label, unresolved review, reasons, review notes). One emitter owns both halves
+/// so the legacy keys and the decisional keys can never disagree.
+std::string format_cull_report_json(const std::vector<CullResult>& results,
+                                    double total_ms,
+                                    const std::vector<CullDecisionOutput>& decisions,
+                                    const CullPolicyOptions& opts,
+                                    const std::map<std::string, CullFrameExtras>& extras_by_path);
 
 // Zero-drift Metal-native Match Look solver: optimizes directly against the real Metal 4 FP32 pipeline
 // into strict single-home inspectable IOPs (exposure, channelmixerrgb, toneequal, colorbalancergb, colorequal, neutral agx).

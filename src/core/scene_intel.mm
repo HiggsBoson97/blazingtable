@@ -19,6 +19,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <numeric>
 #include <sstream>
@@ -94,6 +95,133 @@ static double capture_epoch_seconds(const std::string& path) {
     }
   }
   return epoch;
+}
+
+/// P21: bounded TIFF/EXIF IFD scanner for the ISO tags ImageIO does not surface on
+/// DNG (ISOSpeedRatings 34855 sits in IFD0, not the EXIF sub-IFD). One EXIF-IFD hop
+/// only, entry count and entry reads bounded; any anomaly returns 0, never a guess.
+static uint16_t tiff_u16(const unsigned char* p, bool be) {
+  return be ? uint16_t((p[0] << 8) | p[1]) : uint16_t((p[1] << 8) | p[0]);
+}
+
+static uint32_t tiff_u32(const unsigned char* p, bool be) {
+  return be ? ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3])
+            : ((uint32_t(p[3]) << 24) | (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | p[0]);
+}
+
+static int32_t tiff_read_iso_ifd(std::ifstream& f, uint32_t off, int depth, bool be) {
+  if (off < 8 || off > (1u << 22)) return 0;
+  f.clear();
+  f.seekg(off, std::ios::beg);
+  unsigned char cnt_bytes[2] = {};
+  if (!f.read(reinterpret_cast<char*>(cnt_bytes), 2)) return 0;
+  const uint32_t count = tiff_u16(cnt_bytes, be);
+  if (count == 0 || count > 4096) return 0;
+  std::vector<unsigned char> entries(size_t(count) * 12);
+  if (!f.read(reinterpret_cast<char*>(entries.data()), std::streamsize(entries.size()))) return 0;
+  uint32_t exif_ifd = 0;
+  int32_t found = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const unsigned char* e = entries.data() + size_t(i) * 12;
+    const uint16_t tag = tiff_u16(e, be);
+    const uint16_t type = tiff_u16(e + 2, be);
+    const uint32_t n = tiff_u32(e + 4, be);
+    if (tag == 34665 && type == 4 && n >= 1) {
+      exif_ifd = tiff_u32(e + 8, be);
+      continue;
+    }
+    if (tag != 34855 && tag != 34867) continue;
+    if (type == 3 && n >= 1) {  // SHORT
+      if (n == 1) {
+        const uint16_t v = tiff_u16(e + 8, be);
+        if (v > 0) found = int32_t(v);
+      } else {
+        const uint32_t val_off = tiff_u32(e + 8, be);
+        if (val_off > 8 && val_off < (1u << 22)) {
+          unsigned char two[2] = {};
+          f.clear();
+          f.seekg(val_off, std::ios::beg);
+          if (f.read(reinterpret_cast<char*>(two), 2)) {
+            const uint16_t v = tiff_u16(two, be);
+            if (v > 0) found = int32_t(v);
+          }
+        }
+      }
+    } else if (type == 4 && n >= 1) {  // LONG
+      const uint32_t v = tiff_u32(e + 8, be);
+      if (v > 0 && v < 1000000u) found = int32_t(v);
+    }
+    if (found > 0) break;
+  }
+  if (found > 0 || depth > 0 || exif_ifd == 0) return found;
+  return tiff_read_iso_ifd(f, exif_ifd, depth + 1, be);
+}
+
+static int32_t tiff_ifd0_iso(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return 0;
+  unsigned char hdr[8] = {};
+  if (!f.read(reinterpret_cast<char*>(hdr), 8)) return 0;
+  const bool le = hdr[0] == 'I' && hdr[1] == 'I';
+  const bool be = hdr[0] == 'M' && hdr[1] == 'M';
+  if (!le && !be) return 0;
+  if (tiff_u16(hdr + 2, be) != 42u) return 0;
+  return tiff_read_iso_ifd(f, tiff_u32(hdr + 4, be), 0, be);
+}
+
+/// P21: EXIF ISO speed for the decisional state packet. ISOSpeedRatings is an
+/// array in EXIF 2.3+, PhotographicSensitivity a scalar in newer cameras; the
+/// first numeric value wins and 0 means "not present", never a made-up sentinel.
+static int32_t capture_iso(const std::string& path) {
+  int32_t iso = 0;
+  @autoreleasepool {
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+    if (src) {
+      CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr);
+      if (props) {
+        NSDictionary* ns = (__bridge NSDictionary*)props;
+        NSDictionary* exif = ns[(id)kCGImagePropertyExifDictionary];
+        if ([exif isKindOfClass:[NSDictionary class]]) {
+          auto take = [&](id v) {
+            if (iso > 0) return;
+            if ([v isKindOfClass:[NSArray class]] && [(NSArray*)v count] > 0) v = [(NSArray*)v firstObject];
+            if (![v isKindOfClass:[NSNumber class]]) return;
+            const double d = [(NSNumber*)v doubleValue];
+            if (!std::isfinite(d) || d < 1.0) return;
+            iso = int32_t(std::min(1000000.0, std::floor(d + 0.5)));
+          };
+          take(exif[(id)kCGImagePropertyExifISOSpeedRatings]);
+          take(exif[@"PhotographicSensitivity"]);
+        }
+        CFRelease(props);
+      }
+      CFRelease(src);
+    }
+  }
+  if (iso <= 0) iso = tiff_ifd0_iso(path);
+  return iso;
+}
+
+/// P21: 64-bit difference hash — a 9x8 grayscale grid compared column to column,
+/// one bit per pair, row-major from bit 0. Only decoded pixels feed it.
+static uint64_t compute_dhash_from_luma(const std::vector<float>& luma, uint32_t w, uint32_t h) {
+  if (w == 0 || h == 0 || luma.size() < size_t(w) * h) return 0;
+  float grid[8][9] = {};
+  for (int gy = 0; gy < 8; ++gy) {
+    const uint32_t py = std::min(h - 1, uint32_t((double(gy) + 0.5) * double(h) / 8.0));
+    for (int gx = 0; gx < 9; ++gx) {
+      const uint32_t px = std::min(w - 1, uint32_t((double(gx) + 0.5) * double(w) / 9.0));
+      grid[gy][gx] = luma[size_t(py) * w + px];
+    }
+  }
+  uint64_t hash = 0;
+  for (int gy = 0; gy < 8; ++gy) {
+    for (int gx = 0; gx < 8; ++gx) {
+      if (grid[gy][gx] > grid[gy][gx + 1]) hash |= (uint64_t(1) << (gy * 8 + gx));
+    }
+  }
+  return hash;
 }
 
 // Burst grouping identical to VelocityShootPrototype.swift: sort by capture
@@ -337,6 +465,8 @@ static CullResult analyze_one_cull(const std::string& path) {
   r.backend = "imageio-rgb";
   r.thumb_w = w;
   r.thumb_h = h;
+  r.timestamp_sec = capture_epoch_seconds(path);
+  r.iso = capture_iso(path);
 
   const size_t n = size_t(w) * h;
   std::vector<float> luma(n);
@@ -362,6 +492,9 @@ static CullResult analyze_one_cull(const std::string& path) {
       wb_cnt++;
     }
   }
+
+  r.dhash_64 = compute_dhash_from_luma(luma, w, h);
+  r.has_dhash = true;
 
   r.mean_luma = float(sum_l / double(n));
   r.clip_hi_pct = float(100.0 * double(clip_hi) / double(n));
@@ -418,6 +551,15 @@ static CullResult analyze_one_cull(const std::string& path) {
         eye_roi_x1 = std::clamp(float(bb.origin.x + bb.size.width), eye_roi_x0 + 0.05f, 1.0f);
         eye_roi_y0 = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 0.95f);
         eye_roi_y1 = std::clamp(float(1.0 - bb.origin.y), eye_roi_y0 + 0.05f, 1.0f);
+        // WHY: Vision's origin is bottom-left, the crop generator wants top-left x,y,w,h.
+        const float sb_w = float(bb.size.width), sb_h = float(bb.size.height);
+        if (std::isfinite(sb_w) && std::isfinite(sb_h) && sb_w > 0.0f && sb_h > 0.0f) {
+          r.has_subject_box = true;
+          r.subject_box[0] = std::clamp(float(bb.origin.x), 0.0f, 1.0f);
+          r.subject_box[1] = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 1.0f);
+          r.subject_box[2] = std::clamp(sb_w, 0.0f, 1.0f);
+          r.subject_box[3] = std::clamp(sb_h, 0.0f, 1.0f);
+        }
 
         for (VNFaceObservation* f in faceReq.results) {
           for (VNFaceLandmarkRegion2D* eye in @[ f.landmarks.leftEye ?: (id)[NSNull null],
@@ -458,6 +600,53 @@ static CullResult analyze_one_cull(const std::string& path) {
         }
       }
       CGImageRelease(cg);
+    }
+  }
+
+  /// P21: horizon tilt (VNDetectHorizonRequest) and, for frames without a face,
+  /// the Vision attention saliency box. Both run in their own handler so a failed
+  /// or unsupported request leaves the deterministic telemetry untouched.
+  {
+    @autoreleasepool {
+      CGColorSpaceRef hcs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      CGDataProviderRef hprov = CGDataProviderCreateWithData(nullptr, rgba.data(), rgba.size(), nullptr);
+      CGImageRef hcg = CGImageCreate(w, h, 8, 32, size_t(w) * 4, hcs,
+                                     kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+                                     hprov, nullptr, false, kCGRenderingIntentDefault);
+      CGDataProviderRelease(hprov);
+      CGColorSpaceRelease(hcs);
+      if (hcg) {
+        VNImageRequestHandler* hhandler = [[VNImageRequestHandler alloc] initWithCGImage:hcg options:@{}];
+        VNDetectHorizonRequest* horizonReq = [[VNDetectHorizonRequest alloc] init];
+        NSError* herr = nil;
+        if ([hhandler performRequests:@[ horizonReq ] error:&herr] && horizonReq.results.count > 0) {
+          VNHorizonObservation* obs = horizonReq.results.firstObject;
+          const float deg = float(double(obs.angle) * 180.0 / 3.14159265358979323846);
+          if (std::isfinite(deg)) r.horizon_angle_deg = std::clamp(deg, -45.0f, 45.0f);
+        }
+        if (!r.has_subject_box) {
+          VNGenerateAttentionBasedSaliencyImageRequest* salReq =
+              [[VNGenerateAttentionBasedSaliencyImageRequest alloc] init];
+          NSError* serr = nil;
+          if ([hhandler performRequests:@[ salReq ] error:&serr] && salReq.results.count > 0) {
+            VNSaliencyImageObservation* obs = salReq.results.firstObject;
+            float best_area = 0.0f;
+            for (VNRectangleObservation* obj in obs.salientObjects ?: @[]) {
+              const CGRect sbb = obj.boundingBox;
+              const float sw = float(sbb.size.width), sh = float(sbb.size.height);
+              if (!std::isfinite(sw) || !std::isfinite(sh) || sw <= 0.0f || sh <= 0.0f) continue;
+              if (sw * sh <= best_area) continue;
+              best_area = sw * sh;
+              r.has_subject_box = true;
+              r.subject_box[0] = std::clamp(float(sbb.origin.x), 0.0f, 1.0f);
+              r.subject_box[1] = std::clamp(float(1.0 - (sbb.origin.y + sbb.size.height)), 0.0f, 1.0f);
+              r.subject_box[2] = std::clamp(sw, 0.0f, 1.0f);
+              r.subject_box[3] = std::clamp(sh, 0.0f, 1.0f);
+            }
+          }
+        }
+        CGImageRelease(hcg);
+      }
     }
   }
 
@@ -797,6 +986,98 @@ std::vector<CullResult> cull_images(const std::vector<std::string>& paths, doubl
   return results;
 }
 
+namespace {
+
+/// One emitter owns both the legacy cull item and the P21 decisional item, so the
+/// two views of the same frame can never drift apart.
+void emit_cull_item_json(std::ostringstream& os, const CullResult& r,
+                         const CullDecisionOutput* decision, const CullFrameExtras* extras) {
+  os << "    {\"path\":\"" << json_escape(r.path) << "\""
+     << ",\"ok\":" << (r.ok ? "true" : "false")
+     << ",\"backend\":\"" << (r.ok ? r.backend : "failed") << "\""
+     // WHY: a failed item carries the typed diagnostic (camera + compression tag) so
+     // WHY: a caller never has to guess why a file dropped out.
+     << ",\"error\":\"" << json_escape(r.ok ? std::string() : r.error) << "\""
+     << ",\"burst_id\":\"" << r.burst_id << "\""
+     << ",\"cull_score\":" << r.cull_score
+     << ",\"pick_flag\":\"" << r.pick_flag << "\""
+     << ",\"raw_sharpness\":" << r.raw_sharpness
+     << ",\"focus_sharpness\":" << r.focus_sharpness
+     << ",\"face_count\":" << r.face_count
+     << ",\"eyes_open\":" << (r.eyes_open ? "true" : "false")
+     << ",\"eyes_detected_count\":" << r.eyes_detected_count
+     << ",\"eyes_closed_count\":" << r.eyes_closed_count
+     << ",\"eye_closed_confidence\":" << r.eye_closed_confidence
+     << ",\"min_eye_aspect_ratio\":" << r.min_eye_aspect_ratio
+     << ",\"mean_luma\":" << r.mean_luma
+     << ",\"clip_hi_pct\":" << r.clip_hi_pct
+     << ",\"clip_lo_pct\":" << r.clip_lo_pct
+     << ",\"dynamic_range_stops\":" << r.dynamic_range_stops
+     << ",\"suggested_ev\":" << r.suggested_ev
+     << ",\"suggested_wb_r\":" << r.suggested_wb_r
+     << ",\"suggested_wb_b\":" << r.suggested_wb_b
+     // WHY: dhash_64 travels as a decimal string so no JSON client rounds a
+     // WHY: 64-bit hash through a double and silently splits an identical burst.
+     << ",\"dhash_64\":\"" << r.dhash_64 << "\""
+     << ",\"has_dhash\":" << (r.has_dhash ? "true" : "false")
+     << ",\"timestamp_sec\":" << r.timestamp_sec
+     << ",\"iso\":" << r.iso
+     << ",\"horizon_angle_deg\":" << r.horizon_angle_deg;
+  if (r.has_subject_box) {
+    os << ",\"subject_box\":[" << r.subject_box[0] << "," << r.subject_box[1] << ","
+       << r.subject_box[2] << "," << r.subject_box[3] << "]";
+  }
+  os << ",\"reject_reasons\":[";
+  for (size_t k = 0; k < r.reject_reasons.size(); ++k) {
+    if (k) os << ",";
+    os << "\"" << r.reject_reasons[k] << "\"";
+  }
+  os << "],\"suspect_reasons\":[";
+  for (size_t k = 0; k < r.suspect_reasons.size(); ++k) {
+    if (k) os << ",";
+    os << "\"" << r.suspect_reasons[k] << "\"";
+  }
+  os << "],\"cpu_ms\":" << r.cpu_ms
+     << ",\"wall_ms\":" << r.wall_ms
+     << ",\"ms\":" << r.ms;
+  if (decision != nullptr) {
+    os << ",\"composite_score\":" << decision->composite_score
+       << ",\"burst_policy_id\":\"" << json_escape(decision->burst_id) << "\""
+       << ",\"is_burst_winner\":" << (decision->is_burst_winner ? "true" : "false")
+       << ",\"decision_mode\":\"" << json_escape(decision->decision_mode) << "\""
+       << ",\"flag\":\"" << json_escape(decision->flag) << "\""
+       << ",\"star_rating\":" << decision->star_rating
+       << ",\"color_label\":\"" << json_escape(decision->color_label) << "\""
+       << ",\"unresolved_review\":" << (decision->unresolved_review ? "true" : "false")
+       << ",\"reasons\":[";
+    for (size_t k = 0; k < decision->reasons.size(); ++k) {
+      if (k) os << ",";
+      os << "\"" << json_escape(decision->reasons[k]) << "\"";
+    }
+    os << "],\"review_notes\":[";
+    for (size_t k = 0; k < decision->review_notes.size(); ++k) {
+      if (k) os << ",";
+      os << "\"" << json_escape(decision->review_notes[k]) << "\"";
+    }
+    os << "]";
+  }
+  if (extras != nullptr) {
+    if (extras->has_decisional) {
+      os << ",\"keeper_score_1to10\":" << extras->keeper_score_1_10
+         << ",\"blur_noul\":" << extras->blur_noul
+         << ",\"under_noul\":" << extras->under_noul
+         << ",\"hiclip_noul\":" << extras->hiclip_noul
+         << ",\"denoise_noul\":" << extras->denoise_noul;
+    }
+    if (!extras->crop_candidates_json.empty()) os << ",\"crop_candidates\":" << extras->crop_candidates_json;
+    if (!extras->auto_triggers_json.empty()) os << ",\"auto_triggers\":" << extras->auto_triggers_json;
+    if (!extras->style_suggest_json.empty()) os << ",\"style_suggest\":" << extras->style_suggest_json;
+  }
+  os << "}";
+}
+
+}  // namespace
+
 std::string format_cull_json(const std::vector<CullResult>& results, double total_ms) {
   int picks = 0, reviews = 0, rejects = 0;
   for (const auto& r : results) {
@@ -822,45 +1103,71 @@ std::string format_cull_json(const std::vector<CullResult>& results, double tota
      << "  \"summary\": {\"picks\": " << picks << ", \"reviews\": " << reviews << ", \"rejects\": " << rejects << "},\n"
      << "  \"items\": [\n";
   for (size_t i = 0; i < results.size(); ++i) {
-    const auto& r = results[i];
     if (i) os << ",\n";
-    os << "    {\"path\":\"" << json_escape(r.path) << "\""
-       << ",\"ok\":" << (r.ok ? "true" : "false")
-       << ",\"backend\":\"" << (r.ok ? r.backend : "failed") << "\""
-       // A failed item carries the typed diagnostic (camera + compression tag for
-       // an unsupported RAW) so a caller never has to guess why a file dropped out.
-       << ",\"error\":\"" << json_escape(r.ok ? std::string() : r.error) << "\""
-       << ",\"burst_id\":\"" << r.burst_id << "\""
-       << ",\"cull_score\":" << r.cull_score
-       << ",\"pick_flag\":\"" << r.pick_flag << "\""
-       << ",\"raw_sharpness\":" << r.raw_sharpness
-       << ",\"focus_sharpness\":" << r.focus_sharpness
-       << ",\"face_count\":" << r.face_count
-       << ",\"eyes_open\":" << (r.eyes_open ? "true" : "false")
-       << ",\"eyes_detected_count\":" << r.eyes_detected_count
-       << ",\"eyes_closed_count\":" << r.eyes_closed_count
-       << ",\"eye_closed_confidence\":" << r.eye_closed_confidence
-       << ",\"min_eye_aspect_ratio\":" << r.min_eye_aspect_ratio
-       << ",\"mean_luma\":" << r.mean_luma
-       << ",\"clip_hi_pct\":" << r.clip_hi_pct
-       << ",\"clip_lo_pct\":" << r.clip_lo_pct
-       << ",\"dynamic_range_stops\":" << r.dynamic_range_stops
-       << ",\"suggested_ev\":" << r.suggested_ev
-       << ",\"suggested_wb_r\":" << r.suggested_wb_r
-       << ",\"suggested_wb_b\":" << r.suggested_wb_b
-       << ",\"reject_reasons\":[";
-    for (size_t k = 0; k < r.reject_reasons.size(); ++k) {
-      if (k) os << ",";
-      os << "\"" << r.reject_reasons[k] << "\"";
+    emit_cull_item_json(os, results[i], nullptr, nullptr);
+  }
+  os << "\n  ]\n}\n";
+  return os.str();
+}
+
+std::string format_cull_report_json(const std::vector<CullResult>& results, double total_ms,
+                                    const std::vector<CullDecisionOutput>& decisions,
+                                    const CullPolicyOptions& opts,
+                                    const std::map<std::string, CullFrameExtras>& extras_by_path) {
+  int picks = 0, reviews = 0, rejects = 0, unresolved_cnt = 0, hybrid = 0;
+  for (const auto& d : decisions) {
+    if (d.flag == "pick") ++picks;
+    else if (d.flag == "reject") ++rejects;
+    else ++reviews;
+    if (d.unresolved_review) ++unresolved_cnt;
+    if (d.decision_mode == "hybrid_decisional") ++hybrid;
+  }
+  int legacy_picks = 0, legacy_reviews = 0, legacy_rejects = 0;
+  double per_image_sum = 0.0, cpu_total = 0.0;
+  for (const auto& r : results) {
+    if (r.pick_flag == "pick") ++legacy_picks;
+    else if (r.pick_flag == "reject") ++legacy_rejects;
+    else ++legacy_reviews;
+    per_image_sum += r.ms;
+    cpu_total += r.cpu_ms;
+  }
+  const double ms_per_image = results.empty() ? 0.0 : per_image_sum / double(results.size());
+  std::string mode = "telemetry_only";
+  if (hybrid > 0) mode = (hybrid == static_cast<int>(decisions.size())) ? "hybrid_decisional" : "mixed_decisional";
+  int target = 0;
+  if (opts.cull_to_target_pct > 0) target = cull_target_count(decisions.size(), opts.cull_to_target_pct);
+
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\n"
+     << "  \"ok\": true,\n"
+     << "  \"policy\": \"p21-decisional-cull\",\n"
+     << "  \"strictness\": \"" << cull_strictness_name(opts.strictness) << "\",\n"
+     << "  \"decision_mode\": \"" << mode << "\",\n"
+     << "  \"count\": " << results.size() << ",\n"
+     << "  \"total_ms\": " << total_ms << ",\n"
+     << "  \"ms_per_image\": " << ms_per_image << ",\n"
+     << "  \"cpu_ms_total\": " << cpu_total << ",\n"
+     << "  \"cull_to_target\": {\"pct\": " << opts.cull_to_target_pct << ", \"target\": " << target
+     << ", \"selected\": " << picks << "},\n"
+     << "  \"summary\": {\"picks\": " << legacy_picks << ", \"reviews\": " << legacy_reviews
+     << ", \"rejects\": " << legacy_rejects << "},\n"
+     << "  \"policy_summary\": {\"picks\": " << picks << ", \"reviews\": " << reviews
+     << ", \"rejects\": " << rejects << ", \"unresolved\": " << unresolved_cnt << "},\n"
+     << "  \"items\": [\n";
+  for (size_t i = 0; i < results.size(); ++i) {
+    if (i) os << ",\n";
+    const CullDecisionOutput* decision = nullptr;
+    for (const auto& d : decisions) {
+      if (d.path == results[i].path) {
+        decision = &d;
+        break;
+      }
     }
-    os << "],\"suspect_reasons\":[";
-    for (size_t k = 0; k < r.suspect_reasons.size(); ++k) {
-      if (k) os << ",";
-      os << "\"" << r.suspect_reasons[k] << "\"";
-    }
-    os << "],\"cpu_ms\":" << r.cpu_ms
-       << ",\"wall_ms\":" << r.wall_ms
-       << ",\"ms\":" << r.ms << "}";
+    const CullFrameExtras* extras = nullptr;
+    auto it = extras_by_path.find(results[i].path);
+    if (it != extras_by_path.end()) extras = &it->second;
+    emit_cull_item_json(os, results[i], decision, extras);
   }
   os << "\n  ]\n}\n";
   return os.str();
