@@ -722,6 +722,8 @@ bool DecisionalEngine::send_and_receive(const std::string& command_json,
 
 bool DecisionalEngine::start(const Config& cfg, std::string& err) {
   err.clear();
+  const auto cold_t0 = std::chrono::steady_clock::now();
+  cold_start_ms_.store(0.0);
   bool restart = false;
   {
     std::lock_guard<std::mutex> lock(io_mutex_);
@@ -793,6 +795,10 @@ bool DecisionalEngine::start(const Config& cfg, std::string& err) {
   }
   running_.store(true);
   resident_.store(true);
+  warm_infer_count_.store(0);
+  cold_start_ms_.store(std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - cold_t0)
+                           .count());
   last_used_ms_.store(now_ms());
   stop_idle_.store(false);
   idle_thread_ = std::thread(&DecisionalEngine::idle_loop, this);
@@ -1102,6 +1108,7 @@ bool DecisionalEngine::infer(const DecisionRequest& req, DecisionOutcome& out) {
   if (any_review) log.route = "review";
 
   ++requests_;
+  ++warm_infer_count_;
   last_latency_ms_ = log.latency_ms;
   last_weights_mb_ = log.weights_mb;
   last_peak_metal_mb_ = log.peak_metal_mb;
@@ -1148,17 +1155,57 @@ bool DecisionalEngine::ping(std::string& out_json, std::string& err) {
   return send_and_receive("{\"cmd\":\"ping\"}", out_json, 5000, err);
 }
 
+DecisionalStatus DecisionalEngine::status() const {
+  DecisionalStatus s;
+  s.model_id = kModelId;
+  s.running = running_.load();
+  s.resident = resident_.load();
+  s.paused_for_scrub = interactive_scrubbing();
+  s.cold_start_ms = cold_start_ms_.load();
+  s.warm_infer_count = warm_infer_count_.load();
+  return s;
+}
+
+std::string DecisionalEngine::status_light_json() const {
+  const DecisionalStatus s = status();
+  return "{\"model_id\":" + json_quote(s.model_id) +
+         ",\"running\":" + (s.running ? "true" : "false") +
+         ",\"resident\":" + (s.resident ? "true" : "false") +
+         ",\"paused_for_scrub\":" + (s.paused_for_scrub ? "true" : "false") +
+         ",\"cold_start_ms\":" + json_number(s.cold_start_ms) +
+         ",\"warm_infer_count\":" + std::to_string(s.warm_infer_count) + "}";
+}
+
+DecisionalEngine::Config DecisionalEngine::config_from_env() {
+  Config cfg;
+  if (const char* md = std::getenv("BLAZINGTABLE_DECIDE_MODEL_DIR"); md && md[0]) cfg.model_dir = md;
+  if (const char* py = std::getenv("BLAZINGTABLE_DECIDE_PYTHON"); py && py[0]) cfg.helper_python = py;
+  if (const char* wk = std::getenv("BLAZINGTABLE_DECIDE_WORKER"); wk && wk[0]) cfg.helper_script = wk;
+  if (const char* idle = std::getenv("BLAZINGTABLE_DECIDE_IDLE_EVICT_SEC"); idle && idle[0]) {
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(idle, &end, 10);
+    if (errno == 0 && end && *end == '\0' && parsed >= 0 && parsed <= 86400) {
+      cfg.idle_evict_sec = int(parsed);
+    }
+  }
+  return cfg;
+}
+
 std::string DecisionalEngine::status_json() const {
   std::lock_guard<std::mutex> lock(io_mutex_);
   const DecisionCalibration calibration = this->calibration();
   std::string out = "{\"model\":" + json_quote(kModelId) + ",\"task\":" + json_quote(kTask) +
+                    ",\"model_id\":" + json_quote(kModelId) +
                     ",\"backend\":" + json_quote(kBackend) +
                     ",\"checkpoint_commit\":" + json_quote(kCheckpointCommit) +
                     ",\"prompt_version\":" + std::to_string(kPromptVersion) +
                     ",\"bits\":" + std::to_string(bits_) +
                     ",\"running\":" + (running_.load() ? "true" : "false") +
                     ",\"resident\":" + (resident_.load() ? "true" : "false") +
+                    ",\"paused_for_scrub\":" + (interactive_scrubbing() ? "true" : "false") +
                     ",\"interactive_scrubbing\":" + (interactive_scrubbing() ? "true" : "false") +
+                    ",\"cold_start_ms\":" + json_number(cold_start_ms_.load()) +
                     ",\"idle_evict_sec\":" + std::to_string(cfg_.idle_evict_sec) +
                     ",\"long_side_default\":" + std::to_string(kDefaultLongSide) +
                     ",\"fast_long_side\":" + std::to_string(kFastLongSide) +

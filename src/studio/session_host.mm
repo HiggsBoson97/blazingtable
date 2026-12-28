@@ -7,6 +7,7 @@
 #import "core/version.h"
 #import "metal/metal_engine.h"
 #import "silicon/ai_residency.h"
+#import "silicon/decisional_engine.h"
 #import "silicon/media_export.h"
 
 #import <Foundation/Foundation.h>
@@ -386,6 +387,14 @@ void SessionHost::stop() {
     ::close(wake_write_fd_);
     wake_write_fd_ = -1;
   }
+  // SAFETY: the helper owned by this session is stopped and reaped only after the worker
+    // SAFETY: thread joined, so no in-flight request can reach a destroyed helper.
+  if (decisional_owned_.exchange(false)) {
+    DecisionalEngine::shared().stop();
+  }
+  if (session_scrub_owned_.exchange(false)) {
+    DecisionalEngine::set_interactive_scrubbing(false);
+  }
   phase_.store(SessionState::Stopped);
 }
 
@@ -402,6 +411,58 @@ std::string SessionHost::socket_path() const {
   return sock_path_;
 }
 
+void SessionHost::set_decisional_config(const SessionDecisionalConfig& cfg) {
+  std::lock_guard<std::mutex> lk(decisional_mu_);
+  decisional_cfg_ = cfg;
+}
+
+bool SessionHost::warm_decisional(std::string& err) {
+  SessionDecisionalConfig sc;
+  {
+    std::lock_guard<std::mutex> lk(decisional_mu_);
+    sc = decisional_cfg_;
+  }
+  if (!sc.enabled) {
+    err = "decisional warm residency is disabled for this session";
+    return false;
+  }
+  DecisionalEngine& engine = DecisionalEngine::shared();
+  if (engine.running() && engine.resident()) return true;
+  // WHY: an evicted helper still runs but holds no MX weights; restarting it is the only
+  // WHY: helper-protocol path that reloads the bundle, so an explicit warm restores residency.
+  if (engine.running()) engine.stop();
+  DecisionalEngine::Config cfg = DecisionalEngine::config_from_env();
+  if (!sc.model_dir.empty()) cfg.model_dir = sc.model_dir;
+  if (!sc.helper_python.empty()) cfg.helper_python = sc.helper_python;
+  if (!sc.helper_script.empty()) cfg.helper_script = sc.helper_script;
+  if (sc.bits == 4 || sc.bits == 8) cfg.bits = sc.bits;
+  if (sc.idle_evict_sec >= 0) cfg.idle_evict_sec = sc.idle_evict_sec;
+  std::string start_err;
+  if (!engine.start(cfg, start_err)) {
+    err = start_err.empty() ? std::string("[MODEL_NOT_INSTALLED] hs-decide-1-flash runtime unavailable")
+                            : start_err;
+    if (err.find("[MODEL_NOT_INSTALLED]") == std::string::npos) {
+      err = "[MODEL_NOT_INSTALLED] " + err;
+    }
+    return false;
+  }
+  decisional_owned_.store(true);
+  return true;
+}
+
+bool SessionHost::evict_decisional(std::string& err) {
+  return DecisionalEngine::shared().evict(&err);
+}
+
+std::string SessionHost::decisional_status_json() const {
+  return DecisionalEngine::shared().status_light_json();
+}
+
+void SessionHost::set_interactive_scrubbing(bool active) {
+  DecisionalEngine::set_interactive_scrubbing(active);
+  if (active) session_scrub_owned_.store(true);
+}
+
 std::string SessionHost::handle_request(const std::string& line, bool& out_should_shutdown) {
   @autoreleasepool {
     const double t0 = now_ms();
@@ -413,6 +474,50 @@ std::string SessionHost::handle_request(const std::string& line, bool& out_shoul
     }
     NSDictionary* req = (NSDictionary*)parsed;
     const std::string cmd = ns_str(req, @"cmd");
+
+    /// P22-A — warm decisional residency commands run before the render mutex so a cold
+    /// helper start never pins `mu_` while it loads weights.
+    if (cmd == "decisional_status") {
+      const std::string light = decisional_status_json();
+      return "{\"ok\":true," + light.substr(1, light.size() - 2) +
+             ",\"detail\":" + DecisionalEngine::shared().status_json() + "}";
+    }
+    if (cmd == "decisional_warm") {
+      std::string derr;
+      if (!warm_decisional(derr)) {
+        const std::string code = derr.find("[MODEL_NOT_INSTALLED]") != std::string::npos
+                                     ? "MODEL_NOT_INSTALLED"
+                                     : "DECISION_WARM_FAILED";
+        const std::string light = decisional_status_json();
+        return "{\"ok\":false,\"code\":\"" + code + "\",\"error\":\"" + json_escape(derr) +
+               "\"," + light.substr(1, light.size() - 2) + "}";
+      }
+      const std::string light = decisional_status_json();
+      return "{\"ok\":true," + light.substr(1, light.size() - 2) +
+             ",\"detail\":" + DecisionalEngine::shared().status_json() + "}";
+    }
+    if (cmd == "decisional_evict") {
+      std::string derr;
+      if (!evict_decisional(derr)) {
+        const std::string light = decisional_status_json();
+        return "{\"ok\":false,\"code\":\"DECISION_EVICT_FAILED\",\"error\":\"" +
+               json_escape(derr) + "\"," + light.substr(1, light.size() - 2) + "}";
+      }
+      const std::string light = decisional_status_json();
+      return "{\"ok\":true," + light.substr(1, light.size() - 2) +
+             ",\"detail\":" + DecisionalEngine::shared().status_json() + "}";
+    }
+    if (cmd == "decisional_scrub") {
+      id active_v = req[@"active"];
+      if (![active_v isKindOfClass:[NSNumber class]]) {
+        return "{\"ok\":false,\"code\":\"BAD_REQUEST\","
+               "\"error\":\"decisional_scrub needs a boolean 'active'\"}";
+      }
+      set_interactive_scrubbing([(NSNumber*)active_v boolValue]);
+      const std::string light = decisional_status_json();
+      return "{\"ok\":true," + light.substr(1, light.size() - 2) +
+             ",\"detail\":" + DecisionalEngine::shared().status_json() + "}";
+    }
 
     std::unique_lock<std::mutex> lk(*mu_);
 

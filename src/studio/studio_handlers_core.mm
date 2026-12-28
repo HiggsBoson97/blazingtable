@@ -3,6 +3,8 @@
 
 #include "studio/studio_kernel_internal.h"
 
+#include "silicon/decisional_engine.h"
+
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -12,6 +14,107 @@
 
 namespace bt {
 namespace studio {
+
+namespace {
+
+bt::CullTelemetryInput decisional_telemetry_input_from(const bt::CullResult& r) {
+  bt::CullTelemetryInput in;
+  in.path = r.path;
+  in.timestamp_sec = r.timestamp_sec;
+  in.dhash_64 = r.dhash_64;
+  in.has_dhash = r.has_dhash;
+  in.raw_sharpness = r.raw_sharpness;
+  in.focus_sharpness = r.focus_sharpness;
+  in.face_count = r.face_count;
+  in.eyes_open = r.eyes_open;
+  in.eye_closed_confidence = r.eye_closed_confidence;
+  in.mean_luma = r.mean_luma;
+  in.clip_hi_pct = r.clip_hi_pct;
+  in.clip_lo_pct = r.clip_lo_pct;
+  in.iso = r.iso;
+  in.has_subject_box = r.has_subject_box;
+  for (int k = 0; k < 4; ++k) in.subject_box[k] = r.subject_box[k];
+  return in;
+}
+
+/// Deterministic telemetry packet the decisional helper reads (no guessed values).
+std::string decisional_state_json(const bt::CullResult& r, const std::string& frame_id) {
+  std::ostringstream os;
+  os << std::fixed << std::setprecision(3);
+  os << "{\"frame\":\"" << json_escape(frame_id) << "\""
+     << ",\"camera\":\"cull preview (imageio-rgb)\""
+     << ",\"telemetry\":{\"thumb_w\":" << r.thumb_w
+     << ",\"thumb_h\":" << r.thumb_h
+     << ",\"raw_sharpness\":" << r.raw_sharpness
+     << ",\"focus_sharpness\":" << r.focus_sharpness
+     << ",\"face_count\":" << r.face_count
+     << ",\"eyes_open\":" << (r.eyes_open ? "true" : "false")
+     << ",\"eye_closed_confidence\":" << r.eye_closed_confidence
+     << ",\"mean_luma\":" << r.mean_luma
+     << ",\"highlight_clip_pct\":" << r.clip_hi_pct
+     << ",\"shadow_clip_pct\":" << r.clip_lo_pct
+     << ",\"iso\":" << r.iso
+     << ",\"horizon_angle_deg\":" << r.horizon_angle_deg
+     << "}}";
+  return os.str();
+}
+
+float decisional_clamp01_f(float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f; }
+
+bt::DecisionalCullScores decisional_scores_from_log(const bt::DecisionLog& log) {
+  bt::DecisionalCullScores s;
+  s.present = true;
+  s.has_decision_meta = true;
+  s.model_commit = log.checkpoint_commit;
+  s.latency_ms = log.latency_ms;
+  for (const auto& a : log.answers) {
+    if (a.question_id == "blur") s.blur_noul = decisional_clamp01_f(float(a.noul));
+    else if (a.question_id == "underexposed") s.under_noul = decisional_clamp01_f(float(a.noul));
+    else if (a.question_id == "highlights_clipped") s.hiclip_noul = decisional_clamp01_f(float(a.noul));
+    else if (a.question_id == "noisy") s.denoise_noul = decisional_clamp01_f(float(a.noul));
+    else if (a.question_id == "keeper") {
+      const double level = std::isfinite(a.score) ? std::clamp(a.score, 0.0, 9.0) : 0.0;
+      s.keeper_score_1_10 = float(level + 1.0);
+      s.choice_confidence = decisional_clamp01_f(float(a.confidence));
+    }
+  }
+  return s;
+}
+
+/// The one decisional request for a frame (identical question set to blazingtable cull).
+bool decisional_request_for(const bt::CullResult& r, const std::string& thumb_b64,
+                            uint32_t thumb_edge, bool fast_long_side,
+                            bt::DecisionRequest& req, std::string& err) {
+  const uint32_t edge = thumb_edge > 0 ? thumb_edge : std::max(r.thumb_w, r.thumb_h);
+  const uint32_t long_side = std::clamp<uint32_t>(edge, 64u, 2048u);
+  // WHY: the helper rejects an image asset no text names, so the state packet
+  // WHY: carries the same "frame-0" id the asset slot is registered under.
+  bt::DecisionRequestBuilder builder(decisional_state_json(r, "frame-0"));
+  builder.add_image_base64("frame-0", thumb_b64);
+  builder.set_fast(fast_long_side);
+  builder.set_long_side(int(long_side));
+  builder.add_noul("blur",
+                   "Is the photo blurred by camera shake or missed focus? Judge the image itself, "
+                   "not the telemetry.",
+                   "the photo has crisp focus and sharp detail",
+                   "the photo is soft, out of focus, or smeared by motion blur");
+  builder.add_score("keeper", "Rate the photo as a keeper for a client gallery on a 1 to 10 scale.",
+                    {"1 = reject", "2 = poor", "3 = below average", "4 = average", "5 = decent",
+                     "6 = good", "7 = strong", "8 = very good", "9 = excellent",
+                     "10 = portfolio-grade keeper"});
+  builder.add_noul("underexposed",
+                   "Is the photo underexposed by at least one stop (too dark, shadow detail crushed)?");
+  builder.add_noul("highlights_clipped",
+                   "Are the highlights clipped so that bright detail cannot be recovered?");
+  builder.add_noul("noisy", "Is the photo visibly noisy or grainy from high ISO?");
+  if (!builder.ok() || !builder.build(req, err)) {
+    if (!builder.error().empty()) err = builder.error();
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 std::string StudioKernel::Impl::handle_core(RpcCall& c) {
   NSDictionary* p = c.p;
@@ -41,6 +144,16 @@ std::string StudioKernel::Impl::handle_core(RpcCall& c) {
     return c.load_ref_graph(dd, ref, commit, ghash, g, code_, out_err);
   };
   auto ref_param = [&]() { return c.ref_param(); };
+  auto decisional_payload = [&]() {
+      const bt::DecisionalEngine& engine = bt::DecisionalEngine::shared();
+    const std::string light = engine.status_light_json();
+    return light.substr(1, light.size() - 2) + ",\"detail\":" + engine.status_json();
+  };
+  auto not_installed_message = [](const std::string& raw) {
+    if (raw.find("[MODEL_NOT_INSTALLED]") != std::string::npos) return raw;
+    return std::string("[MODEL_NOT_INSTALLED] ") +
+           (raw.empty() ? std::string("hs-decide-1-flash runtime unavailable") : raw);
+  };
 
   /// ---- doc.open ----------------------------------------------------------
   if (canon == "doc.open") {
@@ -299,6 +412,43 @@ std::string StudioKernel::Impl::handle_core(RpcCall& c) {
     return ok_json(os.str());
   }
 
+  /// ---- decisional.status / warm / evict / scrub (P22-A warm residency) ----
+  if (canon == "decisional.status") {
+    return ok_json("{" + decisional_payload() + "}");
+  }
+
+  if (canon == "decisional.warm") {
+    bt::DecisionalEngine& engine = bt::DecisionalEngine::shared();
+    if (!(engine.running() && engine.resident())) {
+      // WHY: an evicted helper holds no MX weights; restarting is the only helper-protocol
+      // WHY: path that reloads the bundle, so an explicit warm restores residency.
+      if (engine.running()) engine.stop();
+      std::string serr;
+      if (!engine.start(bt::DecisionalEngine::config_from_env(), serr)) {
+        return fail(RpcError::ModelNotInstalled, not_installed_message(serr),
+                    {"install the hs-decide-1-flash bundle with: blazingtable models install --model hs-decide-1-flash"});
+      }
+    }
+    return ok_json("{" + decisional_payload() + "}");
+  }
+
+  if (canon == "decisional.evict") {
+    std::string eerr;
+    if (!bt::DecisionalEngine::shared().evict(&eerr)) {
+      return fail(RpcError::RenderFailed, "DECISION_EVICT_FAILED: " + eerr);
+    }
+    return ok_json("{" + decisional_payload() + "}");
+  }
+
+  if (canon == "decisional.scrub") {
+    bool active = false;
+    if (jv(p, "active") == nil || !jv_bool(p, "active", active)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: decisional.scrub needs a boolean 'active'");
+    }
+    bt::DecisionalEngine::set_interactive_scrubbing(active);
+    return ok_json("{" + decisional_payload() + "}");
+  }
+
   /// ---- shoot.cull (READ-ONLY directory scan + parallel ANE culling) ------
   if (canon == "shoot.cull") {
     std::string path;
@@ -318,11 +468,126 @@ std::string StudioKernel::Impl::handle_core(RpcCall& c) {
                   {"shoot.cull accepts .dng/.arw/.cr2/.cr3/.nef/.raf/.orf/.rw2 and RGB files"});
     }
     if (cap > 0 && targets.size() > cap) targets.resize(cap);
+    bool decisional = false;
+    if (jv(p, "decisional") != nil && !jv_bool(p, "decisional", decisional)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: shoot.cull 'decisional' must be a boolean");
+    }
+    bool fast = false;
+    if (jv(p, "fast") != nil && !jv_bool(p, "fast", fast)) {
+      return fail(RpcError::InvalidParam, "INVALID_PARAM: shoot.cull 'fast' must be a boolean");
+    }
+    bt::CullPolicyOptions policy_opts;
+    if (jv(p, "strictness") != nil) {
+      std::string sname;
+      if (!jv_str(p, "strictness", sname) ||
+          !bt::parse_cull_strictness(sname, policy_opts.strictness)) {
+        return fail(RpcError::InvalidParam,
+                    "INVALID_PARAM: shoot.cull 'strictness' accepts only lenient|moderate|strict|extreme");
+      }
+    }
+    if (jv(p, "cull_to_target") != nil) {
+      double tp = 0.0;
+      if (!jv_num(p, "cull_to_target", tp) || tp != std::floor(tp) || tp < 10.0 || tp > 60.0) {
+        return fail(RpcError::InvalidParam,
+                    "INVALID_PARAM: shoot.cull 'cull_to_target' must be an integer in [10, 60]");
+      }
+      policy_opts.cull_to_target_pct = int(tp);
+    }
+    std::string payload;
     double cull_ms = 0.0;
-    const auto results = bt::cull_images(targets, cull_ms);
-    /// format_cull_json is the human-facing pretty printer used by
-    /// `blazingtable cull`; the RPC reply must stay on one line.
-    std::string payload = compact_json_ws(bt::format_cull_json(results, cull_ms));
+    if (!decisional) {
+      const auto results = bt::cull_images(targets, cull_ms);
+      /// format_cull_json is the human-facing pretty printer used by
+      /// blazingtable cull; the RPC reply must stay on one line.
+      payload = compact_json_ws(bt::format_cull_json(results, cull_ms));
+    } else {
+      bt::DecisionalEngine& engine = bt::DecisionalEngine::shared();
+      bt::CullPipelineStats pipeline;
+      pipeline.mode = "serial";
+      const double t_work0 = now_ms();
+      double model_start_ms = 0.0;
+      if (!(engine.running() && engine.resident())) {
+        if (engine.running()) engine.stop();
+        const double t_start = now_ms();
+        std::string serr;
+        if (!engine.start(bt::DecisionalEngine::config_from_env(), serr)) {
+          return fail(RpcError::ModelNotInstalled, not_installed_message(serr),
+                      {"install the hs-decide-1-flash bundle with: blazingtable models install --model hs-decide-1-flash"});
+        }
+        model_start_ms = now_ms() - t_start;
+      }
+      pipeline.model_start_ms = model_start_ms;
+      const uint32_t long_side = fast ? uint32_t(bt::DecisionalEngine::kFastLongSide)
+                                      : uint32_t(bt::DecisionalEngine::kDefaultLongSide);
+      std::map<std::string, std::pair<std::string, uint32_t>> thumbs;
+      std::mutex thumb_mu;
+      bt::CullStreamOptions copts;
+      copts.thumb_long_side = long_side;
+      copts.on_ready = [&](size_t, const bt::CullResult& rr, std::string b64, uint32_t edge) {
+        if (!rr.ok || b64.empty()) return;
+        std::lock_guard<std::mutex> tlk(thumb_mu);
+        thumbs[rr.path] = std::make_pair(std::move(b64), edge);
+      };
+      const std::vector<bt::CullResult> results = bt::cull_images_streaming(targets, copts, cull_ms);
+      pipeline.telemetry_ms = cull_ms;
+      std::map<std::string, bt::DecisionalCullScores> scores_by_path;
+      for (const auto& rr : results) {
+        if (!rr.ok) continue;
+        auto it = thumbs.find(rr.path);
+        if (it == thumbs.end() || it->second.first.empty()) continue;
+        bt::DecisionRequest dreq;
+        std::string berr;
+        if (!decisional_request_for(rr, it->second.first, it->second.second, fast, dreq, berr)) {
+          return fail(RpcError::Internal, "DECISION_FAILED: " + berr);
+        }
+        bt::DecisionOutcome outcome;
+        const double t_infer = now_ms();
+        const bool inferred = engine.infer(dreq, outcome);
+        pipeline.infer_total_ms += now_ms() - t_infer;
+        if (!inferred) {
+          if (outcome.code == "MODEL_NOT_INSTALLED") {
+            return fail(RpcError::ModelNotInstalled, not_installed_message(outcome.err));
+          }
+          const std::string code = outcome.code.empty() ? std::string("DECISION_FAILED") : outcome.code;
+          if (code == "DECISION_PAUSED") {
+            return fail(RpcError::RenderFailed, "DECISION_PAUSED: " + outcome.err,
+                        {"finish interactive scrubbing, then retry; inference resumes when scrub ends"});
+          }
+          const std::string msg =
+              outcome.err.find("[" + code + "]") != std::string::npos
+                  ? outcome.err
+                  : "[" + code + "] " + outcome.err;
+          return fail(RpcError::RenderFailed, msg);
+        }
+        scores_by_path[rr.path] = decisional_scores_from_log(outcome.log);
+      }
+      std::vector<bt::DecisionalCullScores> scores(results.size());
+      for (size_t i = 0; i < results.size(); ++i) {
+        auto it = scores_by_path.find(results[i].path);
+        if (it != scores_by_path.end()) scores[i] = it->second;
+      }
+      std::vector<bt::CullTelemetryInput> frames;
+      frames.reserve(results.size());
+      for (const auto& rr : results) frames.push_back(decisional_telemetry_input_from(rr));
+      const std::vector<bt::CullDecisionOutput> decisions =
+          bt::evaluate_cull_policy(frames, scores, policy_opts);
+      std::map<std::string, bt::CullFrameExtras> extras;
+      for (size_t i = 0; i < results.size(); ++i) {
+        const bt::DecisionalCullScores& dd = scores[i];
+        if (!dd.present) continue;
+        bt::CullFrameExtras ex;
+        ex.has_decisional = dd.present;
+        ex.keeper_score_1_10 = dd.keeper_score_1_10;
+        ex.blur_noul = dd.blur_noul;
+        ex.under_noul = dd.under_noul;
+        ex.hiclip_noul = dd.hiclip_noul;
+        ex.denoise_noul = dd.denoise_noul;
+        extras.emplace(results[i].path, std::move(ex));
+      }
+      pipeline.wall_ms = now_ms() - t_work0;
+      payload = compact_json_ws(
+          bt::format_cull_report_json(results, cull_ms, decisions, policy_opts, extras, &pipeline));
+    }
     /// Read-only by construction: culling never writes a sidecar, a rating or a
     /// pixel file next to the source, and the reply says so explicitly.
     while (!payload.empty() && (payload.back() == '\n' || payload.back() == ' ' || payload.back() == '\t')) {
