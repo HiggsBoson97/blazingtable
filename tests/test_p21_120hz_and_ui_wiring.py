@@ -22,6 +22,7 @@ Contract proofs (every one is a real compile/execute, no mocks):
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -322,8 +323,23 @@ def static_wiring_checks():
           "if (wait_host) {" in helpers and "flush_cb(id<MTLCommandQueue> q, RenderCtx& ctx, bool wait_host" in helpers)
 
 
+def resolve_base_ref():
+    candidates = []
+    env_base = os.environ.get("GITHUB_BASE_REF", "").strip()
+    if env_base:
+        candidates.append(f"origin/{env_base}")
+    candidates.extend(["origin/main", "main", "HEAD~1", "HEAD"])
+    for ref in candidates:
+        if run(["git", "rev-parse", "--verify", "--quiet", ref], timeout=30).returncode == 0:
+            return ref
+    return None
+
+
 def added_line_hygiene():
-    base = "integ-p21"
+    base = resolve_base_ref()
+    if not base:
+        check("added_lines_git_diff", False, "no valid git base ref found")
+        return
     # WHY: this gate file is scanned literally below, not as added diff lines, so its own
     # WHY: harness regex text cannot be mistaken for a force-unwrap in shipped code.
     files = [str(p.relative_to(ROOT)) for p in (ENGINE_H, ENGINE_MM, ENGINE_HELPERS,
