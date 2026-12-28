@@ -212,7 +212,11 @@ int StudioKernel::Impl::lower_op(NSString* op_name, NSDictionary* spec, int32_t 
       continue;
     }
     if (pm.type == "boolean") {
-      if (![v isKindOfClass:[NSNumber class]]) {
+      // WHY: NSJSONSerialization yields NSNumber for both numbers and booleans, so the
+      // WHY: class test alone would accept a JSON integer 0/1 as a boolean; the Core
+      // WHY: Foundation type id is the only way to tell a real boolean from a number.
+      if (![v isKindOfClass:[NSNumber class]] ||
+          CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID()) {
         err = "INVALID_PARAM: " + where + " must be a boolean";
         return static_cast<int>(RpcError::InvalidParam);
       }

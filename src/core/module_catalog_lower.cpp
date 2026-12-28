@@ -71,8 +71,9 @@ float upright_to_sensor_angle_deg(float deg, int32_t exif_orient) {
 }
 
 float deg_to_rad(float deg) {
-  /// -ffast-math may reassociate `deg * pi / 180`; the volatile hops force the
-  /// double-precision evaluation order so every caller rounds identically.
+  /// Without the volatile hops the optimizer may reassociate `deg * pi / 180`;
+  /// they force the double-precision evaluation order so every caller rounds
+  /// identically.
   volatile float d = deg;
   volatile double r = static_cast<double>(d) * 3.14159265358979323846 / 180.0;
   return static_cast<float>(r);
