@@ -620,32 +620,37 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
         // WHY: subject box and eye ROI a coin flip between faces. Pick the
         // WHY: primary deterministically instead: confidence, then area,
         // WHY: then box position, all independent of Vision's ordering.
+        // WHY: the ranking below is an exact lexicographic tuple
+        // WHY: (confidence, area, -x, -y), a strict total order, so the
+        // WHY: winner is the same no matter what order Vision returns.
         VNFaceObservation* primary = nullptr;
         float best_conf = -1.0f;
-        float best_area = -1.0f;
-        CGRect bb = CGRectZero;
-        for (VNFaceObservation* f in faceReq.results) {
+         float best_area = -1.0f;
+         CGRect bb = CGRectZero;
+         for (VNFaceObservation* f in faceReq.results) {
           const CGRect fb = f.boundingBox;  // Vision origin is bottom-left
           const float fw = float(fb.size.width), fh = float(fb.size.height);
           if (!std::isfinite(fw) || !std::isfinite(fh) || fw <= 0.0f || fh <= 0.0f) continue;
-          const float conf = float(f.confidence);
-          const float area = fw * fh;
-          const bool better =
-              primary == nullptr || conf > best_conf + 1e-6f ||
-              (std::fabs(conf - best_conf) <= 1e-6f &&
-               (area > best_area ||
-                (area == best_area &&
-                 (fb.origin.x < bb.origin.x ||
-                  (fb.origin.x == bb.origin.x && fb.origin.y < bb.origin.y)))));
-          if (better) {
+           const float conf = float(f.confidence);
+           const float area = fw * fh;
+           const bool better =
+               primary == nullptr || conf > best_conf ||
+               (conf == best_conf &&
+                (area > best_area ||
+                 (area == best_area &&
+                  (fb.origin.x < bb.origin.x ||
+                   (fb.origin.x == bb.origin.x && fb.origin.y < bb.origin.y)))));
+           if (better) {
             primary = f;
-            best_conf = conf;
-            best_area = area;
-            bb = fb;
-          }
+             best_conf = conf;
+             best_area = area;
+             bb = fb;
+           }
         }
-        if (primary == nullptr) primary = faceReq.results.firstObject;
-        if (primary != nullptr && CGRectIsNull(bb)) bb = primary.boundingBox;
+        if (primary == nullptr) {
+          primary = faceReq.results.firstObject;
+          if (primary != nullptr) bb = primary.boundingBox;
+        }
         eye_roi_x0 = std::clamp(float(bb.origin.x), 0.0f, 0.95f);
         eye_roi_x1 = std::clamp(float(bb.origin.x + bb.size.width), eye_roi_x0 + 0.05f, 1.0f);
         eye_roi_y0 = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 0.95f);
