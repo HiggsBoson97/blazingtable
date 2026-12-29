@@ -1600,4 +1600,3 @@ public func mergeCullReportDatas(_ datas: [Data]) -> Data? {
     guard let merged = try? JSONSerialization.data(withJSONObject: ["items": items]) else { return nil }
     return merged
 }
-

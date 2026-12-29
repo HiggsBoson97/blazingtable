@@ -193,6 +193,10 @@ public struct VelocityShootPrototype: View {
             }
         }
         .onDisappear {
+            // WHY: P25-1 — leaving Survey Mode drops both dedup path sets so a re-opened shoot
+            // WHY: can never stay stuck behind a cull this view no longer tracks.
+            surveyDecisionalInFlightPaths = []
+            surveyDecisionalRequestedPaths = []
             // WHY: P22-C — leaving the prototype cancels any live gesture, so the decisional gate must
             // WHY: never stay stuck true with MLX paused behind a view that is gone.
             doc.resetInteractiveScrubbing()
@@ -695,9 +699,11 @@ public struct VelocityShootPrototype: View {
         let started = doc.refreshSurveyDecisionalFrames(latestFrames: captured, completion: { [self] merged in
             if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
             applySurveyDecisionalFrames(merged)
-        }, onFailure: { [self] paused in
+        }, onFailure: { [self] _ in
+            // WHY: P25-1 — any notified failure releases both dedup path sets so the next
+            // WHY: Survey entry retries cleanly instead of sticking on stale in-flight state.
             if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
-            if paused, surveyDecisionalRequestedPaths == paths { surveyDecisionalRequestedPaths = [] }
+            if surveyDecisionalRequestedPaths == paths { surveyDecisionalRequestedPaths = [] }
         })
         if !started {
             if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
