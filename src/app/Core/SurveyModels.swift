@@ -1507,3 +1507,97 @@ public struct SurveyScrubGate: Equatable, Sendable {
         return true
     }
 }
+
+/// MARK: - Survey Decisional Refresh Gate (P24-D1)
+
+/// Dedup and staleness gate for the live Survey Mode shoot.cull refresh.
+/// WHY: Survey Mode retriggers on warm-state, photo-set and mode-entry transitions, so a monotonic
+/// WHY: generation plus the loaded/failed path sets keep one in-flight cull per shoot URL set, drop a
+/// WHY: response that lands after the shoot changed, and stop DECISION_PAUSED/permanent failures
+/// WHY: from becoming a retry loop while still allowing a paused cull to retry once .warm returns.
+public struct SurveyDecisionalRefreshGate: Equatable, Sendable {
+    public private(set) var generation: UInt64 = 0
+    public private(set) var inFlightGeneration: UInt64?
+    public private(set) var inFlightPaths: [String] = []
+    public private(set) var loadedPaths: [String] = []
+    public private(set) var failedPaths: [String] = []
+
+    public init() {}
+
+    /// True while a cull for some shoot URL set is running.
+    public var isInFlight: Bool { inFlightGeneration != nil }
+
+    /// Begin a refresh for paths; nil when the set is empty, already loaded, already failed, or
+    /// WHY: the same set is already in flight. A new shoot set supersedes an older in-flight cull.
+    public mutating func begin(paths: [String]) -> UInt64? {
+        guard !paths.isEmpty else { return nil }
+        guard loadedPaths != paths, failedPaths != paths else { return nil }
+        guard !(inFlightGeneration != nil && inFlightPaths == paths) else { return nil }
+        generation &+= 1
+        inFlightGeneration = generation
+        inFlightPaths = paths
+        return generation
+    }
+
+    /// Commit a successful report only while its generation is current and the shoot set still
+    /// WHY: matches; a telemetry-only report never marks the set loaded.
+    public mutating func finishSuccess(generation: UInt64, paths: [String], currentPaths: [String], hasDecisional: Bool) -> Bool {
+        if inFlightGeneration == generation {
+            inFlightGeneration = nil
+            inFlightPaths = []
+        }
+        guard generation == self.generation, currentPaths == paths, hasDecisional else { return false }
+        loadedPaths = paths
+        failedPaths = []
+        return true
+    }
+
+    /// Record a failed cull. A paused inference leaves the set unmarked so the
+    /// WHY: next .warm transition may retry it; a permanent failure marks the set until re-armed.
+    @discardableResult
+    public mutating func finishFailure(generation: UInt64, paths: [String], paused: Bool, currentPaths: [String]) -> Bool {
+        if inFlightGeneration == generation {
+            inFlightGeneration = nil
+            inFlightPaths = []
+        }
+        guard generation == self.generation, currentPaths == paths else { return false }
+        if !paused { failedPaths = paths }
+        return true
+    }
+
+    /// WHY: a stale failure must never reach the caller callback, so notification is gated
+    /// WHY: on the exact commit verdict finishFailure returned for this generation.
+    public static func shouldNotifyFailure(committed: Bool) -> Bool { committed }
+
+    /// Drop any in-flight completion and forbid it from committing.
+    /// WHY: loaded state describes frames the disappearing view no longer holds, so keeping
+    /// WHY: it would strand a reopened shoot on telemetry_only with no retrigger path.
+    public mutating func cancel() {
+        generation &+= 1
+        inFlightGeneration = nil
+        inFlightPaths = []
+        loadedPaths = []
+        failedPaths = []
+    }
+
+    /// Re-arm a permanently failed set (the operator re-entered Survey Mode / re-warmed the model).
+    public mutating func clearFailure() {
+        failedPaths = []
+    }
+}
+
+/// WHY: per-directory cull envelopes must merge into ONE report before a single reconcile,
+/// WHY: otherwise reconciling each envelope against the whole shoot appends the other
+/// WHY: directories as telemetry copies and duplicates every frame id.
+public func mergeCullReportDatas(_ datas: [Data]) -> Data? {
+    var items: [Any] = []
+    for data in datas {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let dict = object as? [String: Any],
+              let list = dict["items"] as? [Any] else { return nil }
+        items.append(contentsOf: list)
+    }
+    guard let merged = try? JSONSerialization.data(withJSONObject: ["items": items]) else { return nil }
+    return merged
+}
+

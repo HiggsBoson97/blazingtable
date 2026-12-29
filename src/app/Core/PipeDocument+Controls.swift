@@ -325,14 +325,19 @@ extension PipeDocument {
     /// WHY: `Theme/VisualGradingControls.swift` (`FourWayColorWheelsView`, `VisualHSLEqualizerView`)
     /// WHY: and `InteractiveToneCurveView` drags now route through this same handler, so every
     /// WHY: grading control holds the gate for the whole drag.
+    /// WHY: P24-2 — the same drag also mirrors the decisional residency badge via
+    /// WHY: `syncDecisionalScrubbing()`, so `DecisionalResidency.shared.state` flips
+    /// WHY: `.warm -> .paused -> .warm` exactly like the canvas and Survey drag gates.
     public var coalesceHandler: (Bool) -> Void {
         { [weak self] editing in
             guard let self else { return }
             if editing {
                 self.beginCoalescedEdit()
                 self.beginInteractiveScrubbing(PipeDocument.sliderScrubHolder)
+                self.syncDecisionalScrubbing()
             } else {
                 self.endInteractiveScrubbing(PipeDocument.sliderScrubHolder)
+                self.syncDecisionalScrubbing()
                 self.endCoalescedEdit()
             }
         }

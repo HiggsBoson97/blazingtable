@@ -127,6 +127,11 @@ std::string find_decide_worker_script() {
       }
     }
   }
+  // WHY: the packaged app launches with cwd "/" and no tools/ beside its bundle, so the helper
+  // WHY: must also resolve from the HOME install tree the models and mlx-venv already come from.
+  if (const char* home = std::getenv("HOME"); home && home[0]) {
+    candidates.push_back(fs::path(home) / ".local" / "share" / "blazingtable" / "decide_worker.py");
+  }
   const fs::path cwd = fs::current_path(ec);
   if (!cwd.empty()) {
     candidates.push_back(cwd / "tools" / "decide_worker.py");
@@ -1291,7 +1296,11 @@ bool DecisionalEngine::batch_infer(const std::vector<DecisionRequest>& requests,
       // WHY: an item is attached to its own request only by the echoed index; a missing,
       // WHY: duplicate or out-of-range index leaves that slot to the missing-result sweep so a
       // WHY: malformed response fails loudly instead of scoring another frame's photo.
-      const int32_t echoed = item.get_i("index", -1);
+      int32_t echoed_raw = 0;
+      // WHY: only an exact integer echo may claim a request slot; a fractional float would have
+      // WHY: rounded into a neighbouring frame's slot and scored another photo's answers.
+      if (!item.try_get_exact_i32("index", echoed_raw)) continue;
+      const int32_t echoed = echoed_raw;
       if (echoed < 0 || size_t(echoed) >= pending.size() || chunk_done[size_t(echoed)]) continue;
       const size_t pos = size_t(echoed);
       chunk_done[pos] = 1;

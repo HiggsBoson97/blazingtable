@@ -88,6 +88,14 @@ public final class DecisionalResidency {
     /// WHY: racing a second `bt_studio_decisional_warm()` on the same helper.
     private var coldStartInFlight = false
 
+    /// P24-2 — monotonic lifecycle token. Every `warm()` and `evict()` bumps it and every detached
+    /// P24-2 — completion commits only while its token still matches, so a superseded cold start or
+    /// P24-2 — eviction can never overwrite the state (or unload weights) a newer lifecycle owns.
+    private var lifecycleGeneration: UInt64 = 0
+    /// P24-2 — the latest detached lifecycle task, so `warm()` serializes behind an in-flight
+    /// P24-2 — `evict()` instead of racing two IPC round trips on the one resident helper.
+    private var pendingLifecycleTask: Task<Void, Never>?
+
     private init() {}
 
     /// Starts the resident helper and loads the weights OFF the main thread.
@@ -95,22 +103,31 @@ public final class DecisionalResidency {
     /// WHY: or app launch; the state flips to `.warming` first so the badge stays honest meanwhile.
     public func warm(using studio: StudioKernelClient) {
         guard !coldStartInFlight else { return }
-        if let status = studio.decisionalStatus(), status.resident {
-            installHint = nil
-            state = status.pausedForScrub ? .paused : .warm
-            return
-        }
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
         coldStartInFlight = true
         installHint = nil
         state = .warming
-        Task.detached(priority: .utility) { [weak self] in
+        let previous = pendingLifecycleTask
+        // WHY: a queued eviction from an earlier lifecycle must never unload after this warm starts.
+        previous?.cancel()
+        let task = Task.detached(priority: .utility) { [weak self] in
+            // WHY: serialize behind any in-flight eviction/warm so two IPCs never race the helper.
+            if let previous { await previous.value }
+            guard let self else { return }
+            guard await self.isCurrent(generation) else { return }
             do {
+                if let status = studio.decisionalStatus(), status.resident {
+                    await self.finishWarm(studio, generation)
+                    return
+                }
                 try studio.decisionalWarm()
-                await self?.finishWarm(studio)
+                await self.finishWarm(studio, generation)
             } catch {
-                await self?.finishFailure(error)
+                await self.finishFailure(error, generation)
             }
         }
+        pendingLifecycleTask = task
     }
 
     /// Mirrors the cooperative render-pause gate onto the resident helper, keeping `.paused` honest.
@@ -124,17 +141,32 @@ public final class DecisionalResidency {
     }
 
     /// Releases the resident MX weights without blocking the caller (helper process stays alive, so
-    /// the next warm reloads instead of respawning). `.warming` is left alone: it owns the helper.
+    /// the next warm reloads instead of respawning). P24-2 — a cold start in flight is superseded
+    /// instead of left racing an eviction on the same helper.
     public func evict(using studio: StudioKernelClient) {
-        guard state == .warm || state == .paused else { return }
+        guard state == .warm || state == .paused || state == .warming else { return }
+        lifecycleGeneration &+= 1
+        coldStartInFlight = false
         state = .idle
         installHint = nil
-        Task.detached(priority: .utility) {
+        let previous = pendingLifecycleTask
+        // WHY: a cold start of an earlier generation must not commit after this eviction.
+        previous?.cancel()
+        let task = Task.detached(priority: .utility) {
+            // WHY: keep the two helper IPCs ordered so an eviction can never overtake a warm probe.
+            if let previous { await previous.value }
+            // WHY: a newer warm() superseded this eviction — keep the resident weights loaded.
+            guard !Task.isCancelled else { return }
             _ = try? studio.decisionalEvict()
         }
+        pendingLifecycleTask = task
     }
 
-    private func finishWarm(_ studio: StudioKernelClient) {
+    /// True while `generation` still owns the lifecycle (no newer `warm()` or `evict()` superseded it).
+    private func isCurrent(_ generation: UInt64) -> Bool { generation == lifecycleGeneration }
+
+    private func finishWarm(_ studio: StudioKernelClient, _ generation: UInt64) {
+        guard isCurrent(generation) else { return }
         coldStartInFlight = false
         installHint = nil
         // WHY: a helper held by the scrub gate is reported as `.paused`, never as ready to infer.
@@ -142,7 +174,8 @@ public final class DecisionalResidency {
         state = status?.pausedForScrub == true ? .paused : .warm
     }
 
-    private func finishFailure(_ error: Error) {
+    private func finishFailure(_ error: Error, _ generation: UInt64) {
+        guard isCurrent(generation) else { return }
         coldStartInFlight = false
         if let kernelError = error as? StudioKernelError, kernelError.isModelNotInstalled {
             // WHY: never fall back to a banned model or a text heuristic — surface the install hint.
@@ -559,6 +592,76 @@ extension PipeDocument {
         guard let studio else { return }
         let active = isInteractiveScrubbing || PipeDocument.interactiveScrubbingActive
         DecisionalResidency.shared.syncScrubbing(active, using: studio)
+    }
+
+    /// P24-D1 — live Survey Mode decisional refresh: one off-main shoot.cull per shoot URL set.
+    /// WHY: the RPC blocks on Vision telemetry plus the resident MLX batch, so it must never run on
+    /// WHY: the 120 Hz UI thread; on any error the honest telemetry_only frames stay untouched and
+    /// WHY: nothing fabricates a keeper/blur/under score the helper never produced.
+    @discardableResult
+    public func refreshSurveyDecisionalFrames(latestFrames: [SurveyFrame]? = nil, completion: (@MainActor ([SurveyFrame]) -> Void)? = nil, onFailure: (@MainActor (Bool) -> Void)? = nil) -> Bool {
+        guard let studio else { return false }
+        guard decisionalWarmState == .warm else { return false }
+        let paths = photos.map(\.url.path)
+        guard !paths.isEmpty else { return false }
+        guard let generation = surveyDecisionalGate.begin(paths: paths) else { return false }
+        let directories = Array(Set(paths.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path })).sorted()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await Task.detached(priority: .utility) { () -> (reports: [Data], paused: Bool, failed: Bool) in
+                var datas: [Data] = []
+                for directory in directories {
+                    do {
+                        let result = try studio.shootCull(path: directory, decisional: true)
+                        let envelope = JSONVal.object(result).toFoundationObject()
+                        do {
+                            datas.append(try JSONSerialization.data(withJSONObject: envelope))
+                        } catch {
+                            return (datas, false, true)
+                        }
+                    } catch let error as StudioKernelError {
+                        return (datas, error.isDecisionPaused, true)
+                    } catch {
+                        return (datas, false, true)
+                    }
+                }
+                return (datas, false, false)
+            }.value
+            let currentPaths = photos.map(\.url.path)
+            if outcome.failed {
+                let committed = surveyDecisionalGate.finishFailure(generation: generation, paths: paths, paused: outcome.paused, currentPaths: currentPaths)
+                if SurveyDecisionalRefreshGate.shouldNotifyFailure(committed: committed) {
+                    onFailure?(outcome.paused)
+                }
+                return
+            }
+            guard let mergedData = mergeCullReportDatas(outcome.reports) else {
+                let committed = surveyDecisionalGate.finishFailure(generation: generation, paths: paths, paused: false, currentPaths: currentPaths)
+                if SurveyDecisionalRefreshGate.shouldNotifyFailure(committed: committed) {
+                    onFailure?(false)
+                }
+                return
+            }
+            let currentSet = Set(currentPaths)
+            let decoded = surveyFrames(fromReportJSON: mergedData).filter { currentSet.contains($0.path) }
+            let hasDecisional = decoded.contains(where: \.isDecisional)
+            guard surveyDecisionalGate.finishSuccess(generation: generation, paths: paths, currentPaths: currentPaths, hasDecisional: hasDecisional) else { return }
+            let sessionFrames = latestFrames ?? surveyFramesFromPhotos()
+            let triageSource = sessionFrames.map(\.path) == currentPaths ? sessionFrames : surveyFramesFromPhotos()
+            let merged = SurveyPhotoBridge.reconcile(report: decoded, over: triageSource)
+            completion?(merged)
+        }
+        return true
+    }
+
+    /// P24-D1 — invalidates any in-flight survey decisional cull so a stale response never commits.
+    public func cancelSurveyDecisionalRefresh() {
+        surveyDecisionalGate.cancel()
+    }
+
+    /// P24-D1 — re-arms a permanently failed survey decisional cull set.
+    public func clearSurveyDecisionalFailure() {
+        surveyDecisionalGate.clearFailure()
     }
 
     /// Releases the resident MX weights without blocking exit or the UI thread.

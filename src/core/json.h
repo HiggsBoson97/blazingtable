@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -44,7 +45,32 @@ struct JsonVal {
     return (v && v->is_num()) ? v->num : def;
   }
   float get_f(const std::string& k, float def) const { return float(get_num(k, def)); }
-  int32_t get_i(const std::string& k, int32_t def) const { return int32_t(std::llround(get_num(k, def))); }
+  // WHY: exact-integer accessor for protocol fields where silent rounding of a fractional,
+  // WHY: non-finite or out-of-range float would misattribute a value to another slot.
+  bool try_get_exact_i32(const std::string& k, int32_t& out) const {
+    const auto* v = get(k);
+    if (!v || !v->is_num()) return false;
+    const double d = v->num;
+    if (!std::isfinite(d) || std::trunc(d) != d) return false;
+    if (d < double(std::numeric_limits<int32_t>::min()) ||
+        d > double(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    out = int32_t(d);
+    return true;
+  }
+  int32_t get_i(const std::string& k, int32_t def) const {
+    const auto* v = get(k);
+    if (!v || !v->is_num()) return def;
+    const double d = v->num;
+    // WHY: std::llround is undefined for non-finite or out-of-range doubles, so those fall back
+    // WHY: to the caller default while in-range values keep the previous rounding behaviour.
+    if (!std::isfinite(d) || d < double(std::numeric_limits<int32_t>::min()) ||
+        d > double(std::numeric_limits<int32_t>::max())) {
+      return def;
+    }
+    return int32_t(std::llround(d));
+  }
   bool get_b(const std::string& k, bool def) const {
     const auto* v = get(k);
     if (!v) return def;

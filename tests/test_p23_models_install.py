@@ -431,12 +431,14 @@ def test_bootstrap_and_probe_pass(harness: Harness, tmp: Path) -> None:
     pip_calls = [call for call in calls if call[:2] == ["-m", "pip"]]
     check("bootstrap_pip_installs_pinned_runtime",
           len(pip_calls) == 1 and pip_calls[0][2:5] == ["install", "--disable-pip-version-check", "--no-input"]
-          and pip_calls[0][5:] == ["mlx", "mlx-vlm", "transformers", "pillow", "numpy"],
+          and pip_calls[0][5:] == ["mlx", "mlx-vlm", "transformers", "pillow", "numpy",
+                                  "torch", "torchvision"],
           json.dumps(pip_calls)[:200])
     probe_calls = [call for call in calls if call[:1] == ["-c"]]
     check("bootstrap_probes_fresh_interpreter",
           len(probe_calls) == 1
-          and probe_calls[0][2:] == ["mlx", "mlx_vlm", "transformers", "PIL", "numpy"],
+          and probe_calls[0][2:] == ["mlx", "mlx_vlm", "transformers", "PIL", "numpy",
+                                    "torch", "torchvision"],
           json.dumps(probe_calls)[:200])
     check("bootstrap_weights_not_installed", not (models_dir / "manifest.json").exists())
 

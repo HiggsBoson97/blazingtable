@@ -77,11 +77,47 @@ public enum SurveyPhotoBridge {
         }
     }
 
-    /// WHY: a decoded report owns AI telemetry and `decision_mode`; the live document owns triage.
+    /// WHY: a report may carry the same path twice (two directories, or a telemetry copy
+    /// WHY: beside its decisional twin), so each path keeps one entry and decisional wins
+    /// WHY: over telemetry in either order.
+    public static func deduplicatedReport(_ report: [SurveyFrame]) -> [SurveyFrame] {
+        var order: [String] = []
+        var byPath: [String: SurveyFrame] = [:]
+        for frame in report {
+            if let existing = byPath[frame.path] {
+                if frame.isDecisional && !existing.isDecisional { byPath[frame.path] = frame }
+            } else {
+                byPath[frame.path] = frame
+                order.append(frame.path)
+            }
+        }
+        return order.compactMap { byPath[$0] }
+    }
+
+    /// WHY: a partial report must never read as fully decisional, so the first frame alone
+    /// WHY: cannot carry the label and an empty drawer is never decisional.
+    public static func allDecisional(_ frames: [SurveyFrame]) -> Bool {
+        !frames.isEmpty && frames.allSatisfy(\.isDecisional)
+    }
+
+    /// WHY: SurveyModeView keys rows by path, so a complete report is exactly the expected
+    /// WHY: paths once each; a set-only match would let duplicate ids reach the grid.
+    public static func isCompleteMergedReport(_ merged: [SurveyFrame], expectedPaths: [String]) -> Bool {
+        guard merged.count == expectedPaths.count else { return false }
+        let paths = merged.map(\.path)
+        return Set(paths).count == paths.count && Set(paths) == Set(expectedPaths)
+    }
+
+    /// WHY: a decoded report owns AI telemetry and decision_mode; the live document owns triage, and
+    /// WHY: live frames the report does not cover (another directory, a mid-flight import) stay honest
+    /// WHY: telemetry_only instead of vanishing from the drawer.
     public static func reconcile(report: [SurveyFrame], over live: [SurveyFrame]) -> [SurveyFrame] {
         var liveByPath: [String: SurveyFrame] = [:]
         for frame in live where liveByPath[frame.path] == nil { liveByPath[frame.path] = frame }
-        return report.map { decoded in
+        let uniqueReport = deduplicatedReport(report)
+        var seenPaths: Set<String> = []
+        var mergedFrames: [SurveyFrame] = uniqueReport.map { decoded in
+            seenPaths.insert(decoded.path)
             guard let current = liveByPath[decoded.path] else { return decoded }
             var merged = decoded
             merged.flag = current.flag
@@ -89,6 +125,11 @@ public enum SurveyPhotoBridge {
             merged.colorLabel = current.colorLabel
             return merged
         }
+        for frame in live where !seenPaths.contains(frame.path) {
+            seenPaths.insert(frame.path)
+            mergedFrames.append(frame)
+        }
+        return mergedFrames
     }
 }
 /// P21 SURVEY BRIDGE END
