@@ -8,10 +8,31 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p23` (built on `main @ 50eeff9`, post-PR `#30`),
-  merging Issues `#31` (P23-A one-command `hs-decide-1-flash` install), `#32` (P23-B `batch_infer`
-  cull wiring + decisional lifecycle lock), `#33` (P23-C `Blazingtable.app` live warm + honest
-  telemetry drain) and `#34` (P23-D Theme scrub gate routing + narrow `SCOPE` pill labels).
+- **Branch/worktree for this package:** `integ-p24` (built on `main @ 6ce3019`, post-PR `#35`),
+  merging Issues `#36` (P24-1 exact-integer JSON index guard in `batch_infer`), `#37` (P24-2
+  decisional residency scrub badge sync + warm/evict lifecycle guard) and `#38` (P24-3 POSIX
+  shell-quote of display-only install hints).
+
+## P24 Unified Integration (`integ-p24`, closes `#36`, `#37`, `#38`)
+
+- **P24-1 — Exact-integer JSON index guard in `batch_infer` (`#36`):** `src/core/json.h` adds
+  `try_get_exact_i32()`, so `DecisionalEngine.batch_infer` rejects non-integer `index` echoes
+  (`0.4`, `1.0001`, `99999999999`, `"0"`) loudly as `DECISION_FAILED` instead of silently
+  misattaching answers to the wrong photo slot. Tests: `tests/test_p24_json_int_and_batch.py`.
+- **P24-2 — Decisional residency scrub badge sync & lifecycle guard (`#37`):**
+  `PipeDocument+Controls.swift` calls `syncDecisionalScrubbing()` from the shared
+  `coalesceHandler` on both the scrub start and scrub end branches, so every `Theme/` and workspace
+  grade slider flips `DecisionalResidency.state` `.warm -> .paused -> .warm`; a monotonic
+  `lifecycleGeneration` token in `PipeDocument+Studio.swift` serializes `warm()` behind any
+  in-flight `evict()` so rapid `warm -> evict -> warm` never commits a stale state. Tests:
+  `tests/test_p24_residency_and_scrub_sync.py`.
+- **P24-3 — POSIX shell-quoted install hints (`#38`):** `src/silicon/model_manager.mm`
+  single-quotes hostile tokens (spaces, `$HOME`, `$(...)`, quotes, backticks, semicolons) in the
+  display-only `install_cmd` / `venv_bootstrap_cmd` hints, so an echoed hint never expands or
+  executes and still round-trips through `shlex.split`. Tests:
+  `tests/test_p24_shell_quoted_hints.py`.
+- **Integration wiring:** Wired all 3 `tests/test_p24_*.py` suites into `Makefile` `PY_SUITES_FAST`
+  (38 suites).
 
 ## P23 Unified Integration (`integ-p23`, closes `#31`, `#32`, `#33`, `#34`)
 
