@@ -1,9 +1,9 @@
 #include "silicon/feature_cache.h"
 
 #include "core/time_util.h"
+#include "platform/platform_compat.h"
 
 #include <CommonCrypto/CommonDigest.h>
-#include <compression.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -348,9 +348,8 @@ bool read_entry_file(const fs::path& path,
 
   out_payload.resize(size_t(hdr.raw_bytes));
   if (hdr.codec == kCodecLz4) {
-    const size_t decoded = compression_decode_buffer(out_payload.data(), out_payload.size(),
-                                                     stored.data(), stored.size(), nullptr,
-                                                     COMPRESSION_LZ4);
+    const size_t decoded = platform::lz4_decompress(stored.data(), stored.size(),
+                                                    out_payload.data(), out_payload.size());
     if (decoded != out_payload.size()) {
       if (err) *err = "lz4_decode_failed";
       return false;
@@ -860,8 +859,7 @@ bool FeatureCache::put_with_codec(const std::string& key,
   } else if ((requested == CacheCodec::Lz4 || requested == CacheCodec::Auto) && len >= 64) {
     const size_t cap = len + len / 8 + 65536;
     compressed.resize(cap);
-    const size_t enc = compression_encode_buffer(compressed.data(), cap, payload, len, nullptr,
-                                                COMPRESSION_LZ4);
+    const size_t enc = platform::lz4_compress(payload, len, compressed.data(), cap);
     // WHY: Auto keeps LZ4 only when it removes at least 1/8 of the payload; a marginal
     // WHY: compressor win is not worth giving up the zero-copy mmap view of a big entry
     // WHY: (the 0.51x matte and 0.025x const_762 qualify, the 55.7 MB FPN container does

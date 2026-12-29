@@ -49,7 +49,7 @@ third-party editor's sidecars, catalogs, config, or code.
 
 | Path | Responsibility |
 |---|---|
-| `src/core/`, `src/studio/` | `types.h` (`PipeState`, `layers`), `time_util.h`, RAW ladder, op catalog + schemas, `.btgrade` codec, DNG colour, LUT loader, `spline_lut.*`, `layer_dag.*`, `diff_grader.*`, `dust_radar.*`; `grade_graph`, `edit_ledger`, `studio_store`, `studio_kernel` RPC (`ai.prewarm|evict|cache_status|cache_precompute|cache_evict|dust.detect|scopes.inspect|grade.solve_match`) |
+| `src/core/`, `src/studio/`, `src/platform/` | `types.h` (`PipeState`, `layers`), `time_util.h`, RAW ladder, op catalog + schemas, `.btgrade` codec, DNG colour, LUT loader, `spline_lut.*`, `layer_dag.*`, `diff_grader.*`, `dust_radar.*`; `grade_graph`, `edit_ledger`, `studio_store`, `studio_kernel` RPC (`ai.prewarm|evict|cache_status|cache_precompute|cache_evict|dust.detect|scopes.inspect|grade.solve_match`); `platform_compat` (SHA-256, exe path, RSS/RAM, LZ4, `parallel_for`) |
 | `src/metal/`, `src/silicon/`, `src/bridge/` | Metal 4 FP32 kernels + `shader_fuser` (retouch / Pro Color / scopes / layer DAG / inverse grade) + ICC soft-proof; CoreML behind `ai_residency` + `.btcache/` LZ4 `feature_cache` + Media Engine; C ABI to Swift 6 |
 | `src/cli/`, `src/app/` | `blazingtable` dispatcher + adapters; SwiftUI + MetalKit 120 Hz darkroom |
 | `skills/blazingtable/` | Authoritative agent skill (`SKILL.md` + `references/ops-and-grade.md`) |

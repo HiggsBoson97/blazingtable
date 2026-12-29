@@ -1,36 +1,76 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.9.7 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.9.7 LANGUAGES C CXX)
+
+# Objective-C++ (Metal / CoreML / AppKit bridges) exists on Apple platforms only.
+if(APPLE)
+  enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OBJCXX_STANDARD 20)
-set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+if(APPLE)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Native Apple Silicon M-series tuning (opt-in via -DBLAZINGTABLE_NATIVE_CPU=ON for local builds;
-# portable Apple Silicon arm64 default for distributable bottles / release tarballs)
-option(BLAZINGTABLE_NATIVE_CPU "Tune for host CPU (-mcpu=native)" OFF)
+# P28-B1 platform matrix. The default below is the shipping Apple GUI+CLI build, byte for
+# byte what every previous release produced; each other variant is one -D flag away:
+#   Apple GUI+CLI : (default) BT_COMPUTE_BACKEND=METAL BT_BUILD_GUI=ON
+#   Apple CLI     : -DBT_BUILD_GUI=OFF
+#   AMD GUI+CLI   : -DBT_COMPUTE_BACKEND=HIP -DBT_DECISION_BACKEND=LOCAL_HIP
+#   AMD CLI       : -DBT_COMPUTE_BACKEND=HIP -DBT_DECISION_BACKEND=LOCAL_HIP -DBT_BUILD_GUI=OFF
+set(BT_COMPUTE_BACKEND "METAL" CACHE STRING "Compute backend: METAL | HIP | CPU")
+set_property(CACHE BT_COMPUTE_BACKEND PROPERTY STRINGS METAL HIP CPU)
+set(BT_DECISION_BACKEND "MLX" CACHE STRING "Decisional backend: MLX | JEV_HTTP | LOCAL_HIP")
+set_property(CACHE BT_DECISION_BACKEND PROPERTY STRINGS MLX JEV_HTTP LOCAL_HIP)
+option(BT_BUILD_GUI "Build the native SwiftUI + MetalKit app bundle" ON)
+option(BT_ENABLE_COREML "Enable the CoreML AI stages (Apple Silicon)" ON)
+set(BT_HIP_ARCH "gfx1103" CACHE STRING "AMD HIP target architecture")
+
+set(BT_COMPUTE_BACKENDS METAL HIP CPU)
+set(BT_DECISION_BACKENDS MLX JEV_HTTP LOCAL_HIP)
+if(NOT BT_COMPUTE_BACKEND IN_LIST BT_COMPUTE_BACKENDS)
+  message(FATAL_ERROR "BT_COMPUTE_BACKEND='${BT_COMPUTE_BACKEND}' is invalid; expected one of: METAL HIP CPU")
+endif()
+if(NOT BT_DECISION_BACKEND IN_LIST BT_DECISION_BACKENDS)
+  message(FATAL_ERROR "BT_DECISION_BACKEND='${BT_DECISION_BACKEND}' is invalid; expected one of: MLX JEV_HTTP LOCAL_HIP")
+endif()
+if(NOT APPLE)
+  if(BT_COMPUTE_BACKEND STREQUAL "METAL")
+    message(FATAL_ERROR "BT_COMPUTE_BACKEND=METAL requires APPLE; use HIP or CPU")
+  endif()
+  if(BT_ENABLE_COREML)
+    message(FATAL_ERROR "BT_ENABLE_COREML=ON requires APPLE; CoreML has no Linux runtime")
+  endif()
+endif()
+
+# Native host tuning (opt-in via -DBLAZINGTABLE_NATIVE_CPU=ON for local builds;
+# portable default for distributable bottles / release tarballs: Apple Silicon arm64,
+# Linux x86-64-v3).
+option(BLAZINGTABLE_NATIVE_CPU "Tune for host CPU" OFF)
 # No -ffast-math: it rewrites std::isfinite()/isnan() guards to constants and relaxes
 # FP reassociation, which would silently delete NaN/Inf validation on the host side.
 # All heavy math runs in Metal 4 FP32 kernels, CoreML and Accelerate, so the host TUs
 # lose nothing. FP-sensitive TUs additionally pin -fno-fast-math below.
-set(COMMON_FLAGS -O3 -fno-fast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror=uninitialized)
-if(BLAZINGTABLE_NATIVE_CPU)
-  list(APPEND COMMON_FLAGS -mcpu=native)
-else()
-  list(APPEND COMMON_FLAGS -mcpu=apple-m1)
-endif()
-
-execute_process(
-  COMMAND brew --prefix
-  OUTPUT_VARIABLE HOMEBREW_PREFIX
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-if(NOT HOMEBREW_PREFIX)
-  set(HOMEBREW_PREFIX "/opt/homebrew")
+set(COMMON_FLAGS -O3 -fno-fast-math -Wall -Wextra -Wno-unused-parameter -Werror=uninitialized)
+if(APPLE)
+  # WHY: -fobjc-arc and -mcpu only exist on the Apple toolchain; the Linux branch uses -march.
+  list(APPEND COMMON_FLAGS -fobjc-arc)
+  if(BLAZINGTABLE_NATIVE_CPU)
+    list(APPEND COMMON_FLAGS -mcpu=native)
+  else()
+    list(APPEND COMMON_FLAGS -mcpu=apple-m1)
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  if(BLAZINGTABLE_NATIVE_CPU)
+    list(APPEND COMMON_FLAGS -march=native)
+  else()
+    list(APPEND COMMON_FLAGS -march=x86-64-v3)
+  endif()
 endif()
 
 # Vendored upstream LibRaw 0.23+ (native Sony A7 V ARW 6.0 / compression 32766)
@@ -38,30 +78,67 @@ endif()
 add_subdirectory(third_party/libraw)
 include_directories(BEFORE ${CMAKE_SOURCE_DIR}/third_party/libraw)
 
-# Locate individual keg prefixes (Homebrew builds sandboxed formulas cleanly with these).
-# jpeg-turbo is keg-only, so its lib dir is not under HOMEBREW_PREFIX/lib: swiftc gets it explicitly.
-foreach(_pkg jpeg-turbo)
+if(APPLE)
   execute_process(
-    COMMAND brew --prefix ${_pkg}
-    OUTPUT_VARIABLE _pkg_prefix
+    COMMAND brew --prefix
+    OUTPUT_VARIABLE HOMEBREW_PREFIX
     OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
   )
-  if(_pkg_prefix AND EXISTS "${_pkg_prefix}/include")
-    include_directories("${_pkg_prefix}/include")
+  if(NOT HOMEBREW_PREFIX)
+    set(HOMEBREW_PREFIX "/opt/homebrew")
   endif()
-  if(_pkg_prefix AND EXISTS "${_pkg_prefix}/lib")
-    link_directories("${_pkg_prefix}/lib")
-    set(JPEG_TURBO_KEG_LIB_FLAG "-L${_pkg_prefix}/lib")
+
+  # Locate individual keg prefixes (Homebrew builds sandboxed formulas cleanly with these).
+  # jpeg-turbo is keg-only, so its lib dir is not under HOMEBREW_PREFIX/lib: swiftc gets it explicitly.
+  foreach(_pkg jpeg-turbo)
+    execute_process(
+      COMMAND brew --prefix ${_pkg}
+      OUTPUT_VARIABLE _pkg_prefix
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(_pkg_prefix AND EXISTS "${_pkg_prefix}/include")
+      include_directories("${_pkg_prefix}/include")
+    endif()
+    if(_pkg_prefix AND EXISTS "${_pkg_prefix}/lib")
+      link_directories("${_pkg_prefix}/lib")
+      set(JPEG_TURBO_KEG_LIB_FLAG "-L${_pkg_prefix}/lib")
+    endif()
+  endforeach()
+
+  include_directories(
+    ${CMAKE_SOURCE_DIR}/src
+    ${HOMEBREW_PREFIX}/include
+  )
+  link_directories(${HOMEBREW_PREFIX}/lib)
+else()
+  include_directories(${CMAKE_SOURCE_DIR}/src)
+  # Linux has no Homebrew prefix, so every third-party library is located by CMake or
+  # pkg-config. OpenSSL is the SHA-256 provider of src/platform/platform_compat.cpp.
+  find_package(ZLIB REQUIRED)
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  find_package(CURL QUIET)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(TURBOJPEG IMPORTED_TARGET libturbojpeg)
+    pkg_check_modules(LZ4 IMPORTED_TARGET liblz4)
   endif()
-endforeach()
+  set(BT_LINUX_LIBS OpenSSL::Crypto ZLIB::ZLIB)
+  if(TURBOJPEG_FOUND)
+    list(APPEND BT_LINUX_LIBS PkgConfig::TURBOJPEG)
+  endif()
+  if(LZ4_FOUND)
+    list(APPEND BT_LINUX_LIBS PkgConfig::LZ4)
+  endif()
+  if(CURL_FOUND)
+    list(APPEND BT_LINUX_LIBS CURL::libcurl)
+  endif()
+  message(STATUS "blazingtable Linux link libraries: ${BT_LINUX_LIBS}")
+endif()
 
-include_directories(
-  ${CMAKE_SOURCE_DIR}/src
-  ${HOMEBREW_PREFIX}/include
-)
-link_directories(${HOMEBREW_PREFIX}/lib)
-
+# Metal 4 compute kernels compile into spatial_kernels.metallib on the Apple METAL backend only;
+# the HIP / CPU backends and every Linux build have no metallib at all.
+if(APPLE AND BT_COMPUTE_BACKEND STREQUAL "METAL")
 # Compile ALL Metal 4 compute kernels (P0 FP32 + AI FP32 + modern IOPs FP32 + X-Trans) into spatial_kernels.metallib
 set(METAL_GPU_UNIFORMS_HDR ${CMAKE_SOURCE_DIR}/src/metal/gpu_uniforms.h)
 set(METAL_POINTWISE_HDR    ${CMAKE_SOURCE_DIR}/src/metal/pointwise_math.h)
@@ -178,8 +255,9 @@ add_custom_command(
 )
 
 add_custom_target(metal_shaders ALL DEPENDS ${METAL_LIB})
+endif()
 
-# Core Apple Silicon engine static library
+# Core engine static library
 add_library(blazingtable_core STATIC
   src/core/raw_loader.mm
   src/core/camera_profiles.cpp
@@ -208,6 +286,8 @@ add_library(blazingtable_core STATIC
   src/core/decisional_crop_styles.cpp
   src/core/xmp_sidecar.cpp
   src/core/sidecar_mode.cpp
+  # P28-B1 — portable platform shims (sha256 / executable path / RSS / RAM / LZ4 / parallel_for)
+  src/platform/platform_compat.cpp
   src/studio/grade_graph.cpp
   src/studio/edit_ledger.cpp
   src/studio/studio_store.cpp
@@ -272,36 +352,55 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "-fno-fast-math"
 )
 # P19 Track C: the inverse-grade solver owns Metal dispatch, so this TU is Objective-C++.
-set_source_files_properties(src/core/diff_grader.cpp PROPERTIES LANGUAGE OBJCXX)
+if(APPLE)
+  set_source_files_properties(src/core/diff_grader.cpp PROPERTIES LANGUAGE OBJCXX)
+endif()
 # PUBLIC: every target that links the core (CLIs, app, tests) must report the SAME
-# version, so the macro travels with the library.
-target_compile_definitions(blazingtable_core PUBLIC BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
-add_dependencies(blazingtable_core metal_shaders)
-
-set(APPLE_FRAMEWORKS
-  "-framework Foundation"
-  "-framework Metal"
-  "-framework MetalPerformanceShaders"
-  "-framework MetalKit"
-  "-framework CoreGraphics"
-  "-framework ImageIO"
-  "-framework CoreImage"
-  "-framework CoreVideo"
-  "-framework CoreML"
-  "-framework Vision" # scene_intel.mm offline cull face/eye detection only; never AI masking
-  "-framework Accelerate"
-  "-framework UniformTypeIdentifiers"
-  "-framework QuartzCore"
-  "-framework AppKit"
+# version, so the macro travels with the library. The backend matrix travels too, so a
+# translation unit can report the variant it was built into without a second header.
+target_compile_definitions(blazingtable_core PUBLIC
+  BLAZINGTABLE_VERSION="${PROJECT_VERSION}"
+  BT_COMPUTE_BACKEND_NAME="${BT_COMPUTE_BACKEND}"
+  BT_DECISION_BACKEND_NAME="${BT_DECISION_BACKEND}"
+  BT_HIP_ARCH_NAME="${BT_HIP_ARCH}"
+  BT_BUILD_GUI_ENABLED=$<BOOL:${BT_BUILD_GUI}>
+  BT_COREML_ENABLED=$<BOOL:${BT_ENABLE_COREML}>
 )
+if(TARGET metal_shaders)
+  add_dependencies(blazingtable_core metal_shaders)
+endif()
 
-target_link_libraries(blazingtable_core PUBLIC
-  blazingtable_libraw
-  turbojpeg
-  z
-  "-lcompression"
-  ${APPLE_FRAMEWORKS}
-)
+if(APPLE)
+  set(APPLE_FRAMEWORKS
+    "-framework Foundation"
+    "-framework Metal"
+    "-framework MetalPerformanceShaders"
+    "-framework MetalKit"
+    "-framework CoreGraphics"
+    "-framework ImageIO"
+    "-framework CoreImage"
+    "-framework CoreVideo"
+    "-framework CoreML"
+    "-framework Vision" # scene_intel.mm offline cull face/eye detection only; never AI masking
+    "-framework Accelerate"
+    "-framework UniformTypeIdentifiers"
+    "-framework QuartzCore"
+    "-framework AppKit"
+  )
+
+  target_link_libraries(blazingtable_core PUBLIC
+    blazingtable_libraw
+    turbojpeg
+    z
+    "-lcompression"
+    ${APPLE_FRAMEWORKS}
+  )
+else()
+  target_link_libraries(blazingtable_core PUBLIC
+    blazingtable_libraw
+    ${BT_LINUX_LIBS}
+  )
+endif()
 
 # ONE binary: `blazingtable` dispatches to render / batch / agent / cull / bench /
 # models / schema / docs. Every adapter links the same core, so there is no second
@@ -325,9 +424,11 @@ target_link_libraries(blazingtable PRIVATE blazingtable_core)
 add_executable(gen_torture_dng bench/gen_torture_dng.cpp)
 target_compile_options(gen_torture_dng PRIVATE -O3)
 
-add_executable(p1_bridge_probe bench/p1_bridge_probe.mm)
-target_compile_options(p1_bridge_probe PRIVATE ${COMMON_FLAGS})
-target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
+if(APPLE)
+  add_executable(p1_bridge_probe bench/p1_bridge_probe.mm)
+  target_compile_options(p1_bridge_probe PRIVATE ${COMMON_FLAGS})
+  target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
+endif()
 
 # Studio Kernel core proofs (hashes, ledger, store CAS, .btgrade boundary)
 add_executable(test_studio_core bench/test_studio_core.cpp)
@@ -342,11 +443,21 @@ target_compile_options(test_studio_capi PRIVATE ${COMMON_FLAGS})
 target_link_libraries(test_studio_capi PRIVATE blazingtable_core)
 
 # Live-drawable probe: ViewOptions must never alter a rendered drawable
-add_executable(test_studio_drawable bench/test_studio_drawable.mm)
-target_compile_options(test_studio_drawable PRIVATE ${COMMON_FLAGS})
-target_link_libraries(test_studio_drawable PRIVATE blazingtable_core)
+if(APPLE)
+  add_executable(test_studio_drawable bench/test_studio_drawable.mm)
+  target_compile_options(test_studio_drawable PRIVATE ${COMMON_FLAGS})
+  target_link_libraries(test_studio_drawable PRIVATE blazingtable_core)
+endif()
 
-# Native Swift + MetalKit GUI + macOS .app bundle
+# Native Swift + MetalKit GUI + macOS .app bundle (BT_BUILD_GUI=ON on Apple only:
+# -DBT_BUILD_GUI=OFF is the Apple CLI variant, one binary and zero SwiftUI target).
+if(BT_BUILD_GUI AND NOT APPLE)
+  message(STATUS "BT_BUILD_GUI=ON has no target on this platform yet: the app bundle is the Apple SwiftUI + MetalKit build")
+endif()
+if(BT_BUILD_GUI AND APPLE AND NOT BT_COMPUTE_BACKEND STREQUAL "METAL")
+  message(STATUS "the app bundle is MetalKit, so BT_COMPUTE_BACKEND=${BT_COMPUTE_BACKEND} builds the CLI only")
+endif()
+if(BT_BUILD_GUI AND APPLE AND BT_COMPUTE_BACKEND STREQUAL "METAL")
 set(APP_BIN    ${CMAKE_BINARY_DIR}/blazingtable-app)
 set(APP_BUNDLE ${CMAKE_BINARY_DIR}/Blazingtable.app)
 set(INFO_PLIST ${CMAKE_BINARY_DIR}/Info.plist)
@@ -403,17 +514,24 @@ add_custom_command(
   COMMENT "Building native Swift + MetalKit Blazingtable.app bundle"
 )
 add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable)
+endif()
 
-# Standard install layout (Homebrew & tarball ready): ONE binary in bin/, the app bundle,
-# the metallib and the model converter script in share/blazingtable.
+# Standard install layout (Homebrew & tarball ready): ONE binary in bin/, the app bundle
+# when that variant builds one, the metallib and the model converter script in share/blazingtable.
 include(GNUInstallDirs)
 install(TARGETS blazingtable
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(FILES ${METAL_LIB} tools/convert_v090_models.py tools/decide_worker.py
+set(BT_SHARE_FILES tools/convert_v090_models.py tools/decide_worker.py)
+if(TARGET metal_shaders)
+  list(INSERT BT_SHARE_FILES 0 ${METAL_LIB})
+endif()
+install(FILES ${BT_SHARE_FILES}
   DESTINATION ${CMAKE_INSTALL_DATADIR}/blazingtable
 )
-install(DIRECTORY ${APP_BUNDLE}
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/blazingtable
-  USE_SOURCE_PERMISSIONS
-)
+if(TARGET blazingtable-app-target)
+  install(DIRECTORY ${APP_BUNDLE}
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/blazingtable
+    USE_SOURCE_PERMISSIONS
+  )
+endif()
