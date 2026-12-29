@@ -371,9 +371,11 @@ class AgentSession:
                 return line
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
+                self._buf.clear()
                 raise TimeoutError("deadline elapsed with a partial line buffered")
             ready, _, _ = select.select([fd], [], [], remaining)
             if not ready:
+                self._buf.clear()
                 raise TimeoutError("deadline elapsed waiting for stdout readability")
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -404,6 +406,7 @@ class AgentSession:
                 if line.strip():
                     break
         except TimeoutError as exc:
+            self._buf.clear()
             raise TimeoutError(f"{method}: {exc} (timeout={timeout:g}s)") from None
         if not line.strip():
             return {"_error": "no response", "stderr": ""}
@@ -411,6 +414,8 @@ class AgentSession:
         # WHY: float that would then need a second pass to catch; it fails here instead.
         try:
             return json.loads(line, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        except json.JSONDecodeError:
+            return {"_error": "invalid JSON response: " + line[:200]}
         except ValueError:
             return {"_error": "non-finite JSON constant in response: " + line[:200]}
 
@@ -609,6 +614,7 @@ def test_selftest_session_framing() -> None:
                 raised = True
             elapsed = time.monotonic() - t0
             stalled = sess.proc.poll() is None
+            buf_after_timeout = len(sess._buf)
         finally:
             sess.close(timeout=1.0)
         check("selftest_session_partial_line_times_out",
@@ -616,6 +622,9 @@ def test_selftest_session_framing() -> None:
               f"raised={raised} elapsed={elapsed:.3f}s timeout=0.3s")
         check("selftest_session_timeout_child_was_stalled", stalled,
               f"stalled_at_timeout={stalled}")
+        check("selftest_session_timeout_clears_partial_buf",
+              buf_after_timeout == 0,
+              f"len(buf)={buf_after_timeout}")
         check("selftest_session_timeout_reaps_child_no_orphan",
               sess.proc.poll() is not None and _child_tree_is_clean(child_pid),
               f"pid={child_pid} poll={sess.proc.poll()}")
@@ -670,6 +679,28 @@ def test_selftest_session_framing() -> None:
         check("selftest_session_eof_reaps_child_no_orphan",
               sess.proc.poll() is not None and _child_tree_is_clean(sess.proc.pid),
               f"pid={sess.proc.pid}")
+        eof_error = str(resp.get("_error", "")) if isinstance(resp, dict) else ""
+        check("selftest_session_truncated_eof_invalid_json",
+              "invalid JSON" in eof_error and "non-finite JSON constant" not in eof_error,
+              eof_error[:200])
+
+    nan_script = ("import sys\n"
+                  "def emit(text):\n"
+                  "    sys.stdout.write(text + '\\n')\n"
+                  "    sys.stdout.flush()\n"
+                  "sys.stdin.readline()\n"
+                  "emit('{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"score\":NaN}}')\n"
+                  "sys.stdin.read()\n")
+    with tempfile.TemporaryDirectory(prefix="bt_p25_nan_") as td:
+        sess = AgentSession(Path(td) / "store", env, argv=_python_child(nan_script))
+        try:
+            nan_resp = sess.call("nan.method", timeout=10.0)
+        finally:
+            sess.close(timeout=5.0)
+        nan_error = str(nan_resp.get("_error", "")) if isinstance(nan_resp, dict) else ""
+        check("selftest_session_nan_reports_nonfinite_constant",
+              "non-finite JSON constant" in nan_error,
+              nan_error[:200])
 
 
 def run_live_soak() -> None:

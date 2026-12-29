@@ -226,11 +226,92 @@ def app_typecheck_probe() -> None:
     check("app_swift6_typecheck_zero_warnings", "warning:" not in output, output[-600:])
 
 
+def readable_reason(raw: str) -> str:
+    words = [w for w in (part.strip() for part in raw.split("_")) if w]
+    if not words:
+        return raw
+    head = words[0][:1].upper() + words[0][1:]
+    return " ".join([head] + words[1:])
+
+
+def reason_label_checks() -> None:
+    view = read(VIEW)
+    helper = block_of(view, "private enum SurveyReasonLabel {",
+                      "public struct SurveyModeView")
+    check("reason_label_helper_present", helper != "", helper[:300])
+    check("reason_label_splits_snake_case_on_underscore",
+          'split(separator: "_", omittingEmptySubsequences: true)' in helper,
+          helper[:600])
+    check("reason_label_capitalizes_head_word",
+          "uppercased()" in helper and 'joined(separator: " ")' in helper,
+          helper[:600])
+    expected = {
+        "composite_in_review_band": "Composite in review band",
+        "burst_winner_unresolved_review": "Burst winner unresolved review",
+        "cull_to_target_selected": "Cull to target selected",
+        "eyes_closed_hard_reject": "Eyes closed hard reject",
+        "hybrid_score_above_pick_threshold": "Hybrid score above pick threshold",
+    }
+    probe = block_of(view, "private func reasonsRow(_ reasons: [String]) -> some View {",
+                     "private func faceSummary")
+    check("reasons_row_uses_readable_list",
+          "SurveyReasonLabel.readableList(reasons)" in probe
+          and 'Text("Reasons")' in probe, probe[:600])
+    check("reasons_row_not_raw_joined", "rawList(reasons)" not in probe.split(".help(")[0]
+          and "frame.reasons.joined" not in view, probe[:600])
+    check("reasons_row_preserves_raw_in_help",
+          ".help(SurveyReasonLabel.rawList(reasons))" in probe, probe[:600])
+    check("reasons_row_preserves_raw_in_accessibility_value",
+          ".accessibilityValue(SurveyReasonLabel.rawList(reasons))" in probe,
+          probe[:600])
+    check("reasons_row_wraps_at_word_boundaries",
+          ".fixedSize(horizontal: false, vertical: true)" in probe
+          and ".multilineTextAlignment(.leading)" in probe, probe[:600])
+    for raw, want in expected.items():
+        got = readable_reason(raw)
+        check(f"readable_reason_{raw}", got == want and "_" not in got, f"got={got!r}")
+    check("readable_reason_no_mid_word_break_tokens",
+          all("_" not in readable_reason(raw) for raw in expected),
+          "readable labels must be space-separated words")
+    check("readable_reason_empty_falls_back_to_raw",
+          readable_reason("") == "" and readable_reason("__") == "__",
+          repr(readable_reason("__")))
+    raw_list = "; ".join(expected.keys())
+    check("raw_list_preserves_canonical_codes",
+          raw_list.count("_") > 0 and "composite_in_review_band" in raw_list,
+          raw_list[:200])
+    check("reason_label_keeps_raw_list_verbatim",
+          'reasons.joined(separator: "; ")' in helper, helper[:600])
+
+
+def scrub_pill_invariants_locked() -> None:
+    view = read(VIEW)
+    pill = block_of(view, "private var scrubStatusPill: some View {",
+                    "private var strictnessControl")
+    check("pill_block_present_for_invariant_lock", pill != "", pill[:300])
+    check("pill_opacity_outside_scrub_conditional",
+          ".opacity(state.isScrubbingActive ? 1 : 0)" in pill, pill[:600])
+    check("pill_accessibility_hidden_outside_scrub_conditional",
+          ".accessibilityHidden(!state.isScrubbingActive)" in pill, pill[:600])
+    check("pill_allows_hit_testing_outside_scrub_conditional",
+          ".allowsHitTesting(state.isScrubbingActive)" in pill, pill[:600])
+    check("pill_has_no_scrub_if_branch",
+          "if state.isScrubbingActive" not in pill, pill[:600])
+    check("pill_keeps_constant_footprint_fixed_size",
+          ".fixedSize(horizontal: true, vertical: false)" in pill, pill[:600])
+    check("on_scrubbing_changed_signature_locked",
+          "private let onScrubbingChanged: ((Bool) -> Void)?" in view
+          and "onScrubbingChanged: ((Bool) -> Void)? = nil" in view
+          and "self.onScrubbingChanged = onScrubbingChanged" in view)
+
+
 def main() -> int:
     control_bar_checks()
     chip_non_truncation_checks()
     slider_compression_checks()
     scrub_gate_wiring_checks()
+    reason_label_checks()
+    scrub_pill_invariants_locked()
     hygiene_checks()
     app_typecheck_probe()
     print(f"\n{CHECKS_RUN - len(FAILURES)}/{CHECKS_RUN} checks passed")

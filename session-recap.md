@@ -48,12 +48,13 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `test_p25_first_cull_determinism.py` 42 passed, `test_p25_survey_reliability.py` 29 checks,
   `test_p25_100arw_soak.py` 62 passed, `test_p25_survey_scrub_gate.py` 33 checks,
   `test_p22_survey_live_wiring.py` 184 checks, `test_p21_survey_ui.py` 92 checks) +
-  `bench-smoke` PASS (render `75.3 ms`, replay `54.2 ms`, scrub p50 `2.23 ms`, export
-  `15.1 ms`). 100-ARW soak telemetry: `cold_start_ms=4988.89`, `warm_infer_count` delta `100`
-  (before 0 / after 100), `model_start_ms=0.0`, `infer_total_ms=25568.466`, pipeline
-  `wall_ms=26350.717`, `photos_per_sec=3.795`, soak wall `26.35 s`, `peak_rss_mb=2743`
-  (bound 12288), `bursts=85`, `burst_winners=85`, flags `review=100`, orphans `[]`, corpus
-  read-only unchanged (before 100 / after 100, no new sidecars).
+  `bench-smoke` PASS (`75.3 / 55.3 / 2.22 / 15.1 ms`). R2 100-ARW soak telemetry:
+  `wall_s=26.16`, `3.823 p/s`, `peak_rss_mb=2742` (bound 12288), `bursts=85`,
+  `burst_winners=85`, flags `review=100`, orphans `[]`, corpus read-only unchanged
+  (before 100 / after 100, no new sidecars). R2 updated
+  `tests/test_p26_survey_control_bar.py` (`pill_layout_footprint_constant_across_scrub`); the
+  2-row resting header tier at `1480 pt` is the intentional constant-footprint trade-off
+  keeping the `Cull to target` slider identity stable during scrubs.
 - **Live `cua-driver` Survey control-bar dogfood (round 1 — FAIL, fixed below):** the built app opened on
   4 read-only `chmod 444` Sony A7 II `.ARW` copies, `Cmd+3` Cull -> `Survey` settled to
   `4 frames · 0P 0R 0X · decisional` + `decisional warm`. At `1480x920 pt` and `1366x920 pt` an
