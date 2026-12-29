@@ -116,6 +116,31 @@ private enum SurveyColorTint {
     }
 }
 
+/// Readable rendering of canonical snake_case cull reason codes for the Triage drawer.
+/// WHY: P27-3 (Cold Review #6) — a raw token such as `composite_in_review_band` has no
+/// WHY: spaces, so the narrow drawer value column broke it mid-word (`..._ban` / dangling
+/// WHY: `d`); splitting on `_` gives SwiftUI word boundaries to wrap at, while the raw
+/// WHY: list stays available verbatim for `help` / accessibility transparency.
+private enum SurveyReasonLabel {
+    static func readable(_ raw: String) -> String {
+        let words = raw
+            .split(separator: "_", omittingEmptySubsequences: true)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard let first = words.first else { return raw }
+        let head = String(first.prefix(1)).uppercased() + String(first.dropFirst())
+        return ([head] + words.dropFirst()).joined(separator: " ")
+    }
+
+    static func readableList(_ reasons: [String]) -> String {
+        reasons.map(readable).joined(separator: "; ")
+    }
+
+    static func rawList(_ reasons: [String]) -> String {
+        reasons.joined(separator: "; ")
+    }
+}
+
 /// Side-by-side burst survey workspace: adaptive 2/3/4-up comparison grid, compact control
 /// bar, keyboard triage dispatcher and telemetry drawer. Embeddable from Wave 2 prototypes
 /// through callbacks without touching `PipeDocument`.
@@ -514,7 +539,7 @@ public struct SurveyModeView: View {
             telemetryRow("ISO", frame.iso > 0 ? "\(frame.iso)" : "—")
             telemetryRow("Burst", frame.isBurstWinner ? "\(frame.burstId) · winner" : frame.burstId)
             if !frame.reasons.isEmpty {
-                telemetryRow("Reasons", frame.reasons.joined(separator: "; "))
+                reasonsRow(frame.reasons)
             }
             if !frame.reviewNotes.isEmpty {
                 telemetryRow("Notes", frame.reviewNotes.joined(separator: "; "))
@@ -533,6 +558,25 @@ public struct SurveyModeView: View {
                 .foregroundStyle(BTTheme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// WHY: P27-3 — reasons render through `SurveyReasonLabel` so they wrap at word
+    /// WHY: boundaries; the exact raw codes ride along in `help` and `accessibilityValue`.
+    private func reasonsRow(_ reasons: [String]) -> some View {
+        HStack(alignment: .top, spacing: BTSpace.sm) {
+            Text("Reasons")
+                .font(BTTheme.fontSection)
+                .foregroundStyle(BTTheme.textMuted)
+                .frame(width: 74, alignment: .leading)
+            Text(SurveyReasonLabel.readableList(reasons))
+                .font(BTTheme.fontNumeric)
+                .foregroundStyle(BTTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .help(SurveyReasonLabel.rawList(reasons))
+                .accessibilityValue(SurveyReasonLabel.rawList(reasons))
             Spacer(minLength: 0)
         }
     }
