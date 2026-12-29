@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKER_PATH = ROOT / "tools" / "decide_worker.py"
 ENGINE_H = ROOT / "src" / "silicon" / "decisional_engine.h"
 ENGINE_MM = ROOT / "src" / "silicon" / "decisional_engine.mm"
+PLATFORM_CPP = ROOT / "src" / "platform" / "platform_compat.cpp"
 MODEL_MANAGER_H = ROOT / "src" / "silicon" / "model_manager.h"
 MODEL_MANAGER_MM = ROOT / "src" / "silicon" / "model_manager.mm"
 MODELS_CLI_MM = ROOT / "src" / "cli" / "models_cli.mm"
@@ -685,7 +686,7 @@ def test_cpp_compile() -> None:
         return
     flags = ["-std=c++17", "-O2", "-fno-fast-math", "-fobjc-arc", "-Wall", "-Wextra",
              "-Wno-unused-parameter", "-I", str(ROOT / "src")]
-    for source in (ENGINE_MM, MODEL_MANAGER_MM, MODELS_CLI_MM):
+    for source in (ENGINE_MM, MODEL_MANAGER_MM, MODELS_CLI_MM, PLATFORM_CPP):
         obj = OUT_DIR / (source.stem + ".o")
         proc = subprocess.run([clang, *flags, "-c", str(source), "-o", str(obj)],
                               capture_output=True, text=True, timeout=300)
@@ -981,7 +982,8 @@ def run_live_cpp_engine_smoke() -> None:
     if build.returncode != 0:
         return
     link = subprocess.run([clang, str(OUT_DIR / "e2e_p21.o"), str(OUT_DIR / "decisional_engine.o"),
-                           str(OUT_DIR / "model_manager.o"), "-framework", "Foundation",
+                           str(OUT_DIR / "model_manager.o"), str(OUT_DIR / "platform_compat.o"),
+                           "-framework", "Foundation", "-lcompression",
                            "-o", str(OUT_DIR / "e2e_p21")],
                           capture_output=True, text=True, timeout=300)
     check("cpp_e2e_links", link.returncode == 0, (link.stderr or "")[-300:])
@@ -1160,7 +1162,8 @@ def run_engine_pipe_probe() -> None:
     if build.returncode != 0:
         return
     link = subprocess.run([clang, str(OUT_DIR / "pipe_probe.o"), str(OUT_DIR / "decisional_engine.o"),
-                           str(OUT_DIR / "model_manager.o"), "-framework", "Foundation",
+                           str(OUT_DIR / "model_manager.o"), str(OUT_DIR / "platform_compat.o"),
+                           "-framework", "Foundation", "-lcompression",
                            "-o", str(OUT_DIR / "pipe_probe")],
                           capture_output=True, text=True, timeout=300)
     check("pipe_probe_links", link.returncode == 0, (link.stderr or "")[-300:])

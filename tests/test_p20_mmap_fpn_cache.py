@@ -1648,8 +1648,16 @@ def build_probe(tmp: Path) -> Path | None:
           (err or out)[-300:] or "no warnings")
     if rc != 0:
         return None
+    platform_obj = tmp / "platform_compat.o"
+    rc, out, err = run([clang, *common, inc, "-c",
+                        str(ROOT / "src/platform/platform_compat.cpp"), "-o", str(platform_obj)],
+                       timeout=300)
+    check("platform_compat_cpp_compiles_clean", rc == 0 and "warning:" not in err,
+          (err or out)[-300:] or "no warnings")
+    if rc != 0:
+        return None
     binary = tmp / "p20_b3_probe"
-    rc, out, err = run([clang, *common, inc, str(probe_cpp), str(obj),
+    rc, out, err = run([clang, *common, inc, str(probe_cpp), str(obj), str(platform_obj),
                         "-lcompression", "-lz", "-o", str(binary)], timeout=300)
     check("probe_compiles_clean", rc == 0 and "warning:" not in err,
           (err or out)[-300:] or "no warnings")
@@ -1840,7 +1848,8 @@ def build_codec_probe(tmp: Path) -> Path | None:
     common = ["-std=c++20", "-O3", "-fno-fast-math", "-Wall", "-Wextra", "-Wno-unused-parameter"]
     objs = []
     for name, src in (("sam31_cache_codec", ROOT / "src" / "silicon" / "sam31_cache_codec.mm"),
-                      ("feature_cache", ROOT / "src" / "silicon" / "feature_cache.mm")):
+                      ("feature_cache", ROOT / "src" / "silicon" / "feature_cache.mm"),
+                      ("platform_compat", ROOT / "src" / "platform" / "platform_compat.cpp")):
         obj = tmp / f"codec_probe_{name}.o"
         rc, out, err = run([clang, *common, "-fobjc-arc", inc, "-c", str(src), "-o", str(obj)],
                            timeout=300)

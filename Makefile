@@ -14,6 +14,10 @@ STACK := bench/stacks/torture_multi_tier.json
 # Every dynamic dependency this list forbids. Checked by `make forbidden-libs`
 # and re-checked from Python in tests/test_p6_independent_blazingtable.py.
 FORBIDDEN := gtk|gdk|cairo|pango|glib|X11|OpenGL|OpenCL|onnx|lensfun|gphoto|flickcurl|colord|libraw|MetalFX
+# Same gate for Linux, expressed against `ldd` sonames. A static libblazingtable_libraw.a never
+# appears in ldd, and the HIP runtime (libamdhip64.so, libhsa-runtime64.so) is the sanctioned
+# AMD compute dependency, so neither matches here.
+FORBIDDEN_LINUX := libgtk|libgdk|libcairo|libpango|libglib|libX11|libGL|libOpenGL|libOpenCL|libonnx|liblensfun|libgphoto|libflickcurl|libcolord|libraw\.so
 LEGACY_FALLBACKS := apple_vision_accurate_ane|metalfx_spatial_hw|metal4_bayer_vst_fp32|metal4_opponent_dwt_fp32|sam21_encoder|nind_rgb|MetalFX
 
 # Two tiers: `check-fast` runs on every PR with no CoreML weights installed;
@@ -65,7 +69,8 @@ PY_SUITES_FAST := \
 	tests/test_p25_survey_scrub_gate.py \
 	tests/test_p26_scene_intel_ordering.py \
 	tests/test_p26_survey_control_bar.py \
-	tests/test_p28_decision_backend.py
+	tests/test_p28_decision_backend.py \
+	tests/test_p28b_b1_platform_cmake.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \
@@ -123,10 +128,12 @@ install-skill:
 	@echo "Installed $(HOME)/.empryo/skills/blazingtable"
 
 forbidden-libs:
-	@missing=0; checked=0; \
+	@if [ "$$(uname -s)" = "Darwin" ]; then scan='otool -L'; pat='$(FORBIDDEN)'; \
+	else scan='ldd'; pat='$(FORBIDDEN_LINUX)'; fi; \
+	missing=0; checked=0; \
 	for b in "$(BUILD)/blazingtable" "$(APP)"; do \
 	  if [ ! -f "$$b" ]; then echo "SKIP $$b (not built)"; missing=1; continue; fi; \
-	  hits=$$(otool -L "$$b" | grep -iE '$(FORBIDDEN)' || true); \
+	  hits=$$($$scan "$$b" 2>/dev/null | grep -iE "$$pat" || true); \
 	  if [ -n "$$hits" ]; then echo "FAIL $$b: forbidden libraries"; echo "$$hits"; exit 1; fi; \
 	  echo "PASS $$b: 0 forbidden libraries"; checked=$$((checked+1)); \
 	done; \
