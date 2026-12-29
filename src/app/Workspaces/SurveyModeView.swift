@@ -186,24 +186,74 @@ public struct SurveyModeView: View {
     }
 
     private var controlBar: some View {
+        ViewThatFits(in: .horizontal) {
+            singleRowControlBar
+            twoRowControlBar
+            scrollableControlBar
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, BTSpace.md)
+        .padding(.vertical, BTSpace.sm)
+        .background(BTTheme.chromeBase)
+    }
+
+    /// Single-row header: every chip label is pinned to its intrinsic width so only the
+    /// cull slider gives way when the AI-paused pill takes the trailing space.
+    private var singleRowControlBar: some View {
         HStack(spacing: BTSpace.md) {
             strictnessControl
             targetControl
             sidecarControl
             Spacer(minLength: BTSpace.sm)
             filterControl
-            if state.isScrubbingActive {
-                DarkroomBadge(
-                    "AI paused · 120 Hz Metal priority",
-                    tint: BTTheme.accentCyan,
-                    icon: "pause.circle.fill"
-                )
-                .transition(.opacity)
+            scrubStatusPill
+        }
+    }
+
+    /// Two-row header used at 1366-1480 pt once the single row — even with a compressed
+    /// slider — cannot hold every chip, so `Review` and `Unresolved` never truncate.
+    private var twoRowControlBar: some View {
+        VStack(alignment: .leading, spacing: BTSpace.xs) {
+            HStack(spacing: BTSpace.md) {
+                strictnessControl
+                targetControl
+                Spacer(minLength: BTSpace.sm)
+                sidecarControl
+            }
+            HStack(spacing: BTSpace.md) {
+                filterControl
+                Spacer(minLength: BTSpace.sm)
+                scrubStatusPill
             }
         }
-        .padding(.horizontal, BTSpace.md)
-        .padding(.vertical, BTSpace.sm)
-        .background(BTTheme.chromeBase)
+    }
+
+    /// Last-resort header for narrower windows: the chips scroll horizontally instead of
+    /// compressing, so their labels stay on one readable line at every window width.
+    private var scrollableControlBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: BTSpace.md) {
+                strictnessControl
+                targetControl
+                sidecarControl
+                filterControl
+                scrubStatusPill
+            }
+        }
+    }
+
+    /// The cooperative scrub-gate pill, shown only while the target slider drag is live.
+    @ViewBuilder
+    private var scrubStatusPill: some View {
+        if state.isScrubbingActive {
+            DarkroomBadge(
+                "AI paused · 120 Hz Metal priority",
+                tint: BTTheme.accentCyan,
+                icon: "pause.circle.fill"
+            )
+            .fixedSize(horizontal: true, vertical: false)
+            .transition(.opacity)
+        }
     }
 
     private var strictnessControl: some View {
@@ -211,10 +261,17 @@ public struct SurveyModeView: View {
             Text("Strictness")
                 .font(BTTheme.fontSection)
                 .foregroundStyle(BTTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             ForEach(SurveyStrictness.allCases) { tier in
-                DarkroomChipButton(title: tier.displayLabel, isActive: state.strictness == tier) {
+                DarkroomChipButton(
+                    title: tier.displayLabel,
+                    isActive: state.strictness == tier,
+                    fixedSizeLabel: true
+                ) {
                     state.strictness = tier
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -246,7 +303,7 @@ public struct SurveyModeView: View {
                     }
                 }
             )
-            .frame(width: 132)
+            .frame(minWidth: 72, idealWidth: 132, maxWidth: 132)
             .controlSize(.mini)
             .tint(BTTheme.accentAmber)
             Text("\(state.targetPercent)% · \(state.keptCountLabel)")
@@ -262,10 +319,17 @@ public struct SurveyModeView: View {
             Text("Sidecar")
                 .font(BTTheme.fontSection)
                 .foregroundStyle(BTTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             ForEach(SurveySidecarMode.allCases) { mode in
-                DarkroomChipButton(title: mode.displayLabel, isActive: state.sidecarMode == mode) {
+                DarkroomChipButton(
+                    title: mode.displayLabel,
+                    isActive: state.sidecarMode == mode,
+                    fixedSizeLabel: true
+                ) {
                     state.sidecarMode = mode
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -273,11 +337,22 @@ public struct SurveyModeView: View {
     private var filterControl: some View {
         HStack(spacing: BTSpace.xs) {
             ForEach(SurveyFilter.allCases) { mode in
-                DarkroomChipButton(title: mode.displayLabel, isActive: state.filter == mode) {
-                    state.filter = mode
-                }
+                surveyFilterChip(mode)
             }
         }
+    }
+
+    /// WHY: P26-2 — `Review` and `Unresolved` collapsed to `Revi...` / `Unre...` under the
+    /// AI-paused pill, so each filter chip pins its single-line label to intrinsic width.
+    private func surveyFilterChip(_ mode: SurveyFilter) -> some View {
+        DarkroomChipButton(
+            title: mode.displayLabel,
+            isActive: state.filter == mode,
+            fixedSizeLabel: true
+        ) {
+            state.filter = mode
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var gridColumns: [GridItem] {
