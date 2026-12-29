@@ -133,6 +133,7 @@ public struct SurveyModeView: View {
     private let onOpenLoupe: (SurveyFrame) -> Void
     private let onCommitTriage: (SurveySessionState) -> Void
     private let onStateChange: ((SurveySessionState) -> Void)?
+    private let onScrubbingChanged: ((Bool) -> Void)?
 
     public init(
         initialState: SurveySessionState = SurveySessionState(),
@@ -140,7 +141,8 @@ public struct SurveyModeView: View {
         onApplyStyle: @escaping (SurveyFrame, String) -> Void = { _, _ in },
         onOpenLoupe: @escaping (SurveyFrame) -> Void = { _ in },
         onCommitTriage: @escaping (SurveySessionState) -> Void = { _ in },
-        onStateChange: ((SurveySessionState) -> Void)? = nil
+        onStateChange: ((SurveySessionState) -> Void)? = nil,
+        onScrubbingChanged: ((Bool) -> Void)? = nil
     ) {
         _state = State(initialValue: initialState)
         _triageBaseline = State(initialValue: initialState.frames)
@@ -149,6 +151,7 @@ public struct SurveyModeView: View {
         self.onOpenLoupe = onOpenLoupe
         self.onCommitTriage = onCommitTriage
         self.onStateChange = onStateChange
+        self.onScrubbingChanged = onScrubbingChanged
     }
 
     public var body: some View {
@@ -171,6 +174,14 @@ public struct SurveyModeView: View {
         .onKeyPress { press in handleKeyPress(press) }
         .task { isKeyFocused = true }
         .onChange(of: state) { _, newState in onStateChange?(newState) }
+        .onDisappear {
+            // WHY: P25-4 — leaving Survey Mode mid-drag must release the scrub gate so a
+            // WHY: mode switch can never strand decisional inference in `.paused`.
+            if state.isScrubbingActive {
+                state.isScrubbingActive = false
+                onScrubbingChanged?(false)
+            }
+        }
         .animation(.easeOut(duration: 0.14), value: state.isScrubbingActive)
     }
 
@@ -221,7 +232,19 @@ public struct SurveyModeView: View {
                     set: { state.targetPercent = Int($0.rounded()) }
                 ),
                 in: Double(SurveySessionState.minTargetPercent)...Double(SurveySessionState.maxTargetPercent),
-                step: 1
+                step: 1,
+                onEditingChanged: { editing in
+                    // WHY: P25-4 — dragging the target slider is a live 120 Hz gesture, so it
+                    // WHY: holds the cooperative scrub gate for the whole drag and releases it
+                    // WHY: on drag end, flipping the decisional badge warm -> paused -> warm.
+                    if editing {
+                        state.isScrubbingActive = true
+                        onScrubbingChanged?(true)
+                    } else {
+                        state.isScrubbingActive = false
+                        onScrubbingChanged?(false)
+                    }
+                }
             )
             .frame(width: 132)
             .controlSize(.mini)
