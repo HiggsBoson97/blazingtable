@@ -32,6 +32,7 @@ import copy
 import json
 import math
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -352,11 +353,36 @@ def error_of(resp: dict) -> dict:
 
 
 class AgentSession:
-    def __init__(self, store_dir: Path, env: dict):
-        argv = wrap_serialized([CLI, "agent", "--serve", "--store", store_dir])
-        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    def __init__(self, store_dir: Path, env: dict, argv: list | None = None):
+        cmd = [str(a) for a in argv] if argv is not None else wrap_serialized(
+            [CLI, "agent", "--serve", "--store", store_dir])
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, env=env, cwd=str(ROOT))
         self.next_id = 0
+        self._buf = bytearray()
+
+    def _read_line(self, fd: int, deadline: float):
+        """Frame one \n-terminated line on the stdout byte buffer; None at EOF."""
+        while True:
+            end = self._buf.find(b"\n")
+            if end >= 0:
+                line = bytes(self._buf[:end])
+                del self._buf[:end + 1]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("deadline elapsed with a partial line buffered")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                raise TimeoutError("deadline elapsed waiting for stdout readability")
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                if self._buf:
+                    line = bytes(self._buf)
+                    self._buf.clear()
+                    return line
+                return None
+            self._buf.extend(chunk)
 
     def call(self, method: str, params: dict | None = None, timeout: float = 120.0) -> dict:
         self.next_id += 1
@@ -364,12 +390,21 @@ class AgentSession:
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(json.dumps(req) + "\n")
         self.proc.stdin.flush()
-        deadline = time.time() + timeout
+        fd = self.proc.stdout.fileno()
+        # WHY: monotonic deadline plus select framing keeps a child that stops emitting
+        # WHY: newlines from hanging the soak forever on a blocking readline().
+        deadline = time.monotonic() + timeout
         line = ""
-        while time.time() < deadline:
-            line = self.proc.stdout.readline()
-            if line.strip():
-                break
+        try:
+            while True:
+                raw = self._read_line(fd, deadline)
+                if raw is None:
+                    break
+                line = raw.decode("utf-8", "replace")
+                if line.strip():
+                    break
+        except TimeoutError as exc:
+            raise TimeoutError(f"{method}: {exc} (timeout={timeout:g}s)") from None
         if not line.strip():
             return {"_error": "no response", "stderr": ""}
         # WHY: strict constants keep a literal NaN/Infinity token from parsing into a
@@ -379,14 +414,14 @@ class AgentSession:
         except ValueError:
             return {"_error": "non-finite JSON constant in response: " + line[:200]}
 
-    def close(self) -> None:
+    def close(self, timeout: float = 30.0) -> None:
         try:
             if self.proc.stdin is not None:
                 self.proc.stdin.close()
         except OSError:
             pass
         try:
-            self.proc.wait(timeout=30)
+            self.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait(timeout=10)
@@ -543,6 +578,100 @@ def test_selftest_serialize_wrap_shape() -> None:
           and ("nice" in text or shutil.which("nice") is None), text[:200])
 
 
+def _python_child(script: str) -> list:
+    return [sys.executable, "-u", "-c", script]
+
+
+def _child_tree_is_clean(root_pid: int) -> bool:
+    rows = parse_ps_rows(subprocess.run(["ps", "-axo", "pid=,ppid=,rss=,command="],
+                                        capture_output=True, text=True).stdout or "")
+    pids, _rss_mb = tree_pids_and_rss(rows, root_pid)
+    return not [p for p in sorted(pids) if pid_alive(p)]
+
+
+def test_selftest_session_framing() -> None:
+    env = os.environ.copy()
+    stall_script = ("import sys, time\n"
+                    "sys.stdout.write('{\"jsonrpc\":\"2.0\",\"id\":1')\n"
+                    "sys.stdout.flush()\n"
+                    "time.sleep(60)\n")
+    with tempfile.TemporaryDirectory(prefix="bt_p25_stall_") as td:
+        sess = AgentSession(Path(td) / "store", env, argv=_python_child(stall_script))
+        child_pid = sess.proc.pid
+        raised = False
+        elapsed = 0.0
+        stalled = False
+        try:
+            t0 = time.monotonic()
+            try:
+                sess.call("stalled.method", timeout=0.3)
+            except TimeoutError:
+                raised = True
+            elapsed = time.monotonic() - t0
+            stalled = sess.proc.poll() is None
+        finally:
+            sess.close(timeout=1.0)
+        check("selftest_session_partial_line_times_out",
+              raised and 0.25 <= elapsed <= 1.5,
+              f"raised={raised} elapsed={elapsed:.3f}s timeout=0.3s")
+        check("selftest_session_timeout_child_was_stalled", stalled,
+              f"stalled_at_timeout={stalled}")
+        check("selftest_session_timeout_reaps_child_no_orphan",
+              sess.proc.poll() is not None and _child_tree_is_clean(child_pid),
+              f"pid={child_pid} poll={sess.proc.poll()}")
+
+    framing_script = ("import sys, time\n"
+                      "def emit(parts):\n"
+                      "    for p in parts:\n"
+                      "        sys.stdout.write(p)\n"
+                      "        sys.stdout.flush()\n"
+                      "        time.sleep(0.05)\n"
+                      "    sys.stdout.write('\\n')\n"
+                      "    sys.stdout.flush()\n"
+                      "emit(['{\"jsonrpc\":\"2.0\",\"id\":1,', '\"result\":{\"ok\":true,',"
+                      " '\"note\":\"split across chunks\"}}'])\n"
+                      "emit(['{\"jsonrpc\":\"2.0\",\"id\":2,',"
+                      " '\"result\":{\"ok\":true,\"items\":3}}'])\n"
+                      "sys.stdin.read()\n")
+    with tempfile.TemporaryDirectory(prefix="bt_p25_framing_") as td:
+        sess = AgentSession(Path(td) / "store", env, argv=_python_child(framing_script))
+        try:
+            r1 = sess.call("first.method", timeout=10.0)
+            r2 = sess.call("second.method", timeout=10.0)
+            residual = len(sess._buf)
+        finally:
+            sess.close(timeout=5.0)
+            orphans_clean = _child_tree_is_clean(sess.proc.pid)
+        check("selftest_session_chunked_line_reassembled",
+              r1.get("id") == 1 and result_of(r1) == {"ok": True, "note": "split across chunks"},
+              json.dumps(r1)[:200])
+        check("selftest_session_second_line_framed",
+              r2.get("id") == 2 and result_of(r2) == {"ok": True, "items": 3}
+              and residual == 0,
+              json.dumps(r2)[:200] + f" residual_bytes={residual}")
+        check("selftest_session_framing_reaps_child_no_orphan",
+              sess.proc.poll() is not None and orphans_clean, f"pid={sess.proc.pid}")
+
+    eof_script = ("import sys\n"
+                  "sys.stdin.readline()\n"
+                  "sys.stdout.write('{\"jsonrpc\":\"2.0\",\"id\":1')\n"
+                  "sys.stdout.flush()\n")
+    with tempfile.TemporaryDirectory(prefix="bt_p25_eof_") as td:
+        sess = AgentSession(Path(td) / "store", env, argv=_python_child(eof_script))
+        t0 = time.monotonic()
+        try:
+            resp = sess.call("eof.method", timeout=30.0)
+            elapsed = time.monotonic() - t0
+        finally:
+            sess.close(timeout=5.0)
+        check("selftest_session_eof_returns_early",
+              isinstance(resp, dict) and "_error" in resp and elapsed < 5.0,
+              f"elapsed={elapsed:.3f}s resp={json.dumps(resp)[:160]}")
+        check("selftest_session_eof_reaps_child_no_orphan",
+              sess.proc.poll() is not None and _child_tree_is_clean(sess.proc.pid),
+              f"pid={sess.proc.pid}")
+
+
 def run_live_soak() -> None:
     """Drive the real 100-frame decisional soak when corpus and weights exist."""
     missing = []
@@ -691,6 +820,7 @@ def main() -> int:
     test_selftest_verify_parser()
     test_selftest_corpus_and_ps()
     test_selftest_serialize_wrap_shape()
+    test_selftest_session_framing()
     run_live_soak()
     print(f"\nP25-3 100-ARW soak: {PASS} passed, {FAIL} failed, {len(SKIPS)} skipped", flush=True)
     if SKIPS:
