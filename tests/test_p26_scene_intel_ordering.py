@@ -226,6 +226,50 @@ void check_transposed_ties() {
   expect(sal_stable && first_sal == "shifted", "three_way_saliency_order_permutation_invariant");
 }
 
+void check_subject_box_guard() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  struct Box4 { float x, y, w, h; };
+  auto fallback = [](const Box4& b, float out[4], bool& has) {
+    has = false;
+    if (p26_ordering::subject_box_usable(b.x, b.y, b.w, b.h)) {
+      has = true;
+      out[0] = std::clamp(b.x, 0.0f, 1.0f);
+      out[1] = std::clamp(1.0f - (b.y + b.h), 0.0f, 1.0f);
+      out[2] = std::clamp(b.w, 0.0f, 1.0f);
+      out[3] = std::clamp(b.h, 0.0f, 1.0f);
+    }
+  };
+  const Box4 bads[] = {
+      Box4{nan, 0.1f, 0.5f, 0.5f}, Box4{inf, 0.1f, 0.5f, 0.5f},
+      Box4{0.1f, nan, 0.5f, 0.5f}, Box4{0.1f, -inf, 0.5f, 0.5f},
+      Box4{0.1f, 0.1f, nan, 0.5f}, Box4{0.1f, 0.1f, inf, 0.5f},
+      Box4{0.1f, 0.1f, 0.5f, nan}, Box4{0.1f, 0.1f, 0.5f, -inf},
+      Box4{0.1f, 0.1f, 0.0f, 0.5f}, Box4{0.1f, 0.1f, 0.5f, 0.0f},
+      Box4{0.1f, 0.1f, -0.5f, 0.5f}, Box4{0.1f, 0.1f, 0.5f, -0.5f},
+  };
+  const char* bad_names[] = {
+      "subject_box_nan_origin_x_rejected", "subject_box_inf_origin_x_rejected",
+      "subject_box_nan_origin_y_rejected", "subject_box_inf_origin_y_rejected",
+      "subject_box_nan_width_rejected", "subject_box_inf_width_rejected",
+      "subject_box_nan_height_rejected", "subject_box_inf_height_rejected",
+      "subject_box_zero_width_rejected", "subject_box_zero_height_rejected",
+      "subject_box_negative_width_rejected", "subject_box_negative_height_rejected",
+  };
+  for (size_t i = 0; i < sizeof(bads) / sizeof(bads[0]); ++i) {
+    float out[4] = {-99.0f, -99.0f, -99.0f, -99.0f};
+    bool has = true;
+    fallback(bads[i], out, has);
+    expect(!has && out[0] == -99.0f && out[1] == -99.0f && out[2] == -99.0f && out[3] == -99.0f,
+           bad_names[i]);
+  }
+  float out[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  bool has = false;
+  fallback(Box4{0.1f, 0.2f, 0.5f, 0.4f}, out, has);
+  expect(has && out[0] == 0.1f && std::isfinite(out[1]) && out[2] == 0.5f && out[3] == 0.4f,
+         "subject_box_finite_box_accepted");
+}
+
 void check_cull_order() {
   const std::vector<ScoredItem> items = mixed_score_items();
   bool irreflexive = true, asymmetric = true, transitive = true;
@@ -284,6 +328,7 @@ int main() {
   check_nan_field("h", &Candidate::h, true);
   check_nan_field("h", &Candidate::h, false);
   check_transposed_ties();
+  check_subject_box_guard();
   check_cull_order();
   return 0;
 }
@@ -501,6 +546,12 @@ def test_source_invariants() -> None:
           "if (a.cull_score != b.cull_score) return a.cull_score > b.cull_score;" not in text)
     check("p26 cull score lane puts finite ahead of non-finite",
           "if (a_finite != b_finite) return a_finite;" in text and "if (!a_finite) return false;" in text)
+    check("p27 subject_box helper checks all four members and positive size",
+          "inline bool subject_box_usable(float x, float y, float w, float h) {" in text
+          and "return std::isfinite(x) && std::isfinite(y) && std::isfinite(w) && std::isfinite(h) && w > 0.0f && h > 0.0f;" in text)
+    check("p27 subject_box fallback routes through the 4-member guard",
+          "if (p26_ordering::subject_box_usable(bb_x, bb_y, sb_w, sb_h)) {" in text
+          and "if (std::isfinite(sb_w) && std::isfinite(sb_h)" not in text)
     check("p26 eye ROI clamps guard a non-finite fallback box",
           "if (std::isfinite(bb_x) && std::isfinite(bb_y) && std::isfinite(bb_w) &&" in text
           and "std::isfinite(bb_h)) {" in text

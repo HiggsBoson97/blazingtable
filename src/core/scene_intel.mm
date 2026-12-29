@@ -55,6 +55,13 @@ inline bool vision_box_rankable(float conf, float x, float y, float w, float h) 
   return std::isfinite(w * h);
 }
 
+// WHY: the subject_box fallback must refuse any box whose origin or size is
+// WHY: not all finite, because std::clamp on a NaN member is undefined and
+// WHY: would otherwise set has_subject_box on a poisoned box.
+inline bool subject_box_usable(float x, float y, float w, float h) {
+  return std::isfinite(x) && std::isfinite(y) && std::isfinite(w) && std::isfinite(h) && w > 0.0f && h > 0.0f;
+}
+
 // WHY: the lookup passes the tuple (confidence, area, -x, -y, width, height) as a
 // WHY: lexicographic comparison, so it is a strict total order over every box the
 // WHY: rankable() gate admits; equal-area transposed boxes (0.2x0.4 vs 0.4x0.2)
@@ -731,7 +738,7 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
         }
         // WHY: Vision's origin is bottom-left, the crop generator wants top-left x,y,w,h.
         const float sb_w = float(bb.size.width), sb_h = float(bb.size.height);
-        if (std::isfinite(sb_w) && std::isfinite(sb_h) && sb_w > 0.0f && sb_h > 0.0f) {
+        if (p26_ordering::subject_box_usable(bb_x, bb_y, sb_w, sb_h)) {
           r.has_subject_box = true;
           r.subject_box[0] = std::clamp(float(bb.origin.x), 0.0f, 1.0f);
           r.subject_box[1] = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 1.0f);
