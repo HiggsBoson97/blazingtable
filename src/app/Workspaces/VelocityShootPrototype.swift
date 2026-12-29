@@ -123,6 +123,10 @@ public struct VelocityShootPrototype: View {
     /// WHY: the last committed triage snapshot is the yardstick for the live pending counter.
     @State private var surveyCommittedFrames: [SurveyFrame] = []
     @State private var surveySeed: Int = 0
+    /// WHY: P24-D1 — the decisional refresh guard lives in one place so body re-evaluations and
+    /// WHY: scrub releases can never retrigger shoot.cull for a shoot that already has scores.
+    @State private var surveyDecisionalRequestedPaths: [String] = []
+    @State private var surveyDecisionalInFlightPaths: [String] = []
 
     public init(doc: PipeDocument) {
         self.doc = doc
@@ -139,21 +143,40 @@ public struct VelocityShootPrototype: View {
                 comparePhotos = []
                 showingFocusCompare = false
             }
+            doc.cancelSurveyDecisionalRefresh()
+            surveyDecisionalRequestedPaths = []
+            surveyDecisionalInFlightPaths = []
             refreshSurveyFramesFromDocument(reset: true)
+            refreshSurveyDecisionalIfNeeded()
         }
         .onAppear {
             // WHY: P23-C — opening the shoot workspace warms hs-decide-1-flash off the main thread; a
             // WHY: missing bundle lands on an honest .notInstalled badge, never a silent fallback.
             doc.warmDecisionalModel()
+            if cullDisplayMode == .survey { refreshSurveyDecisionalIfNeeded() }
         }
         .onChange(of: cullDisplayMode) { _, mode in
             if mode == .survey {
                 // WHY: P23-C — Survey Mode is the decisional surface, so warm the resident helper
                 // WHY: asynchronously here instead of blocking the 120 Hz UI thread.
                 doc.warmDecisionalModel()
+                doc.clearSurveyDecisionalFailure()
+                surveyDecisionalRequestedPaths = []
                 if surveyFrames.isEmpty {
                     refreshSurveyFramesFromDocument(reset: true)
                 }
+                refreshSurveyDecisionalIfNeeded()
+            }
+        }
+        .onChange(of: stage) { _, _ in
+            // WHY: P24-D1 — warm can finish while on Develop, so returning to Cull re-checks.
+            refreshSurveyDecisionalIfNeeded()
+        }
+        .onChange(of: doc.decisionalWarmState) { _, warmState in
+            // WHY: P24-D1 — the cull fires on the warming to warm transition, not on body passes.
+            if warmState == .warm {
+                doc.clearSurveyDecisionalFailure()
+                refreshSurveyDecisionalIfNeeded()
             }
         }
         .onChange(of: flagFilter) { _, newValue in
@@ -173,6 +196,8 @@ public struct VelocityShootPrototype: View {
             // WHY: P22-C — leaving the prototype cancels any live gesture, so the decisional gate must
             // WHY: never stay stuck true with MLX paused behind a view that is gone.
             doc.resetInteractiveScrubbing()
+            // WHY: P24-D1 — leaving the workspace invalidates the survey cull generation.
+            doc.cancelSurveyDecisionalRefresh()
             // WHY: P23-C — leaving the shoot workspace releases the resident MX weights off the main
             // WHY: thread instead of pinning them for the rest of the session.
             doc.releaseDecisionalModel()
@@ -487,9 +512,6 @@ public struct VelocityShootPrototype: View {
     private func cullModeChip(_ mode: VelocityCullDisplayMode) -> some View {
         let active = cullDisplayMode == mode
         return Button {
-            if mode == .survey, surveyFrames.isEmpty {
-                refreshSurveyFramesFromDocument(reset: true)
-            }
             cullDisplayMode = mode
         } label: {
             HStack(spacing: 4) {
@@ -533,7 +555,7 @@ public struct VelocityShootPrototype: View {
         let review = surveyFrames.filter { $0.flag == .review }.count
         let rejects = surveyFrames.filter { $0.flag == .reject }.count
         let pending = surveyPendingCount
-        let decisional = surveyFrames.first?.isDecisional ?? false
+        let decisional = SurveyPhotoBridge.allDecisional(surveyFrames)
         let pendingLabel = pending > 0 ? "\(pending) pending · " : ""
         return "\(surveyFrames.count) frames · \(picks)P \(review)R \(rejects)X · \(pendingLabel)\(decisional ? "decisional" : "telemetry")"
     }
@@ -655,6 +677,53 @@ public struct VelocityShootPrototype: View {
         doc.applySurveyTriage(state)
         surveyFrames = state.frames
         surveyCommittedFrames = state.frames
+    }
+
+    /// WHY: P24-D1 — surveyFrames is the only frame list Survey Mode renders, so a decisional
+    /// WHY: report must land there (with a seed bump) instead of only in the document projection.
+    private func refreshSurveyDecisionalIfNeeded() {
+        guard cullDisplayMode == .survey, stage == .cull else { return }
+        guard doc.decisionalWarmState == .warm else { return }
+        guard !doc.photos.isEmpty, !surveyFrames.isEmpty else { return }
+        guard !SurveyPhotoBridge.allDecisional(surveyFrames) else { return }
+        let paths = doc.photos.map(\.url.path)
+        guard surveyDecisionalRequestedPaths != paths else { return }
+        guard surveyDecisionalInFlightPaths != paths else { return }
+        surveyDecisionalRequestedPaths = paths
+        surveyDecisionalInFlightPaths = paths
+        let captured = surveyFrames
+        let started = doc.refreshSurveyDecisionalFrames(latestFrames: captured, completion: { [self] merged in
+            if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
+            applySurveyDecisionalFrames(merged)
+        }, onFailure: { [self] paused in
+            if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
+            if paused, surveyDecisionalRequestedPaths == paths { surveyDecisionalRequestedPaths = [] }
+        })
+        if !started {
+            if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
+            if surveyDecisionalRequestedPaths == paths { surveyDecisionalRequestedPaths = [] }
+        }
+    }
+
+    /// WHY: P24-D1 — a merged report commits only while it still covers the open shoot paths;
+    /// WHY: a stale or partial payload keeps the honest telemetry frames instead of replacing them.
+    /// WHY: P24-D1 — triage typed into the live session while the cull was in flight must win
+    /// WHY: over both the pre-flight capture and the document projection, so the overlay reads
+    /// WHY: the current surveyFrames at commit time, never the trigger-time snapshot.
+    private func applySurveyDecisionalFrames(_ merged: [SurveyFrame]) {
+        guard !merged.isEmpty else { return }
+        guard SurveyPhotoBridge.isCompleteMergedReport(merged, expectedPaths: doc.photos.map(\.url.path)) else { return }
+        var liveByPath: [String: SurveyFrame] = [:]
+        for frame in surveyFrames where liveByPath[frame.path] == nil { liveByPath[frame.path] = frame }
+        surveyFrames = merged.map { frame in
+            guard let current = liveByPath[frame.path] else { return frame }
+            var overlaid = frame
+            overlaid.flag = current.flag
+            overlaid.starRating = current.starRating
+            overlaid.colorLabel = current.colorLabel
+            return overlaid
+        }
+        surveySeed &+= 1
     }
 
     /// WHY: loupe / crop / style act on one photo, so that frame's triage is flushed and loaded first.

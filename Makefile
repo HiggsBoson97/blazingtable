@@ -57,7 +57,8 @@ PY_SUITES_FAST := \
 	tests/test_p23_theme_scrub_and_scopes.py \
 	tests/test_p24_json_int_and_batch.py \
 	tests/test_p24_residency_and_scrub_sync.py \
-	tests/test_p24_shell_quoted_hints.py
+	tests/test_p24_shell_quoted_hints.py \
+	tests/test_p24_survey_decisional_wiring.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \

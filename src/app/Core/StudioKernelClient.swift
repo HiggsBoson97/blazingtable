@@ -32,6 +32,11 @@ public struct StudioKernelError: Error, Sendable, Equatable, CustomStringConvert
     /// P23-C — the decision model bundle or its MLX runtime is absent (`[MODEL_NOT_INSTALLED]`).
     /// There is no fallback: the caller surfaces the install command instead of pretending to decide.
     public var isModelNotInstalled: Bool { type == "MODEL_NOT_INSTALLED" }
+    /// P24-D1 — `shoot.cull` puts the typed DECISION_PAUSED token in the message while the
+    /// envelope type stays RENDER_FAILED, so the pause is matched on the token, never on type alone.
+    public var isDecisionPaused: Bool {
+        type == "DECISION_PAUSED" || message.contains("DECISION_PAUSED") || message.contains("[DECISION_PAUSED]")
+    }
 
     public var description: String { "\(type): \(message)" }
 
@@ -501,6 +506,14 @@ public final class StudioKernelClient: @unchecked Sendable {
             )
         }
         return root["result"]?.objectValue ?? [:]
+    }
+
+    /// P24-D1 — read-only shoot.cull round trip returning the raw cull-report envelope.
+    /// WHY: the scan never writes a sidecar or rating next to a source RAW, so Survey Mode may
+    /// call it on the live shoot directory without touching the read-only originals.
+    @discardableResult
+    public func shootCull(path: String, decisional: Bool = true) throws -> [String: JSONVal] {
+        try rpc("shoot.cull", ["path": path, "decisional": decisional])
     }
 
     // MARK: Documents & Branches
