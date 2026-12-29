@@ -42,6 +42,72 @@ static constexpr CGBitmapInfo kRgba8BitmapInfo =
     static_cast<CGBitmapInfo>(static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
                               static_cast<uint32_t>(kCGBitmapByteOrder32Big));
 
+/// P26 ordering probe begin: tests/test_p26_scene_intel_ordering.py compiles everything
+/// between these two markers verbatim, so the probe proves the exact code the engine runs.
+namespace p26_ordering {
+
+// WHY: a NaN confidence, origin or size on element 0 would otherwise poison every
+// WHY: later comparison lane, so the caller refuses a candidate whose members are
+// WHY: not all finite (and whose area overflows) before any ranking happens.
+inline bool vision_box_rankable(float conf, float x, float y, float w, float h) {
+  if (!std::isfinite(conf) || !std::isfinite(x) || !std::isfinite(y)) return false;
+  if (!std::isfinite(w) || !std::isfinite(h) || w <= 0.0f || h <= 0.0f) return false;
+  return std::isfinite(w * h);
+}
+
+// WHY: the lookup passes the tuple (confidence, area, -x, -y, width, height) as a
+// WHY: lexicographic comparison, so it is a strict total order over every box the
+// WHY: rankable() gate admits; equal-area transposed boxes (0.2x0.4 vs 0.4x0.2)
+// WHY: therefore still resolve to one fixed winner on the width lane.
+inline bool vision_box_better(float conf, float area, float x, float y, float w, float h,
+                              float best_conf, float best_area, float best_x, float best_y,
+                              float best_w, float best_h) {
+  if (conf != best_conf) return conf > best_conf;
+  if (area != best_area) return area > best_area;
+  if (x != best_x) return x < best_x;
+  if (y != best_y) return y < best_y;
+  if (w != best_w) return w > best_w;
+  if (h != best_h) return h > best_h;
+  return false;
+}
+
+// WHY: saliency ranks the same tuple with area first, because a salient box is
+// WHY: chosen by size before confidence; the width/height lanes keep the order total.
+inline bool vision_saliency_better(float area, float conf, float x, float y, float w, float h,
+                                   float best_area, float best_conf, float best_x,
+                                   float best_y, float best_w, float best_h) {
+  if (area != best_area) return area > best_area;
+  if (conf != best_conf) return conf > best_conf;
+  if (x != best_x) return x < best_x;
+  if (y != best_y) return y < best_y;
+  if (w != best_w) return w > best_w;
+  if (h != best_h) return h > best_h;
+  return false;
+}
+
+// WHY: strong ordering on one score lane: finite scores rank descending ahead of any
+// WHY: non-finite one (NaN or +-Inf), and all non-finite scores compare equal so the
+// WHY: comparator stays a strict weak order instead of tripping std::sort on NaN.
+inline bool cull_score_before(float a, float b) {
+  const bool a_finite = std::isfinite(a);
+  const bool b_finite = std::isfinite(b);
+  if (a_finite != b_finite) return a_finite;
+  if (!a_finite) return false;
+  return a > b;
+}
+
+// WHY: score lane first, path second, so equal, both-NaN and both-Inf pairs still
+// WHY: land in one deterministic report order independent of dispatch completion.
+inline bool cull_item_before(float a_score, const std::string& a_path,
+                             float b_score, const std::string& b_path) {
+  if (cull_score_before(a_score, b_score)) return true;
+  if (cull_score_before(b_score, a_score)) return false;
+  return a_path < b_path;
+}
+
+}  // namespace p26_ordering
+/// P26 ordering probe end.
+
 // "YYYY:MM:DD HH:MM:SS" (EXIF) -> Unix epoch seconds. Returns false if absent.
 static bool parse_exif_datetime(const std::string& s, double& out_epoch) {
   if (s.size() < 19) return false;
@@ -620,41 +686,49 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
         // WHY: subject box and eye ROI a coin flip between faces. Pick the
         // WHY: primary deterministically instead: confidence, then area,
         // WHY: then box position, all independent of Vision's ordering.
-        // WHY: the ranking below is an exact lexicographic tuple
-        // WHY: (confidence, area, -x, -y), a strict total order, so the
-        // WHY: winner is the same no matter what order Vision returns.
+        // WHY: a NaN confidence, origin or size is refused before it can
+        // WHY: poison a lane, and the ranking below is the exact tuple
+        // WHY: (confidence, area, -x, -y, width, height), a strict total
+        // WHY: order, so the winner cannot depend on Vision's ordering.
         VNFaceObservation* primary = nullptr;
         float best_conf = -1.0f;
-         float best_area = -1.0f;
-         CGRect bb = CGRectZero;
-         for (VNFaceObservation* f in faceReq.results) {
+        float best_area = -1.0f;
+        float best_x = 0.0f, best_y = 0.0f, best_w = 0.0f, best_h = 0.0f;
+        for (VNFaceObservation* f in faceReq.results) {
           const CGRect fb = f.boundingBox;  // Vision origin is bottom-left
           const float fw = float(fb.size.width), fh = float(fb.size.height);
-          if (!std::isfinite(fw) || !std::isfinite(fh) || fw <= 0.0f || fh <= 0.0f) continue;
-           const float conf = float(f.confidence);
-           const float area = fw * fh;
-           const bool better =
-               primary == nullptr || conf > best_conf ||
-               (conf == best_conf &&
-                (area > best_area ||
-                 (area == best_area &&
-                  (fb.origin.x < bb.origin.x ||
-                   (fb.origin.x == bb.origin.x && fb.origin.y < bb.origin.y)))));
-           if (better) {
-            primary = f;
-             best_conf = conf;
-             best_area = area;
-             bb = fb;
-           }
+          const float fx = float(fb.origin.x), fy = float(fb.origin.y);
+          const float conf = float(f.confidence);
+          if (!p26_ordering::vision_box_rankable(conf, fx, fy, fw, fh)) continue;
+          const float area = fw * fh;
+          const bool better =
+              primary == nullptr ||
+              p26_ordering::vision_box_better(conf, area, fx, fy, fw, fh, best_conf, best_area,
+                                              best_x, best_y, best_w, best_h);
+          if (!better) continue;
+          primary = f;
+          best_conf = conf;
+          best_area = area;
+          best_x = fx;
+          best_y = fy;
+          best_w = fw;
+          best_h = fh;
         }
-        if (primary == nullptr) {
-          primary = faceReq.results.firstObject;
-          if (primary != nullptr) bb = primary.boundingBox;
+        CGRect bb = CGRectZero;
+        if (primary == nullptr) primary = faceReq.results.firstObject;
+        if (primary != nullptr) bb = primary.boundingBox;
+        // WHY: an all-non-finite face set still falls back to firstObject, whose box
+        // WHY: may be NaN, so the eye ROI keeps its sane defaults rather than clamping
+        // WHY: a non-finite box (std::clamp on NaN is undefined).
+        const float bb_x = float(bb.origin.x), bb_y = float(bb.origin.y);
+        const float bb_w = float(bb.size.width), bb_h = float(bb.size.height);
+        if (std::isfinite(bb_x) && std::isfinite(bb_y) && std::isfinite(bb_w) &&
+            std::isfinite(bb_h)) {
+          eye_roi_x0 = std::clamp(float(bb.origin.x), 0.0f, 0.95f);
+          eye_roi_x1 = std::clamp(float(bb.origin.x + bb.size.width), eye_roi_x0 + 0.05f, 1.0f);
+          eye_roi_y0 = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 0.95f);
+          eye_roi_y1 = std::clamp(float(1.0 - bb.origin.y), eye_roi_y0 + 0.05f, 1.0f);
         }
-        eye_roi_x0 = std::clamp(float(bb.origin.x), 0.0f, 0.95f);
-        eye_roi_x1 = std::clamp(float(bb.origin.x + bb.size.width), eye_roi_x0 + 0.05f, 1.0f);
-        eye_roi_y0 = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 0.95f);
-        eye_roi_y1 = std::clamp(float(1.0 - bb.origin.y), eye_roi_y0 + 0.05f, 1.0f);
         // WHY: Vision's origin is bottom-left, the crop generator wants top-left x,y,w,h.
         const float sb_w = float(bb.size.width), sb_h = float(bb.size.height);
         if (std::isfinite(sb_w) && std::isfinite(sb_h) && sb_w > 0.0f && sb_h > 0.0f) {
@@ -735,30 +809,32 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
             VNSaliencyImageObservation* obs = salReq.results.firstObject;
             // WHY: salientObjects order is not guaranteed either, so an exact
             // WHY: area tie must not let Vision's ordering pick the subject
-             // WHY: box. Largest area wins; ties break on confidence, then
-             // WHY: box position, giving the same box on every pass.
-             float best_area = 0.0f;
-             float best_conf = -1.0f;
-             CGRect best_box = CGRectZero;
-             bool have_best = false;
-             for (VNRectangleObservation* obj in obs.salientObjects ?: @[]) {
+            // WHY: box. Largest area wins; ties break on confidence, then box
+            // WHY: position, then width/height, giving one box on every pass.
+            float best_area = 0.0f;
+            float best_conf = -1.0f;
+            float best_x = 0.0f, best_y = 0.0f, best_w = 0.0f, best_h = 0.0f;
+            CGRect best_box = CGRectZero;
+            bool have_best = false;
+            for (VNRectangleObservation* obj in obs.salientObjects ?: @[]) {
               const CGRect sbb = obj.boundingBox;
               const float sw = float(sbb.size.width), sh = float(sbb.size.height);
-              if (!std::isfinite(sw) || !std::isfinite(sh) || sw <= 0.0f || sh <= 0.0f) continue;
-               const float area = sw * sh;
+              const float sx = float(sbb.origin.x), sy = float(sbb.origin.y);
               const float conf = float(obj.confidence);
+              if (!p26_ordering::vision_box_rankable(conf, sx, sy, sw, sh)) continue;
+              const float area = sw * sh;
               const bool better =
-                  !have_best || area > best_area ||
-                  (area == best_area &&
-                   (conf > best_conf ||
-                    (conf == best_conf &&
-                     (sbb.origin.x < best_box.origin.x ||
-                      (sbb.origin.x == best_box.origin.x &&
-                       sbb.origin.y < best_box.origin.y)))));
+                  !have_best ||
+                  p26_ordering::vision_saliency_better(area, conf, sx, sy, sw, sh, best_area,
+                                                       best_conf, best_x, best_y, best_w, best_h);
               if (!better) continue;
               have_best = true;
               best_area = area;
               best_conf = conf;
+              best_x = sx;
+              best_y = sy;
+              best_w = sw;
+              best_h = sh;
               best_box = sbb;
             }
             if (have_best) {
@@ -1127,11 +1203,11 @@ std::vector<CullResult> cull_images_streaming(const std::vector<std::string>& pa
   const std::vector<std::string> burst_ids = assign_burst_ids(paths);
   for (size_t i = 0; i < results.size(); ++i) results[i].burst_id = burst_ids[i];
 
-  // WHY: equal cull scores must not depend on dispatch completion order,
-  // WHY: so path breaks the tie and the report order is stable pass-to-pass.
+  // WHY: equal cull scores must not depend on dispatch completion order and a
+  // WHY: NaN or +-Inf score must not reach std::sort, so finite scores rank
+  // WHY: first, non-finite scores tie, and path breaks every remaining tie.
   std::sort(results.begin(), results.end(), [](const CullResult& a, const CullResult& b) {
-   if (a.cull_score != b.cull_score) return a.cull_score > b.cull_score;
-   return a.path < b.path;
+    return p26_ordering::cull_item_before(a.cull_score, a.path, b.cull_score, b.path);
   });
   out_total_ms = now_ms() - t0;
   return results;
