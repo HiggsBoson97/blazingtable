@@ -33,6 +33,18 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `tests/test_p24_shell_quoted_hints.py`.
 - **Integration wiring:** Wired all 3 `tests/test_p24_*.py` suites into `Makefile` `PY_SUITES_FAST`
   (38 suites).
+- **Live `hs-decide-1-flash` E2E gate fixes:** the detached gate ran the real one-command install
+  and the real Sony A7 II cull and fixed three defects it surfaced. `as_existing_path()` no longer
+  `weakly_canonical()`s `mlx-venv/bin/python` (the symlink resolved to the base interpreter and
+  dropped `pyvenv.cfg`, so the bootstrap probe and the resident helper ran a Python without `mlx`);
+  `mlx_runtime_packages()`/`mlx_runtime_modules()` now carry `torch` and `torchvision` (transformers 5
+  `AutoProcessor` resolves the Qwen3-VL video sub-processor, which requires `torchvision`, and the
+  helper asks the image processor for torch tensors), with the three assertions that pinned the old
+  five-entry list updated to the seven-entry contract; and `find_decide_worker_script()` also
+  resolves `$HOME/.local/share/blazingtable/decide_worker.py`, so the packaged app (`open -n`, cwd
+  `/`) finds the helper instead of pinning the Survey badge at `decisional not installed`.
+  Open gap recorded in the gate report: no app code path feeds `surveyFrames(fromReportJSON:)`, so the
+  Survey triage drawer still reads `Telemetry Only` even with the model `warm`.
 
 ## P23 Unified Integration (`integ-p23`, closes `#31`, `#32`, `#33`, `#34`)
 
