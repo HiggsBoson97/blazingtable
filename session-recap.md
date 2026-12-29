@@ -4,16 +4,34 @@ Updated at the end of every merged package. It is the one file a new agent reads
 
 ## Current state
 
-- **Engine version:** `0.9.6` (pinned, unchanged on top of `v0.9.6` / `p16` Warm-AI baseline).
-- **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
+- **Engine version:** `0.9.7` (release prep on top of `main @ 7d25684`, wrapping the 13 merged
+  PRs since `v0.9.6` — P16 through P27-A plus the smart adaptive CI gate).
+- **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.7)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p26` (built on `main @ 1d84d79`),
-  merging Issues `#46` (P26-1 scene-intel ordering/NaN hardening), `#47` (P26-2 Survey control-bar
-  chip truncation), `#48` (P26-3 `PipeDocument+Studio.swift` EOF newline) and `#49` (P26-4
-  100-ARW soak deadline-framed RPC reads). Gate verdict: **PASS** after the round-2 P26-2
-  control-bar fix (#47 slider identity swap) — see P26 section.
+- **Branch/worktree for this package:** `issue-56` (built on `main @ 7d25684`), the
+  `v0.9.7` release prep — version parity, `CHANGELOG.md`, Formula URL, package and clean-room
+  verification. Prior package `integ-p26` (Issues `#46`–`#49`) is unchanged below.
+- **Earlier package:** `integ-p26` (built on `main @ 1d84d79`), merging Issues `#46` (P26-1
+  scene-intel ordering/NaN hardening), `#47` (P26-2 Survey control-bar chip truncation), `#48`
+  (P26-3 `PipeDocument+Studio.swift` EOF newline) and `#49` (P26-4 100-ARW soak deadline-framed
+  RPC reads). Gate verdict: **PASS** after the round-2 P26-2 control-bar fix (#47 slider identity
+  swap) — see P26 section.
 
+
+## v0.9.7 Release Prep (`issue-56`, base `main @ 7d25684`)
+
+- **Version parity `0.9.6 -> 0.9.7`:** `CMakeLists.txt`, `src/core/version.h`,
+  `skills/blazingtable/SKILL.md`, `README.md` (engine-version line now summarizes P16–P27-A) and
+  `Formula/blazingtable.rb` (tag archive URL moved to `v0.9.7.tar.gz`; the `sha256` line is
+  dropped here and pinned in the follow-up commit once the tag archive is published).
+- **`CHANGELOG.md` (new):** documents only the 13 verified merged PRs since `v0.9.6` (`#19`
+  P16 through `#55` P27-A).
+- **Verification:** `make build`, `make package`, `make audit` and `make check-fast` (45/45
+  `PY_SUITES_FAST`, `REPO_PARITY failures=0`, `bench-smoke` PASS); the unpacked
+  `dist/blazingtable-v0.9.7-macos-arm64.tar.gz` was checked in a clean temp directory
+  (`version` = `0.9.7`, `otool -L` 0 forbidden libs, 0 absolute local paths, `models verify`
+  exit `4` `MODEL_NOT_INSTALLED`, synthetic DNG render exit `0` with `nan_count == 0`).
 
 ## P26-A Unified Integration (`integ-p26`, closes `#46`, `#47`, `#48`, `#49`)
 
