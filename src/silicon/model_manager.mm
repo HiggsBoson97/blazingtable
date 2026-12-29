@@ -856,26 +856,31 @@ std::string ModelManager::default_models_dir() {
   return "/tmp/blazingtable/models";
 }
 
+/// WHY: never weakly_canonical() a venv's bin/python: it is a symlink to the base interpreter, so
+/// WHY: resolving it drops the sibling pyvenv.cfg and the probe plus the helper lose the venv.
+static std::string as_existing_path(const std::string& p) {
+  std::error_code ec;
+  if (fs::is_regular_file(p, ec)) {
+    const fs::path abs = fs::absolute(p, ec);
+    return fs::path(ec ? fs::path(p) : abs).lexically_normal().string();
+  }
+  return p;
+}
+
 /// Resolves the MLX interpreter that serves hs-decide-1-flash by running
 /// tools/decide_worker.py: $BLAZINGTABLE_DECIDE_PYTHON, else the packaged mlx-venv.
 std::string ModelManager::default_mlx_python() {
   if (const char* env_py = std::getenv("BLAZINGTABLE_DECIDE_PYTHON"); env_py && env_py[0]) {
     std::error_code ec;
-    if (fs::is_regular_file(env_py, ec)) return fs::weakly_canonical(fs::path(env_py), ec).string();
+    if (fs::is_regular_file(env_py, ec)) return as_existing_path(env_py);
     return env_py;
   }
   if (const char* home = std::getenv("HOME"); home && home[0]) {
     std::error_code ec;
     const fs::path candidate = fs::path(home) / ".local" / "share" / "blazingtable" / "mlx-venv" / "bin" / "python";
-    if (fs::is_regular_file(candidate, ec)) return fs::weakly_canonical(candidate, ec).string();
+    if (fs::is_regular_file(candidate, ec)) return as_existing_path(candidate.string());
   }
   return {};
-}
-
-static std::string as_existing_path(const std::string& p) {
-  std::error_code ec;
-  if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(fs::path(p), ec).string();
-  return p;
 }
 
 const std::vector<std::string>& ModelManager::mlx_runtime_modules() {
@@ -916,7 +921,7 @@ std::string ModelManager::resolve_mlx_python(const std::string& explicit_python,
   if (!dir_override.empty()) {
     std::error_code ec;
     const fs::path candidate = fs::path(mlx_venv_dir(dir_override)) / "bin" / "python";
-    if (fs::is_regular_file(candidate, ec)) return fs::weakly_canonical(candidate, ec).string();
+    if (fs::is_regular_file(candidate, ec)) return as_existing_path(candidate.string());
   }
   return default_mlx_python();
 }
