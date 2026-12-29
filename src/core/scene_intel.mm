@@ -615,8 +615,37 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
       if ([handler performRequests:@[ faceReq ] error:&ferr] && faceReq.results.count > 0) {
         r.face_count = int32_t(faceReq.results.count);
         std::vector<float> ears;
-        VNFaceObservation* primary = faceReq.results.firstObject;
-        CGRect bb = primary.boundingBox;  // Vision origin is bottom-left
+        // WHY: Vision does not guarantee result order (equal-confidence faces
+        // WHY: flip pass-to-pass, cold or warm), so firstObject made the
+        // WHY: subject box and eye ROI a coin flip between faces. Pick the
+        // WHY: primary deterministically instead: confidence, then area,
+        // WHY: then box position, all independent of Vision's ordering.
+        VNFaceObservation* primary = nullptr;
+        float best_conf = -1.0f;
+        float best_area = -1.0f;
+        CGRect bb = CGRectZero;
+        for (VNFaceObservation* f in faceReq.results) {
+          const CGRect fb = f.boundingBox;  // Vision origin is bottom-left
+          const float fw = float(fb.size.width), fh = float(fb.size.height);
+          if (!std::isfinite(fw) || !std::isfinite(fh) || fw <= 0.0f || fh <= 0.0f) continue;
+          const float conf = float(f.confidence);
+          const float area = fw * fh;
+          const bool better =
+              primary == nullptr || conf > best_conf + 1e-6f ||
+              (std::fabs(conf - best_conf) <= 1e-6f &&
+               (area > best_area ||
+                (area == best_area &&
+                 (fb.origin.x < bb.origin.x ||
+                  (fb.origin.x == bb.origin.x && fb.origin.y < bb.origin.y)))));
+          if (better) {
+            primary = f;
+            best_conf = conf;
+            best_area = area;
+            bb = fb;
+          }
+        }
+        if (primary == nullptr) primary = faceReq.results.firstObject;
+        if (primary != nullptr && CGRectIsNull(bb)) bb = primary.boundingBox;
         eye_roi_x0 = std::clamp(float(bb.origin.x), 0.0f, 0.95f);
         eye_roi_x1 = std::clamp(float(bb.origin.x + bb.size.width), eye_roi_x0 + 0.05f, 1.0f);
         eye_roi_y0 = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 0.95f);
@@ -699,18 +728,40 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
           NSError* serr = nil;
           if ([hhandler performRequests:@[ salReq ] error:&serr] && salReq.results.count > 0) {
             VNSaliencyImageObservation* obs = salReq.results.firstObject;
-            float best_area = 0.0f;
-            for (VNRectangleObservation* obj in obs.salientObjects ?: @[]) {
+            // WHY: salientObjects order is not guaranteed either, so an exact
+            // WHY: area tie must not let Vision's ordering pick the subject
+             // WHY: box. Largest area wins; ties break on confidence, then
+             // WHY: box position, giving the same box on every pass.
+             float best_area = 0.0f;
+             float best_conf = -1.0f;
+             CGRect best_box = CGRectZero;
+             bool have_best = false;
+             for (VNRectangleObservation* obj in obs.salientObjects ?: @[]) {
               const CGRect sbb = obj.boundingBox;
               const float sw = float(sbb.size.width), sh = float(sbb.size.height);
               if (!std::isfinite(sw) || !std::isfinite(sh) || sw <= 0.0f || sh <= 0.0f) continue;
-              if (sw * sh <= best_area) continue;
-              best_area = sw * sh;
+               const float area = sw * sh;
+              const float conf = float(obj.confidence);
+              const bool better =
+                  !have_best || area > best_area ||
+                  (area == best_area &&
+                   (conf > best_conf ||
+                    (conf == best_conf &&
+                     (sbb.origin.x < best_box.origin.x ||
+                      (sbb.origin.x == best_box.origin.x &&
+                       sbb.origin.y < best_box.origin.y)))));
+              if (!better) continue;
+              have_best = true;
+              best_area = area;
+              best_conf = conf;
+              best_box = sbb;
+            }
+            if (have_best) {
               r.has_subject_box = true;
-              r.subject_box[0] = std::clamp(float(sbb.origin.x), 0.0f, 1.0f);
-              r.subject_box[1] = std::clamp(float(1.0 - (sbb.origin.y + sbb.size.height)), 0.0f, 1.0f);
-              r.subject_box[2] = std::clamp(sw, 0.0f, 1.0f);
-              r.subject_box[3] = std::clamp(sh, 0.0f, 1.0f);
+              r.subject_box[0] = std::clamp(float(best_box.origin.x), 0.0f, 1.0f);
+              r.subject_box[1] = std::clamp(float(1.0 - (best_box.origin.y + best_box.size.height)), 0.0f, 1.0f);
+              r.subject_box[2] = std::clamp(float(best_box.size.width), 0.0f, 1.0f);
+              r.subject_box[3] = std::clamp(float(best_box.size.height), 0.0f, 1.0f);
             }
           }
         }
@@ -1071,8 +1122,11 @@ std::vector<CullResult> cull_images_streaming(const std::vector<std::string>& pa
   const std::vector<std::string> burst_ids = assign_burst_ids(paths);
   for (size_t i = 0; i < results.size(); ++i) results[i].burst_id = burst_ids[i];
 
+  // WHY: equal cull scores must not depend on dispatch completion order,
+  // WHY: so path breaks the tie and the report order is stable pass-to-pass.
   std::sort(results.begin(), results.end(), [](const CullResult& a, const CullResult& b) {
-    return a.cull_score > b.cull_score;
+   if (a.cull_score != b.cull_score) return a.cull_score > b.cull_score;
+   return a.path < b.path;
   });
   out_total_ms = now_ms() - t0;
   return results;
