@@ -1565,16 +1565,39 @@ public struct SurveyDecisionalRefreshGate: Equatable, Sendable {
         return true
     }
 
+    /// WHY: a stale failure must never reach the caller callback, so notification is gated
+    /// WHY: on the exact commit verdict finishFailure returned for this generation.
+    public static func shouldNotifyFailure(committed: Bool) -> Bool { committed }
+
     /// Drop any in-flight completion and forbid it from committing.
+    /// WHY: loaded state describes frames the disappearing view no longer holds, so keeping
+    /// WHY: it would strand a reopened shoot on telemetry_only with no retrigger path.
     public mutating func cancel() {
         generation &+= 1
         inFlightGeneration = nil
         inFlightPaths = []
+        loadedPaths = []
+        failedPaths = []
     }
 
     /// Re-arm a permanently failed set (the operator re-entered Survey Mode / re-warmed the model).
     public mutating func clearFailure() {
         failedPaths = []
     }
+}
+
+/// WHY: per-directory cull envelopes must merge into ONE report before a single reconcile,
+/// WHY: otherwise reconciling each envelope against the whole shoot appends the other
+/// WHY: directories as telemetry copies and duplicates every frame id.
+public func mergeCullReportDatas(_ datas: [Data]) -> Data? {
+    var items: [Any] = []
+    for data in datas {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let dict = object as? [String: Any],
+              let list = dict["items"] as? [Any] else { return nil }
+        items.append(contentsOf: list)
+    }
+    guard let merged = try? JSONSerialization.data(withJSONObject: ["items": items]) else { return nil }
+    return merged
 }
 

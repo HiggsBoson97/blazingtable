@@ -168,6 +168,10 @@ public struct VelocityShootPrototype: View {
                 refreshSurveyDecisionalIfNeeded()
             }
         }
+        .onChange(of: stage) { _, _ in
+            // WHY: P24-D1 — warm can finish while on Develop, so returning to Cull re-checks.
+            refreshSurveyDecisionalIfNeeded()
+        }
         .onChange(of: doc.decisionalWarmState) { _, warmState in
             // WHY: P24-D1 — the cull fires on the warming to warm transition, not on body passes.
             if warmState == .warm {
@@ -551,7 +555,7 @@ public struct VelocityShootPrototype: View {
         let review = surveyFrames.filter { $0.flag == .review }.count
         let rejects = surveyFrames.filter { $0.flag == .reject }.count
         let pending = surveyPendingCount
-        let decisional = surveyFrames.first?.isDecisional ?? false
+        let decisional = SurveyPhotoBridge.allDecisional(surveyFrames)
         let pendingLabel = pending > 0 ? "\(pending) pending · " : ""
         return "\(surveyFrames.count) frames · \(picks)P \(review)R \(rejects)X · \(pendingLabel)\(decisional ? "decisional" : "telemetry")"
     }
@@ -681,20 +685,24 @@ public struct VelocityShootPrototype: View {
         guard cullDisplayMode == .survey, stage == .cull else { return }
         guard doc.decisionalWarmState == .warm else { return }
         guard !doc.photos.isEmpty, !surveyFrames.isEmpty else { return }
-        guard surveyFrames.first?.isDecisional != true else { return }
+        guard !SurveyPhotoBridge.allDecisional(surveyFrames) else { return }
         let paths = doc.photos.map(\.url.path)
         guard surveyDecisionalRequestedPaths != paths else { return }
         guard surveyDecisionalInFlightPaths != paths else { return }
         surveyDecisionalRequestedPaths = paths
         surveyDecisionalInFlightPaths = paths
         let captured = surveyFrames
-        doc.refreshSurveyDecisionalFrames(latestFrames: captured, completion: { [self] merged in
+        let started = doc.refreshSurveyDecisionalFrames(latestFrames: captured, completion: { [self] merged in
             if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
             applySurveyDecisionalFrames(merged)
         }, onFailure: { [self] paused in
             if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
             if paused, surveyDecisionalRequestedPaths == paths { surveyDecisionalRequestedPaths = [] }
         })
+        if !started {
+            if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
+            if surveyDecisionalRequestedPaths == paths { surveyDecisionalRequestedPaths = [] }
+        }
     }
 
     /// WHY: P24-D1 — a merged report commits only while it still covers the open shoot paths;
@@ -704,7 +712,7 @@ public struct VelocityShootPrototype: View {
     /// WHY: the current surveyFrames at commit time, never the trigger-time snapshot.
     private func applySurveyDecisionalFrames(_ merged: [SurveyFrame]) {
         guard !merged.isEmpty else { return }
-        guard Set(merged.map(\.path)) == Set(doc.photos.map(\.url.path)) else { return }
+        guard SurveyPhotoBridge.isCompleteMergedReport(merged, expectedPaths: doc.photos.map(\.url.path)) else { return }
         var liveByPath: [String: SurveyFrame] = [:]
         for frame in surveyFrames where liveByPath[frame.path] == nil { liveByPath[frame.path] = frame }
         surveyFrames = merged.map { frame in

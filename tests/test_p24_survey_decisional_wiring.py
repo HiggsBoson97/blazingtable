@@ -15,6 +15,10 @@ Contract proofs:
     stale path sets are ignored, duplicate triggers are blocked, paused failures stay
     retryable, permanent failures block until cleared, and empty or telemetry payloads
     leave honest telemetry-only frames.
+  * Round 2 (cold-review FAIL on the first commit): multi-directory envelopes merge
+    into one report before a single reconcile so frame ids stay unique, stale failure
+    generations never reach the callback, cancel clears loaded state so a reopened
+    shoot re-culls, and a partial report never reads as fully decisional.
   * src/app typechecks under Swift 6 with zero warnings or errors.
 """
 from __future__ import annotations
@@ -97,18 +101,20 @@ def document_source_checks() -> None:
     check("doc_refresh_block_present", refresh != "")
     check("doc_refresh_off_main_detached_cull",
           ordered(refresh, [
-              "guard decisionalWarmState == .warm else { return }",
-              "guard let generation = surveyDecisionalGate.begin(paths: paths) else { return }",
+              "guard decisionalWarmState == .warm else { return false }",
+              "guard let generation = surveyDecisionalGate.begin(paths: paths) else { return false }",
               "Task.detached(priority: .utility)",
               "studio.shootCull(path: directory, decisional: true)",
-              "surveyFrames(fromReportJSON: data)",
+              "mergeCullReportDatas(outcome.reports)",
+              "surveyFrames(fromReportJSON: mergedData)",
               "finishSuccess(generation: generation",
               "completion?(merged)",
           ]), refresh[:600])
     check("doc_refresh_failure_path",
           ordered(refresh, [
               "if outcome.failed {",
-              "finishFailure(generation: generation, paths: paths, paused: outcome.paused",
+              "let committed = surveyDecisionalGate.finishFailure(generation: generation, paths: paths, paused: outcome.paused",
+              "SurveyDecisionalRefreshGate.shouldNotifyFailure(committed: committed)",
               "onFailure?(outcome.paused)",
           ]))
     check("doc_refresh_never_calls_wire_token_directly",
@@ -123,10 +129,12 @@ def document_source_checks() -> None:
           and "surveyDecisionalGate.clearFailure()" in studio)
     check("surveyframes_from_report_defined_and_called",
           "public func surveyFrames(fromReportJSON data: Data)" in workflow
-          and "surveyFrames(fromReportJSON: data)" in studio)
+          and "surveyFrames(fromReportJSON: mergedData)" in studio
+          and "mergeCullReportDatas(outcome.reports)" in studio)
     reconcile = block_of(workflow, "public static func reconcile(report:", "/// P21 SURVEY BRIDGE END")
     check("reconcile_preserves_live_only_frames",
-          "reportPaths.insert(decoded.path)" in reconcile
+          "seenPaths.insert(decoded.path)" in reconcile
+          and "deduplicatedReport(report)" in reconcile
           and "mergedFrames.append(frame)" in reconcile
           and "merged.flag = current.flag" in reconcile
           and "merged.starRating = current.starRating" in reconcile
@@ -134,6 +142,16 @@ def document_source_checks() -> None:
           reconcile[:400])
 
 
+    check("doc_refresh_serialization_failure_fails_closed",
+          "datas.append(try JSONSerialization.data(withJSONObject: envelope))" in studio
+          and "return (datas, false, true)" in studio)
+    check("doc_refresh_returns_started_flag",
+          "@discardableResult" in studio
+          and "public func refreshSurveyDecisionalFrames(latestFrames: [SurveyFrame]? = nil, completion: (@MainActor ([SurveyFrame]) -> Void)? = nil, onFailure: (@MainActor (Bool) -> Void)? = nil) -> Bool {" in studio
+          and refresh.count("return false") >= 4 and "return true" in refresh)
+    check("reconcile_dedup_prefers_decisional",
+          "public static func deduplicatedReport(_ report: [SurveyFrame]) -> [SurveyFrame]" in workflow
+          and "frame.isDecisional && !existing.isDecisional" in workflow)
 def prototype_source_checks() -> None:
     proto = read(PROTO)
     helper = block_of(proto, "private func refreshSurveyDecisionalIfNeeded()", "private func openSurveyLoupe")
@@ -141,14 +159,16 @@ def prototype_source_checks() -> None:
     check("proto_refresh_guards",
           ordered(helper, [
               "guard doc.decisionalWarmState == .warm else { return }",
-              "guard surveyFrames.first?.isDecisional != true else { return }",
+              "guard !SurveyPhotoBridge.allDecisional(surveyFrames) else { return }",
               "guard surveyDecisionalRequestedPaths != paths else { return }",
               "guard surveyDecisionalInFlightPaths != paths else { return }",
-              "doc.refreshSurveyDecisionalFrames(latestFrames: captured",
+              "let started = doc.refreshSurveyDecisionalFrames(latestFrames: captured",
               "onFailure:",
+              "if !started {",
           ]), helper[:700])
     check("proto_apply_overlays_live_session_triage",
           ordered(block_of(proto, "private func applySurveyDecisionalFrames", "private func openSurveyLoupe"), [
+              "SurveyPhotoBridge.isCompleteMergedReport(merged, expectedPaths: doc.photos.map(\\.url.path))",
               "for frame in surveyFrames where liveByPath[frame.path] == nil",
               "surveyFrames = merged.map { frame in",
               "overlaid.flag = current.flag",
@@ -179,6 +199,15 @@ def prototype_source_checks() -> None:
           and "@State private var surveyDecisionalInFlightPaths: [String] = []" in proto)
 
 
+    check("proto_summary_uses_all_decisional",
+          "SurveyPhotoBridge.allDecisional(surveyFrames)" in proto
+          and "surveyFrames.first?.isDecisional" not in proto)
+    stage_block = block_of(proto, ".onChange(of: stage)", ".onChange(of: doc.decisionalWarmState)")
+    check("proto_stage_transition_triggers_refresh",
+          "refreshSurveyDecisionalIfNeeded()" in stage_block, stage_block[:300])
+    check("proto_not_started_clears_dedup_state",
+          "if !started {" in proto
+          and "surveyDecisionalRequestedPaths = []" in proto)
 def gate_source_checks() -> None:
     models = read(MODELS)
     check("gate_struct_present", "public struct SurveyDecisionalRefreshGate: Equatable, Sendable" in models)
@@ -186,7 +215,8 @@ def gate_source_checks() -> None:
           "public private(set) var generation: UInt64 = 0" in models
           and models.count("generation &+= 1") >= 2)
     for token in ["finishSuccess(generation: UInt64", "finishFailure(generation: UInt64",
-                  "hasDecisional: Bool", "paused: Bool", "func cancel()", "func clearFailure()"]:
+                  "hasDecisional: Bool", "paused: Bool", "func cancel()", "func clearFailure()",
+                    "loadedPaths = []", "shouldNotifyFailure(committed: Bool)", "mergeCullReportDatas"]:
         check("gate_token_" + token.split("(")[0], token in models)
 
 
@@ -356,6 +386,66 @@ expect("gate_current_failure_recorded",
        g8.finishFailure(generation: gf2 ?? 0, paths: ["/shoot/B.arw"], paused: false, currentPaths: ["/shoot/B.arw"])
            && g8.failedPaths == ["/shoot/B.arw"])
 
+
+let liveA2 = SurveyPhotoBridge.frame(path: "/shoot/dir1/A.arw", fileName: "A.arw", pickFlag: "pick", cullScore: 10, focusSharpness: 5, eyesOpen: true, rating: 2, colorLabel: .yellow)
+let liveB2 = SurveyPhotoBridge.frame(path: "/shoot/dir1/B.arw", fileName: "B.arw", pickFlag: "review", cullScore: 20, focusSharpness: 6, eyesOpen: true, rating: 1, colorLabel: .blue)
+let liveC2 = SurveyPhotoBridge.frame(path: "/shoot/dir2/C.arw", fileName: "C.arw", pickFlag: "unflagged", cullScore: 30, focusSharpness: 7, eyesOpen: true, rating: 0, colorLabel: .none)
+let live3 = [liveA2, liveB2, liveC2]
+let teleA2 = SurveyFrame(path: "/shoot/dir1/A.arw", decisionMode: SurveyDecisionMode.telemetryOnly, flag: .unflagged)
+let hybA2 = SurveyFrame(path: "/shoot/dir1/A.arw", keeperScore1to10: 8, decisionMode: SurveyDecisionMode.hybrid)
+let dedup1 = SurveyPhotoBridge.reconcile(report: [teleA2, hybA2], over: [liveA2])
+expect("repro_dup_telemetry_then_decisional", dedup1.count == 1 && dedup1.first?.isDecisional == true && dedup1.first?.flag == .pick, String(describing: dedup1.count))
+let dedup2 = SurveyPhotoBridge.reconcile(report: [hybA2, teleA2], over: [liveA2])
+expect("repro_dup_decisional_then_telemetry", dedup2.count == 1 && dedup2.first?.isDecisional == true && close(dedup2.first?.keeperScore1to10, 8))
+let dedupSame = SurveyPhotoBridge.reconcile(report: [hybA2, hybA2], over: [liveA2])
+expect("repro_dup_same_mode_once", dedupSame.count == 1 && dedupSame.first?.isDecisional == true)
+let dir1JSON = """
+{"items":[{"path":"/shoot/dir1/A.arw","decision_mode":"hybrid_decisional","keeper_score_1to10":8,"flag":"reject"},{"path":"/shoot/dir1/B.arw","decision_mode":"hybrid_decisional","keeper_score_1to10":6,"flag":"pick"}]}
+"""
+let dir2JSON = """
+{"items":[{"path":"/shoot/dir2/C.arw","decision_mode":"hybrid_decisional","keeper_score_1to10":5,"flag":"review"}]}
+"""
+let mergedData = mergeCullReportDatas([Data(dir1JSON.utf8), Data(dir2JSON.utf8)])
+let mergedReport = mergedData.flatMap { try? decodeCullReportJSON($0) } ?? []
+let merged3 = SurveyPhotoBridge.reconcile(report: mergedReport, over: live3)
+expect("repro_multidir_count_unique", merged3.count == 3 && Set(merged3.map(\.id)).count == 3, String(describing: merged3.map(\.id)))
+expect("repro_multidir_all_hybrid", merged3.allSatisfy(\.isDecisional) && SurveyPhotoBridge.allDecisional(merged3))
+expect("repro_multidir_live_triage_kept", merged3.first(where: { $0.path.hasSuffix("A.arw") })?.flag == .pick && merged3.first(where: { $0.path.hasSuffix("B.arw") })?.flag == .review)
+expect("merge_empty_inputs", mergeCullReportDatas([]) != nil && ((try? decodeCullReportJSON(mergeCullReportDatas([]) ?? Data()))?.count ?? -1) == 0)
+expect("merge_rejects_malformed", mergeCullReportDatas([Data("{}".utf8)]) == nil)
+expect("partial_report_not_all_decisional", !SurveyPhotoBridge.allDecisional([hybA2, teleA2]) && !SurveyPhotoBridge.allDecisional([]) && SurveyPhotoBridge.allDecisional([hybA2]))
+expect("complete_report_requires_unique_count", SurveyPhotoBridge.isCompleteMergedReport(merged3, expectedPaths: live3.map(\.path)) && !SurveyPhotoBridge.isCompleteMergedReport(merged3 + [liveA2], expectedPaths: live3.map(\.path)) && !SurveyPhotoBridge.isCompleteMergedReport([hybA2, hybA2], expectedPaths: ["/shoot/dir1/A.arw"]))
+
+var g9 = SurveyDecisionalRefreshGate()
+let g9a = g9.begin(paths: pathsAB)
+let g9b = g9.begin(paths: ["/shoot/dir1/A.arw"])
+var notified: [Bool] = []
+let staleCommitted = g9.finishFailure(generation: g9a ?? 0, paths: pathsAB, paused: false, currentPaths: ["/shoot/dir1/A.arw"])
+if SurveyDecisionalRefreshGate.shouldNotifyFailure(committed: staleCommitted) { notified.append(false) }
+expect("stale_failure_suppressed", staleCommitted == false && notified.isEmpty && g9.inFlightGeneration == g9b && g9.inFlightPaths == ["/shoot/dir1/A.arw"] && g9.failedPaths.isEmpty)
+let liveCommitted = g9.finishFailure(generation: g9b ?? 0, paths: ["/shoot/dir1/A.arw"], paused: true, currentPaths: ["/shoot/dir1/A.arw"])
+if SurveyDecisionalRefreshGate.shouldNotifyFailure(committed: liveCommitted) { notified.append(true) }
+expect("current_failure_notifies", liveCommitted && notified == [true] && g9.failedPaths.isEmpty && !g9.isInFlight)
+
+var g10 = SurveyDecisionalRefreshGate()
+let g10a = g10.begin(paths: pathsAB)
+_ = g10.finishSuccess(generation: g10a ?? 0, paths: pathsAB, currentPaths: pathsAB, hasDecisional: true)
+g10.cancel()
+expect("cancel_clears_loaded_rebegin", g10.loadedPaths.isEmpty && g10.begin(paths: pathsAB) != nil)
+
+var g11 = SurveyDecisionalRefreshGate()
+let g11a = g11.begin(paths: pathsAB)
+g11.cancel()
+let g11b = g11.begin(paths: ["/shoot/C.arw"])
+g11.cancel()
+let g11c = g11.begin(paths: pathsAB)
+expect("aba_recovery_after_cancel", g11a != nil && g11b != nil && g11c != nil && g11.loadedPaths.isEmpty)
+
+var g12 = SurveyDecisionalRefreshGate()
+let g12a = g12.begin(paths: pathsAB)
+_ = g12.finishSuccess(generation: g12a ?? 0, paths: pathsAB, currentPaths: pathsAB, hasDecisional: true)
+expect("loaded_survives_no_cancel", g12.loadedPaths == pathsAB)
+
 let payload: [String: Any] = ["checks": checks, "notes": notes]
 if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
    let text = String(data: data, encoding: .utf8) {
@@ -387,6 +477,20 @@ EXPECTED_BEHAVIOR = [
     "gate_telemetry_success_not_loaded",
     "gate_stale_failure_ignored",
     "gate_current_failure_recorded",
+    "repro_dup_telemetry_then_decisional",
+    "repro_dup_decisional_then_telemetry",
+    "repro_dup_same_mode_once",
+    "repro_multidir_count_unique",
+    "repro_multidir_all_hybrid",
+    "repro_multidir_live_triage_kept",
+    "merge_empty_inputs",
+    "merge_rejects_malformed",
+    "partial_report_not_all_decisional",
+    "complete_report_requires_unique_count",
+    "stale_failure_suppressed",
+    "current_failure_notifies",
+    "cancel_clears_loaded_rebegin",
+    "aba_recovery_after_cancel",
 ]
 
 

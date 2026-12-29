@@ -598,12 +598,13 @@ extension PipeDocument {
     /// WHY: the RPC blocks on Vision telemetry plus the resident MLX batch, so it must never run on
     /// WHY: the 120 Hz UI thread; on any error the honest telemetry_only frames stay untouched and
     /// WHY: nothing fabricates a keeper/blur/under score the helper never produced.
-    public func refreshSurveyDecisionalFrames(latestFrames: [SurveyFrame]? = nil, completion: (@MainActor ([SurveyFrame]) -> Void)? = nil, onFailure: (@MainActor (Bool) -> Void)? = nil) {
-        guard let studio else { return }
-        guard decisionalWarmState == .warm else { return }
+    @discardableResult
+    public func refreshSurveyDecisionalFrames(latestFrames: [SurveyFrame]? = nil, completion: (@MainActor ([SurveyFrame]) -> Void)? = nil, onFailure: (@MainActor (Bool) -> Void)? = nil) -> Bool {
+        guard let studio else { return false }
+        guard decisionalWarmState == .warm else { return false }
         let paths = photos.map(\.url.path)
-        guard !paths.isEmpty else { return }
-        guard let generation = surveyDecisionalGate.begin(paths: paths) else { return }
+        guard !paths.isEmpty else { return false }
+        guard let generation = surveyDecisionalGate.begin(paths: paths) else { return false }
         let directories = Array(Set(paths.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path })).sorted()
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -613,8 +614,10 @@ extension PipeDocument {
                     do {
                         let result = try studio.shootCull(path: directory, decisional: true)
                         let envelope = JSONVal.object(result).toFoundationObject()
-                        if let data = try? JSONSerialization.data(withJSONObject: envelope) {
-                            datas.append(data)
+                        do {
+                            datas.append(try JSONSerialization.data(withJSONObject: envelope))
+                        } catch {
+                            return (datas, false, true)
                         }
                     } catch let error as StudioKernelError {
                         return (datas, error.isDecisionPaused, true)
@@ -626,15 +629,21 @@ extension PipeDocument {
             }.value
             let currentPaths = photos.map(\.url.path)
             if outcome.failed {
-                surveyDecisionalGate.finishFailure(generation: generation, paths: paths, paused: outcome.paused, currentPaths: currentPaths)
-                onFailure?(outcome.paused)
+                let committed = surveyDecisionalGate.finishFailure(generation: generation, paths: paths, paused: outcome.paused, currentPaths: currentPaths)
+                if SurveyDecisionalRefreshGate.shouldNotifyFailure(committed: committed) {
+                    onFailure?(outcome.paused)
+                }
+                return
+            }
+            guard let mergedData = mergeCullReportDatas(outcome.reports) else {
+                let committed = surveyDecisionalGate.finishFailure(generation: generation, paths: paths, paused: false, currentPaths: currentPaths)
+                if SurveyDecisionalRefreshGate.shouldNotifyFailure(committed: committed) {
+                    onFailure?(false)
+                }
                 return
             }
             let currentSet = Set(currentPaths)
-            var decoded: [SurveyFrame] = []
-            for data in outcome.reports {
-                decoded.append(contentsOf: surveyFrames(fromReportJSON: data).filter { currentSet.contains($0.path) })
-            }
+            let decoded = surveyFrames(fromReportJSON: mergedData).filter { currentSet.contains($0.path) }
             let hasDecisional = decoded.contains(where: \.isDecisional)
             guard surveyDecisionalGate.finishSuccess(generation: generation, paths: paths, currentPaths: currentPaths, hasDecisional: hasDecisional) else { return }
             let sessionFrames = latestFrames ?? surveyFramesFromPhotos()
@@ -642,6 +651,7 @@ extension PipeDocument {
             let merged = SurveyPhotoBridge.reconcile(report: decoded, over: triageSource)
             completion?(merged)
         }
+        return true
     }
 
     /// P24-D1 — invalidates any in-flight survey decisional cull so a stale response never commits.
