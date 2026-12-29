@@ -582,9 +582,16 @@ def scrub_gate_checks():
     check("prototype_disappear_resets_gate",
           ".onDisappear {" in proto and "doc.resetInteractiveScrubbing()" in proto)
     view = read(SURVEY_VIEW)
-    check("survey_view_has_no_dead_scrub_gate_claim",
-          "onScrubbingChanged" not in view and "onScrubbingChanged" not in proto,
-          "unused survey scrubbing callback")
+    # WHY: P25-4 — the Survey target slider now drives the cooperative scrub gate, so the
+    # WHY: callback must be live in both files instead of the retired dead-callback ban.
+    check("survey_view_wires_live_scrub_gate",
+          "onScrubbingChanged: ((Bool) -> Void)? = nil" in view
+          and "state.isScrubbingActive = true" in view
+          and "onScrubbingChanged?(true)" in view
+          and "onScrubbingChanged?(false)" in view
+          and "onScrubbingChanged: { active in handleSurveyScrubbing(active) }" in proto
+          and "survey-target-slider" in proto,
+          "survey target slider must drive the scrub gate")
 
 
 def async_drawable_checks():
