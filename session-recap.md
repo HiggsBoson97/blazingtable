@@ -10,10 +10,11 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
 - **Branch/worktree for this package:** `integ-p24` (built on `main @ 6ce3019`, post-PR `#35`),
   merging Issues `#36` (P24-1 exact-integer JSON index guard in `batch_infer`), `#37` (P24-2
-  decisional residency scrub badge sync + warm/evict lifecycle guard) and `#38` (P24-3 POSIX
-  shell-quote of display-only install hints).
+  decisional residency scrub badge sync + warm/evict lifecycle guard), `#38` (P24-3 POSIX
+  shell-quote of display-only install hints) and `#39` (P24-D1 live Survey Mode decisional
+  wiring: off-main `shoot.cull {decisional: true}` feeding `surveyFrames(fromReportJSON:)`).
 
-## P24 Unified Integration (`integ-p24`, closes `#36`, `#37`, `#38`)
+## P24 Unified Integration (`integ-p24`, closes `#36`, `#37`, `#38`, `#39`)
 
 - **P24-1 — Exact-integer JSON index guard in `batch_infer` (`#36`):** `src/core/json.h` adds
   `try_get_exact_i32()`, so `DecisionalEngine.batch_infer` rejects non-integer `index` echoes
@@ -31,8 +32,13 @@ Updated at the end of every merged package. It is the one file a new agent reads
   display-only `install_cmd` / `venv_bootstrap_cmd` hints, so an echoed hint never expands or
   executes and still round-trips through `shlex.split`. Tests:
   `tests/test_p24_shell_quoted_hints.py`.
-- **Integration wiring:** Wired all 3 `tests/test_p24_*.py` suites into `Makefile` `PY_SUITES_FAST`
-  (38 suites).
+- **P24-4 — Live Survey Mode decisional wiring (`#39`, P24-D1):** the R1 gap is closed — the app now
+  runs the off-main `shoot.cull {decisional: true}` RPC and feeds `surveyFrames(fromReportJSON:)`,
+  with multi-directory report dedup, stale-failure gating and generation-scoped cancel reset, so
+  leaving and re-entering Survey never strands on `Telemetry Only` or spins. Tests:
+  `tests/test_p24_survey_decisional_wiring.py` (84 checks, 0 failed).
+- **Integration wiring:** Wired all 4 `tests/test_p24_*.py` suites into `Makefile` `PY_SUITES_FAST`
+  (39 suites).
 - **Live `hs-decide-1-flash` E2E gate fixes:** the detached gate ran the real one-command install
   and the real Sony A7 II cull and fixed three defects it surfaced. `as_existing_path()` no longer
   `weakly_canonical()`s `mlx-venv/bin/python` (the symlink resolved to the base interpreter and
@@ -43,8 +49,11 @@ Updated at the end of every merged package. It is the one file a new agent reads
   five-entry list updated to the seven-entry contract; and `find_decide_worker_script()` also
   resolves `$HOME/.local/share/blazingtable/decide_worker.py`, so the packaged app (`open -n`, cwd
   `/`) finds the helper instead of pinning the Survey badge at `decisional not installed`.
-  Open gap recorded in the gate report: no app code path feeds `surveyFrames(fromReportJSON:)`, so the
-  Survey triage drawer still reads `Telemetry Only` even with the model `warm`.
+  Verified live in the Round 2 gate (4 read-only Sony A7 II frames): Survey shows `4 frames ·
+  0P 0R 0X · decisional`, badge `decisional warm`, drawer `Hybrid Decisional` with real
+  `hs-decide-1-flash` numbers (`Keeper 5.5 / 10`, `Blur risk 0.29`, `Underexp. 0.29` — no dashes),
+  and re-entry after Develop/Loupe keeps the same readout without spinning or relapsing to
+  `Telemetry Only`.
 
 ## P23 Unified Integration (`integ-p23`, closes `#31`, `#32`, `#33`, `#34`)
 
