@@ -280,6 +280,80 @@ public struct OpticalSlider: View {
     }
 }
 
+/// MARK: - Scope Pill Switcher (single-line, narrow-safe)
+
+/// Pill tab switcher shared by the live and GPU scope headers (`LiveScopeView`,
+/// `ProScopesView`). Every pill keeps its intrinsic width (`lineLimit(1)` plus
+/// `fixedSize`) so a narrow `Cull > Loupe` sidebar can never break a label mid-word;
+/// when the available width is too small for the whole set, `ViewThatFits` falls back to
+/// a horizontally scrollable row instead of squeezing the labels.
+struct ScopePillSwitcher<Mode: Hashable>: View {
+    let modes: [Mode]
+    let selection: Mode
+    let label: (Mode) -> String
+    let help: (Mode) -> String
+    let font: (Bool) -> Font
+    let horizontalPadding: CGFloat
+    let verticalPadding: CGFloat
+    let onSelect: (Mode) -> Void
+
+    init(modes: [Mode],
+         selection: Mode,
+         label: @escaping (Mode) -> String,
+         help: @escaping (Mode) -> String,
+         font: @escaping (Bool) -> Font,
+         horizontalPadding: CGFloat = 6,
+         verticalPadding: CGFloat = 2,
+         onSelect: @escaping (Mode) -> Void) {
+        self.modes = modes
+        self.selection = selection
+        self.label = label
+        self.help = help
+        self.font = font
+        self.horizontalPadding = horizontalPadding
+        self.verticalPadding = verticalPadding
+        self.onSelect = onSelect
+    }
+
+    private var pillRow: some View {
+        HStack(spacing: 2) {
+            ForEach(modes, id: \.self) { mode in
+                pill(mode)
+            }
+        }
+    }
+
+    private func pill(_ mode: Mode) -> some View {
+        let active = mode == selection
+        return Button {
+            onSelect(mode)
+        } label: {
+            Text(label(mode))
+                .font(font(active))
+                .foregroundStyle(active ? BTTheme.textPrimary : BTTheme.textMuted)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, verticalPadding)
+                .background(
+                    RoundedRectangle(cornerRadius: BTRadius.sm, style: .continuous)
+                        .fill(active ? BTTheme.controlSurface : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(help(mode))
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            pillRow
+            ScrollView(.horizontal, showsIndicators: false) {
+                pillRow
+            }
+        }
+    }
+}
+
 // MARK: - LiveScopeView (1024-bin Real GPU Histogram & Luma Zones)
 
 public enum ScopeMode: String, CaseIterable, Identifiable, Sendable {
@@ -356,6 +430,28 @@ public struct LiveScopeView: View {
         }
     }
 
+    private var scopeTitle: some View {
+        Text("SCOPE")
+            .font(BTTheme.fontSection)
+            .tracking(0.8)
+            .foregroundStyle(BTTheme.textMuted)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    private var pillSwitcher: some View {
+        ScopePillSwitcher(
+            modes: ScopeMode.allCases,
+            selection: mode,
+            label: { $0.shortLabel },
+            help: { $0.helpText },
+            font: { selected in .system(size: 9, weight: selected ? .semibold : .medium) },
+            horizontalPadding: 5,
+            verticalPadding: 2,
+            onSelect: { setMode($0) }
+        )
+    }
+
     private var hasValidBins: Bool {
         histogram.count >= 1024
     }
@@ -381,34 +477,15 @@ public struct LiveScopeView: View {
     public var body: some View {
         VStack(spacing: BTSpace.xs) {
             if showHeader {
-                HStack(spacing: BTSpace.xs) {
-                    Text("SCOPE")
-                        .font(BTTheme.fontSection)
-                        .tracking(0.8)
-                        .foregroundStyle(BTTheme.textMuted)
-
-                    Spacer()
-
-                    HStack(spacing: 2) {
-                        ForEach(ScopeMode.allCases) { m in
-                            Button {
-                                setMode(m)
-                            } label: {
-                                Text(m.shortLabel)
-                                    .font(.system(size: 9, weight: mode == m ? .semibold : .medium))
-                                    .foregroundStyle(mode == m ? BTTheme.textPrimary : BTTheme.textMuted)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: BTRadius.sm)
-                                            .fill(mode == m ? BTTheme.controlSurface : Color.clear)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .help(m.helpText)
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: BTSpace.xs) {
+                        scopeTitle
+                        Spacer(minLength: BTSpace.xs)
+                        pillSwitcher
+                    }
+                    VStack(alignment: .leading, spacing: BTSpace.xs) {
+                        scopeTitle
+                        pillSwitcher
                     }
                 }
             }
@@ -1422,13 +1499,13 @@ struct SchemaEVBands: View {
                                 .onChanged { drag in
                                     if !isDragging {
                                         isDragging = true
-                                        doc.beginCoalescedEdit()
+                                        doc.coalesceHandler(true)
                                     }
                                     let dy = Double(drag.location.y) - Double(geo.size.height) * 0.5
                                     write(index, -(dy / (Double(geo.size.height) * 0.5)) * maxEV)
                                 }
                                 .onEnded { _ in
-                                    doc.endCoalescedEdit()
+                                    doc.coalesceHandler(false)
                                     isDragging = false
                                 }
                         )
@@ -1475,12 +1552,6 @@ struct SchemaHSL8: View {
         )
     }
 
-    private var coalesceHandler: (Bool) -> Void {
-        { editing in
-            if editing { doc.beginCoalescedEdit() } else { doc.endCoalescedEdit() }
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: BTSpace.sm) {
             Text(label)
@@ -1520,7 +1591,7 @@ struct SchemaHSL8: View {
                 defaultValue: 0.0,
                 precision: 2,
                 gradient: Self.bandColors,
-                onEditingChanged: coalesceHandler
+                onEditingChanged: doc.coalesceHandler
             )
             OpticalSlider(
                 label: "Saturation",
@@ -1528,7 +1599,7 @@ struct SchemaHSL8: View {
                 range: -1.0...1.0,
                 defaultValue: 0.0,
                 precision: 2,
-                onEditingChanged: coalesceHandler
+                onEditingChanged: doc.coalesceHandler
             )
             OpticalSlider(
                 label: "Brightness",
@@ -1536,7 +1607,7 @@ struct SchemaHSL8: View {
                 range: -1.0...1.0,
                 defaultValue: 0.0,
                 precision: 2,
-                onEditingChanged: coalesceHandler
+                onEditingChanged: doc.coalesceHandler
             )
         }
     }

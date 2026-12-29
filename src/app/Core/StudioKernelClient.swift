@@ -29,6 +29,9 @@ public struct StudioKernelError: Error, Sendable, Equatable, CustomStringConvert
     public var isRevisionConflict: Bool { type == "REVISION_CONFLICT" }
     /// The op or one of its params is not part of the kernel's declarative vocabulary.
     public var isUnsupportedOp: Bool { type == "UNKNOWN_METHOD" || type == "UNKNOWN_FIELD" }
+    /// P23-C — the decision model bundle or its MLX runtime is absent (`[MODEL_NOT_INSTALLED]`).
+    /// There is no fallback: the caller surfaces the install command instead of pretending to decide.
+    public var isModelNotInstalled: Bool { type == "MODEL_NOT_INSTALLED" }
 
     public var description: String { "\(type): \(message)" }
 
@@ -252,6 +255,27 @@ public struct StudioRenderStats: Sendable, Equatable {
     }
 }
 
+/// P22-A — residency snapshot of the process-wide `hs-decide-1-flash` resident helper.
+/// `bt_studio_decisional_status` is a cheap read: it never starts the helper and never waits on MLX.
+public struct StudioDecisionalStatus: Sendable, Equatable {
+    public var running: Bool
+    public var resident: Bool
+    public var pausedForScrub: Bool
+    public var modelId: String
+    public var coldStartMs: Double
+    public var warmInferCount: UInt64
+
+    public init(running: Bool, resident: Bool, pausedForScrub: Bool, modelId: String,
+                coldStartMs: Double, warmInferCount: UInt64) {
+        self.running = running
+        self.resident = resident
+        self.pausedForScrub = pausedForScrub
+        self.modelId = modelId
+        self.coldStartMs = coldStartMs
+        self.warmInferCount = warmInferCount
+    }
+}
+
 // MARK: - Client
 
 public final class StudioKernelClient: @unchecked Sendable {
@@ -381,6 +405,68 @@ public final class StudioKernelClient: @unchecked Sendable {
     }
 
     public var decodeCount: UInt64 { bt_studio_decode_count(handle) }
+
+    /// MARK: - Decisional Residency (P22-A / P23-C)
+
+    /// The ONE honest install command surfaced while the `hs-decide-1-flash` bundle is absent.
+    public static let decisionalInstallCommand = "blazingtable models install --model hs-decide-1-flash"
+
+    /// True when a kernel message reports the absent model bundle or MLX runtime.
+    static func isModelNotInstalled(_ message: String) -> Bool {
+        message.contains("[MODEL_NOT_INSTALLED]")
+    }
+
+    /// Cheap residency poll of the process-wide `hs-decide-1-flash` helper: never starts it and never
+    /// blocks on MLX, so the 120 Hz UI thread can call it freely. `nil` when the kernel is not ready.
+    public func decisionalStatus() -> StudioDecisionalStatus? {
+        var raw = bt_studio_decisional_status_c()
+        guard bt_studio_decisional_status(handle, &raw), raw.valid else { return nil }
+        return StudioDecisionalStatus(
+            running: raw.running,
+            resident: raw.resident,
+            pausedForScrub: raw.paused_for_scrub,
+            modelId: Self.decodeFixedBuffer(raw.model_id),
+            coldStartMs: raw.cold_start_ms,
+            warmInferCount: raw.warm_infer_count
+        )
+    }
+
+    /// Starts the resident helper and loads the MX weights. Blocking (cold start): call it from a
+    /// background task, never from the main thread. Throws a typed `MODEL_NOT_INSTALLED` error when
+    /// the bundle or the MLX runtime is absent — there is no text heuristic or banned-model fallback.
+    public func decisionalWarm() throws {
+        var err = [CChar](repeating: 0, count: 512)
+        guard bt_studio_decisional_warm(handle, &err, Int32(err.count)) else {
+            let message = Self.decode(err)
+            let missing = Self.isModelNotInstalled(message)
+            throw StudioKernelError(
+                code: 42212,
+                type: missing ? "MODEL_NOT_INSTALLED" : "DECISIONAL_WARM_FAILED",
+                message: message.isEmpty
+                    ? "[MODEL_NOT_INSTALLED] hs-decide-1-flash runtime unavailable"
+                    : message,
+                hints: missing ? [Self.decisionalInstallCommand] : []
+            )
+        }
+    }
+
+    /// Releases the resident MX weights while keeping the helper process alive (the next infer
+    /// reloads). WHY: the request is an IPC round trip with a bounded timeout, so it belongs off the
+    /// main thread and is never awaited on an exit path that must stay responsive.
+    public func decisionalEvict() throws {
+        var err = [CChar](repeating: 0, count: 512)
+        guard bt_studio_decisional_evict(handle, &err, Int32(err.count)) else {
+            throw StudioKernelError(code: 42213, type: "DECISIONAL_EVICT_FAILED",
+                                    message: Self.decode(err))
+        }
+    }
+
+    /// Cooperative render-pause gate for `hs-decide-1-flash`: inference waits while scrubbing is
+    /// active. Returns false only when the kernel is not ready.
+    @discardableResult
+    public func setDecisionalScrubbing(_ active: Bool) -> Bool {
+        bt_studio_decisional_set_scrubbing(handle, active)
+    }
 
     // MARK: Raw RPC
 
@@ -616,6 +702,14 @@ public final class StudioKernelClient: @unchecked Sendable {
     private static func decode(_ buf: [CChar]) -> String {
         let end = buf.firstIndex(of: 0) ?? buf.count
         return String(decoding: buf[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// Decodes a fixed-size C char-array field (e.g. `model_id[64]`) into a Swift string.
+    private static func decodeFixedBuffer<T>(_ buffer: T) -> String {
+        withUnsafeBytes(of: buffer) { raw -> String in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+            return String(cString: base)
+        }
     }
 
     private static func parseBranches(_ v: JSONVal?, current: String) -> [StudioBranch] {
