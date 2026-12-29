@@ -362,6 +362,23 @@ def off_grid_lines(block: list[str]) -> list[tuple[int, int]]:
     return offenders
 
 
+def first_index(lines: list[str], needle: str, start: int = 0) -> int:
+    for i in range(start, len(lines)):
+        if needle in lines[i]:
+            return i
+    return -1
+
+
+def comment_block_indents(lines: list[str], statement_index: int) -> list[int]:
+    """Indents of the contiguous // comment block sitting above one statement."""
+    out: list[int] = []
+    j = statement_index - 1
+    while j >= 0 and lines[j].strip().startswith("//"):
+        out.append(indent_of(lines[j]))
+        j -= 1
+    return out
+
+
 def test_indent_clean() -> None:
     lines = SCENE_MM.read_text(encoding="utf-8").splitlines()
     regions = {
@@ -379,17 +396,88 @@ def test_indent_clean() -> None:
         odd = off_grid_lines([ln for ln in block if ln.strip()])
         check(f"p26 {name} indentation on the 2-space grid", not odd,
               f"offenders={odd[:3]}")
+
+    i_ears = first_index(lines, "std::vector<float> ears;")
+    i_face = first_index(lines, "VNFaceObservation* primary = nullptr;")
+    i_face_loop = first_index(lines, "for (VNFaceObservation* f in faceReq.results) {", i_face)
+    i_face_body = first_index(lines, "const CGRect fb = f.boundingBox;", i_face_loop)
+    i_face_last = first_index(lines, "best_h = fh;", i_face_body)
+    i_face_tail = first_index(lines, "if (primary != nullptr) bb = primary.boundingBox;", i_face_last)
+    i_eye_guard = first_index(lines, "if (std::isfinite(bb_x) && std::isfinite(bb_y)", i_face_tail)
+    face = indent_of(lines[i_face]) if i_face >= 0 else -1
+    face_close = indent_of(lines[i_face_last + 1]) if i_face_last >= 0 else -3
+    check("p26 face block aligned to the enclosing statement level",
+          i_ears >= 0 and face > 0
+          and face == indent_of(lines[i_ears])
+          and face == indent_of(lines[i_face_loop])
+          and face == indent_of(lines[i_face_tail])
+          and face == indent_of(lines[i_eye_guard])
+          and face == face_close
+          and face == indent_of(lines[i_face_last + 2]),
+          f"ears={indent_of(lines[i_ears])} face={face} loop={indent_of(lines[i_face_loop])} "
+          f"close={face_close} tail={indent_of(lines[i_face_tail])} guard={indent_of(lines[i_eye_guard])}")
+    check("p26 face loop body is exactly one level deeper",
+          face > 0 and indent_of(lines[i_face_body]) == face + 2,
+          f"body={indent_of(lines[i_face_body])} base={face}")
+    face_comments = comment_block_indents(lines, i_face)
+    check("p26 face WHY comment block shares the statement level",
+          len(face_comments) >= 8 and all(ind == face for ind in face_comments),
+          f"levels={sorted(set(face_comments))} base={face}")
+
+    i_sal_comment = first_index(lines, "// WHY: salientObjects order is not guaranteed")
+    i_sal = first_index(lines, "float best_area = 0.0f;", i_sal_comment)
+    i_obs = first_index(lines, "VNSaliencyImageObservation* obs = salReq.results.firstObject;")
+    i_sal_loop = first_index(lines, "for (VNRectangleObservation* obj in obs.salientObjects", i_sal)
+    i_sal_body = first_index(lines, "const CGRect sbb = obj.boundingBox;", i_sal_loop)
+    i_sal_last = first_index(lines, "best_box = sbb;", i_sal_body)
+    i_have = first_index(lines, "if (have_best) {", i_sal_last)
+    sal = indent_of(lines[i_sal]) if i_sal >= 0 else -1
+    sal_close = indent_of(lines[i_sal_last + 1]) if i_sal_last >= 0 else -3
+    sal_comments = [indent_of(lines[i_sal_comment + k]) for k in range(4)] if i_sal_comment >= 0 else []
+    check("p26 saliency block aligned to the enclosing statement level",
+          i_sal_comment >= 0 and sal > 0
+          and sal == indent_of(lines[i_obs])
+          and sal == indent_of(lines[i_sal_loop])
+          and sal == indent_of(lines[i_have])
+          and sal == sal_close
+          and len(sal_comments) == 4 and all(ind == sal for ind in sal_comments),
+          f"obs={indent_of(lines[i_obs])} sal={sal} loop={indent_of(lines[i_sal_loop])} "
+          f"close={sal_close} have={indent_of(lines[i_have])} comments={sal_comments}")
+    check("p26 saliency loop body is exactly one level deeper",
+          sal > 0 and indent_of(lines[i_sal_body]) == sal + 2,
+          f"body={indent_of(lines[i_sal_body])} base={sal}")
+
+    i_sort = first_index(lines, "std::sort(results.begin(), results.end(), [](const CullResult& a, const CullResult& b) {")
+    i_sort_ret = i_sort + 1 if i_sort >= 0 else -1
+    i_sort_close = i_sort + 2 if i_sort >= 0 else -1
+    i_after = first_index(lines, "out_total_ms = now_ms() - t0;", i_sort if i_sort >= 0 else 0)
+    sort_base = indent_of(lines[i_sort]) if i_sort >= 0 else -1
+    sort_comments = comment_block_indents(lines, i_sort)
+    check("p26 cull sort comparator aligned to the call-site level",
+          i_sort >= 0 and sort_base > 0
+          and sort_base == indent_of(lines[i_after])
+          and indent_of(lines[i_sort_ret]) == sort_base + 2
+          and "p26_ordering::cull_item_before(" in lines[i_sort_ret]
+          and lines[i_sort_close].strip() == "});"
+          and indent_of(lines[i_sort_close]) == sort_base
+          and len(sort_comments) >= 2 and all(ind == sort_base for ind in sort_comments),
+          f"base={sort_base} after={indent_of(lines[i_after])} ret={indent_of(lines[i_sort_ret])} "
+          f"close={indent_of(lines[i_sort_close])} comments={sorted(set(sort_comments))}")
+
     block, err = extract_block(SCENE_MM.read_text(encoding="utf-8"))
     if check("p26 ordering helper block located", bool(block), err):
         odd = off_grid_lines([ln for ln in block.splitlines() if ln.strip()])
         check("p26 ordering helper block indentation on the 2-space grid", not odd,
               f"offenders={odd[:3]}")
-    comment_lines = [ln for ln in lines
-                     if ln.lstrip().startswith("//") and indent_of(ln) % 2 != 0]
-    check("p26 touched comment lines stay on the 2-space grid",
-          not any("WHY: a NaN" in ln or "WHY: box. Largest" in ln
-                  or "WHY: equal cull scores" in ln for ln in comment_lines),
-          f"odd_comment_lines={len(comment_lines)}")
+        blines = block.splitlines()
+        i_ns = first_index(blines, "namespace p26_ordering {")
+        i_fn = first_index(blines, "inline bool vision_box_rankable(", i_ns)
+        i_body = first_index(blines, "if (!std::isfinite(conf)", i_fn)
+        check("p26 ordering helper block is namespace-scope at column 0",
+              i_ns >= 0 and i_fn > i_ns and indent_of(blines[i_ns]) == 0
+              and indent_of(blines[i_fn]) == 0 and indent_of(blines[i_body]) == 2,
+              f"ns={indent_of(blines[i_ns]) if i_ns >= 0 else -1} fn={indent_of(blines[i_fn]) if i_fn >= 0 else -1} "
+              f"body={indent_of(blines[i_body]) if i_body >= 0 else -1}")
 
 
 def test_source_invariants() -> None:
@@ -413,6 +501,10 @@ def test_source_invariants() -> None:
           "if (a.cull_score != b.cull_score) return a.cull_score > b.cull_score;" not in text)
     check("p26 cull score lane puts finite ahead of non-finite",
           "if (a_finite != b_finite) return a_finite;" in text and "if (!a_finite) return false;" in text)
+    check("p26 eye ROI clamps guard a non-finite fallback box",
+          "if (std::isfinite(bb_x) && std::isfinite(bb_y) && std::isfinite(bb_w) &&" in text
+          and "std::isfinite(bb_h)) {" in text
+          and "const float sb_w = float(bb.size.width), sb_h = float(bb.size.height);" in text)
     check("R2 #7 UTF8String guard intact",
           "b64 ? [b64 UTF8String] : nullptr" in text and "SAFETY:" in text)
     check("R2 #9 O(N) decision map intact",

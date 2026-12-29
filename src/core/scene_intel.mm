@@ -690,37 +690,45 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
         // WHY: poison a lane, and the ranking below is the exact tuple
         // WHY: (confidence, area, -x, -y, width, height), a strict total
         // WHY: order, so the winner cannot depend on Vision's ordering.
-          VNFaceObservation* primary = nullptr;
-          float best_conf = -1.0f;
-          float best_area = -1.0f;
-          float best_x = 0.0f, best_y = 0.0f, best_w = 0.0f, best_h = 0.0f;
-          for (VNFaceObservation* f in faceReq.results) {
-            const CGRect fb = f.boundingBox;  // Vision origin is bottom-left
-            const float fw = float(fb.size.width), fh = float(fb.size.height);
-            const float fx = float(fb.origin.x), fy = float(fb.origin.y);
-            const float conf = float(f.confidence);
-            if (!p26_ordering::vision_box_rankable(conf, fx, fy, fw, fh)) continue;
-            const float area = fw * fh;
-            const bool better =
-                primary == nullptr ||
-                p26_ordering::vision_box_better(conf, area, fx, fy, fw, fh, best_conf, best_area,
-                                                best_x, best_y, best_w, best_h);
-            if (!better) continue;
-            primary = f;
-            best_conf = conf;
-            best_area = area;
-            best_x = fx;
-            best_y = fy;
-            best_w = fw;
-            best_h = fh;
-          }
-          CGRect bb = CGRectZero;
-          if (primary == nullptr) primary = faceReq.results.firstObject;
-          if (primary != nullptr) bb = primary.boundingBox;
-        eye_roi_x0 = std::clamp(float(bb.origin.x), 0.0f, 0.95f);
-        eye_roi_x1 = std::clamp(float(bb.origin.x + bb.size.width), eye_roi_x0 + 0.05f, 1.0f);
-        eye_roi_y0 = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 0.95f);
-        eye_roi_y1 = std::clamp(float(1.0 - bb.origin.y), eye_roi_y0 + 0.05f, 1.0f);
+        VNFaceObservation* primary = nullptr;
+        float best_conf = -1.0f;
+        float best_area = -1.0f;
+        float best_x = 0.0f, best_y = 0.0f, best_w = 0.0f, best_h = 0.0f;
+        for (VNFaceObservation* f in faceReq.results) {
+          const CGRect fb = f.boundingBox;  // Vision origin is bottom-left
+          const float fw = float(fb.size.width), fh = float(fb.size.height);
+          const float fx = float(fb.origin.x), fy = float(fb.origin.y);
+          const float conf = float(f.confidence);
+          if (!p26_ordering::vision_box_rankable(conf, fx, fy, fw, fh)) continue;
+          const float area = fw * fh;
+          const bool better =
+              primary == nullptr ||
+              p26_ordering::vision_box_better(conf, area, fx, fy, fw, fh, best_conf, best_area,
+                                              best_x, best_y, best_w, best_h);
+          if (!better) continue;
+          primary = f;
+          best_conf = conf;
+          best_area = area;
+          best_x = fx;
+          best_y = fy;
+          best_w = fw;
+          best_h = fh;
+        }
+        CGRect bb = CGRectZero;
+        if (primary == nullptr) primary = faceReq.results.firstObject;
+        if (primary != nullptr) bb = primary.boundingBox;
+        // WHY: an all-non-finite face set still falls back to firstObject, whose box
+        // WHY: may be NaN, so the eye ROI keeps its sane defaults rather than clamping
+        // WHY: a non-finite box (std::clamp on NaN is undefined).
+        const float bb_x = float(bb.origin.x), bb_y = float(bb.origin.y);
+        const float bb_w = float(bb.size.width), bb_h = float(bb.size.height);
+        if (std::isfinite(bb_x) && std::isfinite(bb_y) && std::isfinite(bb_w) &&
+            std::isfinite(bb_h)) {
+          eye_roi_x0 = std::clamp(float(bb.origin.x), 0.0f, 0.95f);
+          eye_roi_x1 = std::clamp(float(bb.origin.x + bb.size.width), eye_roi_x0 + 0.05f, 1.0f);
+          eye_roi_y0 = std::clamp(float(1.0 - (bb.origin.y + bb.size.height)), 0.0f, 0.95f);
+          eye_roi_y1 = std::clamp(float(1.0 - bb.origin.y), eye_roi_y0 + 0.05f, 1.0f);
+        }
         // WHY: Vision's origin is bottom-left, the crop generator wants top-left x,y,w,h.
         const float sb_w = float(bb.size.width), sb_h = float(bb.size.height);
         if (std::isfinite(sb_w) && std::isfinite(sb_h) && sb_w > 0.0f && sb_h > 0.0f) {
@@ -801,34 +809,34 @@ static CullResult analyze_one_cull(const std::string& path, uint32_t thumb_long_
             VNSaliencyImageObservation* obs = salReq.results.firstObject;
             // WHY: salientObjects order is not guaranteed either, so an exact
             // WHY: area tie must not let Vision's ordering pick the subject
-              // WHY: box. Largest area wins; ties break on confidence, then box
-              // WHY: position, then width/height, giving one box on every pass.
-              float best_area = 0.0f;
-              float best_conf = -1.0f;
-              float best_x = 0.0f, best_y = 0.0f, best_w = 0.0f, best_h = 0.0f;
-              CGRect best_box = CGRectZero;
-              bool have_best = false;
-              for (VNRectangleObservation* obj in obs.salientObjects ?: @[]) {
-                const CGRect sbb = obj.boundingBox;
-                const float sw = float(sbb.size.width), sh = float(sbb.size.height);
-                const float sx = float(sbb.origin.x), sy = float(sbb.origin.y);
-                const float conf = float(obj.confidence);
-                if (!p26_ordering::vision_box_rankable(conf, sx, sy, sw, sh)) continue;
-                const float area = sw * sh;
-                const bool better =
-                    !have_best ||
-                    p26_ordering::vision_saliency_better(area, conf, sx, sy, sw, sh, best_area,
-                                                         best_conf, best_x, best_y, best_w, best_h);
-                if (!better) continue;
-                have_best = true;
-                best_area = area;
-                best_conf = conf;
-                best_x = sx;
-                best_y = sy;
-                best_w = sw;
-                best_h = sh;
-                best_box = sbb;
-              }
+            // WHY: box. Largest area wins; ties break on confidence, then box
+            // WHY: position, then width/height, giving one box on every pass.
+            float best_area = 0.0f;
+            float best_conf = -1.0f;
+            float best_x = 0.0f, best_y = 0.0f, best_w = 0.0f, best_h = 0.0f;
+            CGRect best_box = CGRectZero;
+            bool have_best = false;
+            for (VNRectangleObservation* obj in obs.salientObjects ?: @[]) {
+              const CGRect sbb = obj.boundingBox;
+              const float sw = float(sbb.size.width), sh = float(sbb.size.height);
+              const float sx = float(sbb.origin.x), sy = float(sbb.origin.y);
+              const float conf = float(obj.confidence);
+              if (!p26_ordering::vision_box_rankable(conf, sx, sy, sw, sh)) continue;
+              const float area = sw * sh;
+              const bool better =
+                  !have_best ||
+                  p26_ordering::vision_saliency_better(area, conf, sx, sy, sw, sh, best_area,
+                                                       best_conf, best_x, best_y, best_w, best_h);
+              if (!better) continue;
+              have_best = true;
+              best_area = area;
+              best_conf = conf;
+              best_x = sx;
+              best_y = sy;
+              best_w = sw;
+              best_h = sh;
+              best_box = sbb;
+            }
             if (have_best) {
               r.has_subject_box = true;
               r.subject_box[0] = std::clamp(float(best_box.origin.x), 0.0f, 1.0f);
