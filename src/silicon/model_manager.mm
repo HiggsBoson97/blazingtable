@@ -884,12 +884,16 @@ std::string ModelManager::default_mlx_python() {
 }
 
 const std::vector<std::string>& ModelManager::mlx_runtime_modules() {
-  static const std::vector<std::string> kModules = {"mlx", "mlx_vlm", "transformers", "PIL", "numpy"};
+  static const std::vector<std::string> kModules = {"mlx", "mlx_vlm", "transformers", "PIL", "numpy",
+                                                    "torch", "torchvision"};
   return kModules;
 }
 
 const std::vector<std::string>& ModelManager::mlx_runtime_packages() {
-  static const std::vector<std::string> kPackages = {"mlx", "mlx-vlm", "transformers", "pillow", "numpy"};
+  // WHY: transformers 5 resolves the Qwen3-VL video sub-processor on AutoProcessor and the helper
+  // WHY: asks the image processor for torch tensors, so torch and torchvision are runtime deps.
+  static const std::vector<std::string> kPackages = {"mlx", "mlx-vlm", "transformers", "pillow",
+                                                     "numpy", "torch", "torchvision"};
   return kPackages;
 }
 

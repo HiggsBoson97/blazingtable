@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODEL_MANAGER_MM = ROOT / "src" / "silicon" / "model_manager.mm"
 MODELS_CLI_MM = ROOT / "src" / "cli" / "models_cli.mm"
 SAFE_RE = re.compile(r"^[A-Za-z0-9_./:=+-]+$")
-PACKAGES = ["mlx", "mlx-vlm", "transformers", "pillow", "numpy"]
+PACKAGES = ["mlx", "mlx-vlm", "transformers", "pillow", "numpy", "torch", "torchvision"]
 HOSTILE = [
     "mo dels",
     "$HOME/models",
