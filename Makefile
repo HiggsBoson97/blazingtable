@@ -63,7 +63,8 @@ PY_SUITES_FAST := \
 	tests/test_p25_survey_reliability.py \
 	tests/test_p25_100arw_soak.py \
 	tests/test_p25_survey_scrub_gate.py \
-	tests/test_p26_scene_intel_ordering.py
+	tests/test_p26_scene_intel_ordering.py \
+	tests/test_p26_survey_control_bar.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \
