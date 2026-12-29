@@ -10,10 +10,11 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
 - **Branch/worktree for this package:** `integ-p25` (built on `main @ 6d0c05b`),
   merging Issues `#41` (P25-1 Survey EOF + stuck in-flight release), `#42` (P25-2 deterministic
-  Vision primary-face/saliency selection) and `#43` (P25-3 live 100-ARW decisional soak).
+  Vision primary-face/saliency selection), `#43` (P25-3 live 100-ARW decisional soak) and `#44`
+  (P25-4 Survey `Cull to target` slider -> cooperative scrub gate).
 
 
-## P25 Unified Integration (`integ-p25`, closes `#41`, `#42`, `#43`)
+## P25 Unified Integration (`integ-p25`, closes `#41`, `#42`, `#43`, `#44`)
 
 - **P25-1 — Survey EOF + stuck in-flight release (`#41`):** `SurveyModels.swift` ends with a
   single trailing newline, and a telemetry-only `shoot.cull` completion with zero decisional
@@ -34,27 +35,41 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `cold_start_ms=4942.86`, `warm_infer_count` delta `100`, `infer_total_ms=25989.822`,
   pipeline `wall_ms=26790.316`, `photos_per_sec=3.733`, `peak_rss_mb=2740`, `bursts=85`,
   `burst_winners=85`, orphans `[]`, corpus unchanged (100 frames, no new sidecars).
-- **Integration wiring:** appended `tests/test_p25_survey_reliability.py` and
-  `tests/test_p25_100arw_soak.py` to `Makefile` `PY_SUITES_FAST` beside the already-wired
-  `tests/test_p25_first_cull_determinism.py` (42 suites). Verified `make check-fast` exit `0`
-  under the render lock (`REPO_PARITY failures=0`; bench-smoke PASS render `75.4 ms`,
-  replay `61.9 ms`, scrub p50 `2.28 ms`, export `15.3 ms`; `nan_count==0`). The first locked
-  run flaked once in `test_p23_batch_and_engine_lock.py`
-  (`stress_batch_completed_while_lifecycle_churned`, round `batch_ok=0`); three isolated
-  reruns passed `70/70` and the full rerun passed, so it is recorded as a transient, not a
-  source defect.
-- **Live GUI dogfood (honest partial):** launched the built app on 4 read-only `.ARW` copies;
-  Survey reached `decisional warm` with the live `shoot.cull {decisional: true}` drawer
-  (`Hybrid Decisional`, Keeper `5.5 / 10`, Faces `2 · eyes open`) and re-entry settled back
-  to warm + Hybrid with no stuck spinner. The `warm -> paused -> warm` badge flip was NOT
-  visually observed live: the badge renders only in Survey's `cullModeBar`, and no
-  Survey-visible control drives the scrub gate (the `Cull to target` slider is a plain
-  `Binding`, tiles are tap-only, and `isScrubbingActive` is never assigned `true` in shipped
-  code), while Develop holders release on workspace switch. Five input routes (physical
-  Quartz drags, a 9 s background drag that moved the slider `21 -> 35`, and foreground
-  Develop drags with mid-drag workspace switches) all left the badge `warm`/`warming`.
-  Gate verdict is therefore FAIL on the Task 5 visual-proof checkpoint only; all automated
-  suites above pass. No source was patched for this.
+- **P25-4 — Survey `Cull to target` slider scrub gate (`#44`):** `SurveyModeView` gained an
+  `onScrubbingChanged: ((Bool) -> Void)?` callback and wires the target `Slider`'s
+  `onEditingChanged` (plus an `onDisappear` release) through it; `VelocityShootPrototype`
+  routes it via `handleSurveyScrubbing` onto `doc.beginInteractiveScrubbing` /
+  `doc.endInteractiveScrubbing` with the dedicated holder `survey-target-slider` and
+  `doc.syncDecisionalScrubbing()`. The drag holds only the cooperative scrub gate — it opens no
+  coalesced Develop edit, so the Develop undo stack is untouched while the decisional badge flips
+  `warm -> paused -> warm`. Tests: `tests/test_p25_survey_scrub_gate.py` (33 checks, 0 failed;
+  includes `handle_survey_scrubbing_never_touches_develop_undo`).
+- **Integration wiring:** `Makefile` `PY_SUITES_FAST` lists all four P25 suites
+  (`test_p25_first_cull_determinism.py`, `test_p25_survey_reliability.py`,
+  `test_p25_100arw_soak.py`, `test_p25_survey_scrub_gate.py`) — 43 suites.
+- **Gate R2 — `integ-p25` after the `#44` merge:** `cmake -S . -B build && cmake --build build
+  -j9` exit `0` (app bundle rebuilt post-merge); `blazingtable models verify --model
+  hs-decide-1-flash --json` exit `0` (`installed:true`, `verified:true`, `GPU_MLX`);
+  `make audit` `0 forbidden libraries` / `0 absolute local paths` / `REPO_PARITY failures=0`;
+  `check_comment_gate.py --base origin/main --head HEAD` PASS (`files=11 added_lines=2015
+  violations=0`); `git diff --check origin/main..HEAD` clean. Locked `make check-fast` exit
+  `0`: 43/43 `PY_SUITES_FAST` + C++ proofs + `bench-smoke` PASS (render `78.7 ms`, replay
+  `55.2 ms`, scrub p50 `2.22 ms`, export `15.0 ms`, `nan_count == 0`), no flakes.
+  `test_p22_survey_live_wiring.py` 184 checks, 0 failed. R2 100-ARW soak telemetry:
+  `cold_start_ms=4569.22`, `warm_infer_count` delta `100`, `infer_total_ms=25833.476`,
+  pipeline `wall_ms=26612.359`, `photos_per_sec=3.758`, `peak_rss_mb=2744`, `bursts=85`,
+  `burst_winners=85`, orphans `[]`, corpus unchanged (100 frames, no new sidecars).
+- **Live GUI dogfood R2 (warm -> paused -> warm proven):** the built app launched on 4 read-only
+  `.ARW` copies; in Survey Mode the badge read `decisional warm` (`52% · 3 of 4 kept`,
+  `Hybrid Decisional` drawer populated). A foreground drag on `Cull to target` (`8 s`, 200
+  steps) held the gate: mid-drag AX reported `decisional paused` (help `Inference waits while a
+  live gesture scrubs the canvas`) with the control-bar badge `AI paused · 120 Hz Metal
+  priority` while the slider advanced `40% -> 44%`; on release it recovered to `decisional
+  warm` (`57% · 3 of 4 kept`). Leaving Survey for Develop and re-entering (Cull -> Survey)
+  settled to `decisional warm` + `Hybrid Decisional` with no stuck spinner, no `.paused` row
+  and no `Telemetry Only` relapse. Undo controls kept identical `enabled` state across the
+  drag. `Cmd+Q` left zero app/helper processes; temp shoot folder removed; corpus untouched.
+  Gate verdict R2: PASS.
 
 ## P24 Unified Integration (`integ-p24`, closes `#36`, `#37`, `#38`, `#39`)
 
