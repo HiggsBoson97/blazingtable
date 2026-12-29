@@ -59,7 +59,9 @@ PY_SUITES_FAST := \
 	tests/test_p24_residency_and_scrub_sync.py \
 	tests/test_p24_shell_quoted_hints.py \
 	tests/test_p24_survey_decisional_wiring.py \
-	tests/test_p25_first_cull_determinism.py
+	tests/test_p25_first_cull_determinism.py \
+	tests/test_p25_survey_reliability.py \
+	tests/test_p25_100arw_soak.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \

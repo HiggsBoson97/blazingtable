@@ -8,11 +8,53 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p24` (built on `main @ 6ce3019`, post-PR `#35`),
-  merging Issues `#36` (P24-1 exact-integer JSON index guard in `batch_infer`), `#37` (P24-2
-  decisional residency scrub badge sync + warm/evict lifecycle guard), `#38` (P24-3 POSIX
-  shell-quote of display-only install hints) and `#39` (P24-D1 live Survey Mode decisional
-  wiring: off-main `shoot.cull {decisional: true}` feeding `surveyFrames(fromReportJSON:)`).
+- **Branch/worktree for this package:** `integ-p25` (built on `main @ 6d0c05b`),
+  merging Issues `#41` (P25-1 Survey EOF + stuck in-flight release), `#42` (P25-2 deterministic
+  Vision primary-face/saliency selection) and `#43` (P25-3 live 100-ARW decisional soak).
+
+
+## P25 Unified Integration (`integ-p25`, closes `#41`, `#42`, `#43`)
+
+- **P25-1 — Survey EOF + stuck in-flight release (`#41`):** `SurveyModels.swift` ends with a
+  single trailing newline, and a telemetry-only `shoot.cull` completion with zero decisional
+  items routes through the failure callback with paused semantics (never success), so both
+  dedup path sets release and Survey re-entry retries instead of sticking; leaving the
+  prototype in `onDisappear` clears both sets. Tests: `tests/test_p25_survey_reliability.py`
+  (29 checks, 0 failed; behavioural Swift harness + Swift 6 typecheck, 0 warnings/errors).
+- **P25-2 — Deterministic Vision primary selection (`#42`):** root cause was Vision
+  `VNDetectFaceLandmarksRequest` returning its face array unordered, so `results.firstObject`
+  picked a different primary face per process; `src/core/scene_intel.mm` now selects the
+  primary face lexicographically with a deterministic saliency tie-break. Tests:
+  `tests/test_p25_first_cull_determinism.py` (42 passed, 0 failed). Real-corpus branch ran
+  (no silent skip): `IMG20261205210401.dng` 3x identical `box=(0.181, 0.244, 0.68, 0.589)`
+  `faces=0`, `_DSC0003.ARW` 3x identical `box=(0.0, 0.274, 0.938, 0.439)` `faces=0`, and the
+  two-face fixture (`face_count=2`) 10x identical `box=(0.167, 0.319, 0.209, 0.418)`.
+- **P25-3 — Live 100-ARW decisional soak (`#43`):** `tests/test_p25_100arw_soak.py`
+  (54 passed, 0 failed, 0 skipped) drove the real 100-frame corpus warm:
+  `cold_start_ms=4942.86`, `warm_infer_count` delta `100`, `infer_total_ms=25989.822`,
+  pipeline `wall_ms=26790.316`, `photos_per_sec=3.733`, `peak_rss_mb=2740`, `bursts=85`,
+  `burst_winners=85`, orphans `[]`, corpus unchanged (100 frames, no new sidecars).
+- **Integration wiring:** appended `tests/test_p25_survey_reliability.py` and
+  `tests/test_p25_100arw_soak.py` to `Makefile` `PY_SUITES_FAST` beside the already-wired
+  `tests/test_p25_first_cull_determinism.py` (42 suites). Verified `make check-fast` exit `0`
+  under the render lock (`REPO_PARITY failures=0`; bench-smoke PASS render `75.4 ms`,
+  replay `61.9 ms`, scrub p50 `2.28 ms`, export `15.3 ms`; `nan_count==0`). The first locked
+  run flaked once in `test_p23_batch_and_engine_lock.py`
+  (`stress_batch_completed_while_lifecycle_churned`, round `batch_ok=0`); three isolated
+  reruns passed `70/70` and the full rerun passed, so it is recorded as a transient, not a
+  source defect.
+- **Live GUI dogfood (honest partial):** launched the built app on 4 read-only `.ARW` copies;
+  Survey reached `decisional warm` with the live `shoot.cull {decisional: true}` drawer
+  (`Hybrid Decisional`, Keeper `5.5 / 10`, Faces `2 · eyes open`) and re-entry settled back
+  to warm + Hybrid with no stuck spinner. The `warm -> paused -> warm` badge flip was NOT
+  visually observed live: the badge renders only in Survey's `cullModeBar`, and no
+  Survey-visible control drives the scrub gate (the `Cull to target` slider is a plain
+  `Binding`, tiles are tap-only, and `isScrubbingActive` is never assigned `true` in shipped
+  code), while Develop holders release on workspace switch. Five input routes (physical
+  Quartz drags, a 9 s background drag that moved the slider `21 -> 35`, and foreground
+  Develop drags with mid-drag workspace switches) all left the badge `warm`/`warming`.
+  Gate verdict is therefore FAIL on the Task 5 visual-proof checkpoint only; all automated
+  suites above pass. No source was patched for this.
 
 ## P24 Unified Integration (`integ-p24`, closes `#36`, `#37`, `#38`, `#39`)
 
