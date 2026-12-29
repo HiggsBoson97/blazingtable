@@ -8,11 +8,91 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p25` (built on `main @ 6d0c05b`),
-  merging Issues `#41` (P25-1 Survey EOF + stuck in-flight release), `#42` (P25-2 deterministic
-  Vision primary-face/saliency selection), `#43` (P25-3 live 100-ARW decisional soak) and `#44`
-  (P25-4 Survey `Cull to target` slider -> cooperative scrub gate).
+- **Branch/worktree for this package:** `integ-p26` (built on `main @ 1d84d79`),
+  merging Issues `#46` (P26-1 scene-intel ordering/NaN hardening), `#47` (P26-2 Survey control-bar
+  chip truncation), `#48` (P26-3 `PipeDocument+Studio.swift` EOF newline) and `#49` (P26-4
+  100-ARW soak deadline-framed RPC reads). Gate verdict: **PASS** after the round-2 P26-2
+  control-bar fix (#47 slider identity swap) — see P26 section.
 
+
+## P26-A Unified Integration (`integ-p26`, closes `#46`, `#47`, `#48`, `#49`)
+
+- **P26-1 — Deterministic scene-intel ordering & NaN hardening (`#46`):** `src/core/scene_intel.mm`
+  guards `confidence`/`origin.x`/`origin.y` NaN in both Vision primary-selection loops, adds a
+  strict total tie-break (`width`/`height`) for transposed equal-area boxes, adds a NaN-safe
+  strict-weak-ordering comparator to `cull_images_streaming`, cleans touched-block indentation and
+  guards the eye ROI. Tests: `tests/test_p26_scene_intel_ordering.py` (62 passed, 0 failed; wired
+  into `Makefile` `PY_SUITES_FAST` by `#46`).
+- **P26-2 — Survey control-bar chip truncation under the AI-paused pill (`#47`):**
+  `src/app/Workspaces/SurveyModeView.swift` wraps `controlBar` in
+  `ViewThatFits(in: .horizontal)` (single-row / two-row / scrollable tiers), pins every chip label
+  (`fixedSizeLabel: true` + `fixedSize(horizontal: true, vertical: false)`), lets only the
+  `Cull to target` slider compress (`minWidth 72 / idealWidth 132 / maxWidth 132`) and gives the
+  `AI paused · 120 Hz Metal priority` pill `fixedSize`. Tests:
+  `tests/test_p26_survey_control_bar.py` (35/35 checks passed) — wired into `Makefile`
+  `PY_SUITES_FAST` by this integration gate.
+- **P26-3 — Trailing EOF newline (`#48`):** `src/app/Core/PipeDocument+Studio.swift` now ends with a
+  single newline.
+- **P26-4 — Deadline-framed 100-ARW soak RPC reads (`#49`):** `tests/test_p25_100arw_soak.py`
+  `AgentSession.call()` replaces blocking `readline()` with `select.select` + buffered newline
+  framing and an automated stall self-test (`selftest_session_partial_line_times_out`,
+  `selftest_session_timeout_reaps_child_no_orphan`). Suite grew to 62 passed, 0 failed, 0 skipped.
+- **Integration wiring:** `Makefile` `PY_SUITES_FAST` now lists 45 suites (44 + the P26-2 control-bar
+  suite; the P26-1 source suite was wired by `#46`).
+- **Verified fast gate (`integ-p26`):** `cmake -S . -B build && cmake --build build -j9` exit `0`;
+  `blazingtable models verify --model hs-decide-1-flash --json` exit `0` (`installed:true`,
+  `verified:true`, `GPU_MLX`); locked `make check-fast` exit `0`: build + `make audit`
+  (`0 forbidden libraries`, `0 absolute local paths`, `0 legacy fallback symbols`,
+  `REPO_PARITY failures=0`) + C++ studio proofs + 45/45 `PY_SUITES_FAST` with 0 failures
+  (`test_p26_scene_intel_ordering.py` 62 passed, `test_p26_survey_control_bar.py` 35/35,
+  `test_p25_first_cull_determinism.py` 42 passed, `test_p25_survey_reliability.py` 29 checks,
+  `test_p25_100arw_soak.py` 62 passed, `test_p25_survey_scrub_gate.py` 33 checks,
+  `test_p22_survey_live_wiring.py` 184 checks, `test_p21_survey_ui.py` 92 checks) +
+  `bench-smoke` PASS (render `75.3 ms`, replay `54.2 ms`, scrub p50 `2.23 ms`, export
+  `15.1 ms`). 100-ARW soak telemetry: `cold_start_ms=4988.89`, `warm_infer_count` delta `100`
+  (before 0 / after 100), `model_start_ms=0.0`, `infer_total_ms=25568.466`, pipeline
+  `wall_ms=26350.717`, `photos_per_sec=3.795`, soak wall `26.35 s`, `peak_rss_mb=2743`
+  (bound 12288), `bursts=85`, `burst_winners=85`, flags `review=100`, orphans `[]`, corpus
+  read-only unchanged (before 100 / after 100, no new sidecars).
+- **Live `cua-driver` Survey control-bar dogfood (round 1 — FAIL, fixed below):** the built app opened on
+  4 read-only `chmod 444` Sony A7 II `.ARW` copies, `Cmd+3` Cull -> `Survey` settled to
+  `4 frames · 0P 0R 0X · decisional` + `decisional warm`. At `1480x920 pt` and `1366x920 pt` an
+  `8 s / 200`-step foreground drag on the `Cull to target` knob only nudged the slider by one step
+  (`25% -> 21%` at 1480; `57% -> 56%` at 1366) and then froze: `AI paused · 120 Hz Metal priority`
+  never rendered and `decisional paused` never appeared in 18+ AX samples; the badge stayed
+  `decisional warm` and the scrub gate never held. Root cause is proven live at `1000x920 pt`
+  where the resting layout is already the two-row tier: the identical drag held the gate across 15+
+  samples (`decisional paused` + `AI paused · 120 Hz Metal priority`, slider advancing
+  `25% -> 50%` linearly) and recovered to `decisional warm` on release. At 1366-1480 pt the
+  resting layout is the single-row tier, so `state.isScrubbingActive` flipping true inserts the pill
+  and makes `ViewThatFits` switch single-row -> two-row, which swaps the in-flight `Slider` view
+  identity and drops the drag, instantly releasing the scrub gate. Chips stayed readable with no
+  ellipsis in the warm single-row header at both widths (OCR: `Review`, `Rejects`,
+  `Unresolved`, `Picks`, `All`, `Bursts`), but the pill + chip coexistence at 1366-1480 pt could
+  not be verified because the pill never survives. Gate verdict: **FAIL** — block merge until P26-2
+  preserves live slider tracking (view identity) while the pill appears at 1366-1480 pt.
+- **P26-2 round 2 — #47 slider identity swap fix (`src/app/Workspaces/SurveyModeView.swift`):**
+  `scrubStatusPill` always lays out `DarkroomBadge("AI paused · 120 Hz Metal priority",
+  tint: BTTheme.accentCyan, icon: "pause.circle.fill")` with
+  `.fixedSize(horizontal: true, vertical: false)`, `.opacity(state.isScrubbingActive ? 1 : 0)`,
+  `.accessibilityHidden(!state.isScrubbingActive)` and `.allowsHitTesting(state.isScrubbingActive)`.
+  Dropping the `if state.isScrubbingActive` branch from inside `ViewThatFits` reserves the pill's
+  intrinsic width at rest, so the ladder picks the identical tier before and during a drag and the
+  in-flight `Slider` keeps its view identity. `tests/test_p26_survey_control_bar.py` now asserts
+  `pill_layout_footprint_constant_across_scrub` (35/35 checks passed, Swift 6 typecheck clean).
+  Round-2 fast gate (`check-fast-r2.log`): exit `0`, 45/45 `PY_SUITES_FAST` 0 failures, `bench-smoke`
+  PASS (render `75.3 ms`, replay `52.5 ms`/`55.3 ms`, scrub p50 `2.22 ms`, export `15.1 ms`), 100-ARW
+  soak `wall_s=26.16`, `photos_per_sec=3.82`, `peak_rss_mb=2742`, `warm_infer_count_delta=100`.
+- **Live `cua-driver` Survey control-bar dogfood round 2 (PASS):** rebuilt app on 4 read-only
+  `chmod 444` Sony A7 II `.ARW` copies, `Cmd+3` Cull -> `Survey` -> `decisional warm`. At `1480x920 pt`
+  and `1366x920 pt` an `8 s / 200`-step foreground drag on the `Cull to target` knob tracks smoothly
+  (1480: 51% -> 44% at 2.5 s -> 60% clamp; 1366: 60% -> 49% at 2.5 s -> 60% clamp), holding
+  `decisional paused` + `AI paused · 120 Hz Metal priority` in 24/26 (1480) and 25/27 (1366) AX samples
+  across the drag, with the `ViewThatFits` two-row tier identical (row 1 y=346 native, row 2 y=398
+  native) in warm / mid-drag / after, `Review` and `Unresolved` readable in AX + OCR with no ellipsis,
+  the pill absent from AX and pixels at rest (`.accessibilityHidden`), and clean recovery to
+  `decisional warm` 2.5 s after mouse-up. `Cmd+Q` left zero `Blazingtable` / `decide_worker.py`
+  processes; temp shoot folder removed. Evidence: `dogfood-screenshots-r2/index.md`.
 
 ## P25 Unified Integration (`integ-p25`, closes `#41`, `#42`, `#43`, `#44`)
 
