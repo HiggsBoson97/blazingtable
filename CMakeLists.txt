@@ -203,6 +203,8 @@ add_library(blazingtable_core STATIC
   src/core/dust_radar.mm
   # P21 — decisional cull policy, crop/style library, portable .xmp subset + sidecar selector
   src/core/cull_policy.cpp
+  # P28-A — pluggable decisional backend (local MLX helper | BYOK Jev POST /v1/decisions)
+  src/core/decision_backend.cpp
   src/core/decisional_crop_styles.cpp
   src/core/xmp_sidecar.cpp
   src/core/sidecar_mode.cpp
@@ -242,6 +244,8 @@ add_library(blazingtable_core STATIC
   src/silicon/icc_softproof.mm
   # P21 — hs-decide-1-flash MLX Q8 decisional client (resident tools/decide_worker.py helper)
   src/silicon/decisional_engine.mm
+  # P28-A — macOS NSURLSession transport for the BYOK Jev POST /v1/decisions backend
+  src/silicon/jev_http_backend.mm
   src/bridge/bt_capi.mm
 )
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
@@ -257,6 +261,8 @@ set_source_files_properties(
   src/core/spline_lut.cpp   # P18 Track B: monotone spline tangents must stay IEEE-754 exact
   src/core/diff_grader.cpp  # P19 Track C: finite-diff gradients + bounds must stay IEEE-754 exact
   src/core/cull_policy.cpp  # WHY: composite scoring + noul band routing must stay IEEE-754 exact
+  src/core/decision_backend.cpp  # WHY: probability range + finite guards must stay IEEE-754 exact
+  src/silicon/jev_http_backend.mm  # WHY: response size and timeout bounds must stay exact
   src/core/decisional_crop_styles.cpp  # WHY: crop geometry + horizon correction must stay IEEE-754 exact
   src/core/xmp_sidecar.cpp  # WHY: every bounded field is finite-checked before serialization
   src/core/sidecar_mode.cpp

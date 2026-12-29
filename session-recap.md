@@ -33,6 +33,46 @@ Updated at the end of every merged package. It is the one file a new agent reads
   (`version` = `0.9.7`, `otool -L` 0 forbidden libs, 0 absolute local paths, `models verify`
   exit `4` `MODEL_NOT_INSTALLED`, synthetic DNG render exit `0` with `nan_count == 0`).
 
+## P28-A Pluggable Decision Backend (`issue-60`, closes `#60`)
+
+- **One interface, two transports:** `src/core/decision_backend.h` declares `bt::DecisionBackend`
+  (`backend_kind`, `model_id`, `infer`, `batch_infer`, `status`, `status_light_json`, `last_log`,
+  `calibration`) plus `DecisionBackendConfig`, `LocalHelperDecisionBackend`,
+  `HttpJevDecisionBackend`, `DecisionHttpTransport` and `make_decision_backend`. The header is
+  plain C++20 (no Foundation/Metal/NSURL* anywhere in its includes) and reuses the existing
+  `DecisionRequest`/`DecisionOutcome`/`DecisionCalibration`/`DecisionalStatus` types.
+- **Env contract:** `BLAZINGTABLE_DECIDE_BACKEND` = `local` (default, no flag for existing users) |
+  `jev_http` (alias `jev`); `_ENDPOINT` (http/https only, non-empty host, no CR/LF, no embedded
+  credentials), `_MODEL` (default `jev-latest`), `_API_KEY` (optional bearer, never echoed),
+  `_TIMEOUT_MS` (default `30000`, clamped to `50..600000`). Invalid backend/endpoint/model fails
+  loudly with `BAD_REQUEST`; `Depth Anything V2`/`CLIP`/`LFM3-1.7B` are rejected by
+  `decision_model_banned`.
+- **TypeSafe Jev wire codec** (`src/core/decision_backend.cpp`): request `{model, state (parsed
+  JSON or string fallback), questions.{noul|score|choice} with criteria, images}`; responses fail
+  loud on HTTP != 2xx, malformed JSON, non-finite numbers, out-of-range probabilities, missing
+  question ids and bad `usage` integers; answers route through `route_decision_answer` so the
+  unresolved `[0.35, 0.65]` noul band and the score/choice confidence thresholds are unchanged;
+  `usage.prompt_tokens`/`completion_tokens` and `latency_ms` land in the `DecisionLog`;
+  `redact_secret`/`strip_url_query` keep the key out of every error, `status_light_json()` and
+  `last_log()`.
+- **macOS transport** (`src/silicon/jev_http_backend.mm`): ephemeral `NSURLSession` (no cookies, no
+  disk cache, no credential store), `Content-Type: application/json`, optional
+  `Authorization: Bearer <key>`, 4 MiB response cap, deadline-framed timeout and cross-host /
+  scheme-changing redirects refused so the token is never forwarded.
+- **Local adapter:** `LocalHelperDecisionBackend` lazily starts the resident
+  `DecisionalEngine` helper, forwards `batch_infer` chunking unchanged and returns
+  `MODEL_NOT_INSTALLED` + `[MODEL_NOT_INSTALLED]` when the MLX weights are absent.
+- **Wiring:** `CMakeLists.txt` adds both TUs to `blazingtable_core` and pins `-fno-fast-math`;
+  `Makefile` adds `tests/test_p28_decision_backend.py` to `PY_SUITES_FAST`.
+- **Verification:** `tests/test_p28_decision_backend.py` (235 checks, 0 failed) compiles a C++20
+  probe against `libblazingtable_core.a` and drives the real `NSURLSession` transport live
+  against an ephemeral `127.0.0.1` Python HTTP server: exact Jev request schema, bearer header
+  present/absent, answer decode + routes (incl. the unresolved band), 401/500/malformed/inf/out-of-
+  range/missing-answer/bad-usage/oversized/timeout/cross-host-redirect fail-loud, scrub-pause gate
+  with 0 HTTP requests, `MODEL_NOT_INSTALLED`, `BAD_REQUEST` config rejections and the API-key
+  redaction proof. `make build`, `make audit` (`REPO_PARITY failures=0`, 0 forbidden libs) and
+  `make check-fast` (46/46 `PY_SUITES_FAST`) pass.
+
 ## P26-A Unified Integration (`integ-p26`, closes `#46`, `#47`, `#48`, `#49`)
 
 - **P26-1 — Deterministic scene-intel ordering & NaN hardening (`#46`):** `src/core/scene_intel.mm`
