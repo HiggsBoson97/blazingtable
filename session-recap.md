@@ -11,8 +11,8 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Branch/worktree for this package:** `integ-p26` (built on `main @ 1d84d79`),
   merging Issues `#46` (P26-1 scene-intel ordering/NaN hardening), `#47` (P26-2 Survey control-bar
   chip truncation), `#48` (P26-3 `PipeDocument+Studio.swift` EOF newline) and `#49` (P26-4
-  100-ARW soak deadline-framed RPC reads). Gate verdict: **FAIL** (live dogfood found a P26-2
-  control-bar regression — see P26 section).
+  100-ARW soak deadline-framed RPC reads). Gate verdict: **PASS** after the round-2 P26-2
+  control-bar fix (#47 slider identity swap) — see P26 section.
 
 
 ## P26-A Unified Integration (`integ-p26`, closes `#46`, `#47`, `#48`, `#49`)
@@ -54,7 +54,7 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `wall_ms=26350.717`, `photos_per_sec=3.795`, soak wall `26.35 s`, `peak_rss_mb=2743`
   (bound 12288), `bursts=85`, `burst_winners=85`, flags `review=100`, orphans `[]`, corpus
   read-only unchanged (before 100 / after 100, no new sidecars).
-- **Live `cua-driver` Survey control-bar dogfood (FAIL — regression found):** the built app opened on
+- **Live `cua-driver` Survey control-bar dogfood (round 1 — FAIL, fixed below):** the built app opened on
   4 read-only `chmod 444` Sony A7 II `.ARW` copies, `Cmd+3` Cull -> `Survey` settled to
   `4 frames · 0P 0R 0X · decisional` + `decisional warm`. At `1480x920 pt` and `1366x920 pt` an
   `8 s / 200`-step foreground drag on the `Cull to target` knob only nudged the slider by one step
@@ -71,6 +71,28 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `Unresolved`, `Picks`, `All`, `Bursts`), but the pill + chip coexistence at 1366-1480 pt could
   not be verified because the pill never survives. Gate verdict: **FAIL** — block merge until P26-2
   preserves live slider tracking (view identity) while the pill appears at 1366-1480 pt.
+- **P26-2 round 2 — #47 slider identity swap fix (`src/app/Workspaces/SurveyModeView.swift`):**
+  `scrubStatusPill` always lays out `DarkroomBadge("AI paused · 120 Hz Metal priority",
+  tint: BTTheme.accentCyan, icon: "pause.circle.fill")` with
+  `.fixedSize(horizontal: true, vertical: false)`, `.opacity(state.isScrubbingActive ? 1 : 0)`,
+  `.accessibilityHidden(!state.isScrubbingActive)` and `.allowsHitTesting(state.isScrubbingActive)`.
+  Dropping the `if state.isScrubbingActive` branch from inside `ViewThatFits` reserves the pill's
+  intrinsic width at rest, so the ladder picks the identical tier before and during a drag and the
+  in-flight `Slider` keeps its view identity. `tests/test_p26_survey_control_bar.py` now asserts
+  `pill_layout_footprint_constant_across_scrub` (35/35 checks passed, Swift 6 typecheck clean).
+  Round-2 fast gate (`check-fast-r2.log`): exit `0`, 45/45 `PY_SUITES_FAST` 0 failures, `bench-smoke`
+  PASS (render `75.3 ms`, replay `52.5 ms`/`55.3 ms`, scrub p50 `2.22 ms`, export `15.1 ms`), 100-ARW
+  soak `wall_s=26.16`, `photos_per_sec=3.82`, `peak_rss_mb=2742`, `warm_infer_count_delta=100`.
+- **Live `cua-driver` Survey control-bar dogfood round 2 (PASS):** rebuilt app on 4 read-only
+  `chmod 444` Sony A7 II `.ARW` copies, `Cmd+3` Cull -> `Survey` -> `decisional warm`. At `1480x920 pt`
+  and `1366x920 pt` an `8 s / 200`-step foreground drag on the `Cull to target` knob tracks smoothly
+  (1480: 51% -> 44% at 2.5 s -> 60% clamp; 1366: 60% -> 49% at 2.5 s -> 60% clamp), holding
+  `decisional paused` + `AI paused · 120 Hz Metal priority` in 24/26 (1480) and 25/27 (1366) AX samples
+  across the drag, with the `ViewThatFits` two-row tier identical (row 1 y=346 native, row 2 y=398
+  native) in warm / mid-drag / after, `Review` and `Unresolved` readable in AX + OCR with no ellipsis,
+  the pill absent from AX and pixels at rest (`.accessibilityHidden`), and clean recovery to
+  `decisional warm` 2.5 s after mouse-up. `Cmd+Q` left zero `Blazingtable` / `decide_worker.py`
+  processes; temp shoot folder removed. Evidence: `dogfood-screenshots-r2/index.md`.
 
 ## P25 Unified Integration (`integ-p25`, closes `#41`, `#42`, `#43`, `#44`)
 

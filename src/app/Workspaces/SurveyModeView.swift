@@ -242,18 +242,21 @@ public struct SurveyModeView: View {
         }
     }
 
-    /// The cooperative scrub-gate pill, shown only while the target slider drag is live.
-    @ViewBuilder
+    /// The cooperative scrub-gate pill: always laid out, faded out of sight while the target
+    /// slider drag is idle.
+    /// WHY: P26-2 round 2 — reserving the pill's intrinsic width at rest keeps `ViewThatFits`
+    /// on the same tier before and during the drag, so the 1366-1480 pt swap that destroyed the
+    /// `Slider`'s view identity mid-gesture (one-step freeze) cannot happen.
     private var scrubStatusPill: some View {
-        if state.isScrubbingActive {
-            DarkroomBadge(
-                "AI paused · 120 Hz Metal priority",
-                tint: BTTheme.accentCyan,
-                icon: "pause.circle.fill"
-            )
-            .fixedSize(horizontal: true, vertical: false)
-            .transition(.opacity)
-        }
+        DarkroomBadge(
+            "AI paused · 120 Hz Metal priority",
+            tint: BTTheme.accentCyan,
+            icon: "pause.circle.fill"
+        )
+        .fixedSize(horizontal: true, vertical: false)
+        .opacity(state.isScrubbingActive ? 1 : 0)
+        .accessibilityHidden(!state.isScrubbingActive)
+        .allowsHitTesting(state.isScrubbingActive)
     }
 
     private var strictnessControl: some View {

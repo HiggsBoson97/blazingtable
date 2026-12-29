@@ -168,11 +168,14 @@ def scrub_gate_wiring_checks() -> None:
           f"count={view.count('AI paused · 120 Hz Metal priority')}")
     pill = block_of(view, "private var scrubStatusPill: some View {",
                     "private var gridColumns")
-    check("pill_only_shown_while_scrubbing",
-          "if state.isScrubbingActive {" in pill
+    check("pill_layout_footprint_constant_across_scrub",
+          "if state.isScrubbingActive" not in pill
           and "DarkroomBadge(" in pill
           and "BTTheme.accentCyan" in pill
-          and 'icon: "pause.circle.fill"' in pill, pill[:400])
+          and 'icon: "pause.circle.fill"' in pill
+          and ".opacity(state.isScrubbingActive ? 1 : 0)" in pill
+          and ".accessibilityHidden(!state.isScrubbingActive)" in pill
+          and ".allowsHitTesting(state.isScrubbingActive)" in pill, pill[:600])
     check("pill_never_truncates", ".fixedSize(horizontal: true, vertical: false)" in pill)
     target = block_of(view, "private var targetControl: some View {",
                       "private var sidecarControl: some View {")
