@@ -127,6 +127,11 @@ std::string find_decide_worker_script() {
       }
     }
   }
+  // WHY: the packaged app launches with cwd "/" and no tools/ beside its bundle, so the helper
+  // WHY: must also resolve from the HOME install tree the models and mlx-venv already come from.
+  if (const char* home = std::getenv("HOME"); home && home[0]) {
+    candidates.push_back(fs::path(home) / ".local" / "share" / "blazingtable" / "decide_worker.py");
+  }
   const fs::path cwd = fs::current_path(ec);
   if (!cwd.empty()) {
     candidates.push_back(cwd / "tools" / "decide_worker.py");
