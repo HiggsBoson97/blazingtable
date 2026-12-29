@@ -485,4 +485,12 @@ float ai_preview_exposure_gain_rec2020(const float* px, uint32_t w, uint32_t h) 
 
 
 }  // namespace me
+
+/// P28 Track B — telemetry hook of `bt::ComputeEngine`: names the real MTLDevice.
+std::string MetalEngine::device_summary() const {
+  if (!device_) return std::string();
+  NSString* name = device_.name;
+  return name != nil ? std::string(name.UTF8String) : std::string();
+}
+
 }  // namespace bt

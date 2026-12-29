@@ -3,6 +3,7 @@
 #include "core/lut_loader.h"
 #include "core/raw_loader.h"
 #include "core/types.h"
+#include "gpu/compute_engine.h"
 #include "metal/gpu_uniforms.h"
 #include "metal/shader_fuser.h"
 #include "silicon/ane_engine.h"
@@ -113,7 +114,7 @@ struct RenderCtx {
   bool failed() const { return phase == CmdBufPhase::Failed; }
 };
 
-class MetalEngine {
+class MetalEngine : public ComputeEngine {
  public:
   MetalEngine();
   ~MetalEngine();
@@ -125,13 +126,32 @@ class MetalEngine {
   id<MTLDevice> device() const { return device_; }
   id<MTLCommandQueue> queue() const { return queue_; }
 
-  bool load_raw(const std::string& path, std::string& err);
-  void set_preloaded_raw(LoadedRaw&& raw);
-  const RawImageInfo& raw_info() const { return raw_.info; }
+  /// P28 Track B — portable `bt::ComputeEngine` surface. Each hook below is the
+  /// exact Metal path the C API and Studio kernel already call, so existing
+  /// callers keep working; the capability flags state what this backend really runs.
+  const char* backend_name() const noexcept override { return "metal"; }
+  bool supports_zero_copy_unified_memory() const noexcept override { return true; }
+  bool supports_drawable_present() const noexcept override { return true; }
+  bool supports_gpu_scopes() const noexcept override { return true; }
+  bool supports_lut3d() const noexcept override { return true; }
+  bool supports_drawn_masks() const noexcept override { return true; }
+  bool supports_ai_masks() const noexcept override { return true; }
+  bool supports_retouch() const noexcept override { return true; }
+  std::string device_summary() const override;
+  /// WHY: bridges the backend-neutral handle to the native MTLTexture drawable path.
+  bool present_drawable(const PipeState& state, void* native_drawable, bool wait_for_completion,
+                        PipeStats& stats, std::string& err) override {
+    return render_to_drawable(state, (__bridge id<MTLTexture>)native_drawable, wait_for_completion,
+                              stats, err);
+  }
+
+  bool load_raw(const std::string& path, std::string& err) override;
+  void set_preloaded_raw(LoadedRaw&& raw) override;
+  const RawImageInfo& raw_info() const override { return raw_.info; }
   // Typed decode telemetry (winning backend, compression tag, attempts) for the
   // last load_raw() call, valid on success AND on failure.
-  const DecodeDiagnostic& raw_diagnostic() const { return raw_.diag; }
-  bool has_raw() const { return raw_.raw_buffer != nil; }
+  const DecodeDiagnostic& raw_diagnostic() const override { return raw_.diag; }
+  bool has_raw() const override { return raw_.raw_buffer != nil; }
 
   bool submit_async(const PipeState& state,
                     uint32_t viewport_w,
@@ -146,7 +166,7 @@ class MetalEngine {
                uint32_t viewport_h,
                bool pack_16bit,
                PipeStats& stats,
-               std::string& err);
+               std::string& err) override;
 
   bool render_to_drawable(const PipeState& state,
                           id<MTLTexture> drawable_tex,
@@ -167,20 +187,20 @@ class MetalEngine {
   bool wait_for_drawable_completion(PipeStats* out_stats, std::string& err,
                                     bool* out_had_frame = nullptr);
 
-  const void* output_pixels() const;
-  const float* linear_hdr_pixels() const;
-  const uint8_t* hdr_gainmap_pixels() const;
-  bool copy_scopes_histogram(uint32_t out_hist1024[1024]) const;
+  const void* output_pixels() const override;
+  const float* linear_hdr_pixels() const override;
+  const uint8_t* hdr_gainmap_pixels() const override;
+  bool copy_scopes_histogram(uint32_t out_hist1024[1024]) const override;
   // P18 Track C — zero-copy borrowed live scope textures on this engine's MTLDevice.
   // kind: 0 = vectorscope (256x256), 1 = luma waveform (256x128), 2 = RGB parade (384x128).
-  void* scope_texture(int32_t kind) const;
+  void* scope_texture(int32_t kind) const override;
   // Lightweight GPU-accumulated scope metrics of the most recent drawable render.
-  bool scope_metrics(ScopeMetrics& out) const;
-  uint32_t output_width() const { return cur_w_; }
-  uint32_t output_height() const { return cur_h_; }
+  bool scope_metrics(ScopeMetrics& out) const override;
+  uint32_t output_width() const override { return cur_w_; }
+  uint32_t output_height() const override { return cur_h_; }
 
   // Forces a full replay of the sensor/demosaic + spatial stages on the next render.
-  void invalidate_demosaic_cache() {
+  void invalidate_demosaic_cache() override {
     if (async_drawable_slot_) {
       std::string drain_err;
       wait_for_drawable_completion(nullptr, drain_err);
