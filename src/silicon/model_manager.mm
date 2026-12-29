@@ -935,6 +935,32 @@ static const char* kMlxProbeScript =
     "        missing.append(name)\n"
     "sys.stdout.write('MLX_PROBE_MISSING=' + ','.join(missing) + '\\n')\n";
 
+// WHY: emitted hints are display-only copy-paste commands, so every dynamic path, id and package
+// WHY: is POSIX single-quoted and can never expand $, backticks or shell metacharacters.
+static std::string shell_quote(const std::string& s) {
+  if (s.empty()) return "''";
+  bool safe = true;
+  for (unsigned char c : s) {
+    const bool keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                      c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '+' || c == '-';
+    if (!keep) {
+      safe = false;
+      break;
+    }
+  }
+  if (safe) return s;
+  std::string out = "'";
+  for (const char c : s) {
+    if (c == '\'') {
+      out += "'\\''";
+    } else {
+      out += c;
+    }
+  }
+  out += "'";
+  return out;
+}
+
 static std::string pip_name_for_module(const std::string& module) {
   if (module == "mlx_vlm") return "mlx-vlm";
   if (module == "PIL") return "pillow";
@@ -1000,7 +1026,7 @@ bool ModelManager::probe_mlx_runtime(const std::string& python,
   }
   err = "[MLX_RUNTIME_INCOMPLETE] MLX Python interpreter '" + python +
         "' is missing required modules: " + mods +
-        ". Install them with: '" + python + "' -m pip install " + pkgs;
+        ". Install them with: " + shell_quote(python) + " -m pip install " + pkgs;
   return false;
 }
 
@@ -1009,7 +1035,7 @@ std::string ModelManager::format_model_not_installed_error(const std::string& mo
                                                            const std::string& models_dir) {
   return "[MODEL_NOT_INSTALLED] Required model '" + model_id + "' for '" + task +
          "' is not installed in '" + models_dir +
-         "'. Run: blazingtable models install --model " + model_id;
+         "'. Run: blazingtable models install --model " + shell_quote(model_id);
 }
 
 bool ModelManager::sha256_file(const std::string& path, std::string& hex_out, std::string& err) {
@@ -1173,7 +1199,8 @@ static bool bootstrap_mlx_venv(const std::string& venv_dir,
   if (const char* env_bp = std::getenv("BLAZINGTABLE_BOOTSTRAP_PYTHON"); env_bp && env_bp[0]) {
     bootstrap_py = env_bp;
   }
-  log << "[mlx] Creating venv: " << bootstrap_py << " -m venv " << venv_dir << "\n";
+  log << "[mlx] Creating venv: " << shell_quote(bootstrap_py) << " -m venv " << shell_quote(venv_dir)
+        << "\n";
   std::string out;
   int rc = -1;
   if (!run_subprocess(bootstrap_py, {"-m", "venv", venv_dir}, out, rc, err)) {
@@ -1181,8 +1208,8 @@ static bool bootstrap_mlx_venv(const std::string& venv_dir,
     return false;
   }
   if (rc != 0) {
-    err = "[MLX_VENV_BOOTSTRAP_FAILED] '" + bootstrap_py + " -m venv " + venv_dir + "' exited " +
-          std::to_string(rc) + ": " + out;
+    err = "[MLX_VENV_BOOTSTRAP_FAILED] " + shell_quote(bootstrap_py) + " -m venv " +
+          shell_quote(venv_dir) + " exited " + std::to_string(rc) + ": " + out;
     return false;
   }
   if (!fs::is_regular_file(venv_python, ec)) {
@@ -1203,7 +1230,7 @@ static bool bootstrap_mlx_venv(const std::string& venv_dir,
     return false;
   }
   if (rc != 0) {
-    err = "[MLX_VENV_BOOTSTRAP_FAILED] '" + venv_python + " -m pip install' exited " +
+    err = "[MLX_VENV_BOOTSTRAP_FAILED] " + shell_quote(venv_python) + " -m pip install exited " +
           std::to_string(rc) + ": " + out;
     return false;
   }
@@ -1508,13 +1535,16 @@ bool ModelManager::install_models(const std::string& model_filter,
   report.models_dir = options.dir_override.empty() ? default_models_dir() : options.dir_override;
   report.mlx_venv_dir = mlx_venv_dir(options.dir_override);
   report.mlx_python = resolve_mlx_python(options.python_override, options.dir_override);
-  report.install_cmd = "blazingtable models install --model " + model_filter;
-  if (!options.dir_override.empty()) report.install_cmd += " --dir " + options.dir_override;
+  report.install_cmd = "blazingtable models install --model " + shell_quote(model_filter);
+  if (!options.dir_override.empty()) report.install_cmd += " --dir " + shell_quote(options.dir_override);
   if (options.dry_run) report.install_cmd += " --dry-run";
   if (options.skip_venv) report.install_cmd += " --skip-venv";
   const std::string venv_python = (fs::path(report.mlx_venv_dir) / "bin" / "python").string();
-  report.venv_bootstrap_cmd = "python3 -m venv " + report.mlx_venv_dir + " && " + venv_python + " -m pip install";
-  for (const auto& pkg : mlx_runtime_packages()) report.venv_bootstrap_cmd += " " + pkg;
+  report.venv_bootstrap_cmd = "python3 -m venv " + shell_quote(report.mlx_venv_dir) + " && " +
+                                  shell_quote(venv_python) + " -m pip install";
+  for (const auto& pkg : mlx_runtime_packages()) {
+    report.venv_bootstrap_cmd += " " + shell_quote(pkg);
+  }
 
   const bool all = model_filter.empty() || model_filter == "all";
   std::vector<const CanonicalModelSpec*> targets;
