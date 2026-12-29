@@ -207,36 +207,6 @@ final class ScrubDocumentStub {
 """
 
 
-GATE_SOURCE = """/// Named-holder scrub gate (extracted verbatim from SurveyModels.swift for the harness).
-public struct SurveyScrubGate: Equatable, Sendable {
-    public private(set) var holders: Set<String> = []
-
-    public init() {}
-
-    public var isActive: Bool { !holders.isEmpty }
-
-    /// Insert a holder; returns true when this call newly added it (repeats are idempotent).
-    @discardableResult
-    public mutating func begin(_ holder: String) -> Bool {
-        holders.insert(holder).inserted
-    }
-
-    /// Remove a holder; returns true when this call released the last one.
-    @discardableResult
-    public mutating func end(_ holder: String) -> Bool {
-        guard holders.remove(holder) != nil else { return false }
-        return holders.isEmpty
-    }
-
-    /// Drop every holder; returns true when the gate had been active.
-    @discardableResult
-    public mutating func reset() -> Bool {
-        guard !holders.isEmpty else { return false }
-        holders.removeAll()
-        return true
-    }
-}
-"""
 
 
 HARNESS_MAIN = """
@@ -354,14 +324,21 @@ def behaviour_probe() -> None:
     j = studio.find(end_marker, i + 1) if i >= 0 else -1
     check("residency_source_extractable", i >= 0 and j > i)
     models = read(MODELS)
-    check("scrub_gate_source_present", "public struct SurveyScrubGate" in models)
-    if i < 0 or j <= i:
+    gate_i = models.find("public struct SurveyScrubGate")
+    gate_j = models.find("/// MARK: - Survey Decisional Refresh Gate", gate_i + 1) if gate_i >= 0 else -1
+    check("scrub_gate_source_extractable", gate_i >= 0 and gate_j > gate_i)
+    if i < 0 or j <= i or gate_i < 0 or gate_j <= gate_i:
         return
+    gate_source = models[gate_i:gate_j].strip() + "\n"
+    check("extracted_gate_holds_holder_semantics",
+          "public mutating func begin(_ holder: String) -> Bool" in gate_source
+          and "public mutating func end(_ holder: String) -> Bool" in gate_source
+          and "public mutating func reset() -> Bool" in gate_source)
     extracted = studio[i:j]
     check("extracted_source_holds_scrub_sync",
           "public func syncScrubbing(_ active: Bool, using studio: StudioKernelClient)" in extracted
           and "case .paused where !active: state = .warm" in extracted)
-    source = MOCK_PRELUDE + "\n" + GATE_SOURCE + "\n" + extracted + "\n" + HARNESS_MAIN
+    source = MOCK_PRELUDE + "\n" + gate_source + "\n" + extracted + "\n" + HARNESS_MAIN
     results: dict[str, dict] = {}
     with tempfile.TemporaryDirectory(prefix="p25-scrub-") as tmp:
         tmp_path = Path(tmp)
