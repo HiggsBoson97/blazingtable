@@ -8,11 +8,68 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.6)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p24` (built on `main @ 6ce3019`, post-PR `#35`),
-  merging Issues `#36` (P24-1 exact-integer JSON index guard in `batch_infer`), `#37` (P24-2
-  decisional residency scrub badge sync + warm/evict lifecycle guard), `#38` (P24-3 POSIX
-  shell-quote of display-only install hints) and `#39` (P24-D1 live Survey Mode decisional
-  wiring: off-main `shoot.cull {decisional: true}` feeding `surveyFrames(fromReportJSON:)`).
+- **Branch/worktree for this package:** `integ-p25` (built on `main @ 6d0c05b`),
+  merging Issues `#41` (P25-1 Survey EOF + stuck in-flight release), `#42` (P25-2 deterministic
+  Vision primary-face/saliency selection), `#43` (P25-3 live 100-ARW decisional soak) and `#44`
+  (P25-4 Survey `Cull to target` slider -> cooperative scrub gate).
+
+
+## P25 Unified Integration (`integ-p25`, closes `#41`, `#42`, `#43`, `#44`)
+
+- **P25-1 — Survey EOF + stuck in-flight release (`#41`):** `SurveyModels.swift` ends with a
+  single trailing newline, and a telemetry-only `shoot.cull` completion with zero decisional
+  items routes through the failure callback with paused semantics (never success), so both
+  dedup path sets release and Survey re-entry retries instead of sticking; leaving the
+  prototype in `onDisappear` clears both sets. Tests: `tests/test_p25_survey_reliability.py`
+  (29 checks, 0 failed; behavioural Swift harness + Swift 6 typecheck, 0 warnings/errors).
+- **P25-2 — Deterministic Vision primary selection (`#42`):** root cause was Vision
+  `VNDetectFaceLandmarksRequest` returning its face array unordered, so `results.firstObject`
+  picked a different primary face per process; `src/core/scene_intel.mm` now selects the
+  primary face lexicographically with a deterministic saliency tie-break. Tests:
+  `tests/test_p25_first_cull_determinism.py` (42 passed, 0 failed). Real-corpus branch ran
+  (no silent skip): `IMG20261205210401.dng` 3x identical `box=(0.181, 0.244, 0.68, 0.589)`
+  `faces=0`, `_DSC0003.ARW` 3x identical `box=(0.0, 0.274, 0.938, 0.439)` `faces=0`, and the
+  two-face fixture (`face_count=2`) 10x identical `box=(0.167, 0.319, 0.209, 0.418)`.
+- **P25-3 — Live 100-ARW decisional soak (`#43`):** `tests/test_p25_100arw_soak.py`
+  (54 passed, 0 failed, 0 skipped) drove the real 100-frame corpus warm:
+  `cold_start_ms=4942.86`, `warm_infer_count` delta `100`, `infer_total_ms=25989.822`,
+  pipeline `wall_ms=26790.316`, `photos_per_sec=3.733`, `peak_rss_mb=2740`, `bursts=85`,
+  `burst_winners=85`, orphans `[]`, corpus unchanged (100 frames, no new sidecars).
+- **P25-4 — Survey `Cull to target` slider scrub gate (`#44`):** `SurveyModeView` gained an
+  `onScrubbingChanged: ((Bool) -> Void)?` callback and wires the target `Slider`'s
+  `onEditingChanged` (plus an `onDisappear` release) through it; `VelocityShootPrototype`
+  routes it via `handleSurveyScrubbing` onto `doc.beginInteractiveScrubbing` /
+  `doc.endInteractiveScrubbing` with the dedicated holder `survey-target-slider` and
+  `doc.syncDecisionalScrubbing()`. The drag holds only the cooperative scrub gate — it opens no
+  coalesced Develop edit, so the Develop undo stack is untouched while the decisional badge flips
+  `warm -> paused -> warm`. Tests: `tests/test_p25_survey_scrub_gate.py` (33 checks, 0 failed;
+  includes `handle_survey_scrubbing_never_touches_develop_undo`).
+- **Integration wiring:** `Makefile` `PY_SUITES_FAST` lists all four P25 suites
+  (`test_p25_first_cull_determinism.py`, `test_p25_survey_reliability.py`,
+  `test_p25_100arw_soak.py`, `test_p25_survey_scrub_gate.py`) — 43 suites.
+- **Gate R2 — `integ-p25` after the `#44` merge:** `cmake -S . -B build && cmake --build build
+  -j9` exit `0` (app bundle rebuilt post-merge); `blazingtable models verify --model
+  hs-decide-1-flash --json` exit `0` (`installed:true`, `verified:true`, `GPU_MLX`);
+  `make audit` `0 forbidden libraries` / `0 absolute local paths` / `REPO_PARITY failures=0`;
+  `check_comment_gate.py --base origin/main --head HEAD` PASS (`files=11 added_lines=2015
+  violations=0`); `git diff --check origin/main..HEAD` clean. Locked `make check-fast` exit
+  `0`: 43/43 `PY_SUITES_FAST` + C++ proofs + `bench-smoke` PASS (render `78.7 ms`, replay
+  `55.2 ms`, scrub p50 `2.22 ms`, export `15.0 ms`, `nan_count == 0`), no flakes.
+  `test_p22_survey_live_wiring.py` 184 checks, 0 failed. R2 100-ARW soak telemetry:
+  `cold_start_ms=4569.22`, `warm_infer_count` delta `100`, `infer_total_ms=25833.476`,
+  pipeline `wall_ms=26612.359`, `photos_per_sec=3.758`, `peak_rss_mb=2744`, `bursts=85`,
+  `burst_winners=85`, orphans `[]`, corpus unchanged (100 frames, no new sidecars).
+- **Live GUI dogfood R2 (warm -> paused -> warm proven):** the built app launched on 4 read-only
+  `.ARW` copies; in Survey Mode the badge read `decisional warm` (`52% · 3 of 4 kept`,
+  `Hybrid Decisional` drawer populated). A foreground drag on `Cull to target` (`8 s`, 200
+  steps) held the gate: mid-drag AX reported `decisional paused` (help `Inference waits while a
+  live gesture scrubs the canvas`) with the control-bar badge `AI paused · 120 Hz Metal
+  priority` while the slider advanced `40% -> 44%`; on release it recovered to `decisional
+  warm` (`57% · 3 of 4 kept`). Leaving Survey for Develop and re-entering (Cull -> Survey)
+  settled to `decisional warm` + `Hybrid Decisional` with no stuck spinner, no `.paused` row
+  and no `Telemetry Only` relapse. Undo controls kept identical `enabled` state across the
+  drag. `Cmd+Q` left zero app/helper processes; temp shoot folder removed; corpus untouched.
+  Gate verdict R2: PASS.
 
 ## P24 Unified Integration (`integ-p24`, closes `#36`, `#37`, `#38`, `#39`)
 

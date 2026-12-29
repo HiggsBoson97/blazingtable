@@ -107,6 +107,10 @@ private enum VelocityFlagStyle {
 // MARK: - Velocity Shoot Prototype
 
 public struct VelocityShootPrototype: View {
+    /// WHY: P25-4 — the Survey target slider owns its own scrub holder so its drag pauses
+    /// WHY: decisional inference without touching Develop's coalesced-edit undo stack.
+    private static let surveyTargetScrubHolder = "survey-target-slider"
+
     @Bindable public var doc: PipeDocument
 
     @State private var stage: VelocityStage = .cull
@@ -193,9 +197,14 @@ public struct VelocityShootPrototype: View {
             }
         }
         .onDisappear {
+            // WHY: P25-1 — leaving Survey Mode drops both dedup path sets so a re-opened shoot
+            // WHY: can never stay stuck behind a cull this view no longer tracks.
+            surveyDecisionalInFlightPaths = []
+            surveyDecisionalRequestedPaths = []
             // WHY: P22-C — leaving the prototype cancels any live gesture, so the decisional gate must
             // WHY: never stay stuck true with MLX paused behind a view that is gone.
             doc.resetInteractiveScrubbing()
+            doc.syncDecisionalScrubbing()
             // WHY: P24-D1 — leaving the workspace invalidates the survey cull generation.
             doc.cancelSurveyDecisionalRefresh()
             // WHY: P23-C — leaving the shoot workspace releases the resident MX weights off the main
@@ -609,7 +618,8 @@ public struct VelocityShootPrototype: View {
                 onApplyStyle: { frame, slug in applySurveyStyle(frame, slug: slug) },
                 onOpenLoupe: { frame in openSurveyLoupe(frame) },
                 onCommitTriage: { state in commitSurveyTriage(state) },
-                onStateChange: { newState in surveyFrames = newState.frames }
+                onStateChange: { newState in surveyFrames = newState.frames },
+                onScrubbingChanged: { active in handleSurveyScrubbing(active) }
             )
             .id(surveySeed)
         }
@@ -679,6 +689,18 @@ public struct VelocityShootPrototype: View {
         surveyCommittedFrames = state.frames
     }
 
+    /// WHY: P25-4 — Survey's target drag holds only the cooperative scrub gate, never a
+    /// WHY: coalesced Develop edit, so the badge flips honestly without polluting undo.
+    private func handleSurveyScrubbing(_ active: Bool) {
+        if active {
+            doc.beginInteractiveScrubbing(Self.surveyTargetScrubHolder)
+            doc.syncDecisionalScrubbing()
+        } else {
+            doc.endInteractiveScrubbing(Self.surveyTargetScrubHolder)
+            doc.syncDecisionalScrubbing()
+        }
+    }
+
     /// WHY: P24-D1 — surveyFrames is the only frame list Survey Mode renders, so a decisional
     /// WHY: report must land there (with a seed bump) instead of only in the document projection.
     private func refreshSurveyDecisionalIfNeeded() {
@@ -695,9 +717,11 @@ public struct VelocityShootPrototype: View {
         let started = doc.refreshSurveyDecisionalFrames(latestFrames: captured, completion: { [self] merged in
             if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
             applySurveyDecisionalFrames(merged)
-        }, onFailure: { [self] paused in
+        }, onFailure: { [self] _ in
+            // WHY: P25-1 — any notified failure releases both dedup path sets so the next
+            // WHY: Survey entry retries cleanly instead of sticking on stale in-flight state.
             if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }
-            if paused, surveyDecisionalRequestedPaths == paths { surveyDecisionalRequestedPaths = [] }
+            if surveyDecisionalRequestedPaths == paths { surveyDecisionalRequestedPaths = [] }
         })
         if !started {
             if surveyDecisionalInFlightPaths == paths { surveyDecisionalInFlightPaths = [] }

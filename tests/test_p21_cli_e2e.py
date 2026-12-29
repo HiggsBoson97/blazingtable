@@ -559,9 +559,7 @@ def test_optional_live_decisional(shoot: Path, tmp: Path) -> None:
         print("[INFO] live --decisional smoke skipped: local MLX weights/venv absent", flush=True)
         return
     frame = sorted(shoot.glob("*.dng"))[0]
-    # WHY: ModelManager weakly_canonical()s the interpreter path, which resolves a
-    # WHY: venv's bin/python symlink to the base interpreter and drops the venv, so
-    # WHY: the smoke hands the helper an explicit wrapper that keeps the venv prefix.
+    # WHY: explicit interpreter pinning keeps this smoke on the MLX venv it probed.
     wrapper = tmp / "decide_python.sh"
     wrapper.write_text(f"#!/bin/sh\nexec {python} \"$@\"\n")
     wrapper.chmod(0o755)

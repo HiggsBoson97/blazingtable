@@ -645,6 +645,16 @@ extension PipeDocument {
             let currentSet = Set(currentPaths)
             let decoded = surveyFrames(fromReportJSON: mergedData).filter { currentSet.contains($0.path) }
             let hasDecisional = decoded.contains(where: \.isDecisional)
+            // WHY: P25-1 — an ok telemetry-only report with zero decisional items must notify the
+            // WHY: failure callback so the caller releases in-flight tracking and can retry on
+            // WHY: re-entry, instead of silently swallowing the completion behind stale state.
+            guard hasDecisional else {
+                let committed = surveyDecisionalGate.finishFailure(generation: generation, paths: paths, paused: true, currentPaths: currentPaths)
+                if SurveyDecisionalRefreshGate.shouldNotifyFailure(committed: committed) {
+                    onFailure?(true)
+                }
+                return
+            }
             guard surveyDecisionalGate.finishSuccess(generation: generation, paths: paths, currentPaths: currentPaths, hasDecisional: hasDecisional) else { return }
             let sessionFrames = latestFrames ?? surveyFramesFromPhotos()
             let triageSource = sessionFrames.map(\.path) == currentPaths ? sessionFrames : surveyFramesFromPhotos()
