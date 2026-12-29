@@ -77,11 +77,15 @@ public enum SurveyPhotoBridge {
         }
     }
 
-    /// WHY: a decoded report owns AI telemetry and `decision_mode`; the live document owns triage.
+    /// WHY: a decoded report owns AI telemetry and decision_mode; the live document owns triage, and
+    /// WHY: live frames the report does not cover (another directory, a mid-flight import) stay honest
+    /// WHY: telemetry_only instead of vanishing from the drawer.
     public static func reconcile(report: [SurveyFrame], over live: [SurveyFrame]) -> [SurveyFrame] {
         var liveByPath: [String: SurveyFrame] = [:]
         for frame in live where liveByPath[frame.path] == nil { liveByPath[frame.path] = frame }
-        return report.map { decoded in
+        var reportPaths: Set<String> = []
+        var mergedFrames: [SurveyFrame] = report.map { decoded in
+            reportPaths.insert(decoded.path)
             guard let current = liveByPath[decoded.path] else { return decoded }
             var merged = decoded
             merged.flag = current.flag
@@ -89,6 +93,10 @@ public enum SurveyPhotoBridge {
             merged.colorLabel = current.colorLabel
             return merged
         }
+        for frame in live where !reportPaths.contains(frame.path) {
+            mergedFrames.append(frame)
+        }
+        return mergedFrames
     }
 }
 /// P21 SURVEY BRIDGE END

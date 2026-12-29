@@ -115,6 +115,9 @@ public final class PipeDocument {
     /// Studio Kernel mirror (single source of truth for history, branches and the AI Edit Ledger).
     /// The kernel owns the data; these are read-only projections refreshed after every RPC.
     @ObservationIgnored public private(set) var studio: StudioKernelClient?
+    /// WHY: P24-D1 — the Survey Mode decisional refresh gate must be stored state, and Swift
+    /// WHY: extensions cannot add stored properties, so it lives beside the kernel mirror.
+    @ObservationIgnored public internal(set) var surveyDecisionalGate = SurveyDecisionalRefreshGate()
     public internal(set) var activeDocId: String?
     public internal(set) var activeBranch: String = ""
     public internal(set) var headCommit: String = ""

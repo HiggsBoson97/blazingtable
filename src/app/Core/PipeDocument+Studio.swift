@@ -594,6 +594,66 @@ extension PipeDocument {
         DecisionalResidency.shared.syncScrubbing(active, using: studio)
     }
 
+    /// P24-D1 — live Survey Mode decisional refresh: one off-main shoot.cull per shoot URL set.
+    /// WHY: the RPC blocks on Vision telemetry plus the resident MLX batch, so it must never run on
+    /// WHY: the 120 Hz UI thread; on any error the honest telemetry_only frames stay untouched and
+    /// WHY: nothing fabricates a keeper/blur/under score the helper never produced.
+    public func refreshSurveyDecisionalFrames(latestFrames: [SurveyFrame]? = nil, completion: (@MainActor ([SurveyFrame]) -> Void)? = nil, onFailure: (@MainActor (Bool) -> Void)? = nil) {
+        guard let studio else { return }
+        guard decisionalWarmState == .warm else { return }
+        let paths = photos.map(\.url.path)
+        guard !paths.isEmpty else { return }
+        guard let generation = surveyDecisionalGate.begin(paths: paths) else { return }
+        let directories = Array(Set(paths.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path })).sorted()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await Task.detached(priority: .utility) { () -> (reports: [Data], paused: Bool, failed: Bool) in
+                var datas: [Data] = []
+                for directory in directories {
+                    do {
+                        let result = try studio.shootCull(path: directory, decisional: true)
+                        let envelope = JSONVal.object(result).toFoundationObject()
+                        if let data = try? JSONSerialization.data(withJSONObject: envelope) {
+                            datas.append(data)
+                        }
+                    } catch let error as StudioKernelError {
+                        return (datas, error.isDecisionPaused, true)
+                    } catch {
+                        return (datas, false, true)
+                    }
+                }
+                return (datas, false, false)
+            }.value
+            let currentPaths = photos.map(\.url.path)
+            if outcome.failed {
+                surveyDecisionalGate.finishFailure(generation: generation, paths: paths, paused: outcome.paused, currentPaths: currentPaths)
+                onFailure?(outcome.paused)
+                return
+            }
+            let currentSet = Set(currentPaths)
+            var decoded: [SurveyFrame] = []
+            for data in outcome.reports {
+                decoded.append(contentsOf: surveyFrames(fromReportJSON: data).filter { currentSet.contains($0.path) })
+            }
+            let hasDecisional = decoded.contains(where: \.isDecisional)
+            guard surveyDecisionalGate.finishSuccess(generation: generation, paths: paths, currentPaths: currentPaths, hasDecisional: hasDecisional) else { return }
+            let sessionFrames = latestFrames ?? surveyFramesFromPhotos()
+            let triageSource = sessionFrames.map(\.path) == currentPaths ? sessionFrames : surveyFramesFromPhotos()
+            let merged = SurveyPhotoBridge.reconcile(report: decoded, over: triageSource)
+            completion?(merged)
+        }
+    }
+
+    /// P24-D1 — invalidates any in-flight survey decisional cull so a stale response never commits.
+    public func cancelSurveyDecisionalRefresh() {
+        surveyDecisionalGate.cancel()
+    }
+
+    /// P24-D1 — re-arms a permanently failed survey decisional cull set.
+    public func clearSurveyDecisionalFailure() {
+        surveyDecisionalGate.clearFailure()
+    }
+
     /// Releases the resident MX weights without blocking exit or the UI thread.
     public func releaseDecisionalModel() {
         guard let studio else { return }
