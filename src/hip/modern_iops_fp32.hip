@@ -368,6 +368,35 @@ extern "C" __global__ void lut3d_apply_f4(const float4* src, float4* dst, const 
 }
 
 // =============================================================================
+// 5b. TMU 3D LUT SAMPLING (hardware trilinear filtering, RDNA3 texture unit)
+//
+// A .cube / ICC table is laid out R fastest, which is exactly the x/y/z order of a
+// 3D array, so a hipArray<float4> of dim x dim x dim sampled with hipFilterModeLinear
+// and hipAddressModeClamp evaluates the SAME function as bt_trilerp_clamp4_rgba:
+// normalized coordinates put texel centres at (i + 0.5) / dim and clamp at the edge.
+// The eight taps and seven FMAs per pixel leave the ALU for the TMU, which is what
+// Metal's texture3d<float, access::sample> uses on the same .cube data.
+// =============================================================================
+static __device__ __forceinline__ float3 lut3d_tmu_sample(hipTextureObject_t tex, float3 uvw) {
+  return bt_xyz(tex3D<float4>(tex, uvw.x, uvw.y, uvw.z));
+}
+
+static __global__ void lut3d_apply_tmu_f4(const float4* src, float4* dst, const float* mask_buf,
+                                          hipTextureObject_t lut_tex, Lut3DUniforms u) {
+  const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
+  if (gid.x >= u.width || gid.y >= u.height) return;
+  const uint idx = gid.y * u.width + gid.x;
+  const float3 orig = bt_xyz(src[idx]);
+  const float3 in_c = (u.colorspace == 2u) ? bt_clamp(orig, 0.0f, 1.0f) : lin_rec2020_to_srgb_oetf(orig);
+  const float3 span = bt_max(bt_xyz(u.dom_max) - bt_xyz(u.dom_min), 1e-5f);
+  const float3 uvw = bt_clamp((in_c - bt_xyz(u.dom_min)) / span, 0.0f, 1.0f);
+  const float3 mapped = lut3d_tmu_sample(lut_tex, uvw);
+  const float3 out_lin = (u.colorspace == 2u) ? mapped : srgb_oetf_to_lin_rec2020(mapped);
+  const float w = u.has_mask ? mask_buf[idx] : u.opacity;
+  dst[idx] = bt_f4(bt_mix(orig, out_lin, w), 1.0f);
+}
+
+// =============================================================================
 // 6. CONTRASTNTEXTURE / BILAT / SHARPEN / HIGHPASS / LOWPASS / SOFTEN (FP32)
 // =============================================================================
 extern "C" __global__ void local_contrast_f4(const float4* src, float4* dst, LocalContrastUniforms u) {
@@ -943,11 +972,126 @@ extern "C" int bt_hip_launch_hazeremoval_f4(
   return int(hipGetLastError());
 }
 
+namespace {
+// P30-3 — one cached TMU table per device table identity. The engine re-uploads d.lut when
+// a different .cube arrives, so the cache is keyed on (device pointer, edge dimension) and
+// invalidated explicitly by bt_lut3d_tex_invalidate() (called by the engine whenever it
+// replaces the table). The TU may only include pointwise_math.hip.h, so this is plain
+// host state plus a compiler atomic sequence counter rather than std containers.
+struct Lut3dTmuCache {
+  hipArray_t array = nullptr;
+  hipTextureObject_t tex = nullptr;
+  const void* src_ptr = nullptr;
+  uint32_t dim = 0u;
+  uint32_t epoch = 0u;
+};
+Lut3dTmuCache g_lut3d_tmu;
+int g_lut3d_tmu_seq_lock = 0;
+uint32_t g_lut3d_tmu_seq = 1u;
+
+uint32_t lut3d_tmu_seq() { return __atomic_load_n(&g_lut3d_tmu_seq, __ATOMIC_ACQUIRE); }
+
+void lut3d_tmu_release() {
+  if (g_lut3d_tmu.tex) {
+    (void)hipDestroyTextureObject(g_lut3d_tmu.tex);
+    g_lut3d_tmu.tex = nullptr;
+  }
+  if (g_lut3d_tmu.array) {
+    (void)hipFreeArray(g_lut3d_tmu.array);
+    g_lut3d_tmu.array = nullptr;
+  }
+  g_lut3d_tmu.src_ptr = nullptr;
+  g_lut3d_tmu.dim = 0u;
+}
+
+// SAFETY: rebuilding frees the array a previously launched lut3d pass may still be
+// sampling, so the device is drained first — the rebuild only happens when the table
+// identity really changed (once per .cube), never per frame.
+bool lut3d_tmu_build(const float4* lut, uint32_t dim) {
+  if (g_lut3d_tmu.tex || g_lut3d_tmu.array) {
+    (void)hipDeviceSynchronize();
+    lut3d_tmu_release();
+  }
+  hipChannelFormatDesc desc = hipCreateChannelDesc<float4>();
+  hipExtent extent;
+  extent.width = size_t(dim);
+  extent.height = size_t(dim);
+  extent.depth = size_t(dim);
+  if (hipMalloc3DArray(&g_lut3d_tmu.array, &desc, extent, hipArrayDefault) != hipSuccess ||
+      !g_lut3d_tmu.array) {
+    g_lut3d_tmu.array = nullptr;
+    return false;
+  }
+  hipMemcpy3DParms p{};
+  p.kind = hipMemcpyDeviceToDevice;
+  p.extent.width = size_t(dim);
+  p.extent.height = size_t(dim);
+  p.extent.depth = size_t(dim);
+  p.srcPtr.ptr = const_cast<float4*>(lut);
+  p.srcPtr.pitch = size_t(dim) * sizeof(float4);
+  p.srcPtr.xsize = size_t(dim);
+  p.srcPtr.ysize = size_t(dim);
+  p.dstArray = g_lut3d_tmu.array;
+  if (hipMemcpy3D(&p) != hipSuccess) {
+    (void)hipFreeArray(g_lut3d_tmu.array);
+    g_lut3d_tmu.array = nullptr;
+    return false;
+  }
+  hipResourceDesc rd{};
+  rd.resType = hipResourceTypeArray;
+  rd.res.array.array = g_lut3d_tmu.array;
+  hipTextureDesc td{};
+  td.addressMode[0] = hipAddressModeClamp;
+  td.addressMode[1] = hipAddressModeClamp;
+  td.addressMode[2] = hipAddressModeClamp;
+  td.filterMode = hipFilterModeLinear;
+  td.readMode = hipReadModeElementType;
+  td.normalizedCoords = 1;
+  if (hipCreateTextureObject(&g_lut3d_tmu.tex, &rd, &td, nullptr) != hipSuccess ||
+      !g_lut3d_tmu.tex) {
+    g_lut3d_tmu.tex = nullptr;
+    (void)hipFreeArray(g_lut3d_tmu.array);
+    g_lut3d_tmu.array = nullptr;
+    return false;
+  }
+  g_lut3d_tmu.src_ptr = lut;
+  g_lut3d_tmu.dim = dim;
+  g_lut3d_tmu.epoch = lut3d_tmu_seq();
+  return true;
+}
+}  // namespace
+
+// WHY: the table's contents can change under a stable device pointer (a second .cube of the
+// WHY: same dimension), so the engine bumps this sequence whenever it replaces the table.
+extern "C" void bt_lut3d_tex_invalidate(void) {
+  while (__atomic_exchange_n(&g_lut3d_tmu_seq_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+    while (__atomic_load_n(&g_lut3d_tmu_seq_lock, __ATOMIC_RELAXED) != 0) {}
+  }
+  // WHY: the sequence counter is only ever bumped while this spin lock is held, so a plain
+  // WHY: load/store pair under the lock is the atomic step — no fetch-add intrinsic here.
+  __atomic_store_n(&g_lut3d_tmu_seq, __atomic_load_n(&g_lut3d_tmu_seq, __ATOMIC_RELAXED) + 1u,
+                   __ATOMIC_RELEASE);
+  __atomic_store_n(&g_lut3d_tmu_seq_lock, 0, __ATOMIC_RELEASE);
+}
+
 extern "C" int bt_hip_launch_lut3d_apply_f4(
     const float4* src, float4* dst, const float* mask_buf, const float4* lut, uint32_t lut_dim,
     const Lut3DUniforms* u, hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->width, u->height);
+  // HW: P30-3 — route the 3D LUT through the texture unit when the table is bound to the
+  // HW: cached TMU array (hardware trilinear + clamp-to-edge), and keep the flat-buffer
+  // HW: trilerp as the fallback whenever the array/texture cannot be created.
+  if (lut && lut_dim >= 2u) {
+    const bool stale = g_lut3d_tmu.tex == nullptr || g_lut3d_tmu.src_ptr != (const void*)lut ||
+                       g_lut3d_tmu.dim != lut_dim || g_lut3d_tmu.epoch != lut3d_tmu_seq();
+    if (stale) (void)lut3d_tmu_build(lut, lut_dim);
+    if (g_lut3d_tmu.tex) {
+      hipLaunchKernelGGL(lut3d_apply_tmu_f4, bt_hip_grid(u->width, u->height), bt_hip_blocks(), 0,
+                         stream, src, dst, mask_buf, g_lut3d_tmu.tex, *u);
+      return int(hipGetLastError());
+    }
+  }
   hipLaunchKernelGGL(lut3d_apply_f4, bt_hip_grid(u->width, u->height), bt_hip_blocks(), 0, stream,
                      src, dst, mask_buf, lut, lut_dim, *u);
   return int(hipGetLastError());

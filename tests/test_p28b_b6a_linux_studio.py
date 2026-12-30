@@ -315,20 +315,27 @@ def test_source_contract() -> None:
     ensure = slice_between(hip, "auto ensure_lut3d = [&](const Lut3DParams& lp) -> bool {",
                            "auto lut3d_uniforms =")
     check("hip_ensure_lut3d_present", ensure != "", "ensure_lut3d not found in hip_engine.cpp")
+    # HW: P30-3 — the shared device LUT is drained through an event on the compute stream
+    # HW: (not a device barrier), then uploaded through pinned staging on the SDMA copy
+    # HW: stream, and the compute stream is ordered after that copy by the staging event.
+    upload = slice_between(hip, "auto async_upload = [&](Impl::Buf& dst", "auto ensure_lut3d =")
     check("hip_ensure_lut3d_syncs_stream_before_upload",
-          "hipStreamSynchronize(d.stream)" in ensure and
-          ensure.find("hipStreamSynchronize(d.stream)") < ensure.find("hipMemcpyAsync("),
+          "hipEventRecord(d.ev_upload, d.stream)" in ensure and
+          "hipEventSynchronize(d.ev_upload)" in ensure and
+          ensure.find("hipEventSynchronize(d.ev_upload)") < ensure.find("async_upload(d.lut"),
           "the shared device LUT must be drained before it is replaced/uploaded")
     check("hip_ensure_lut3d_upload_on_stream",
-          "hipMemcpyAsync(d.lut.ptr, cube.rgba.data(), bytes, hipMemcpyHostToDevice, d.stream)"
-          in normalize(ensure),
-          "the LUT upload must be ordered on d.stream")
+          'async_upload(d.lut, cube.rgba.data(), bytes, "3D LUT")' in normalize(ensure) and
+          "hipMemcpyAsync(dst.ptr, d.stage_tbl.ptr, bytes, hipMemcpyHostToDevice, d.copy_stream)"
+          in normalize(upload),
+          "the LUT upload must ride the SDMA copy stream through pinned staging")
     check("hip_ensure_lut3d_no_blocking_memcpy",
           re.search(r"hipMemcpy\s*\(", ensure) is None,
           "a default-stream hipMemcpy would race the kernels already queued on d.stream")
     check("hip_ensure_lut3d_syncs_before_return",
-          ensure.count("hipStreamSynchronize(d.stream)") >= 2,
-          "the upload must complete before the host cube buffer dies")
+          "std::memcpy(d.stage_tbl.ptr, src, bytes);" in normalize(upload) and
+          "hipStreamWaitEvent(d.stream, d.ev_stage_tbl, 0)" in normalize(upload),
+          "the cube data must land in pinned staging and be ordered ahead of the reader")
     check("hip_ensure_lut3d_cache_requires_buffer",
           "d.lut_path == lp.filepath && d.lut_dim != 0u && d.lut.ptr != nullptr" in ensure,
           "the LUT cache hit must also require a live device buffer")

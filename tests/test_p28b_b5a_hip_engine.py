@@ -74,6 +74,9 @@ EXPECTED_PER_TU = {
 }
 
 # WHY: the launchers HipEngine must really dispatch (the stage list of the issue).
+# HW: P30-3 — colorin, toneequal apply, channelmixer, colorequal, sigmoid, agx, filmicrgb and
+# HW: grain run inside the fused pointwise segment (one dispatch per stage run, Metal parity),
+# HW: so the engine dispatches the fused_pointwise_* launchers for them now.
 REQUIRED_LAUNCHES = (
     "rawprepare_rcd_singlepass_sram_f4",
     "xtrans_demosaic_f4",
@@ -89,22 +92,17 @@ REQUIRED_LAUNCHES = (
     "local_contrast_f4",
     "bilat_l1_1x2_f4",
     "blurs_censor_f4",
-    "colorin_f4",
     "exposure_inst_f4",
     "toneequal_q4_extract_f4",
     "toneequal_filter_q4_h",
     "toneequal_filter_q4_v",
-    "toneequal_apply_f4",
-    "channelmixerrgb_f4",
     "lut3d_apply_f4",
-    "colorequal_f4",
     "colorbalancergb_inst_f4",
     "layer_dag_apply_f4",
     "layer_dag_finish_f4",
-    "sigmoid_f4",
-    "agx_f4",
-    "filmicrgb_f4",
-    "grain_dither_f4",
+    "fused_pointwise_f4",
+    "fused_pointwise_pack16",
+    "fused_pointwise_pack8",
     "borders_enlarge_f4",
     "colorout_pack16_f4",
     "colorout_pack8_f4",

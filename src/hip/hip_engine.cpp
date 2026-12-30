@@ -143,6 +143,23 @@ struct HipEngine::Impl {
   hipStream_t stream = nullptr;
   hipEvent_t ev_start = nullptr;
   hipEvent_t ev_stop = nullptr;
+
+  /// P30-3 — SDMA async staging. `copy_stream` is a dedicated non-blocking stream that
+  /// carries every host-to-device upload and the audit readback, so a transfer never
+  /// serializes against the compute stream: an upload is ordered ahead of the kernels that
+  /// read it by an event, and the compute stream keeps its pending work.
+  hipStream_t copy_stream = nullptr;
+  hipEvent_t ev_upload = nullptr;      // compute-stream drain point for a shared-table swap
+  hipEvent_t ev_stage_a = nullptr;     // DMA done: staging buffer A is free again
+  hipEvent_t ev_stage_b = nullptr;     // DMA done: staging buffer B is free again
+  hipEvent_t ev_stage_tbl = nullptr;   // DMA done: table staging buffer is free again
+  hipEvent_t ev_audit = nullptr;       // audit readback landed in pinned host memory
+  bool stg_a_busy = false;
+  bool stg_b_busy = false;
+  bool stg_tbl_busy = false;
+  Buf stage_a;    // pinned host staging half of the SDMA RAW double buffer
+  Buf stage_b;    // pinned host staging half of the SDMA RAW double buffer
+  Buf stage_tbl;  // pinned host staging for table / uniform-block uploads
   std::string device_name;
   std::string gcn_arch;
   uint32_t cu_count = 0;
@@ -215,7 +232,7 @@ struct HipEngine::Impl {
     Buf* all[] = {&raw_dev, &demosaic, &ping, &pong, &orig, &borders, &raw_hot, &te_a, &te_b,
                   &te_v, &te_map, &dng_hsm, &dng_look, &dng_tc, &lut, &dag_layers, &dag_masks,
                   &dag_shapes, &dag_verts, &dag_curves, &dag_aux, &dummy, &audit_dev, &audit_host,
-                  &hist, &out_pack, &hdr_linear};
+                  &hist, &out_pack, &hdr_linear, &stage_a, &stage_b, &stage_tbl};
     for (Buf* b : all) free_buf(*b);
     /// WHY: the LUT cache identity lives beside the device buffer, so releasing the buffer
     /// WHY: must clear it too — otherwise a shutdown()/init() cycle keeps a stale
@@ -229,6 +246,13 @@ struct HipEngine::Impl {
     }
     if (ev_start) { (void)hipEventDestroy(ev_start); ev_start = nullptr; }
     if (ev_stop) { (void)hipEventDestroy(ev_stop); ev_stop = nullptr; }
+    if (ev_upload) { (void)hipEventDestroy(ev_upload); ev_upload = nullptr; }
+    if (ev_stage_a) { (void)hipEventDestroy(ev_stage_a); ev_stage_a = nullptr; }
+    if (ev_stage_b) { (void)hipEventDestroy(ev_stage_b); ev_stage_b = nullptr; }
+    if (ev_stage_tbl) { (void)hipEventDestroy(ev_stage_tbl); ev_stage_tbl = nullptr; }
+    if (ev_audit) { (void)hipEventDestroy(ev_audit); ev_audit = nullptr; }
+    stg_a_busy = stg_b_busy = stg_tbl_busy = false;
+    if (copy_stream) { (void)hipStreamDestroy(copy_stream); copy_stream = nullptr; }
     if (stream) { (void)hipStreamDestroy(stream); stream = nullptr; }
     pinned_ok = false;
     ready = false;
@@ -304,18 +328,67 @@ struct HipEngine::Impl {
       bt::free_loaded_raw_host(in);
       return false;
     }
-    const hipError_t e = hipMemcpy(raw_dev.ptr, in.raw_buffer, bytes, hipMemcpyHostToDevice);
-    if (e != hipSuccess) {
+    // HW: P30-3 — SDMA async RAW staging: the sensor plane moves through two pinned staging
+    // HW: buffers in 8 MiB chunks, chunk n is DMA'd on the copy stream while the host fills
+    // HW: chunk n+1, and the compute stream is ordered after the last copy by an event
+    // HW: instead of the old full-plane hipMemcpy + hipStreamSynchronize barrier.
+    auto adopt_fail = [&](const std::string& msg) {
       bt::free_loaded_raw_host(in);
       // WHY: the freshly sized plane never received the frame, so it must not be reported:
       // WHY: has_raw() has to be false rather than naming a plane with unknown contents.
       free_buf(raw_dev);
       raw = LoadedRaw{};
       linear_hdr_valid = false;
-      err = std::string("[HIP_UPLOAD_FAILED] RAW sensor plane: ") + hipGetErrorString(e);
+      err = msg;
       return false;
+    };
+    const size_t kChunk = size_t(8) * kMiB;
+    const size_t chunk0 = std::min(bytes, kChunk);
+    if (!reserve(stage_a, chunk0, true, ram_floor_mb, "RAW staging A", err) ||
+        !reserve(stage_b, chunk0, true, ram_floor_mb, "RAW staging B", err)) {
+      return adopt_fail(err);
     }
-    (void)hipStreamSynchronize(stream);
+    const uint8_t* src = static_cast<const uint8_t*>(in.raw_buffer);
+    uint8_t* dst_dev = static_cast<uint8_t*>(raw_dev.ptr);
+    hipEvent_t last_ev = nullptr;
+    size_t off = 0;
+    bool use_b = false;
+    while (off < bytes) {
+      const size_t n = std::min(kChunk, bytes - off);
+      Buf& stg = use_b ? stage_b : stage_a;
+      hipEvent_t& ev = use_b ? ev_stage_b : ev_stage_a;
+      bool& busy = use_b ? stg_b_busy : stg_a_busy;
+      if (busy) {
+        // SAFETY: this staging buffer still feeds an in-flight DMA; the host copy below
+        // SAFETY: must not overwrite it until that DMA has drained.
+        if (hipEventSynchronize(ev) != hipSuccess) {
+          return adopt_fail("[HIP_UPLOAD_FAILED] RAW sensor plane: staging DMA wait failed");
+        }
+        busy = false;
+      }
+      std::memcpy(stg.ptr, src + off, n);
+      if (hipMemcpyAsync(dst_dev + off, stg.ptr, n, hipMemcpyHostToDevice, copy_stream) !=
+          hipSuccess) {
+        return adopt_fail(std::string("[HIP_UPLOAD_FAILED] RAW sensor plane: ") +
+                          hipGetErrorString(hipGetLastError()));
+      }
+      if (hipEventRecord(ev, copy_stream) != hipSuccess) {
+        return adopt_fail("[HIP_UPLOAD_FAILED] RAW sensor plane: staging event record failed");
+      }
+      busy = true;
+      last_ev = ev;
+      off += n;
+      use_b = !use_b;
+    }
+    // SAFETY: the caller-owned unpack buffer is released right below, so the last chunk's
+    // SAFETY: DMA must have landed; only that event is waited, never the whole device, so
+    // SAFETY: pending compute on the compute stream keeps running during the upload.
+    if (last_ev && hipEventSynchronize(last_ev) != hipSuccess) {
+      return adopt_fail("[HIP_UPLOAD_FAILED] RAW sensor plane: staging DMA did not complete");
+    }
+    if (last_ev && hipStreamWaitEvent(stream, last_ev, 0) != hipSuccess) {
+      return adopt_fail("[HIP_UPLOAD_FAILED] RAW sensor plane: compute ordering failed");
+    }
     // WHY: free_loaded_raw_host() nulls the caller-owned handle; the engine keeps only its
     // WHY: own device copy (raw_dev) plus the typed telemetry, so nothing can free or read
     // WHY: the unpack memory a second time.
@@ -393,6 +466,24 @@ bool HipEngine::init_device(int device_index, std::string& err) {
   }
   if (hipEventCreate(&d.ev_start) != hipSuccess || hipEventCreate(&d.ev_stop) != hipSuccess) {
     err = "[HIP_UNAVAILABLE] hipEventCreate failed";
+    d.release_all();
+    return false;
+  }
+  // SAFETY: P30-3 — the dedicated SDMA copy stream and the events that order uploads
+  // SAFETY: against the compute stream. Both streams are non-blocking, so the only
+  // SAFETY: ordering between them is the one these events state explicitly.
+  e = hipStreamCreateWithFlags(&d.copy_stream, hipStreamNonBlocking);
+  if (e != hipSuccess || !d.copy_stream) {
+    err = std::string("[HIP_UNAVAILABLE] copy stream creation failed: ") + hipGetErrorString(e);
+    d.release_all();
+    return false;
+  }
+  if (hipEventCreate(&d.ev_upload) != hipSuccess ||
+      hipEventCreate(&d.ev_stage_a) != hipSuccess ||
+      hipEventCreate(&d.ev_stage_b) != hipSuccess ||
+      hipEventCreate(&d.ev_stage_tbl) != hipSuccess ||
+      hipEventCreate(&d.ev_audit) != hipSuccess) {
+    err = "[HIP_UNAVAILABLE] SDMA staging event creation failed";
     d.release_all();
     return false;
   }
@@ -522,7 +613,8 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   const double t_wall0 = now_ms();
   stats = PipeStats{};
   stats.fp32_pipeline = true;
-  stats.used_fusion = false;
+  // HW: P30-3 — the fused pointwise segment is real, so used_fusion reports what ran.
+  stats.used_fusion = state.enable_fusion;
   if (!impl_ || !impl_->ready) {
     err = "[HIP_NOT_INITIALIZED] HipEngine::init() must succeed before process()";
     return false;
@@ -620,10 +712,140 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     return true;
   };
 
+  // HW: P30-3 — fused pointwise segment, the HIP twin of MetalEngine::encode_pointwise_segment.
+  // HW: adjacent pointwise / colour / tone / exposure / view / pack stages stay register
+  // HW: resident inside ONE dispatch instead of round-tripping the frame through VRAM
+  // HW: between every op. Each stage fills its own FusedPointwiseUniforms slice and sets
+  // HW: its FusedStageBits; the fused kernel evaluates them in the order Metal's shader
+  // HW: fuser uses, so the pixels match the per-stage kernels bit for bit. With
+  // HW: state.enable_fusion == false every stage flushes on its own, which reproduces the
+  // HW: old one-dispatch-per-op engine for the A/B proof.
+  uint64_t seg_sbits = 0ull;
+  FusedPointwiseUniforms seg_u{};
+  seg_u.width = work_w;
+  seg_u.height = work_h;
+  const float* seg_te_map = dummy_f;
+  uint32_t seg_te_w = 0u, seg_te_h = 0u;
+  auto popcnt64 = [](uint64_t v) {
+    uint32_t n = 0u;
+    while (v != 0ull) {
+      v &= (v - 1ull);
+      ++n;
+    }
+    return n;
+  };
+  auto flush_seg = [&]() -> bool {
+    if (seg_sbits == 0ull) return true;
+    BtHipFusedLaunchArgs fa{};
+    fa.mask_exp = dummy_f;
+    fa.mask_cb = dummy_f;
+    fa.audit = reinterpret_cast<unsigned int*>(d.audit_dev.ptr);
+    fa.dng_hsm = d.dng_has_hsm ? reinterpret_cast<const bt_float4*>(d.dng_hsm.ptr) : nullptr;
+    fa.dng_look = d.dng_has_look ? reinterpret_cast<const bt_float4*>(d.dng_look.ptr) : nullptr;
+    fa.dng_tc = d.dng_has_tc ? reinterpret_cast<const float*>(d.dng_tc.ptr) : nullptr;
+    fa.pc_lut = dummy_f;
+    fa.pc_mask_curves = dummy_f;
+    fa.pc_mask_slice = dummy_f;
+    fa.pc_mask_skin = dummy_f;
+    fa.pc_hal_q4 = reinterpret_cast<bt_float4*>(d.dummy.ptr);
+    fa.pc_bloom_q4 = reinterpret_cast<bt_float4*>(d.dummy.ptr);
+    fa.pc_mask_hal = dummy_f;
+    fa.te_map = seg_te_map;
+    fa.te_w = seg_te_w;
+    fa.te_h = seg_te_h;
+    fa.stage_mask = seg_sbits;
+    seg_u.flags = uint32_t(seg_sbits);
+    seg_u.mask_flags = 0u;
+    const bool pack16 = (seg_sbits & uint64_t(STAGE_COLOROUT_PACK16)) != 0ull;
+    const bool pack8 = (seg_sbits & uint64_t(STAGE_COLOROUT_PACK8)) != 0ull;
+    if (pack16) {
+      if (!K(bt_hip_launch_fused_pointwise_pack16(
+                 cur, reinterpret_cast<ushort4*>(d.out_pack.ptr), &seg_u, &fa, d.stream),
+             "fused_pointwise_pack16"))
+        return false;
+    } else if (pack8) {
+      if (!K(bt_hip_launch_fused_pointwise_pack8(
+                 cur, reinterpret_cast<uchar4*>(d.out_pack.ptr), &seg_u, &fa, d.stream),
+             "fused_pointwise_pack8"))
+        return false;
+    } else {
+      if (!K(bt_hip_launch_fused_pointwise_f4(cur, nxt, &seg_u, &fa, d.stream),
+             "fused_pointwise_f4"))
+        return false;
+      advance(cur, nxt);
+    }
+    if (state.enable_fusion) stats.fused_ops_count += popcnt64(seg_sbits);
+    seg_sbits = 0ull;
+    seg_u = FusedPointwiseUniforms{};
+    seg_u.width = work_w;
+    seg_u.height = work_h;
+    seg_te_map = dummy_f;
+    seg_te_w = 0u;
+    seg_te_h = 0u;
+    return true;
+  };
+  // WHY: the fused kernel evaluates its stage graph under a runtime mask, so every extra
+  // WHY: stage in the same dispatch costs VGPRs on the whole wave: the 8-stage chain needs
+  // WHY: 90 VGPRs (vs 42 for the biggest single-stage kernel), which drops occupancy. On
+  // WHY: the 24 MP t24.dng chain the measured optimum is 5 stages per dispatch: 588 ms
+  // WHY: against 698 ms for the old one-dispatch-per-op engine and 735 ms when all 8
+  // WHY: stages share a single dispatch (tests/test_p30_hip_sdma_tmu.py records the
+  // WHY: numbers).
+  constexpr uint32_t kSegStageLimit = 5u;
+  auto seg_full = [&]() { return popcnt64(seg_sbits) >= kSegStageLimit; };
+  // WHY: one stage enters the segment through here: a stage bit that is already set (two
+  // WHY: exposures, two colour balances) and a full segment both force a flush first, and
+  // WHY: with fusion disabled the stage is flushed on its own right after it is filled.
+  auto begin_stage = [&](uint64_t bit) -> bool {
+    if ((seg_sbits & bit) != 0ull || !state.enable_fusion || seg_full()) {
+      if (!flush_seg()) return false;
+    }
+    seg_sbits |= bit;
+    return true;
+  };
+  auto end_stage = [&]() -> bool {
+    if (!state.enable_fusion && !flush_seg()) return false;
+    return true;
+  };
+
   if (hipEventRecord(d.ev_start, d.stream) != hipSuccess) {
     err = "[HIP_UNAVAILABLE] hipEventRecord(start) failed";
     return false;
   }
+
+  // HW: P30-3 — SDMA table upload: the host copy lands in pinned staging memory, the DMA
+  // HW: runs on the copy stream, and the compute stream is ordered after it by an event.
+  // HW: No host wait and no stream barrier, so the compute stream keeps its pending work.
+  auto async_upload = [&](Impl::Buf& dst, const void* src, size_t bytes, const char* what) -> bool {
+    if (bytes == 0u) return true;
+    if (!d.reserve(d.stage_tbl, bytes, true, d.ram_floor_mb, "pinned upload staging", err))
+      return false;
+    if (d.stg_tbl_busy) {
+      // SAFETY: the staging buffer still feeds an in-flight DMA; the host memcpy below
+      // SAFETY: must wait for that DMA (an event wait, not a device barrier).
+      if (hipEventSynchronize(d.ev_stage_tbl) != hipSuccess) {
+        err = std::string("[HIP_UPLOAD_FAILED] ") + what + ": staging DMA wait failed";
+        return false;
+      }
+      d.stg_tbl_busy = false;
+    }
+    std::memcpy(d.stage_tbl.ptr, src, bytes);
+    if (hipMemcpyAsync(dst.ptr, d.stage_tbl.ptr, bytes, hipMemcpyHostToDevice, d.copy_stream) !=
+        hipSuccess) {
+      err = std::string("[HIP_UPLOAD_FAILED] ") + what;
+      return false;
+    }
+    if (hipEventRecord(d.ev_stage_tbl, d.copy_stream) != hipSuccess) {
+      err = std::string("[HIP_UPLOAD_FAILED] ") + what + ": staging event record failed";
+      return false;
+    }
+    d.stg_tbl_busy = true;
+    if (hipStreamWaitEvent(d.stream, d.ev_stage_tbl, 0) != hipSuccess) {
+      err = std::string("[HIP_UPLOAD_FAILED] ") + what + ": compute ordering failed";
+      return false;
+    }
+    return true;
+  };
 
   // WHY: one LUT3D upload path for the standalone op and for LUT3D layers inside a layer
   // WHY: stack: the .cube is parsed by core/lut_loader and cached by path, so a repeated
@@ -645,30 +867,25 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
       return false;
     }
     const size_t bytes = cube.rgba.size() * sizeof(float);
-    /// SAFETY: a second, different .cube in the SAME stack replaces the shared device LUT,
-    /// SAFETY: so the stream is drained first: every already-enqueued lut3d pass that read
-      /// SAFETY: the previous table has completed before hipMalloc/hipFree or the upload can
-      /// SAFETY: touch d.lut, and the upload below is ordered on d.stream behind them.
-    const hipError_t sync_before = hipStreamSynchronize(d.stream);
-    if (sync_before != hipSuccess) {
-      err = std::string("[HIP_LUT3D_SYNC_FAILED] ") + lp.filepath + ": " +
-            hipGetErrorString(sync_before);
+    /// SAFETY: a second, different .cube in the SAME stack replaces the shared device LUT, so
+    /// SAFETY: the compute stream is drained up to this point (an event on its own timeline,
+      /// SAFETY: never a device barrier): every already-enqueued lut3d pass that read the
+      /// SAFETY: previous table has completed before hipMalloc/hipFree or the new upload touch
+    /// SAFETY: d.lut.
+    if (hipEventRecord(d.ev_upload, d.stream) != hipSuccess ||
+          hipEventSynchronize(d.ev_upload) != hipSuccess) {
+        err = std::string("[HIP_LUT3D_SYNC_FAILED] ") + lp.filepath + ": compute drain failed";
       return false;
     }
     if (!d.reserve(d.lut, bytes, false, d.ram_floor_mb, "3D LUT", err)) return false;
-    if (hipMemcpyAsync(d.lut.ptr, cube.rgba.data(), bytes, hipMemcpyHostToDevice, d.stream) !=
-        hipSuccess) {
-      err = "[HIP_UPLOAD_FAILED] 3D LUT";
-      return false;
-    }
-    /// SAFETY: cube.rgba is a host buffer that dies with this lambda call, so the async
-    /// SAFETY: copy must be complete before returning — no caller may read a pending upload.
-    const hipError_t sync_after = hipStreamSynchronize(d.stream);
-    if (sync_after != hipSuccess) {
-      err = std::string("[HIP_LUT3D_SYNC_FAILED] ") + lp.filepath + ": " +
-            hipGetErrorString(sync_after);
-      return false;
-    }
+    // HW: P30-3 — the upload rides the SDMA copy stream through pinned staging and the
+      // HW: compute stream is ordered after it by the staging event, so the cube data the
+      // HW: caller holds on the host is released once the host copy lands in pinned memory.
+      if (!async_upload(d.lut, cube.rgba.data(), bytes, "3D LUT")) return false;
+    // WHY: the TMU 3D LUT texture caches its own array copy of the table, so a replaced
+    // WHY: table must invalidate it — otherwise a second .cube of the same dimension would
+    // WHY: keep sampling the first one.
+    bt_lut3d_tex_invalidate();
     d.lut_dim = cube.size;
     std::memcpy(d.lut_dom_min, cube.domain_min, sizeof(d.lut_dom_min));
     std::memcpy(d.lut_dom_max, cube.domain_max, sizeof(d.lut_dom_max));
@@ -937,11 +1154,8 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
             const size_t bytes = look_rgba.size() * sizeof(float);
             if (!d.reserve(d.dng_look, bytes, false, d.ram_floor_mb, "DNG look table", err))
               return false;
-            if (hipMemcpy(d.dng_look.ptr, look_rgba.data(), bytes, hipMemcpyHostToDevice) !=
-                hipSuccess) {
-              err = "[HIP_UPLOAD_FAILED] DNG look table";
-              return false;
-            }
+            if (!async_upload(d.dng_look, look_rgba.data(), bytes, "DNG look table"))
+                return false;
             d.dng_has_look = true;
           }
         }
@@ -950,11 +1164,7 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
           if (dng_bake_tone_curve_lut(prof, tc_lut)) {
             if (!d.reserve(d.dng_tc, sizeof(tc_lut), false, d.ram_floor_mb, "DNG tone curve", err))
               return false;
-            if (hipMemcpy(d.dng_tc.ptr, tc_lut, sizeof(tc_lut), hipMemcpyHostToDevice) !=
-                hipSuccess) {
-              err = "[HIP_UPLOAD_FAILED] DNG tone curve";
-              return false;
-            }
+            if (!async_upload(d.dng_tc, tc_lut, sizeof(tc_lut), "DNG tone curve")) return false;
             d.dng_has_tc = true;
           }
         }
@@ -968,10 +1178,7 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
         const size_t bytes = hsm_rgba.size() * sizeof(float);
         if (!d.reserve(d.dng_hsm, bytes, false, d.ram_floor_mb, "DNG hue/sat map", err))
           return false;
-        if (hipMemcpy(d.dng_hsm.ptr, hsm_rgba.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
-          err = "[HIP_UPLOAD_FAILED] DNG hue/sat map";
-          return false;
-        }
+        if (!async_upload(d.dng_hsm, hsm_rgba.data(), bytes, "DNG hue/sat map")) return false;
         d.dng_has_hsm = true;
         d.dng_hsm_weight = active_w1;
       } else {
@@ -984,35 +1191,12 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
 
   if (!info.is_rgb_input) {
     if (!prepare_colorin()) return false;
-    const DngColorProfile& prof = info.dng;
-    ColorInUniforms cin{};
-    cin.width = work_w;
-    cin.height = work_h;
-    cin.has_tc = d.dng_has_tc ? 1u : 0u;
-    const float* cm = d.cam_to_rec2020;
-    cin.row0.x = cm[0]; cin.row0.y = cm[1]; cin.row0.z = cm[2]; cin.row0.w = 0.0f;
-    cin.row1.x = cm[3]; cin.row1.y = cm[4]; cin.row1.z = cm[5]; cin.row1.w = 0.0f;
-    cin.row2.x = cm[6]; cin.row2.y = cm[7]; cin.row2.z = cm[8]; cin.row2.w = 0.0f;
-    cin.hsm_dims = (d.dng_has_hsm && prof.has_hue_sat_map)
-                       ? bt_uint4{prof.hsm_dims[0], prof.hsm_dims[1], prof.hsm_dims[2],
-                                  prof.hsm_encoding}
-                       : bt_uint4{0u, 0u, 0u, 0u};
-    cin.look_dims = (d.dng_has_look && prof.has_look_table)
-                        ? bt_uint4{prof.look_dims[0], prof.look_dims[1], prof.look_dims[2],
-                                   prof.look_encoding}
-                        : bt_uint4{0u, 0u, 0u, 0u};
-    const bool apply_flare = !d.dng_has_tc &&
-                             !(prof.valid && prof.has_default_black_render &&
-                               prof.default_black_render == 1);
-    cin.flare_k = apply_flare ? 0.016f : 0.0f;
-    cin.flare_a = apply_flare ? 0.004f : 0.0f;
-    cin.flare_s = apply_flare ? ((0.18f + 0.016f) / (0.18f + 0.004f)) : 1.0f;
-    const float4* hsm = d.dng_has_hsm ? reinterpret_cast<const float4*>(d.dng_hsm.ptr) : nullptr;
-    const float4* look = d.dng_has_look ? reinterpret_cast<const float4*>(d.dng_look.ptr) : nullptr;
-    const float* tc = d.dng_has_tc ? reinterpret_cast<const float*>(d.dng_tc.ptr) : nullptr;
-    if (!K(bt_hip_launch_colorin_f4(cur, nxt, &cin, hsm, look, tc, d.stream), "colorin_f4"))
-      return false;
-    advance(cur, nxt);
+    // HW: ColorIn joins the fused pointwise segment as STAGE_COLORIN — the DNG profile
+    // HW: lookup runs in registers ahead of every grading stage, exactly like Metal.
+    if (!begin_stage(uint64_t(STAGE_COLORIN))) return false;
+    hipd::fill_colorin_stage(d.cam_to_rec2020, info.dng, d.dng_has_hsm, d.dng_has_look,
+                             d.dng_has_tc, false, seg_u);
+    if (!end_stage()) return false;
   }
 
   // HW: grading — layer DAG when an explicit layer stack is present, else the op chain.
@@ -1021,6 +1205,10 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   // WHY: channelmixer / colorequal / colorbalancergb / lut3d ops below are not applied.
   const bool has_layers = !state.layers.empty();
   if (has_layers) {
+    // WHY: the layer DAG reads the plane the spatial stages left, and its finish pass owns
+    // WHY: the tail stages, so a pending colorin segment must land first — the same order
+    // WHY: MetalEngine::execute uses before encode_layer_dag.
+    if (!flush_seg()) return false;
     LayerDagPackContext pctx;
     pctx.width = work_w;
     pctx.height = work_h;
@@ -1039,12 +1227,10 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
       auto upload = [&](Impl::Buf& buf, const void* src, size_t bytes, const char* what) -> bool {
         if (bytes == 0u) return true;
         if (!d.reserve(buf, bytes, false, d.ram_floor_mb, what, err)) return false;
-        if (hipMemcpy(buf.ptr, src, bytes, hipMemcpyHostToDevice) != hipSuccess) {
-          err = std::string("[HIP_UPLOAD_FAILED] ") + what;
-          return false;
-        }
-        return true;
-      };
+        // HW: P30-3 — the layer block rides the SDMA copy stream through pinned staging,
+          // HW: so no synchronous hipMemcpy per buffer serialises the render.
+          return async_upload(buf, src, bytes, what);
+        };
       if (!upload(d.dag_layers, packed.layers.data(),
                   packed.layers.size() * sizeof(LayerGpuLayer), "layer DAG uniforms"))
         return false;
@@ -1163,11 +1349,37 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
       }
     }
   } else {
-    // HW: multi-instance exposure (every enabled instance in authored order).
+    // HW: multi-instance exposure (every enabled instance in authored order). A lone
+    // HW: enabled instance joins the fused pointwise segment as STAGE_EXPOSURE; a real
+    // HW: stack keeps one dispatch per instance.
     std::vector<ExposureParams> exp_list = state.exposure_instances;
     if (exp_list.empty() && state.exposure.enabled) exp_list.push_back(state.exposure);
+    size_t exp_enabled_count = 0;
+    for (const auto& ep : exp_list)
+      if (ep.enabled) ++exp_enabled_count;
+    // WHY: mirrors metal_engine.mm — the ToneEqualizer prefusion folds the first exposure
+    // WHY: instance into the quarter-res luminance map only while the whole grading stack
+    // WHY: still fits one fused pass, so both engines build the same map.
+    const ExposureParams& exp0 =
+        state.exposure_instances.empty() ? state.exposure : state.exposure_instances.front();
+    const bool hdr_or_edr = state.colorout.hdr_pq || state.colorout.edr_linear ||
+                            state.colorout.hdr_gainmap || state.colorout.clipping_zebras;
+    const bool single_pass_eligible =
+        (exp_enabled_count <= 1u) && (state.colorbalancergb_instances.size() <= 1u) &&
+        (state.toneequal_instances.size() <= 1u) && !hdr_or_edr &&
+        !(state.borders.enabled || state.enlargecanvas.enabled || state.lut3d.enabled ||
+          state.export_masks);
+    const bool exp0_partial =
+        exp0.enabled && exp0.mask.has_blend && exp0.mask.blend.opacity < 99.99f;
     for (const auto& ep : exp_list) {
       if (!ep.enabled) continue;
+      if (exp_enabled_count == 1u) {
+        if (!begin_stage(uint64_t(STAGE_EXPOSURE))) return false;
+        hipd::fill_exposure_stage(ep, /*has_mask=*/false, seg_u);
+        if (!end_stage()) return false;
+        continue;
+      }
+      if ((seg_sbits & uint64_t(STAGE_EXPOSURE)) != 0ull && !flush_seg()) return false;
       const ExposureInstUniforms u =
           hipd::make_exposure_uniforms(work_w, work_h, ep, /*has_mask=*/false);
       if (!K(bt_hip_launch_exposure_inst_f4(cur, nxt, nullptr, &u, d.stream), "exposure_inst_f4"))
@@ -1179,10 +1391,30 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     // HW: bilinear apply), the exact Metal chain.
     std::vector<ToneEqualParams> te_list = state.toneequal_instances;
     if (te_list.empty() && state.toneequal.enabled) te_list.push_back(state.toneequal);
+    size_t enabled_te_count = 0;
+    const ToneEqualParams* te_first_enabled = nullptr;
+    for (const auto& te : te_list) {
+      if (!te.enabled) continue;
+      ++enabled_te_count;
+      if (te_first_enabled == nullptr) te_first_enabled = &te;
+    }
+    const bool te_prefusible =
+        enabled_te_count == 1u && te_first_enabled != nullptr &&
+        !(te_first_enabled->mask.has_blend && te_first_enabled->mask.blend.opacity < 99.99f);
     const uint32_t te_w = std::max(1u, (work_w + 3u) / 4u);
     const uint32_t te_h = std::max(1u, (work_h + 3u) / 4u);
     for (const auto& te : te_list) {
       if (!te.enabled) continue;
+      // WHY: Metal extracts the prefused map straight off the plane the spatial stages left
+      // WHY: (ahead of colorin/exposure) and folds the first exposure's EV and black into
+      // WHY: it; the non-prefused path drains the segment first. Both engines must build the
+      // WHY: same map to stay inside dE2000 p99 <= 0.05, so the condition mirrors
+      // WHY: metal_engine.mm exactly.
+      const bool te_prefused =
+          single_pass_eligible && enabled_te_count == 1u && te_prefusible && !exp0_partial;
+      if (!te_prefused && !flush_seg()) return false;
+      const float eff_boost = te.exposure_boost + (te_prefused && exp0.enabled ? exp0.ev : 0.0f);
+      const float eff_black = (te_prefused && exp0.enabled) ? exp0.black : 0.0f;
       const size_t map_bytes = size_t(te_w) * te_h * sizeof(float);
       if (!d.reserve(d.te_a, map_bytes, false, d.ram_floor_mb, "ToneEqualizer map", err))
         return false;
@@ -1198,8 +1430,8 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
       tu.height = work_h;
       tu.param0 = te_w;
       tu.param1 = te_h;
-      tu.f0 = te.exposure_boost;
-      tu.f1 = 0.0f;
+      tu.f0 = eff_boost;
+      tu.f1 = eff_black;
       if (!K(bt_hip_launch_toneequal_q4_extract_f4(cur, reinterpret_cast<float*>(d.te_a.ptr), &tu,
                                                   d.stream),
              "toneequal_q4_extract_f4"))
@@ -1230,27 +1462,28 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
         err = "[HIP_COPY_FAILED] ToneEqualizer map pack";
         return false;
       }
-      const ToneEqApplyF32Uniforms tau =
-          hipd::make_toneequal_apply_uniforms(work_w, work_h, te, false, 1.0f);
-      if (!K(bt_hip_launch_toneequal_apply_f4(cur, nxt,
-                                              reinterpret_cast<const float*>(d.te_map.ptr), te_w,
-                                              te_h, &tau, nullptr, d.stream),
-             "toneequal_apply_f4"))
-        return false;
-      advance(cur, nxt);
+      // HW: the bilinear apply is STAGE_TONEEQUAL inside the fused segment, which samples
+      // HW: the packed quarter-res map exactly the way toneequal_apply_f4 did.
+      if (!begin_stage(uint64_t(STAGE_TONEEQUAL))) return false;
+      hipd::fill_toneequal_stage(te, seg_u);
+      seg_te_map = reinterpret_cast<const float*>(d.te_map.ptr);
+      seg_te_w = te_w;
+      seg_te_h = te_h;
+      if (!end_stage()) return false;
       stats.spatial_passes += 1u;
     }
 
     if (state.channelmixerrgb.enabled) {
-      const Mat3Uniforms u =
-          hipd::make_channelmixer_uniforms(work_w, work_h, state.channelmixerrgb, false);
-      if (!K(bt_hip_launch_channelmixerrgb_f4(cur, nxt, nullptr, &u, d.stream),
-             "channelmixerrgb_f4"))
-        return false;
-      advance(cur, nxt);
+      if (!begin_stage(uint64_t(STAGE_CHANNELMIXER))) return false;
+      hipd::fill_channelmixer_stage(state.channelmixerrgb, seg_u);
+      if (!end_stage()) return false;
     }
 
     if (state.lut3d.enabled) {
+      // WHY: the fused kernel has no LUT3D stage, so a 3D LUT stays its own dispatch and
+      // WHY: the pending segment must land first — Metal's fused segment flushes for the
+      // WHY: same reason.
+      if (!flush_seg()) return false;
       if (!ensure_lut3d(state.lut3d)) return false;
       d.lut_colorspace = state.lut3d.colorspace;
       const Lut3DUniforms lu = lut3d_uniforms(uint32_t(state.lut3d.colorspace), 1.0f);
@@ -1263,18 +1496,27 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     }
 
     if (state.colorequal.enabled) {
-      const ColorEqualUniforms u =
-          hipd::make_colorequal_uniforms(work_w, work_h, state.colorequal, false);
-      if (!K(bt_hip_launch_colorequal_f4(cur, nxt, nullptr, &u, d.stream), "colorequal_f4"))
-        return false;
-      advance(cur, nxt);
+      if (!begin_stage(uint64_t(STAGE_COLOREQUAL))) return false;
+      hipd::fill_colorequal_stage(state.colorequal, seg_u);
+      if (!end_stage()) return false;
     }
 
-    // HW: multi-instance ColorBalanceRGB.
+    // HW: multi-instance ColorBalanceRGB. A lone enabled instance joins the fused segment
+    // HW: as STAGE_COLORBALANCERGB; a real stack keeps one dispatch per instance.
     std::vector<ColorBalanceRGBParams> cb_list = state.colorbalancergb_instances;
     if (cb_list.empty() && state.colorbalancergb.enabled) cb_list.push_back(state.colorbalancergb);
+    size_t cb_enabled_count = 0;
+    for (const auto& cb : cb_list)
+      if (cb.enabled) ++cb_enabled_count;
     for (const auto& cb : cb_list) {
       if (!cb.enabled) continue;
+      if (cb_enabled_count == 1u) {
+        if (!begin_stage(uint64_t(STAGE_COLORBALANCERGB))) return false;
+        hipd::fill_colorbalancergb_stage(cb, false, seg_u);
+        if (!end_stage()) return false;
+        continue;
+      }
+      if ((seg_sbits & uint64_t(STAGE_COLORBALANCERGB)) != 0ull && !flush_seg()) return false;
       const ColorBalanceRGBUniforms u =
           hipd::make_colorbalancergb_uniforms(work_w, work_h, cb, false);
       if (!K(bt_hip_launch_colorbalancergb_inst_f4(cur, nxt, nullptr, &u, d.stream),
@@ -1284,37 +1526,29 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     }
   }
 
-  // HW: view transform in Metal stage order — sigmoid, then AgX, then filmicrgb.
+  // HW: view transform in Metal stage order — sigmoid, then AgX, then filmicrgb — as
+  // HW: STAGE_SIGMOID / STAGE_AGX / STAGE_FILMICRGB inside the fused pointwise segment.
   const bool allow_tonemappers = !(state.colorout.hdr_pq || state.colorout.edr_linear);
-  if (allow_tonemappers) {
-    if (state.sigmoid.enabled) {
-      const SigmoidUniforms u = hipd::make_sigmoid_uniforms(work_w, work_h, state.sigmoid);
-      if (!K(bt_hip_launch_sigmoid_f4(cur, nxt, &u, d.stream), "sigmoid_f4")) return false;
-      advance(cur, nxt);
-    }
-    if (state.agx.enabled) {
-      const AgXUniforms u = hipd::make_agx_uniforms(work_w, work_h, state.agx);
-      if (!K(bt_hip_launch_agx_f4(cur, nxt, &u, d.stream), "agx_f4")) return false;
-      advance(cur, nxt);
-    }
-    if (state.filmicrgb.enabled) {
-      const FilmicUniforms u = hipd::make_filmicrgb_uniforms(work_w, work_h, state.filmicrgb);
-      if (!K(bt_hip_launch_filmicrgb_f4(cur, nxt, &u, d.stream), "filmicrgb_f4")) return false;
-      advance(cur, nxt);
-    }
+  // WHY: the view transforms are one block for the segment (Metal folds them into the same
+  // WHY: fused pipeline), so a full segment flushes before they are filled.
+  if (!state.enable_fusion || seg_full()) {
+    if (!flush_seg()) return false;
   }
-
+  seg_sbits |= uint64_t(hipd::fill_view_tail_stages(state, allow_tonemappers, seg_u));
+  if (!end_stage()) return false;
   if (state.grain.enabled || state.dither.enabled) {
-    const GrainDitherUniforms u =
-        hipd::make_grain_dither_uniforms(state, work_w, work_h, pack_16bit);
-    if (!K(bt_hip_launch_grain_dither_f4(cur, nxt, &u, d.stream), "grain_dither_f4")) return false;
-    advance(cur, nxt);
+    if (!begin_stage(uint64_t(STAGE_GRAIN_DITHER))) return false;
+    hipd::fill_grain_dither_stage(state, pack_16bit, seg_u);
+    if (!end_stage()) return false;
   }
 
   // HW: borders / enlarge canvas — scene-linear, ahead of the output transform.
   uint32_t out_w = work_w, out_h = work_h;
   float4* final_f4 = cur;
-  if (state.borders.enabled || state.enlargecanvas.enabled) {
+  const bool border_path = state.borders.enabled || state.enlargecanvas.enabled;
+  if (border_path) {
+    // WHY: the border pass resamples a fully graded plane, so the segment must land first.
+    if (!flush_seg()) return false;
     uint32_t nw = 0, nh = 0;
     const BordersUniforms bu = hipd::make_borders_uniforms(state, work_w, work_h, &nw, &nh);
     if (!d.reserve(d.borders, size_t(nw) * nh * sizeof(float) * 4u, false, d.ram_floor_mb,
@@ -1330,21 +1564,39 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   }
 
   // HW: ColorOut pack16 / pack8 into pinned zero-copy memory plus the GPU NaN/Inf audit.
+  // WHY: the pack rides the same fused dispatch as the grading and view stages unless a
+  // WHY: border/linear-HDR path put another plane in between, so the export costs no extra
+  // WHY: full-frame round trip.
   const size_t pack_need = size_t(out_w) * out_h * (pack_16bit ? 8u : 4u);
   if (!d.reserve(d.out_pack, pack_need, true, d.ram_floor_mb, "packed output", err)) return false;
   const ColorOutUniforms cou = hipd::make_colorout_uniforms(state, out_w, out_h, true);
   unsigned int* audit = reinterpret_cast<unsigned int*>(d.audit_dev.ptr);
-  if (pack_16bit) {
-    if (!K(bt_hip_launch_colorout_pack16_f4(final_f4,
-                                            reinterpret_cast<ushort4*>(d.out_pack.ptr), audit,
-                                            &cou, d.stream),
-           "colorout_pack16_f4"))
-      return false;
+  const bool fuse_colorout = !border_path && !state.colorout.hdr_pq &&
+                             !state.colorout.edr_linear && !state.colorout.hdr_gainmap;
+  if (fuse_colorout) {
+    if (!state.enable_fusion || seg_full()) {
+      if (!flush_seg()) return false;
+    }
+    hipd::fill_colorout_stage(state, seg_u);
+    seg_sbits |= uint64_t(pack_16bit ? STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8);
+    if (!flush_seg()) return false;
+    // WHY: the fused pack wrote the pinned output surface; the linear plane is still cur.
+    final_f4 = cur;
   } else {
-    if (!K(bt_hip_launch_colorout_pack8_f4(final_f4, reinterpret_cast<uchar4*>(d.out_pack.ptr),
-                                           audit, &cou, d.stream),
-           "colorout_pack8_f4"))
-      return false;
+    if (!flush_seg()) return false;
+    if (!border_path) final_f4 = cur;
+    if (pack_16bit) {
+      if (!K(bt_hip_launch_colorout_pack16_f4(final_f4,
+                                              reinterpret_cast<ushort4*>(d.out_pack.ptr), audit,
+                                              &cou, d.stream),
+             "colorout_pack16_f4"))
+        return false;
+    } else {
+      if (!K(bt_hip_launch_colorout_pack8_f4(final_f4, reinterpret_cast<uchar4*>(d.out_pack.ptr),
+                                             audit, &cou, d.stream),
+             "colorout_pack8_f4"))
+        return false;
+    }
   }
 
   // HW: live GPU scopes — 1024-bin R/G/B/luma histogram over the final frame.
@@ -1372,7 +1624,9 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     err = "[HIP_UNAVAILABLE] hipEventRecord(stop) failed";
     return false;
   }
-  if (hipStreamSynchronize(d.stream) != hipSuccess) {
+  // SAFETY: P30-3 — the stop event is exactly the barrier the readback needs: the pinned
+  // SAFETY: output surface is valid the moment ev_stop retires, with no device-wide sync.
+  if (hipEventSynchronize(d.ev_stop) != hipSuccess) {
     err = std::string("[HIP_SYNC_FAILED] ") + hipGetErrorString(hipGetLastError());
     return false;
   }
@@ -1380,9 +1634,16 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   if (hipEventElapsedTime(&gpu_ms, d.ev_start, d.ev_stop) == hipSuccess && gpu_ms > 0.0f) {
     stats.gpu_ms = double(gpu_ms);
   }
-  if (hipMemcpy(d.audit_host.ptr, d.audit_dev.ptr, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost) !=
-      hipSuccess) {
+  // HW: P30-3 — the 8-byte audit readback is a DMA on the copy stream into pinned host
+  // HW: memory, waited on its own event instead of a second device-wide barrier.
+  if (hipMemcpyAsync(d.audit_host.ptr, d.audit_dev.ptr, sizeof(uint32_t) * 2u,
+                     hipMemcpyDeviceToHost, d.copy_stream) != hipSuccess) {
     err = "[HIP_COPY_FAILED] NaN/Inf audit readback";
+    return false;
+  }
+  if (hipEventRecord(d.ev_audit, d.copy_stream) != hipSuccess ||
+      hipEventSynchronize(d.ev_audit) != hipSuccess) {
+    err = "[HIP_COPY_FAILED] NaN/Inf audit readback event";
     return false;
   }
   const uint32_t* ap = static_cast<const uint32_t*>(d.audit_host.ptr);
