@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/json.h"
 #include "core/time_util.h"
 #include "silicon/ane_engine.h"
 #include "silicon/decisional_engine.h"
@@ -353,6 +354,267 @@ bool Sam31MaskEngine::compute_mask_upright_u8(const uint8_t* upright_pixels,
   out = Sam31MaskResult{};
   err = coreml_unavailable("sam31", "ai_mask");
   return false;
+}
+
+namespace {
+
+bool clean_field(const std::string& text, bool allow_colon) {
+  for (unsigned char c : text) {
+    if (c == '\n' || c == '\r' || c == '\t') return false;
+    if (c < 0x20) return false;
+    if (!allow_colon && c == ':') return false;
+  }
+  if (text.find("IMGMARKERZQ") != std::string::npos) return false;
+  return true;
+}
+
+bool clean_key(const std::string& key) {
+  if (key.empty()) return false;
+  for (unsigned char c : key) {
+    if (c <= 0x20) return false;
+    if (c == ':') return false;
+    if (c == '"' || c == '\\') return false;
+  }
+  if (key.find("IMGMARKERZQ") != std::string::npos) return false;
+  return true;
+}
+
+}  // namespace
+
+DecisionRequestBuilder::DecisionRequestBuilder(std::string state_json)
+    : state_json_(std::move(state_json)) {}
+
+void DecisionRequestBuilder::fail(const std::string& message) {
+  if (error_.empty()) error_ = message;
+}
+
+bool DecisionRequestBuilder::question_id_taken(const std::string& id) const {
+  for (const auto& question : questions_) {
+    if (question.id == id) return true;
+  }
+  return false;
+}
+
+void DecisionRequestBuilder::add_image_base64(const std::string& name, const std::string& base64) {
+  if (!clean_key(name)) {
+    fail("asset name '" + name + "' is not a plain identifier");
+    return;
+  }
+  if (asset_paths_.count(name) != 0) {
+    fail("asset '" + name + "' was added both as base64 and as a path");
+    return;
+  }
+  if (base64.empty()) {
+    fail("asset '" + name + "' has empty base64");
+    return;
+  }
+  asset_base64_[name] = base64;
+}
+
+void DecisionRequestBuilder::add_image_path(const std::string& name,
+                                            const std::string& relative_path) {
+  if (!clean_key(name)) {
+    fail("asset name '" + name + "' is not a plain identifier");
+    return;
+  }
+  if (asset_base64_.count(name) != 0) {
+    fail("asset '" + name + "' was added both as base64 and as a path");
+    return;
+  }
+  if (relative_path.empty() || relative_path.front() == '/' ||
+      relative_path.find("..") != std::string::npos) {
+    fail("asset '" + name + "' needs a relative path without '..'");
+    return;
+  }
+  asset_paths_[name] = relative_path;
+}
+
+void DecisionRequestBuilder::set_long_side(int long_side) { long_side_ = long_side; }
+void DecisionRequestBuilder::set_fast(bool fast) { fast_ = fast; }
+
+bool DecisionRequestBuilder::add_noul(const std::string& id, const std::string& instructions,
+                                      const std::string& criteria_false,
+                                      const std::string& criteria_true) {
+  if (!clean_key(id)) {
+    fail("question id '" + id + "' is not a plain identifier");
+    return false;
+  }
+  if (question_id_taken(id)) {
+    fail("question id '" + id + "' is already asked");
+    return false;
+  }
+  if (instructions.empty() || !clean_field(instructions, true)) {
+    fail("question '" + id + "' needs one-line instructions");
+    return false;
+  }
+  if (!clean_field(criteria_false, true) || !clean_field(criteria_true, true)) {
+    fail("question '" + id + "' has a criteria description with control characters");
+    return false;
+  }
+  DecisionQuestion question;
+  question.id = id;
+  question.kind = DecisionKind::Noul;
+  question.instructions = instructions;
+  question.options = {"false", "true"};
+  question.descriptions = {criteria_false, criteria_true};
+  questions_.push_back(std::move(question));
+  return true;
+}
+
+bool DecisionRequestBuilder::add_score(const std::string& id, const std::string& instructions,
+                                       const std::vector<std::string>& levels) {
+  if (!clean_key(id)) {
+    fail("question id '" + id + "' is not a plain identifier");
+    return false;
+  }
+  if (question_id_taken(id)) {
+    fail("question id '" + id + "' is already asked");
+    return false;
+  }
+  if (instructions.empty() || !clean_field(instructions, true)) {
+    fail("question '" + id + "' needs one-line instructions");
+    return false;
+  }
+  if (levels.size() < 2 || levels.size() > 10) {
+    fail("question '" + id + "' needs 2 to 10 score levels");
+    return false;
+  }
+  DecisionQuestion question;
+  question.id = id;
+  question.kind = DecisionKind::Score;
+  question.instructions = instructions;
+  for (size_t level = 0; level < levels.size(); ++level) {
+    if (levels[level].empty() || !clean_field(levels[level], true)) {
+      fail("question '" + id + "' has an empty or malformed score level");
+      return false;
+    }
+    question.options.push_back(std::to_string(level));
+    question.descriptions.push_back(levels[level]);
+  }
+  questions_.push_back(std::move(question));
+  return true;
+}
+
+bool DecisionRequestBuilder::add_choice(const std::string& id, const std::string& instructions,
+                                        const std::vector<std::pair<std::string, std::string>>& options,
+                                        const std::string& escape_key,
+                                        const std::string& escape_description) {
+  if (!clean_key(id)) {
+    fail("question id '" + id + "' is not a plain identifier");
+    return false;
+  }
+  if (question_id_taken(id)) {
+    fail("question id '" + id + "' is already asked");
+    return false;
+  }
+  if (instructions.empty() || !clean_field(instructions, true)) {
+    fail("question '" + id + "' needs one-line instructions");
+    return false;
+  }
+  if (options.empty()) {
+    fail("question '" + id + "' needs at least one option");
+    return false;
+  }
+  if (options.size() + 2 > 255) {
+    fail("question '" + id + "' has too many options");
+    return false;
+  }
+  DecisionQuestion question;
+  question.id = id;
+  question.kind = DecisionKind::Choice;
+  question.instructions = instructions;
+  bool has_escape = false;
+  for (const auto& [key, description] : options) {
+    if (!clean_key(key)) {
+      fail("question '" + id + "' has option key '" + key + "' that is not a plain identifier");
+      return false;
+    }
+    if (!clean_field(description, true)) {
+      fail("question '" + id + "' option '" + key + "' has control characters");
+      return false;
+    }
+    for (const auto& existing : question.options) {
+      if (existing == key) {
+        fail("question '" + id + "' repeats option key '" + key + "'");
+        return false;
+      }
+    }
+    if (key == escape_key || key == "none_reject_all") has_escape = true;
+    question.options.push_back(key);
+    question.descriptions.push_back(description);
+  }
+  if (!has_escape && !escape_key.empty()) {
+    if (!clean_key(escape_key)) {
+      fail("question '" + id + "' has an escape key that is not a plain identifier");
+      return false;
+    }
+    question.options.push_back(escape_key);
+    question.descriptions.push_back(escape_description.empty() ? "none of these are usable"
+                                                               : escape_description);
+  }
+  if (question.options.size() < 2) {
+    fail("question '" + id + "' needs at least two options after the escape option");
+    return false;
+  }
+  questions_.push_back(std::move(question));
+  return true;
+}
+
+bool DecisionRequestBuilder::build(DecisionRequest& out, std::string& err) const {
+  out = DecisionRequest{};
+  if (!error_.empty()) {
+    err = error_;
+    return false;
+  }
+  if (state_json_.empty()) {
+    err = "state_json is empty";
+    return false;
+  }
+  JsonVal parsed;
+  std::string parse_err;
+  JsonParser parser(state_json_);
+  if (!parser.parse(parsed, parse_err) ||
+      !(parsed.is_obj() || parsed.is_arr() || parsed.is_str())) {
+    err = "state_json is not a JSON object, array or string" +
+          (parse_err.empty() ? std::string() : ": " + parse_err);
+    return false;
+  }
+  if (questions_.empty()) {
+    err = "a decisional request needs at least one question";
+    return false;
+  }
+  if (asset_base64_.empty() && asset_paths_.empty()) {
+    err = "a decisional request needs at least one image asset";
+    return false;
+  }
+  std::string all_text = state_json_;
+  for (const auto& question : questions_) {
+    all_text += question.instructions;
+    for (const auto& description : question.descriptions) all_text += description;
+  }
+  for (const auto& entry : asset_base64_) {
+    if (all_text.find(entry.first) == std::string::npos) {
+      err = "asset '" + entry.first + "' is named by no text";
+      return false;
+    }
+  }
+  for (const auto& entry : asset_paths_) {
+    if (all_text.find(entry.first) == std::string::npos) {
+      err = "asset '" + entry.first + "' is named by no text";
+      return false;
+    }
+  }
+  if (long_side_ < 64 || long_side_ > 2048) {
+    err = "long_side must be between 64 and 2048";
+    return false;
+  }
+  out.state_json = state_json_;
+  out.questions = questions_;
+  out.asset_base64 = asset_base64_;
+  out.asset_paths = asset_paths_;
+  out.long_side = long_side_;
+  out.fast = fast_;
+  return true;
 }
 
 /// ---------------------------------------------------------------------------

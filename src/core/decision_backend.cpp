@@ -282,12 +282,18 @@ bool decode_jev_payload(const JsonVal& root, const DecisionRequest& req,
     }
     int32_t prompt_tokens = 0;
     int32_t completion_tokens = 0;
-    if (!usage->try_get_exact_i32("prompt_tokens", prompt_tokens)) {
-      err = "jev response usage.prompt_tokens is not a finite integer";
+    const char* in_key = usage->get("prompt_tokens") != nullptr || usage->get("input_tokens") == nullptr
+                             ? "prompt_tokens"
+                             : "input_tokens";
+    const char* out_key = usage->get("completion_tokens") != nullptr || usage->get("output_tokens") == nullptr
+                              ? "completion_tokens"
+                              : "output_tokens";
+    if (!usage->try_get_exact_i32(in_key, prompt_tokens)) {
+      err = std::string("jev response usage.") + in_key + " is not a finite integer";
       return false;
     }
-    if (!usage->try_get_exact_i32("completion_tokens", completion_tokens)) {
-      err = "jev response usage.completion_tokens is not a finite integer";
+    if (!usage->try_get_exact_i32(out_key, completion_tokens)) {
+      err = std::string("jev response usage.") + out_key + " is not a finite integer";
       return false;
     }
     if (prompt_tokens < 0 || completion_tokens < 0) {

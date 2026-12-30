@@ -1,7 +1,11 @@
 #pragma once
 
 #include "core/dng_color.h"
+#if defined(__APPLE__)
 #include "metal/gpu_uniforms.h"
+#else
+#include "gpu/gpu_uniforms_portable.h"
+#endif
 
 #include <array>
 #include <cstddef>

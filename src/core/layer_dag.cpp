@@ -974,9 +974,9 @@ bool layer_dag_pack_gpu(const std::vector<LayerInstance>& layers,
         const ChannelMixerRGBParams& p = layer.channelmixer;
         float mtx[9];
         compute_channelmixer_matrix(p, mtx);
-        g.cm_r0 = simd_float4{mtx[0], mtx[1], mtx[2], 0.0f};
-        g.cm_r1 = simd_float4{mtx[3], mtx[4], mtx[5], 0.0f};
-        g.cm_r2 = simd_float4{mtx[6], mtx[7], mtx[8], 0.0f};
+        g.cm_r0 = bt_float4{mtx[0], mtx[1], mtx[2], 0.0f};
+        g.cm_r1 = bt_float4{mtx[3], mtx[4], mtx[5], 0.0f};
+        g.cm_r2 = bt_float4{mtx[6], mtx[7], mtx[8], 0.0f};
         g.chmix_clip = p.clip ? 1.0f : 0.0f;
         g.chmix_opacity = m.has_blend ? std::clamp(m.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
         break;

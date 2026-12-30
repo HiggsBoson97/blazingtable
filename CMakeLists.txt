@@ -279,8 +279,59 @@ else()
 endif()
 
 # Core engine static library
+if(APPLE)
+  set(BT_PLATFORM_CORE_SOURCES
+    src/core/diff_grader.cpp
+    src/core/dust_radar.mm
+    src/studio/session_host.mm
+    src/studio/studio_kernel.mm
+    src/studio/studio_json.mm
+    src/studio/studio_source.mm
+    src/studio/studio_graph.mm
+    src/studio/studio_handlers_core.mm
+    src/studio/studio_handlers_media.mm
+    src/studio/studio_capi.mm
+    src/metal/shader_fuser.mm
+    src/metal/metal_engine.mm
+    # WHY: P20 W2 audit Medium #15 — the 3.6k-line engine monolith is split into cohesive units;
+    # WHY: every unit compiles under COMMON_FLAGS (-fno-fast-math) like the rest of the core lib.
+    src/metal/metal_engine_helpers.mm
+    src/metal/metal_engine_lifecycle.mm
+    src/metal/metal_engine_masks.mm
+    src/metal/metal_engine_dag.mm
+    src/metal/metal_engine_color.mm
+    src/metal/metal_engine_retouch.mm
+    src/metal/metal_engine_spatial.mm
+    src/silicon/ai_residency.mm
+    src/silicon/ane_engine.mm
+    src/silicon/sam31_tensor_utils.mm
+    src/silicon/sam31_cache_codec.mm
+    src/silicon/sam31_models.mm
+    src/silicon/sam31_mask_engine.mm
+    src/silicon/model_manager.mm
+    src/silicon/neural_denoise_sr.mm
+    # P21 — hs-decide-1-flash MLX Q8 decisional client (resident tools/decide_worker.py helper)
+    src/silicon/decisional_engine.mm
+    # P28-A — macOS NSURLSession transport for the BYOK Jev POST /v1/decisions backend
+    src/silicon/jev_http_backend.mm
+    src/bridge/bt_capi.mm
+  )
+else()
+  set(BT_PLATFORM_CORE_SOURCES
+    src/core/diff_grader_linux.cpp
+    src/core/dust_radar_linux.cpp
+    src/studio/session_host_linux.cpp
+    src/studio/studio_kernel_linux.cpp
+    src/silicon/ai_residency_linux.cpp
+    src/silicon/model_manager_linux.cpp
+    src/silicon/jev_http_backend_linux.cpp
+    src/silicon/stub_coreml_linux.cpp
+  )
+endif()
+
 add_library(blazingtable_core STATIC
   ${BT_P28B2_IO_SOURCES}
+  ${BT_PLATFORM_CORE_SOURCES}
   src/core/camera_profiles.cpp
   src/core/dng_color.cpp
   src/core/module_catalog.cpp            # P20 W2: canonical registry entry point
@@ -292,12 +343,8 @@ add_library(blazingtable_core STATIC
   src/core/layer_dag.cpp    # P19 Track B: unlimited multi-instance compiled layer DAG
   src/core/spline_lut.cpp   # P18 Track B: monotone + periodic spline LUT baker
   src/core/btgrade_codec.cpp
-  src/core/diff_grader.cpp
   src/core/json.h
   src/core/lut_loader.cpp
-  src/studio/session_host.mm
-  # P18 Track A — cross-photo sensor dust radar
-  src/core/dust_radar.mm
   # P21 — decisional cull policy, crop/style library, portable .xmp subset + sidecar selector
   src/core/cull_policy.cpp
   # P28-A — pluggable decisional backend (local MLX helper | BYOK Jev POST /v1/decisions)
@@ -311,40 +358,12 @@ add_library(blazingtable_core STATIC
   src/studio/edit_ledger.cpp
   src/studio/studio_store.cpp
   src/studio/btgrade_boundary.cpp
-  src/studio/studio_kernel.mm
-  src/studio/studio_json.mm
-  src/studio/studio_source.mm
-  src/studio/studio_graph.mm
-  src/studio/studio_handlers_core.mm
-  src/studio/studio_handlers_media.mm
-  src/studio/studio_capi.mm
-  src/metal/shader_fuser.mm
-  src/metal/metal_engine.mm
-  # WHY: P20 W2 audit Medium #15 — the 3.6k-line engine monolith is split into cohesive units;
-  # WHY: every unit compiles under COMMON_FLAGS (-fno-fast-math) like the rest of the core lib.
-  src/metal/metal_engine_helpers.mm
-  src/metal/metal_engine_lifecycle.mm
-  src/metal/metal_engine_masks.mm
-  src/metal/metal_engine_dag.mm
-  src/metal/metal_engine_color.mm
-  src/metal/metal_engine_retouch.mm
-  src/metal/metal_engine_spatial.mm
-  src/silicon/ai_residency.mm
-  src/silicon/ane_engine.mm
   src/silicon/clip_bpe_tokenizer.cpp
   src/silicon/feature_cache.mm
-  src/silicon/sam31_tensor_utils.mm
-  src/silicon/sam31_cache_codec.mm
-  src/silicon/sam31_models.mm
-  src/silicon/sam31_mask_engine.mm
-  src/silicon/model_manager.mm
-  src/silicon/neural_denoise_sr.mm
-  # P21 — hs-decide-1-flash MLX Q8 decisional client (resident tools/decide_worker.py helper)
-  src/silicon/decisional_engine.mm
-  # P28-A — macOS NSURLSession transport for the BYOK Jev POST /v1/decisions backend
-  src/silicon/jev_http_backend.mm
-  src/bridge/bt_capi.mm
 )
+if(NOT APPLE)
+  set_source_files_properties(src/silicon/feature_cache.mm PROPERTIES LANGUAGE CXX)
+endif()
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
 # DNG color calibration, built-in camera profiles, the LUT parser and the Ansel/SCUNet/RealPLKSR
 # wrappers rely on IEEE-754 NaN/Inf detection (`std::isfinite`) and bit-deterministic FP
@@ -373,6 +392,14 @@ set_source_files_properties(
   src/core/scene_intel_linux.cpp
   src/silicon/media_export_linux.cpp
   src/silicon/icc_softproof_linux.cpp
+  src/core/diff_grader_linux.cpp
+  src/core/dust_radar_linux.cpp
+  src/studio/session_host_linux.cpp
+  src/studio/studio_kernel_linux.cpp
+  src/silicon/ai_residency_linux.cpp
+  src/silicon/model_manager_linux.cpp
+  src/silicon/jev_http_backend_linux.cpp
+  src/silicon/stub_coreml_linux.cpp
   PROPERTIES COMPILE_OPTIONS "-fno-fast-math"
 )
 # P19 Track C: the inverse-grade solver owns Metal dispatch, so this TU is Objective-C++.
@@ -392,6 +419,12 @@ target_compile_definitions(blazingtable_core PUBLIC
 )
 if(TARGET metal_shaders)
   add_dependencies(blazingtable_core metal_shaders)
+endif()
+
+if(NOT APPLE AND BT_COMPUTE_BACKEND STREQUAL "HIP")
+  set(CMAKE_HIP_ARCHITECTURES "${BT_HIP_ARCH}")
+  enable_language(HIP)
+  add_subdirectory(src/hip)
 endif()
 
 if(APPLE)
@@ -424,12 +457,24 @@ else()
     blazingtable_libraw
     ${BT_LINUX_LIBS}
   )
+  if(TARGET bt_hip_engine)
+    target_link_libraries(blazingtable_core PUBLIC bt_hip_engine)
+    set(BT_CORE_LINK_LIBS
+      $<LINK_GROUP:RESCAN,blazingtable_core,bt_hip_engine>
+      bt_hip_p0 bt_hip_core bt_hip_aux
+    )
+  else()
+    set(BT_CORE_LINK_LIBS blazingtable_core)
+  endif()
+endif()
+if(APPLE)
+  set(BT_CORE_LINK_LIBS blazingtable_core)
 endif()
 
 # ONE binary: `blazingtable` dispatches to render / batch / agent / cull / bench /
 # models / schema / docs. Every adapter links the same core, so there is no second
 # executable to install, ship or keep in sync.
-add_executable(blazingtable
+set(BT_CLI_SOURCES
   src/cli/main.mm
   src/cli/render_cli.mm
   src/cli/batch_cli.mm
@@ -441,8 +486,12 @@ add_executable(blazingtable
   src/cli/cache_cli.mm
   src/cli/match_cli.mm
 )
+if(NOT APPLE)
+  set_source_files_properties(${BT_CLI_SOURCES} PROPERTIES LANGUAGE CXX)
+endif()
+add_executable(blazingtable ${BT_CLI_SOURCES})
 target_compile_options(blazingtable PRIVATE ${COMMON_FLAGS})
-target_link_libraries(blazingtable PRIVATE blazingtable_core)
+target_link_libraries(blazingtable PRIVATE ${BT_CORE_LINK_LIBS})
 
 # Synthetic torture DNG generator (regression fixture for the decode/render gate)
 add_executable(gen_torture_dng bench/gen_torture_dng.cpp)
@@ -458,13 +507,13 @@ endif()
 add_executable(test_studio_core bench/test_studio_core.cpp)
 target_compile_options(test_studio_core PRIVATE ${COMMON_FLAGS})
 set_source_files_properties(bench/test_studio_core.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
-target_link_libraries(test_studio_core PRIVATE blazingtable_core)
+target_link_libraries(test_studio_core PRIVATE ${BT_CORE_LINK_LIBS})
 
 # Studio Kernel C ABI probe (proves the header is plain C/C++, and the ABI is a
 # thin pass-through to the same kernel `blazingtable agent` uses)
 add_executable(test_studio_capi bench/test_studio_capi.cpp)
 target_compile_options(test_studio_capi PRIVATE ${COMMON_FLAGS})
-target_link_libraries(test_studio_capi PRIVATE blazingtable_core)
+target_link_libraries(test_studio_capi PRIVATE ${BT_CORE_LINK_LIBS})
 
 # Live-drawable probe: ViewOptions must never alter a rendered drawable
 if(APPLE)
