@@ -468,15 +468,87 @@ static inline float4 bilat_finish_px(float3 c, float3 bacc, float bw, constant L
   return float4(max(out, 0.0f), 1.0f);
 }
 
+/// Row-filter pair: the gated row mean of pixels cx and cx+1 at virtual row vrow.
+/// Both pixels share every loaded tap, and the tap order, spatial/range exponents
+/// and clamp bounds match u.mode 1 one for one.
+struct BilatRowPair {
+  float4 lo;
+  float4 hi;
+};
+
+static inline BilatRowPair bilat_row_pair(device const float4* src, uint width, int W, int H,
+                                          int vrow, int cx, int rs, float inv2ss_l2,
+                                          float inv2sr_l2) {
+  const int ry = clamp(vrow, 0, H - 1);
+  const uint rrow = uint(ry) * width;
+  const int cx1 = min(cx + 1, W - 1);
+  const float3 c0 = src[rrow + uint(cx)].rgb;
+  const float3 c1 = src[rrow + uint(cx1)].rgb;
+  float3 a0 = float3(0.0f), a1 = float3(0.0f);
+  float w0 = 0.0f, w1 = 0.0f;
+  if (cx >= rs && cx + rs + 1 < W) {
+    const float rs2 = float(rs * rs) * inv2ss_l2;
+    device const float4* rp = src + rrow + uint(cx - rs);
+    {
+      const float3 p = rp[0].rgb;
+      const float3 d = p - c0;
+      const float k = exp2(-rs2 - dot(d, d) * inv2sr_l2);
+      a0 += p * k; w0 += k;
+    }
+    rp += 1u;
+    for (int sx = -rs + 1; sx <= rs + 1; ++sx, rp += 1u) {
+      const float3 p = rp[0].rgb;
+      const float ndx1 = -float((sx - 1) * (sx - 1)) * inv2ss_l2;
+      const float3 d1 = p - c1;
+      const float k1 = exp2(ndx1 - dot(d1, d1) * inv2sr_l2);
+      a1 += p * k1; w1 += k1;
+      if (sx <= rs) {
+        const float ndx0 = -float(sx * sx) * inv2ss_l2;
+        const float3 d0 = p - c0;
+        const float k0 = exp2(ndx0 - dot(d0, d0) * inv2sr_l2);
+        a0 += p * k0; w0 += k0;
+      }
+    }
+  } else {
+    for (int dx = -rs; dx <= rs + 1; ++dx) {
+      const float3 p = src[rrow + uint(clamp(cx + dx, 0, W - 1))].rgb;
+      if (dx <= rs) {
+        const float3 d0 = p - c0;
+        const float k0 = exp2(-float(dx * dx) * inv2ss_l2 - dot(d0, d0) * inv2sr_l2);
+        a0 += p * k0; w0 += k0;
+      }
+      if (dx >= -rs + 1) {
+        const float3 d1 = p - c1;
+        const float k1 = exp2(-float((dx - 1) * (dx - 1)) * inv2ss_l2 - dot(d1, d1) * inv2sr_l2);
+        a1 += p * k1; w1 += k1;
+      }
+    }
+  }
+  BilatRowPair out;
+  out.lo = float4(a0 / max(w0, 1e-6f), 1.0f);
+  out.hi = float4(a1 / max(w1, 1e-6f), 1.0f);
+  return out;
+}
+
 /// bilat_l1_1x2_f4 — range-guided separable bilateral, unit-stride coalesced.
-/// Both passes tile a 1x2 pixel pair per thread (columns on the row pass, rows on
-/// the column pass) so one loaded tap feeds two output pixels.
+/// u.mode 1 = row pass, u.mode 2 = column pass: both tile a 1x2 pixel pair per
+/// thread (columns on the row pass, rows on the column pass) so one loaded tap
+/// feeds two output pixels. u.mode > 2 runs the fused tiled path, which keeps the
+/// row-filter rows of a 32x32 tile in threadgroup memory instead of staging a
+/// full-resolution plane between two passes.
 /// src = working-space frame, mid = row-ratio staging plane, dst = result.
+/// HW: the fused path dispatches 32x16 threadgroups over 32x32 tiles and reads
+/// HW: gpos/ti for the tile origin and the thread's slot in it, tpg for the
+/// HW: threadgroup shape guard and ntg for the row-block count.
 kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
                             device const float4* mid [[buffer(1)]],
                             device float4* dst [[buffer(2)]],
                             constant LocalContrastUniforms& u [[buffer(3)]],
-                            uint2 gid [[thread_position_in_grid]]) {
+                            uint2 gid [[thread_position_in_grid]],
+                            uint2 gpos [[threadgroup_position_in_grid]],
+                            uint2 tpg [[threads_per_threadgroup]],
+                            uint2 ntg [[threadgroups_per_grid]],
+                            uint ti [[thread_index_in_threadgroup]]) {
   const uint gx = gid.x;
   const int W = int(u.width), H = int(u.height);
   const float sig_s = clamp(u.f3, 0.25f, 12.0f), sig_r = clamp(u.f2, 0.01f, 4.0f);
@@ -484,6 +556,10 @@ kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
   constexpr float kLog2E = 1.4426950408889634f;
   const float inv2ss_l2 = kLog2E / (2.0f * sig_s * sig_s);
   const float inv2sr_l2 = kLog2E / (2.0f * sig_r * sig_r);
+  constexpr int kTileW = 32;
+  constexpr int kTileH = 32;
+  constexpr int kTileRows = kTileH + 24;
+  threadgroup float4 m_ring[kTileRows * kTileW];
   if (u.mode <= 1u) {
     const uint gy = gid.y;
     const uint gx0 = gx * 2u;
@@ -534,6 +610,121 @@ kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
     }
     dst[row + gx0] = float4(a0 / max(w0, 1e-6f), 1.0f);
     if (gx0 + 1u < u.width) dst[row + gx1] = float4(a1 / max(w1, 1e-6f), 1.0f);
+    return;
+  }
+  if (u.mode > 2u) {
+    // WHY: P29-C — the two-pass path staged a full-resolution float4 row plane
+    // WHY: (387.8 MB at 24.24 MP) and read src twice, so DRAM traffic was five
+    // WHY: planes (1.94 GB, 23.83 ms). This tile keeps the row-filter rows of its
+    // WHY: columns in a 56-row threadgroup ring (kTileH + 2rs), so src is read once
+    // WHY: and dst written once. Every tap order, spatial/range exponent, clamp
+    // WHY: bound and bilat_finish_px is unchanged, so the result matches the
+    // WHY: two-pass path tap for tap.
+    // HW: 32x16 threads hold one 32x32 chunk; a block walks as many chunks as its
+    // HW: row slice needs and refills only the kTileH rows that scrolled out of
+    // HW: the ring. The slice comes from the grid's y extent, so no host/kernel
+    // HW: chunk count can drift, and a wrong threadgroup shape bails out.
+    if (int(tpg.x) != kTileW || int(tpg.y) != kTileH / 2) return;
+    const int tx = int(ti) % kTileW;
+    const int ty = int(ti) / kTileW;
+    const int x0 = int(gpos.x) * kTileW;
+    const int nblocks = int(ntg.y);
+    const int chunks = max(1, (H + nblocks * kTileH - 1) / (nblocks * kTileH));
+    const int block_y = int(gpos.y) * kTileH * chunks;
+    const int pairs = kTileW / 2;
+    const int stride = kTileW * kTileH / 2;
+    if (block_y < H) {
+      for (int t = int(ti); t < (kTileH + 2 * rs) * pairs; t += stride) {
+        const int row_local = t / pairs;
+        const int cpair = t - row_local * pairs;
+        const int vrow = block_y - rs + row_local;
+        const int cx = x0 + 2 * cpair;
+        if (cx < W) {
+          const BilatRowPair pr = bilat_row_pair(src, u.width, W, H, vrow, cx, rs, inv2ss_l2, inv2sr_l2);
+          const int slot = (vrow + kTileRows) % kTileRows;
+          m_ring[slot * kTileW + 2 * cpair] = pr.lo;
+          if (cx + 1 < W) m_ring[slot * kTileW + 2 * cpair + 1] = pr.hi;
+        }
+      }
+      for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int chunk_y = block_y + chunk * kTileH;
+        if (chunk > 0 && chunk_y < H) {
+          const int row_local = int(ti) / pairs;
+          const int cpair = int(ti) - row_local * pairs;
+          const int vrow = chunk_y + rs + row_local;
+          const int cx = x0 + 2 * cpair;
+          if (cx < W) {
+            const BilatRowPair pr = bilat_row_pair(src, u.width, W, H, vrow, cx, rs, inv2ss_l2, inv2sr_l2);
+            const int slot = (vrow + kTileRows) % kTileRows;
+            m_ring[slot * kTileW + 2 * cpair] = pr.lo;
+            if (cx + 1 < W) m_ring[slot * kTileW + 2 * cpair + 1] = pr.hi;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (chunk_y < H) {
+          const int col = x0 + tx;
+          const int ya = chunk_y + 2 * ty;
+          if (col < W && ya < H) {
+            const int yb = min(ya + 1, H - 1);
+            const uint orow = uint(ya) * u.width;
+            const float3 c0 = src[orow + uint(col)].rgb;
+            const float3 c1 = src[uint(yb) * u.width + uint(col)].rgb;
+            float3 b0 = float3(0.0f), b1 = float3(0.0f);
+            float w0 = 0.0f, w1 = 0.0f;
+            int slot = (ya - rs + kTileRows) % kTileRows;
+            if (ya >= rs && ya + rs + 1 < H) {
+              const float rs2 = float(rs * rs) * inv2ss_l2;
+              {
+                const float3 m = m_ring[slot * kTileW + tx].rgb;
+                const float3 v = src[uint(ya - rs) * u.width + uint(col)].rgb;
+                const float3 d = v - c0;
+                const float k = exp2(-rs2 - dot(d, d) * inv2sr_l2);
+                b0 += m * k; w0 += k;
+              }
+              slot += 1;
+              if (slot >= kTileRows) slot -= kTileRows;
+              for (int sy = -rs + 1; sy <= rs + 1; ++sy) {
+                const float3 v = src[uint(ya + sy) * u.width + uint(col)].rgb;
+                const float3 m = m_ring[slot * kTileW + tx].rgb;
+                const float ndy1 = -float((sy - 1) * (sy - 1)) * inv2ss_l2;
+                const float3 d1 = v - c1;
+                const float k1 = exp2(ndy1 - dot(d1, d1) * inv2sr_l2);
+                b1 += m * k1; w1 += k1;
+                if (sy <= rs) {
+                  const float ndy0 = -float(sy * sy) * inv2ss_l2;
+                  const float3 d0 = v - c0;
+                  const float k0 = exp2(ndy0 - dot(d0, d0) * inv2sr_l2);
+                  b0 += m * k0; w0 += k0;
+                }
+                slot += 1;
+                if (slot >= kTileRows) slot -= kTileRows;
+              }
+            } else {
+              for (int dy = -rs; dy <= rs + 1; ++dy) {
+                const float3 v = src[uint(clamp(ya + dy, 0, H - 1)) * u.width + uint(col)].rgb;
+                if (dy <= rs) {
+                  const float3 m = m_ring[slot * kTileW + tx].rgb;
+                  const float3 d0 = v - c0;
+                  const float k0 = exp2(-float(dy * dy) * inv2ss_l2 - dot(d0, d0) * inv2sr_l2);
+                  b0 += m * k0; w0 += k0;
+                }
+                if (dy >= -rs + 1) {
+                  const float3 m = m_ring[slot * kTileW + tx].rgb;
+                  const float3 d1 = v - c1;
+                  const float k1 = exp2(-float((dy - 1) * (dy - 1)) * inv2ss_l2 - dot(d1, d1) * inv2sr_l2);
+                  b1 += m * k1; w1 += k1;
+                }
+                slot += 1;
+                if (slot >= kTileRows) slot -= kTileRows;
+              }
+            }
+            dst[orow + uint(col)] = bilat_finish_px(c0, b0, w0, u);
+            if (ya + 1 < H) dst[uint(ya + 1) * u.width + uint(col)] = bilat_finish_px(c1, b1, w1, u);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
     return;
   }
   const uint gy0 = gid.y * 2u;

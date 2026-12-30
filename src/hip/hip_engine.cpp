@@ -869,7 +869,9 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     if (!K(bt_hip_launch_bilat_l1_1x2_f4(cur, nxt, &lcu, d.stream), "bilat_l1_1x2_f4"))
       return false;
     advance(cur, nxt);
-    stats.spatial_passes += 1u;
+    // WHY: Metal reports the separable bilateral as its two logical passes
+    // WHY: (row then column), so the HIP engine counts the pair identically.
+    stats.spatial_passes += 2u;
   }
   if (state.sharpen.enabled) {
     if (!run_local_contrast(2u, uint32_t(std::max(1.0f, state.sharpen.radius)),

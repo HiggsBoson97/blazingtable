@@ -190,22 +190,20 @@ bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) 
   };
   if (state.contrastntexture.enabled) run_lc(0, 4, state.contrastntexture.gain_coarse, state.contrastntexture.gain_medium, state.contrastntexture.gain_fine, 0.04f);
   if (state.bilat.enabled) {
-    // WHY: P29-1 — range-guided separable bilateral: a row pass stores its gated
-    // WHY: ratios into buf_bilat_mid_f4_, then the column pass gates those ratios
-    // WHY: by the raw column pixel and applies the unchanged detail transfer. Two
-    // WHY: 25-tap passes replace the 625-tap joint loop; u.mode selects the pass.
-    ensure_buf_opts(device_, buf_bilat_mid_f4_, size_t(ctx.work_w) * ctx.work_h * sizeof(float) * 4,
-                    MTLResourceStorageModePrivate);
-    LocalContrastUniforms lcu{ctx.work_w, ctx.work_h, 1u, uint32_t(std::clamp(state.bilat.mode, 1, 2)),
+    // WHY: P29-C — the fused tiled kernel keeps the 56 row-filter rows
+    // WHY: (kTileH + 2rs) of each tile column in threadgroup memory and walks its
+    // WHY: row slice in 32-row chunks, so a 24 MP frame reads src once and writes
+    // WHY: dst once instead of staging a 387.8 MB full-resolution plane between
+    // WHY: two passes. u.mode > 2 selects the fused path; the separable filter is
+    // WHY: still two logical passes, hence the unchanged pass accounting.
+    LocalContrastUniforms lcu{ctx.work_w, ctx.work_h, 3u, uint32_t(std::clamp(state.bilat.mode, 1, 2)),
                               state.bilat.detail, state.bilat.midtone, state.bilat.sigma_r, state.bilat.sigma_s};
-    LocalContrastUniforms lcu_h = lcu;
-    lcu_h.mode = 1u;
-    bind_dispatch(ctx.enc, pso_bilat_f4_, (ctx.work_w + 1u) / 2u, ctx.work_h, ctx,
-                  {cur, cur, buf_bilat_mid_f4_}, &lcu_h, sizeof(lcu_h));
-    LocalContrastUniforms lcu_v = lcu;
-    lcu_v.mode = 2u;
-    bind_dispatch(ctx.enc, pso_bilat_f4_, ctx.work_w, (ctx.work_h + 1u) / 2u, ctx,
-                  {cur, buf_bilat_mid_f4_, nxt}, &lcu_v, sizeof(lcu_v));
+    // HW: 32x16 threadgroups; the kernel derives its chunk count from the grid's y
+    // HW: extent, so the host only picks how many row blocks to spend (1024 rows
+    // HW: each). The tile ring lives in threadgroup memory: no staging plane bound.
+    const uint32_t blocks_y = std::max<uint32_t>(1u, (ctx.work_h + 1023u) / 1024u);
+    bind_dispatch(ctx.enc, pso_bilat_f4_, ctx.work_w, blocks_y * 16u, ctx, {cur, cur, nxt}, &lcu,
+                  sizeof(lcu), {}, nil, 32u, 16u);
     swap_io();
     ctx.stats.spatial_passes += 2;
   }

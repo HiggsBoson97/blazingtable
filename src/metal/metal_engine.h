@@ -525,9 +525,6 @@ class MetalEngine : public ComputeEngine {
   id<MTLBuffer> buf_ping_f4_ = nil;
   id<MTLBuffer> buf_pong_f4_ = nil;
   id<MTLBuffer> buf_orig_f4_ = nil;
-  /// WHY: P29-1 — range-guided separable bilateral stages its gated row ratios
-  /// WHY: in one work-resolution plane between the row and column passes.
-  id<MTLBuffer> buf_bilat_mid_f4_ = nil;
   id<MTLBuffer> buf_mask_f32_ = nil;          // Shared work-res float
   id<MTLBuffer> buf_mask_drawn_f32_ = nil;    // Scratch work-res float for AI + drawn/parametric/raster combination
   // Scratch buffer for the parametric-mask separable refinement

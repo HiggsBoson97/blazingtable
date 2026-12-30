@@ -535,7 +535,7 @@ int run_batch(int argc, char** argv) {
     long long ai_cache_mb = -1;      // < 0 = keep the Warm-AI default budget
     long long ai_idle_sec = -1;      // < 0 = keep the Warm-AI default idle TTL
     size_t budget_mb_override = 0;   // 0 = default 384/512 MiB ByteBudget caps
-    bool no_prefetch = false;        // --no-prefetch: A/B the SSD read-ahead off
+    [[maybe_unused]] bool no_prefetch = false;  // --no-prefetch: A/B the SSD read-ahead off
 
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
