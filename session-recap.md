@@ -19,6 +19,37 @@ Updated at the end of every merged package. It is the one file a new agent reads
   swap) — see P26 section.
 
 
+## P29-B CLI `cull --decisional` on the pluggable backend (`issue-77`, closes `#77`)
+
+- **One call site, two transports:** `src/cli/main.mm` no longer calls
+  `DecisionalEngine::shared()`; `blazingtable cull --decisional` resolves
+  `bt::decision_backend_config_from_env()` and builds the backend with
+  `bt::make_decision_backend()`. The local `hs-decide-1-flash` MLX Q8 helper stays the
+  default (unset or `local`): identical `--decisional`/`--require-model`/`--fast`,
+  identical cold-start measurement, identical exit `4` + `[MODEL_NOT_INSTALLED]` and
+  stderr-only failure. The CLI starts the `DecisionalEngine` that
+  `LocalHelperDecisionBackend` wraps, so `pipeline.model_start_ms` stays honest.
+- **`jev_http` (alias `jev`):** frames are POSTed to the configured TypeSafe Jev
+  `POST /v1/decisions` endpoint with the bearer key, the compact five-question packet and
+  the `"frame-0"` base64 JPEG in the `images` map; no local weights are touched
+  (`pipeline.model_start_ms == 0.0`). The env is validated before the first frame is
+  decoded, so a bogus backend, a `file://` endpoint or a banned model is `BAD_REQUEST`
+  (exit `2`) with pure JSON on stdout through `StdoutJsonGuard`; an HTTP 401/500 or infer
+  failure is `DECISION_FAILED` (exit `1`) as pure JSON plus the typed stderr line, and
+  the API key never reaches stdout, stderr or JSON.
+- **Additive, honest report metadata:** every legacy `cull --json` key keeps its name,
+  order and value; the report gains a `decision_backend` block (`backend`, `model_id`,
+  `model_start_ms`, `decision_mode`) spliced after the opening brace, so a remote run can
+  never read as the local helper. `cull --help` documents the new env contract.
+- **Wiring & checks:** `Makefile` wires `tests/test_p29b_cli_decision_backend.py` into
+  `PY_SUITES_FAST`. The suite spawns the real `build/blazingtable` against an ephemeral
+  `127.0.0.1` Jev mock: request schema (model, `state`, five typed questions, 10-level
+  keeper ladder, `images` map with a base64 JPEG), bearer auth, keeper/blur parsed into
+  `keeper_score_1to10`/`blur_noul` (two distinct answer sets), the `jev` alias + env
+  model, 401/500 `DECISION_FAILED`, bogus backend / `file://` / banned model
+  `BAD_REQUEST`, local `MODEL_NOT_INSTALLED` exit `4` with empty stdout, and an optional
+  live endpoint via `BLAZINGTABLE_P29B_LIVE_JEV_URL`.
+
 ## P29-A M4 `%SOL` Quick Wins (`integ-p29a`, closes `#73`, `#74`, `#75`)
 
 - **P29-1 — Separable 25-tap bilateral (`#73`):** replaced the brute-force `25×25`

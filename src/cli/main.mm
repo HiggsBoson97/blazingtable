@@ -22,6 +22,7 @@
 
 #include "core/btgrade_codec.h"
 #include "core/cull_policy.h"
+#include "core/decision_backend.h"
 #include "core/decisional_crop_styles.h"
 #include "core/module_catalog.h"
 #include "core/scene_intel.h"
@@ -57,6 +58,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -276,16 +278,21 @@ void print_cull_usage(FILE* out) {
       "  --cull-to-target <10..60>       Non-destructive pick a percentage of the shoot\n"
       "  --sidecar btgrade|xmp|both      Which sidecar family to write (default btgrade: none)\n"
       "  --write-sidecars <dir>          Explicit output dir for cull .xmp sidecars (never the source dir)\n"
-      "  --decisional                    Ask hs-decide-1-flash (MLX Q8); exit 4 + [MODEL_NOT_INSTALLED] if absent\n"
+      "  --decisional                    Ask the decision backend (hs-decide-1-flash MLX Q8 by\n"
+      "                                  default); exit 4 + [MODEL_NOT_INSTALLED] if local weights are absent\n"
       "  --require-model                 Same as --decisional, never falls back to telemetry-only\n"
-      "  --fast                          384 px long side for the decisional helper (default 512)\n"
+      "  --fast                          384 px long side for the decisional request (default 512)\n"
       "  --crop-suggest                  Add deterministic 3-5 crop candidates per frame\n"
       "  --auto-triggers                 Add the smart-pipeline auto-trigger plan per frame\n"
       "  --style-suggest                 Add the 8 curated styles and the style choice question\n"
       "  --help, -h                      This text\n"
       "\n"
       "Env: BLAZINGTABLE_CULL_SERIAL=1 pins the serial staging (benchmark A/B only);\n"
-      "BLAZINGTABLE_DECIDE_MODEL_DIR / BLAZINGTABLE_DECIDE_PYTHON name the helper.\n"
+      "BLAZINGTABLE_DECIDE_MODEL_DIR / BLAZINGTABLE_DECIDE_PYTHON name the local helper.\n"
+      "BLAZINGTABLE_DECIDE_BACKEND=local|jev_http (alias jev) picks the decisional transport;\n"
+      "jev_http needs BLAZINGTABLE_DECIDE_ENDPOINT (http:// or https://) and sends one\n"
+      "TypeSafe Jev POST /v1/decisions per frame, with BLAZINGTABLE_DECIDE_API_KEY as a\n"
+      "bearer token and BLAZINGTABLE_DECIDE_MODEL as the remote model id (default jev-latest).\n"
       "\n"
       "Exit codes: 0 success | 1 failure | 2 usage | 4 decisional model or runtime missing.\n");
 }
@@ -539,6 +546,26 @@ bool decisional_request_for(const bt::CullResult& r, const std::string& thumb_b6
   return true;
 }
 
+/// P29-B: the additive `decision_backend` block that names the transport which actually
+/// answered this cull. It is spliced right after the report's opening brace, so every
+/// legacy cull --json key keeps its exact name, order and value while a caller can tell
+/// the local MLX helper from a remote TypeSafe Jev endpoint without guessing.
+std::string with_decision_backend_json(const std::string& report, const std::string& backend,
+                                       const std::string& model_id, double model_start_ms,
+                                       const std::string& decision_mode) {
+  if (report.size() < 3 || report[0] != '{') return report;
+  const double started = std::isfinite(model_start_ms) ? std::max(0.0, model_start_ms) : 0.0;
+  std::ostringstream frag;
+  frag << std::fixed << std::setprecision(3);
+  frag << "  \"decision_backend\": {\"backend\": \"" << bt::json_escape(backend) << "\""
+       << ", \"model_id\": \"" << bt::json_escape(model_id) << "\""
+       << ", \"model_start_ms\": " << started
+       << ", \"decision_mode\": \"" << bt::json_escape(decision_mode) << "\"},\n";
+  const size_t nl = report.find('\n');
+  const size_t at = nl == std::string::npos ? 1 : nl + 1;
+  return report.substr(0, at) + frag.str() + report.substr(at);
+}
+
 /// P21 Wave 3: one frame handed from the decode/Vision workers to the MLX consumer.
 /// The state packet carries no burst_id (burst grouping needs every frame's
 /// timestamp), so a frame can be judged before the burst pass has run.
@@ -715,6 +742,8 @@ int run_cull(int argc, char** argv) {
   bt::CullPipelineStats pipeline;
   std::vector<bt::CullResult> res;
   std::map<std::string, bt::DecisionalCullScores> scores_by_path;
+  std::string decision_backend_kind;
+  std::string decision_backend_model;
   const uint32_t decisional_long_side =
       fast_long_side ? uint32_t(bt::DecisionalEngine::kFastLongSide)
                      : uint32_t(bt::DecisionalEngine::kDefaultLongSide);
@@ -731,21 +760,72 @@ int run_cull(int argc, char** argv) {
     res = bt::cull_images(targets, cull_ms);
     pipeline.telemetry_ms = cull_ms;
   } else {
+    /// P29-B: one pluggable decision backend (P28-A) serves both transports — the local
+    /// hs-decide-1-flash MLX Q8 helper (the default, unchanged) and any BYOK TypeSafe Jev
+    /// POST /v1/decisions endpoint (BLAZINGTABLE_DECIDE_BACKEND=jev_http, alias "jev").
+    /// The factory validates the env BEFORE the first frame is decoded, so a bad backend
+    /// name, a non-http(s) endpoint, a banned model or a malformed API key fails loud and
+    /// fast, and a rejected config never falls through to the local helper.
+    const bt::DecisionBackendConfig backend_cfg = bt::decision_backend_config_from_env();
+    std::string factory_err;
+    std::unique_ptr<bt::DecisionBackend> backend =
+        bt::make_decision_backend(backend_cfg, factory_err);
+    if (backend == nullptr) {
+      const std::string bad = factory_err.empty()
+                                  ? std::string("the decision backend could not be created")
+                                  : factory_err;
+      json_guard.write_json("{\"ok\":false,\"code\":\"BAD_REQUEST\",\"error\":\"" +
+                            bt::json_escape(bad) + "\"}\n");
+      json_guard.restore();
+      std::fprintf(stderr, "error[BAD_REQUEST]: %s\n", bad.c_str());
+      return kExitUsage;
+    }
+    decision_backend_kind = backend->backend_kind();
+    decision_backend_model = backend->model_id();
+    const bool local_helper = decision_backend_kind == bt::kDecisionBackendLocal;
+    /// WHY: the local helper's cold load/quantize is measured apart from the infer
+    /// WHY: round-trips and must fail before the first decode, so the CLI starts the very
+    /// WHY: DecisionalEngine the LocalHelperDecisionBackend wraps. jev_http holds no local
+    /// WHY: weights, so it is never started and pipeline.model_start_ms stays 0.0.
+    bt::DecisionalEngine* local_engine = nullptr;
+    if (local_helper) {
+      if (auto* local = dynamic_cast<bt::LocalHelperDecisionBackend*>(backend.get())) {
+        local_engine = &local->engine();
+      }
+    }
+    /// WHY: a remote endpoint failure is data for the caller, so it reaches stdout as pure
+    /// WHY: JSON through StdoutJsonGuard (never a half-written report); the local helper
+    /// WHY: keeps its historical stderr-only fail-loud path and its exit codes.
+    auto decisional_fail = [&](const bt::DecisionOutcome& outcome) {
+      const std::string code =
+          outcome.code.empty() ? std::string("DECISION_FAILED") : outcome.code;
+      const std::string detail =
+          outcome.err.empty() ? std::string("the decision backend gave no answer") : outcome.err;
+      if (!local_helper) {
+        json_guard.write_json("{\"ok\":false,\"code\":\"" + bt::json_escape(code) +
+                              "\",\"error\":\"" + bt::json_escape(detail) + "\"}\n");
+        json_guard.restore();
+      }
+      std::fprintf(stderr, "error[%s]: %s\n", code.c_str(), detail.c_str());
+      return code == "MODEL_NOT_INSTALLED" ? int(kExitBackendUnavailable) : int(kExitFailure);
+    };
+
     bt::DecisionalEngine::Config cfg;
     if (const char* md = std::getenv("BLAZINGTABLE_DECIDE_MODEL_DIR"); md && md[0]) cfg.model_dir = md;
-    auto& engine = bt::DecisionalEngine::shared();
 
     if (cull_serial) {
       pipeline.mode = "serial";
       res = bt::cull_images(targets, cull_ms);
       pipeline.telemetry_ms = cull_ms;
-      std::string serr;
-      const double t_start = now_ms();
-      if (!engine.start(cfg, serr)) {
-        std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", serr.c_str());
-        return kExitBackendUnavailable;
+      if (local_engine != nullptr) {
+        std::string serr;
+        const double t_start = now_ms();
+        if (!local_engine->start(cfg, serr)) {
+          std::fprintf(stderr, "error[MODEL_NOT_INSTALLED]: %s\n", serr.c_str());
+          return kExitBackendUnavailable;
+        }
+        pipeline.model_start_ms = now_ms() - t_start;
       }
-      pipeline.model_start_ms = now_ms() - t_start;
       for (size_t i = 0; i < res.size(); ++i) {
         const bt::CullResult& r = res[i];
         if (!r.ok) continue;
@@ -755,36 +835,40 @@ int run_cull(int argc, char** argv) {
         bt::DecisionRequest req;
         std::string berr;
         if (!decisional_request_for(r, b64, thumb_edge, fast_long_side, req, berr)) {
-          engine.stop();
+          if (local_engine != nullptr) local_engine->stop();
           std::fprintf(stderr, "error[DECISION_FAILED]: %s\n", berr.c_str());
           return kExitFailure;
         }
         bt::DecisionOutcome outcome;
         const double t_infer = now_ms();
-        const bool inferred = engine.infer(req, outcome);
+        const bool inferred = backend->infer(req, outcome);
         pipeline.infer_total_ms += now_ms() - t_infer;
         if (!inferred) {
-          engine.stop();
-          const bool missing = outcome.code == "MODEL_NOT_INSTALLED";
-          std::fprintf(stderr, "error[%s]: %s\n", outcome.code.c_str(), outcome.err.c_str());
-          return missing ? kExitBackendUnavailable : kExitFailure;
+          if (local_engine != nullptr) local_engine->stop();
+          return decisional_fail(outcome);
         }
         scores_by_path[r.path] = scores_from_log(outcome.log);
       }
-      engine.stop();
+      if (local_engine != nullptr) local_engine->stop();
     } else {
       pipeline.mode = "pipelined";
       /// P21 Wave 3: the cold hs-decide-1-flash load/quantize must not sit behind the
       /// RAW decode phase, so the helper spawns on its own thread while the frames are
       /// decoded and measured on the Vision workers; the consumer then judges each
-      /// frame the moment it lands, overlapped with the remaining decodes.
+      /// frame the moment it lands, overlapped with the remaining decodes. A remote
+      /// jev_http endpoint has no local cold start, so the frames pipeline straight
+      /// into its POST round-trip and pipeline.model_start_ms honestly stays 0.0.
       std::string start_err;
-      std::atomic<bool> start_ok{false};
-      std::thread starter([&engine, &cfg, &start_err, &start_ok, &pipeline] {
-        const double t_start = now_ms();
-        start_ok.store(engine.start(cfg, start_err));
-        pipeline.model_start_ms = now_ms() - t_start;
-      });
+      std::atomic<bool> start_ok{true};
+      std::thread starter;
+      if (local_engine != nullptr) {
+        start_ok.store(false);
+        starter = std::thread([local_engine, &cfg, &start_err, &start_ok, &pipeline] {
+          const double t_start = now_ms();
+          start_ok.store(local_engine->start(cfg, start_err));
+          pipeline.model_start_ms = now_ms() - t_start;
+        });
+      }
 
       ReadyQueue queue(2);
       std::thread producer([&] {
@@ -797,7 +881,7 @@ int run_cull(int argc, char** argv) {
         queue.finish();
       });
 
-      starter.join();
+      if (starter.joinable()) starter.join();
       if (!start_ok.load()) {
         // WHY: the decode workers must be released before the error path returns, so
         // WHY: the queue is cancelled and the producer joined -- never a hung thread.
@@ -817,27 +901,25 @@ int run_cull(int argc, char** argv) {
                                     berr)) {
           queue.cancel();
           producer.join();
-          engine.stop();
+          if (local_engine != nullptr) local_engine->stop();
           std::fprintf(stderr, "error[DECISION_FAILED]: %s\n", berr.c_str());
           return kExitFailure;
         }
         bt::DecisionOutcome outcome;
         const double t_infer = now_ms();
-        const bool inferred = engine.infer(req, outcome);
+        const bool inferred = backend->infer(req, outcome);
         pipeline.infer_total_ms += now_ms() - t_infer;
         if (!inferred) {
           queue.cancel();
           producer.join();
-          engine.stop();
-          const bool missing = outcome.code == "MODEL_NOT_INSTALLED";
-          std::fprintf(stderr, "error[%s]: %s\n", outcome.code.c_str(), outcome.err.c_str());
-          return missing ? kExitBackendUnavailable : kExitFailure;
+          if (local_engine != nullptr) local_engine->stop();
+          return decisional_fail(outcome);
         }
         scores_by_path[r.path] = scores_from_log(outcome.log);
       }
       producer.join();
       pipeline.telemetry_ms = cull_ms;
-      engine.stop();
+      if (local_engine != nullptr) local_engine->stop();
     }
   }
 
@@ -940,8 +1022,25 @@ int run_cull(int argc, char** argv) {
     std::fprintf(stderr, "error[XMP_WRITE_FAILED]: %s\n", sidecar_err.c_str());
     return kExitFailure;
   }
-  json_guard.write_json(
-      bt::format_cull_report_json(res, cull_ms, decisions, policy_opts, extras, &pipeline));
+  std::string report =
+      bt::format_cull_report_json(res, cull_ms, decisions, policy_opts, extras, &pipeline);
+  if (decisional) {
+    /// P29-B: the report names the transport that really answered, with the same mode the
+    /// policy assigned per decision, so a jev_http run can never read as the local helper.
+    int hybrid_decisions = 0;
+    for (const auto& d : decisions) {
+      if (d.decision_mode == "hybrid_decisional") ++hybrid_decisions;
+    }
+    const std::string decision_mode =
+        hybrid_decisions == 0
+            ? std::string("telemetry_only")
+            : (hybrid_decisions == static_cast<int>(decisions.size())
+                   ? std::string("hybrid_decisional")
+                   : std::string("mixed_decisional"));
+    report = with_decision_backend_json(report, decision_backend_kind, decision_backend_model,
+                                        pipeline.model_start_ms, decision_mode);
+  }
+  json_guard.write_json(report);
   json_guard.restore();
   if (!json_out) {
     std::fprintf(stderr, "culled %zu image(s) in %.1f ms (%s%s)\n", targets.size(), cull_ms,
