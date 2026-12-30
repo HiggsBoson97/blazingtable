@@ -338,9 +338,9 @@ def test_offline() -> None:
     test_kernel_abi_static_asserts()
 
 
-# ---------------------------------------------------------------------------
-# --live-hip: compile + run the kernels on the headless gfx1103 ROCm box.
-# ---------------------------------------------------------------------------
+# WHY: --live-hip is the only place this suite needs the network — the offline
+# WHY: surface checks stay runnable on macOS and in CI.
+# HW: the target is the headless ROCm box, arch gfx1103, wave32.
 
 SMOKE_SRC = r"""// Blazingtable P28-B4a — HIP P0 GPU micro-test driver for gfx1103 (Radeon 780M).
 //

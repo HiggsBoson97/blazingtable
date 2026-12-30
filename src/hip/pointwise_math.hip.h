@@ -1234,10 +1234,10 @@ __device__ __forceinline__ float3 eval_fused_pointwise_stages(
       0ull, 0u);
 }
 
-// =============================================================================
-// Host launch-argument bundle for the fused pointwise entry points.
-// B5 HipEngine fills it once per dispatch instead of threading 17 parameters.
-// =============================================================================
+/// =============================================================================
+/// Host launch-argument bundle for the fused pointwise entry points.
+/// B5 HipEngine fills it once per dispatch instead of threading 17 parameters.
+/// =============================================================================
 struct BtHipFusedLaunchArgs {
   const float* mask_exp;
   const float* mask_cb;
