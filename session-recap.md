@@ -19,6 +19,48 @@ Updated at the end of every merged package. It is the one file a new agent reads
   swap) — see P26 section.
 
 
+## P29-C1 Fused tiled bilateral, HIP stream-slot/stats cleanup (`issue-80`)
+
+- **Metal bilat, one dispatch, no plane:** `bilat_l1_1x2_f4` gained the `u.mode > 2` fused path
+  (`src/metal/modern_iops_fp32.metal`, `src/metal/metal_engine_spatial.mm`, `src/metal/metal_engine.h`):
+  32x16 threadgroups over 32x32 chunks, a block walks 32 chunks (1024 rows) down its column tile and
+  refills only the 32 rows that scrolled out of the 56-row threadgroup ring (row-filter halo 1.023x).
+  Tap order, spatial/range exponents, clamp bounds and `bilat_finish_px` are untouched, so the fused
+  output is bit-exact with the pre-change FP32 separable two-pass plane kernel on every parameter
+  set; `buf_bilat_mid_f4_` (387.8 MB at 24.24 MP) is gone, leaving one src read plus one dst write
+  (775.6 MB) instead of five planes (1.94 GB).
+- **Real 24.24 MP (`4024x6024`) Metal numbers (interleaved A/B, graded `torture_multi_tier`):**
+  `bilat` delta **`23.83 -> 11.3-19.9 ms`** across runs (median `14.0-18.2 ms`, same-session
+  pre-change A/B `31.59 ms`), `delta/baseline 0.23-0.27` (locked gate `<= 0.45`), graded GPU
+  **`86-89 -> 80.6-84.9 ms`**. The `<= 15.0 ms` target sits inside the run-to-run band and is not
+  reliably met: after the plane traffic was removed the pass is bounded by the exact FP32 tap work
+  (50 taps/px x 3 channels, ~13 instructions each) plus the 775 MB src/dst floor, not by DRAM volume.
+  Measured candidate table (rs=12, 24.24 MP, delta ms / dE2000 p99 vs the pre-change render):
+  brute-force 25x25 `135.52` / n/a (P29-A); separable two-pass plane `23.83` recorded, `31.59` here
+  / reference; half-resolution staging *not shipped* (FP16 is banned by the P28-B FP32 contract);
+  fused per-column rolling strip `78.2` (ring stride killed L1/L2 locality) and its global-ring form
+  `148.1`; fused 32x32 tile `30.2` (row halo 1.75x); fused chunked tile `30.15 -> 14.04` after the
+  chunked ring cut the halo to 1.023x / `0.000000` (bit-exact) and `0.0026` against the float32
+  separable reference model.
+- **HIP cleanup (same slice):** `src/hip/modern_iops_fp32.hip` replaces the fixed 32-slot
+  `g_bilat_slots` array with an intrusive heap list under one atomic spin lock (nodes never move,
+  so a slot pointer stays valid after the table lock is dropped; no fixed stream cap, no static
+  destructor after the HIP runtime is torn down) and mirrors the fused `u.mode > 2` branch so the two
+  TUs stay one-for-one; `src/hip/hip_engine.cpp` now reports the same two logical passes as Metal
+  (`stats.spatial_passes += 2u`). The launcher ABI stays frozen at
+  `(src, dst, uniforms, stream)` and HIP still launches the mirrored two-pass pair over its
+  per-stream plane.
+- **Live gfx1103 verification (scratch build under `/tmp` on `catherine`, host tree untouched):**
+  `hipcc --offload-arch=gfx1103 -O3 -fno-fast-math -ffp-contract=off -std=c++20` compiles
+  `modern_iops_fp32.hip` clean; the probe reports **max abs err `3.0e-7` / `1.2e-7`** against a
+  float64 separable two-pass reference for the rs=12 and mode-2 sets, `nan=0`, and **40 distinct
+  streams** all launching (`launch_failures=0`) with bit-identical outputs.
+- **Wiring & checks:** `Makefile` wires new `tests/test_p29c_bilat_15ms.py` (six parameter sets vs the
+  FP32 separable reference at `dE2000 p99 <= 0.05`, 24 MP delta gate, dynamic-table/stats/HIP-surface
+  checks, env-gated `BLAZINGTABLE_P29C_LIVE_HIP_HOST` probe) into `PY_SUITES_FAST`; locked
+  `tests/test_p29_bilat_perf_parity.py` untouched and passing (delta `17.16 ms`, ratio `0.2652`,
+  rs12/rs1 `1.94`).
+
 ## P29-B CLI `cull --decisional` on the pluggable backend (`issue-77`, closes `#77`)
 
 - **One call site, two transports:** `src/cli/main.mm` no longer calls
