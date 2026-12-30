@@ -391,6 +391,7 @@ int main(int argc, char **argv) {
       printf("{\"ok\":false,\"reason\":\"alloc failed\"}\n");
       return 1;
     }
+    const int pointer_aligned = (((uintptr_t)plane % page) == 0) ? 1 : 0;
     uint16_t *p = (uint16_t *)plane;
     for (size_t i = 0; i < nbytes / 2; ++i) p[i] = (uint16_t)((i * 37u + 11u) & 0xffffu);
 
@@ -463,12 +464,12 @@ int main(int argc, char **argv) {
     const int misaligned_identity = (bad_wrap && bad_wrap.contents == misaligned) ? 1 : 0;
     bad_wrap = nil;
 
-    printf("{\"ok\":true,\"page\":%zu,\"nbytes\":%zu,\"wrapped_len\":%zu,\"memcpy_ms\":%.3f,"
-           "\"wrap_ms\":%.3f,\"gpu_mismatch_bytes\":%lu,\"contents_identity\":%lu,"
-           "\"length_identity\":%lu,\"dealloc_once\":%lu,\"wrap_refusals\":%lu,"
-           "\"misaligned_identity\":%d}\n",
-           page, nbytes, wrapped_len, memcpy_ms, wrap_ms, bad, identity, length_ok,
-           dealloc_ok, refusals, misaligned_identity);
+    printf("{\"ok\":true,\"page\":%zu,\"nbytes\":%zu,\"wrapped_len\":%zu,\"pointer_aligned\":%d,"
+           "\"memcpy_ms\":%.3f,\"wrap_ms\":%.3f,\"gpu_mismatch_bytes\":%lu,"
+           "\"contents_identity\":%lu,\"length_identity\":%lu,\"dealloc_once\":%lu,"
+           "\"wrap_refusals\":%lu,\"misaligned_identity\":%d}\n",
+           page, nbytes, wrapped_len, pointer_aligned, memcpy_ms, wrap_ms, bad, identity,
+           length_ok, dealloc_ok, refusals, misaligned_identity);
     free(plane);
   }
   return 0;
@@ -504,6 +505,8 @@ def test_metal_zero_copy_probe(plane_bytes: int) -> None:
               doc["wrapped_len"] % doc["page"] == 0 and doc["length_identity"] == 1,
               f"wrapped length {doc['wrapped_len']} % page {doc['page']} == 0, "
               f"buffer.length equals it")
+        check("probe_wrap_pointer_is_page_aligned", doc["pointer_aligned"] == 1,
+              f"base pointer is a multiple of the {doc['page']} byte page")
         check("probe_gpu_reads_wrapped_plane", doc["gpu_mismatch_bytes"] == 0,
               f"{doc['nbytes']} bytes read back through a compute kernel, 0 mismatches")
         check("probe_deallocator_fires_once_with_identical_pointer", doc["dealloc_once"] == 1,
