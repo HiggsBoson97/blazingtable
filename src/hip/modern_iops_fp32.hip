@@ -1004,10 +1004,16 @@ void lut3d_tmu_release() {
   g_lut3d_tmu.dim = 0u;
 }
 
-// SAFETY: rebuilding frees the array a previously launched lut3d pass may still be
-// sampling, so the device is drained first — the rebuild only happens when the table
-// identity really changed (once per .cube), never per frame.
-bool lut3d_tmu_build(const float4* lut, uint32_t dim) {
+// SAFETY: rebuilding frees the array and texture object a previously launched lut3d pass
+// SAFETY: may still be sampling, so an existing pair is released only after the device is
+// SAFETY: drained; a rebuild happens only when the table identity really changed (once per
+// SAFETY: .cube), never per frame.
+// SAFETY: the table copy is hipMemcpy3DAsync on the SAME stream the sampling kernel launches
+// SAFETY: on, so it is ordered behind the producer of the table (the engine uploads it on its
+// SAFETY: copy stream and orders the compute stream after that upload by event); a
+// SAFETY: host-synchronous hipMemcpy3D on the default stream could read the table before the
+// SAFETY: upload landed.
+bool lut3d_tmu_build(const float4* lut, uint32_t dim, hipStream_t stream) {
   if (g_lut3d_tmu.tex || g_lut3d_tmu.array) {
     (void)hipDeviceSynchronize();
     lut3d_tmu_release();
@@ -1032,7 +1038,7 @@ bool lut3d_tmu_build(const float4* lut, uint32_t dim) {
   p.srcPtr.xsize = size_t(dim);
   p.srcPtr.ysize = size_t(dim);
   p.dstArray = g_lut3d_tmu.array;
-  if (hipMemcpy3D(&p) != hipSuccess) {
+  if (hipMemcpy3DAsync(&p, stream) != hipSuccess) {
     (void)hipFreeArray(g_lut3d_tmu.array);
     g_lut3d_tmu.array = nullptr;
     return false;
@@ -1085,7 +1091,7 @@ extern "C" int bt_hip_launch_lut3d_apply_f4(
   if (lut && lut_dim >= 2u) {
     const bool stale = g_lut3d_tmu.tex == nullptr || g_lut3d_tmu.src_ptr != (const void*)lut ||
                        g_lut3d_tmu.dim != lut_dim || g_lut3d_tmu.epoch != lut3d_tmu_seq();
-    if (stale) (void)lut3d_tmu_build(lut, lut_dim);
+    if (stale) (void)lut3d_tmu_build(lut, lut_dim, stream);
     if (g_lut3d_tmu.tex) {
       hipLaunchKernelGGL(lut3d_apply_tmu_f4, bt_hip_grid(u->width, u->height), bt_hip_blocks(), 0,
                          stream, src, dst, mask_buf, g_lut3d_tmu.tex, *u);

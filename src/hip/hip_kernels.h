@@ -13,10 +13,12 @@
 /// types (`hipStream_t`, `float4`, `ushort4`, …) and the portable uniform ABI from
 /// `src/gpu/gpu_uniforms_portable.h`.
 ///
-/// ABI: the three uniform blocks that live inside a kernel translation unit rather
-/// than in the portable header (`BtHipFusedLaunchArgs`, `DiffGradeUniforms`,
-/// `Sam31JbfTapF32`) are forward-declared here because every launcher only takes a
-/// pointer to them; a caller that needs their layout includes the defining header.
+/// ABI: two uniform blocks that live inside a kernel translation unit rather than in
+/// the portable header (`DiffGradeUniforms`, `Sam31JbfTapF32`) are forward-declared
+/// here because every launcher only takes a pointer to them; a caller that needs their
+/// layout includes the defining header. `BtHipFusedLaunchArgs` is spelled out in full
+/// below (byte for byte the layout `pointwise_math.hip.h` defines for the kernel side),
+/// so the portable host engine can fill the fused launch bundle without a device header.
 ///
 /// The uniform blocks are declared inside `namespace bt` and are written qualified
 /// (`bt::RawPrepFP32Uniforms`) — the same type the `.hip` definitions name through

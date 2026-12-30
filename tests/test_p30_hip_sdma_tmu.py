@@ -17,7 +17,9 @@ Offline (default, macOS / CI safe) proves the engine surface is real:
 '--live-hip' (or --live) adds the real thing on the headless Ubuntu gfx1103 box:
 compiles the modified HIP translation units, reads the AMDGPU code-object metadata back
 (vspill=0, sspill=0, priv=0 for every kernel of the modified TUs) and runs a TMU 3D LUT
-probe that proves the hardware-filtered sample matches the trilerp reference.
+probe. The probe feeds an identity table encoded the way the sampler reads it (texel
+centres at (i + 0.5) / dim) and checks the hardware-filtered sample reproduces the input
+pixels, which pins the texel-centre convention and the filter precision end to end.
 """
 from __future__ import annotations
 
@@ -131,8 +133,13 @@ def test_sdma_async_staging() -> None:
           and "hipStreamWaitEvent(stream, last_ev, 0)" in code)
     blocked = [m.group(0) for m in re.finditer(r"hipMemcpy\([^;]*hipMemcpyHostToDevice", code)]
     check("engine_has_no_sync_host_to_device_hipmemcpy", not blocked, str(blocked[:3]))
-    check("engine_has_no_lut_stream_barrier", "HIP_LUT3D_SYNC_FAILED] \" ) + lp.filepath + \": \" +" not in code
-          and "hipStreamSynchronize(d.stream)" not in code)
+    check("engine_has_no_lut_stream_barrier",
+          "hipStreamSynchronize(d.stream)" not in code)
+    # SAFETY: growing the pinned staging buffer frees the old page, so its in-flight DMA must be
+    # SAFETY: waited BEFORE reserve() allocates or releases anything.
+    upload = code[code.index("auto async_upload = [&]"):code.index("auto ensure_lut3d = [&]")]
+    check("engine_waits_for_staging_dma_before_reserve",
+          upload.index("hipEventSynchronize(d.ev_stage_tbl)") < upload.index("d.reserve(d.stage_tbl"))
     check("engine_waits_on_stop_event", "hipEventSynchronize(d.ev_stop)" in code)
     check("engine_destroys_copy_stream", "hipStreamDestroy(copy_stream)" in code)
 
@@ -148,10 +155,28 @@ def test_fusion_parity_surface() -> None:
     check("engine_reports_fused_ops", "stats.fused_ops_count += popcnt64(seg_sbits)" in code)
     check("engine_reports_used_fusion", "stats.used_fusion = state.enable_fusion" in code)
     check("engine_caps_stages_per_dispatch", "kSegStageLimit = 5u" in code and "seg_full()" in code)
+    # HW: P30-3 — with fusion off the segment is still assembled in the fused order and only
+    # HW: the flush replays it stage by stage, so --no-fusion cannot move a stage.
     check("engine_honours_no_fusion_ab",
-          "auto end_stage = [&]() -> bool {" in code and
-          "if (!state.enable_fusion && !flush_seg()) return false;" in code and
-          "if ((seg_sbits & bit) != 0ull || !state.enable_fusion || seg_full())" in code)
+          "auto begin_block = [&](uint64_t bits) -> bool {" in code and
+          "if (state.enable_fusion) {\n      if (!launch_mask(seg_sbits)) return false;" in code
+          and "for (uint32_t b = 0u; b < 32u; ++b) {" in code
+          and "end_stage" not in code)
+    # SAFETY: a standalone stage kernel reads the plane the segment has not produced yet, so
+    # SAFETY: it must be preceded by an unconditional segment flush.
+    check("engine_flushes_before_standalone_exposure",
+          "if (!flush_seg()) return false;\n      const ExposureInstUniforms u =" in text)
+    check("engine_flushes_before_standalone_colorbalancergb",
+          "if (!flush_seg()) return false;\n      const ColorBalanceRGBUniforms u =" in text)
+    check("engine_caps_view_block_as_a_whole",
+          "const uint32_t tail_bits = hipd::fill_view_tail_stages(state, allow_tonemappers, tail_probe);"
+          in code and "if (!begin_block(uint64_t(tail_bits))) return false;" in code)
+    check("engine_caps_colorout_pack_through_begin_block",
+          "if (!begin_block(uint64_t(pack_16bit ? STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8)))" in code)
+    helpers_code = strip_comments(HELPERS_CPP.read_text(encoding="utf-8"))
+    fused_colorout = helpers_code[helpers_code.index("void fill_colorout_stage"):]
+    check("helpers_do_not_write_dead_colorout_flags",
+          "u.flags = plan.flags;" not in fused_colorout and "u.transfer_mode = plan.transfer_mode;" in fused_colorout)
     check("engine_flushes_around_lut3d",
           "if (!flush_seg()) return false;\n      if (!ensure_lut3d(state.lut3d)) return false;" in text)
     check("engine_flushes_before_layer_dag",
@@ -162,7 +187,8 @@ def test_fusion_parity_surface() -> None:
     check("engine_mirrors_metal_te_prefusion",
           "const bool te_prefused =" in code and "single_pass_eligible && enabled_te_count == 1u" in code)
     check("engine_passes_stage_mask",
-          "fa.stage_mask = seg_sbits;" in code and "seg_u.flags = uint32_t(seg_sbits);" in code)
+          "fa.stage_mask = mask;" in code and "seg_u.flags = uint32_t(seg_sbits);" in code
+          and "auto launch_mask = [&](uint64_t mask) -> bool {" in code)
     header = ENGINE_H.read_text(encoding="utf-8")
     helpers = HELPERS_CPP.read_text(encoding="utf-8")
     for fn in FILL_FUNCS:
@@ -190,9 +216,14 @@ def test_tmu_lut_surface() -> None:
     check("lut3d_tmu_texture_is_linear_clamped",
           "hipFilterModeLinear" in code and "hipAddressModeClamp" in code
           and "normalizedCoords = 1" in code)
+    # SAFETY: the table copy is ordered on the consumer stream (it is written by the engine on
+    # SAFETY: the copy stream), never a host-synchronous copy on the default stream.
     check("lut3d_tmu_cache_builds_3d_array",
-          "hipMalloc3DArray(&g_lut3d_tmu.array" in code and "hipMemcpy3D(&p)" in code
-          and "hipCreateTextureObject(&g_lut3d_tmu.tex" in code)
+          "hipMalloc3DArray(&g_lut3d_tmu.array" in code
+          and "hipMemcpy3DAsync(&p, stream)" in code
+          and "hipMemcpy3D(&p)" not in code
+          and "hipCreateTextureObject(&g_lut3d_tmu.tex" in code
+          and "lut3d_tmu_build(const float4* lut, uint32_t dim, hipStream_t stream)" in code)
     check("lut3d_launcher_prefers_tmu_and_keeps_flat_fallback",
           "hipLaunchKernelGGL(lut3d_apply_tmu_f4," in code
           and "hipLaunchKernelGGL(lut3d_apply_f4," in code)

@@ -677,7 +677,9 @@ void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u) {
   set_mat3_rows(u.out_ox0, u.out_ox1, u.out_ox2, plan.gamut_out);
   set_mat3_rows(u.out_ix0, u.out_ix1, u.out_ix2, plan.gamut_in);
   u.transfer_mode = plan.transfer_mode;
-  u.flags = plan.flags;
+  // WHY: FusedPointwiseUniforms.flags carries the stage-mask word for the fused kernel, so the
+  // WHY: colorout zebra/headroom bits have no slot here: unsupported_op() refuses clipping
+  // WHY: zebras on this backend, so the fused pack only needs the transfer mode and matrices.
 }
 
 }  // namespace hipd
