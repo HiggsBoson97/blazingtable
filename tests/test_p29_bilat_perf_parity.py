@@ -98,10 +98,16 @@ class P29Bilateral(unittest.TestCase):
         cls.td = Path(tempfile.mkdtemp(prefix="bt_p29_"))
         cls.cli_ok = btio.CLI.is_file()
         cls.np = None
+        cls.fixture = None
         if cls.cli_ok and have_numpy():
             import numpy as np
             cls.np = np
             cls._build_fixture()
+        elif cls.cli_ok and btio.GEN.is_file():
+            dng = cls.td / "p29_input.dng"
+            gen = btio.run_plain([btio.GEN, str(dng), str(IMG_W), str(IMG_H), "iso=400"], timeout=300)
+            if gen.returncode == 0 and dng.is_file():
+                cls.fixture = dng
 
     @classmethod
     def tearDownClass(cls):
@@ -335,8 +341,8 @@ class P29Bilateral(unittest.TestCase):
             self.assertEqual(flips(prof_g), flips(prof_r), f"{name}: bilat adds ringing")
 
     def test_odd_and_degenerate_extents(self):
-        if not self.cli_ok:
-            self.skipTest("blazingtable binary not built")
+        if not self.cli_ok or self.fixture is None:
+            self.skipTest("blazingtable binary or fixture unavailable")
         p = dict(zip(("sigma_s", "sigma_r", "detail", "midtone", "mode"), PARAM_SETS["torture"]))
         for width in (1, 2, 3, 5, 17, 333):
             dst = self.td / f"p29_odd_{width}.png"
