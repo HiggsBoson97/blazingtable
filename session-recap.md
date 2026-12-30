@@ -19,6 +19,38 @@ Updated at the end of every merged package. It is the one file a new agent reads
   swap) — see P26 section.
 
 
+## P29-A M4 `%SOL` Quick Wins (`integ-p29a`, closes `#73`, `#74`, `#75`)
+
+- **P29-1 — Separable 25-tap bilateral (`#73`):** replaced the brute-force `25×25`
+  `bilat_l1_1x2_f4` pass with a mirrored two-pass separable 25-tap row+column bilateral kernel in
+  `src/metal/modern_iops_fp32.metal` (`src/metal/metal_engine.h`, `src/metal/metal_engine_spatial.mm`)
+  and `src/hip/modern_iops_fp32.hip` (per-`hipStream_t` slot table with spin locks; frozen launcher
+  ABI unchanged). On `_DSC0003.ARW` (`4024×6024`, 24.24 MP): `bilat` delta **`135.52 -> 23.83 ms`**
+  (**`5.69×`**), full graded GPU **`201.66 -> 89.40 ms` med** (`86.42 ms` min, **`2.26–2.33×`**),
+  `bench full_res_fused` GPU **`218.35 -> 80.29 ms`** (**`2.72×`**). Cross-SoC M4 Metal vs
+  `catherine` `gfx1103` HIP parity holds at **`ΔE2000 p50=p95=p99=0.000000`** (`nan=0, inf=0`) on
+  `bilat_1600`, `multiop_1600` (10 unmasked ops), and `bilat_24mp`.
+- **P29-2 — Compact `shoot.cull` / CLI `cull` prompt (`#74`):** compacted the shared 5-question
+  decisional packet identically in `src/cli/main.mm` and `src/studio/studio_handlers_core.mm`
+  (preserving `frame-0` binding, `prompt_version 2`, all 11 telemetry cues, and the 1..10 ladder):
+  text tokens **`462.7 -> 401.1` (`-13.3%`)**. On the live 100-ARW warm MLX Q8 soak (`fast=384`):
+  `wall_ms` **`29,066.3 -> 23,934.5 ms`**, `infer_total_ms` **`28,038.2 -> 23,073.3 ms`**
+  (**`280.4 -> 230.7 ms/img`**), throughput **`3.44 -> 4.18 p/s` (`+21.5%`)**, `0` orphans, corpus
+  read-only. The 5-question / 10-level prompt floor alone is `~217–221` text tokens, so the
+  initial `115–130 ms/img` stretch target is unreachable without dropping questions or score levels.
+- **P29-3 — Zero-copy LibRaw plane & bounded SSD read-ahead (`#75`):** `adopt_libraw_raw_plane`
+  in `src/core/raw_loader.{h,mm}` wraps LibRaw's own 16 KiB page-aligned buffer via
+  `newBufferWithBytesNoCopy` (`MTLResourceStorageModeShared`, single-owner deallocator), avoiding
+  the `+97.3 MB/ARW` double `memcpy`. `src/cli/batch_cli.mm` adds a bounded `2`-file / `256 MiB`
+  async read-ahead thread (with `--no-prefetch` A/B flag; exports byte-identical, stderr parity
+  preserved). Warm `_DSC0003.ARW` load **`22.52 -> 13.39 ms` med** (`13.23 ms` min, **`1.68×`**).
+- **Wiring & checks:** `Makefile` wires `tests/test_p29_bilat_perf_parity.py`,
+  `tests/test_p29_compact_cull_prompt.py`, and `tests/test_p29_zerocopy_libraw.py` into
+  `PY_SUITES_FAST`. All three passed independent Cold Review (`deepseek-eco-review`); `make build`,
+  `make audit` (`REPO_PARITY failures=0`), `make bench-smoke`, and the P29 suites (`6/6`, `43/43`,
+  `106/106`) plus P25-3 100-ARW soak (`65/65`) pass.
+
+
 ## v0.9.7 Release Prep (`issue-56`, base `main @ 7d25684`)
 
 - **Version parity `0.9.6 -> 0.9.7`:** `CMakeLists.txt`, `src/core/version.h`,
