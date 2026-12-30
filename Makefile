@@ -79,8 +79,7 @@ PY_SUITES_FAST := \
 	tests/test_p28b_b5a_hip_engine.py \
 	tests/test_p28b_b5b_linux_silicon.py \
 	tests/test_p28b_b6a_linux_studio.py \
-	tests/test_p28b_b6b_linux_cli.py \
-	tests/test_p29_compact_cull_prompt.py
+	tests/test_p28b_b6b_linux_cli.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \

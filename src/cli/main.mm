@@ -313,15 +313,16 @@ bt::CullTelemetryInput telemetry_input_from(const bt::CullResult& r) {
 }
 
 /// P29: the compact deterministic state packet the decisional helper reads. Telemetry
-/// only — every number comes from scene_intel, never from a guess. The flat packet drops
-/// the provenance prose, the nested wrapper and the thumbnail box the image tokens already
-/// carry, and prints two decimals, so every decision cue survives at a quarter fewer state
-/// tokens (154 -> 114 marked tokens measured). The frame id stays "frame-0": the helper
-/// rejects an image asset no text names.
+/// only — every number comes from scene_intel, never from a guess. The packet drops the
+/// provenance prose and the third decimal and keeps the thumbnail box, which the model
+/// ties to its noise cue (dropping it drifts noisy by +0.03 in a 32-frame A/B), plus the
+/// frame id "frame-0": the helper rejects an image asset no text names.
 std::string decisional_state_json(const bt::CullResult& r, const std::string& frame_id) {
   std::ostringstream os;
   os << std::fixed << std::setprecision(2);
   os << "{\"frame\":\"" << bt::json_escape(frame_id) << "\""
+     << ",\"thumb_w\":" << r.thumb_w
+     << ",\"thumb_h\":" << r.thumb_h
      << ",\"raw_sharpness\":" << r.raw_sharpness
      << ",\"focus_sharpness\":" << r.focus_sharpness
      << ",\"face_count\":" << r.face_count
@@ -331,7 +332,6 @@ std::string decisional_state_json(const bt::CullResult& r, const std::string& fr
      << ",\"highlight_clip_pct\":" << r.clip_hi_pct
      << ",\"shadow_clip_pct\":" << r.clip_lo_pct
      << ",\"iso\":" << r.iso
-     << ",\"horizon_angle_deg\":" << r.horizon_angle_deg
      << "}";
   return os.str();
 }
