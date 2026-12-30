@@ -33,14 +33,20 @@
 #include "silicon/neural_denoise_sr.h"
 #include "silicon/model_manager.h"
 
+// WHY: macOS re-encodes the cull thumbnail with ImageIO + CoreGraphics. Every other host
+// WHY: has no CoreGraphics/ImageIO, so the same helper compiles to a typed fail-loud instead
+// WHY: of a stub that would hand the decisional model fake pixels.
+#if defined(__APPLE__)
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -335,6 +341,7 @@ std::string jpeg_thumb_base64(const std::string& path, uint32_t long_side,
                              uint32_t* out_long_side = nullptr) {
   std::string out;
   if (out_long_side) *out_long_side = 0;
+#if defined(__APPLE__)
   @autoreleasepool {
     NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
@@ -367,6 +374,16 @@ std::string jpeg_thumb_base64(const std::string& path, uint32_t long_side,
     }
     CGImageRelease(img);
   }
+#else
+  // WHY: No portable JPEG re-encoder for the cull image slot on this host yet, and a
+  // WHY: zero-filled or downscaled placeholder would be pixels the model never saw. Fail
+  // WHY: loud with a typed code and hand back no image slot at all.
+  (void)long_side;
+  std::fprintf(stderr,
+               "error[THUMBNAIL_BACKEND_UNAVAILABLE]: cull --decisional needs the Apple "
+               "ImageIO thumbnail path for '%s'; no image slot was produced\n",
+               path.c_str());
+#endif
   return out;
 }
 
@@ -1128,7 +1145,12 @@ void run_ai_prewarm(const AiPrewarmPlan& plan) {
   if (plan.sr_4x) {
     (void)bt::NeuralDenoiseSrEngine::prewarm_model("realplksr_4x", "ai_upscale");
   }
+#if defined(__OBJC__)
+  // WHY: ane_engine.h exposes bt::AneEngine to Objective-C++ TUs only: it owns an id<MTLDevice>
+  // WHY: and the CoreML SAM 3.1 / BiRefNet residency. A pure C++20 TU has no such engine, and on
+  // WHY: a CoreML-free host the mask stage itself fails loud with [MODEL_NOT_INSTALLED].
   if (!plan.masks.empty()) (void)bt::AneEngine::prewarm_for_specs(plan.masks);
+#endif
 }
 
 int run_docs(int argc, char** argv) {
@@ -1189,7 +1211,7 @@ int run_docs(int argc, char** argv) {
 }  // namespace bt
 
 int main(int argc, char** argv) {
-  @autoreleasepool {
+  BT_CLI_SCOPE {
     if (argc < 2) {
       bt::cli::print_usage();
       return bt::cli::kExitUsage;
@@ -1212,7 +1234,13 @@ int main(int argc, char** argv) {
     if (cmd == "list-ai-models") return bt::cli::run_list_ai_models(sub_argc, sub_argv);
 
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+#if defined(__APPLE__)
       std::printf("%s %s (Apple Silicon Metal 4 FP32)\n", bt::cli::kBinaryName, BLAZINGTABLE_VERSION);
+#else
+      // WHY: Report the variant this binary was built into instead of claiming Apple Silicon.
+      std::printf("%s %s (portable C++20, %s compute, %s decide)\n", bt::cli::kBinaryName,
+                  BLAZINGTABLE_VERSION, bt::cli::kComputeBackendName, bt::cli::kDecisionBackendName);
+#endif
       return bt::cli::kExitOk;
     }
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
