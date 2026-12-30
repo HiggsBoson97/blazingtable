@@ -240,14 +240,16 @@ struct HipEngine::Impl {
             " MiB headroom floor (decide-engine.service runs concurrently on this 14 GiB host)";
       return false;
     }
-    const size_t projected = scratch_bytes + want;
+    const size_t projected = scratch_bytes - b.bytes + want;
     if (projected > kMaxScratchBytes) {
       err = std::string("[HIP_SCRATCH_CAP] ") + what + " would push engine scratch to " +
             std::to_string(projected / kMiB) + " MiB, above the " +
             std::to_string(kMaxScratchBytes / kMiB) + " MiB cap";
       return false;
     }
-    free_buf(b);
+    // SAFETY: the new plane is allocated before the old one is released, so a failed
+    // SAFETY: hipMalloc/hipHostMalloc leaves the engine's previous buffer (and the frame
+    // SAFETY: it holds) completely intact — there is no window where `b` dangles.
     void* p = nullptr;
     const hipError_t e = host_pinned ? hipHostMalloc(&p, want, hipHostMallocDefault)
                                      : hipMalloc(&p, want);
@@ -255,6 +257,7 @@ struct HipEngine::Impl {
       err = std::string("[HIP_ALLOC_FAILED] ") + what + ": " + hipGetErrorString(e);
       return false;
     }
+    free_buf(b);
     b.ptr = p;
     b.bytes = want;
     b.pinned = host_pinned;
@@ -269,27 +272,44 @@ struct HipEngine::Impl {
   bool adopt(LoadedRaw&& in, std::string* out_err) {
     std::string local_err;
     std::string& err = out_err ? *out_err : local_err;
-    if (!in.info.raw_width || !in.raw_buffer) {
-      err = "[HIP_RAW_EMPTY] the decoder returned no sensor plane";
+    // WHY: the host unpack buffer belongs to the caller (core/raw_loader.h), so every exit
+    // WHY: path — success and failure alike — releases it here exactly once.
+    auto reject = [&](const std::string& msg) {
+      err = msg;
+      bt::free_loaded_raw_host(in);
       return false;
+    };
+    if (!in.info.raw_width || !in.raw_buffer) {
+      return reject("[HIP_RAW_EMPTY] the decoder returned no sensor plane");
     }
     size_t bytes = in.info.is_rgb_input
                        ? size_t(in.info.width) * in.info.height * sizeof(float) * 4u
                        : size_t(in.info.raw_width) * in.info.raw_height * sizeof(uint16_t);
     if (bytes == 0u) bytes = bt::loaded_raw_host_bytes(in);
-    if (bytes == 0u) {
-      err = "[HIP_RAW_EMPTY] the decoder returned an empty sensor plane";
+    if (bytes == 0u) return reject("[HIP_RAW_EMPTY] the decoder returned an empty sensor plane");
+    // WHY: reserve() allocates before it releases, so a refusal here (headroom floor, scratch
+    // WHY: cap, hipMalloc failure) leaves the previously adopted plane — and raw_generation,
+    // WHY: has_raw() and the DNG bake state — exactly as they were.
+    if (!reserve(raw_dev, bytes, false, ram_floor_mb, "RAW sensor plane", err)) {
+      bt::free_loaded_raw_host(in);
       return false;
     }
-    if (!reserve(raw_dev, bytes, false, ram_floor_mb, "RAW sensor plane", err)) return false;
     const hipError_t e = hipMemcpy(raw_dev.ptr, in.raw_buffer, bytes, hipMemcpyHostToDevice);
     if (e != hipSuccess) {
+      bt::free_loaded_raw_host(in);
+      // WHY: the freshly sized plane never received the frame, so it must not be reported:
+      // WHY: has_raw() has to be false rather than naming a plane with unknown contents.
+      free_buf(raw_dev);
+      raw = LoadedRaw{};
+      linear_hdr_valid = false;
       err = std::string("[HIP_UPLOAD_FAILED] RAW sensor plane: ") + hipGetErrorString(e);
       return false;
     }
     (void)hipStreamSynchronize(stream);
+    // WHY: free_loaded_raw_host() nulls the caller-owned handle; the engine keeps only its
+    // WHY: own device copy (raw_dev) plus the typed telemetry, so nothing can free or read
+    // WHY: the unpack memory a second time.
     bt::free_loaded_raw_host(in);
-    in.raw_buffer = raw_dev.ptr;
     raw = std::move(in);
     ++raw_generation;
     dng_bake_generation = ~uint64_t(0);
@@ -412,6 +432,9 @@ bool HipEngine::load_raw(const std::string& path, std::string& err) {
     decoded = LoadedRaw{};
     decoded.diag = diag;
     d.raw = std::move(decoded);
+    // WHY: a failed decode leaves nothing renderable, so the previous device plane is
+    // WHY: released too instead of sitting in 14 GiB UMA memory behind an empty info block.
+    d.free_buf(d.raw_dev);
     d.linear_hdr_valid = false;
     err = decode_err.empty() ? d.raw.diag.message() : decode_err;
     return false;
@@ -435,7 +458,7 @@ const DecodeDiagnostic& HipEngine::raw_diagnostic() const {
 }
 
 bool HipEngine::has_raw() const {
-  return impl_ && impl_->raw.raw_buffer != nullptr && impl_->raw.info.raw_width != 0u;
+  return impl_ && impl_->raw_dev.ptr != nullptr && impl_->raw.info.raw_width != 0u;
 }
 
 bool HipEngine::supports_zero_copy_unified_memory() const noexcept {
@@ -592,6 +615,53 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     return false;
   }
 
+  // WHY: one LUT3D upload path for the standalone op and for LUT3D layers inside a layer
+  // WHY: stack: the .cube is parsed by core/lut_loader and cached by path, so a repeated
+  // WHY: render never re-reads or re-uploads the file.
+  auto ensure_lut3d = [&](const Lut3DParams& lp) -> bool {
+    if (lp.filepath.empty()) {
+      err = "[HIP_LUT3D_MISSING] lut3d is enabled but no .cube file path is set";
+      return false;
+    }
+    if (d.lut_path == lp.filepath && d.lut_dim != 0u) return true;
+    CubeLut3D cube;
+    std::string lerr;
+    if (!load_cube_lut3d(lp.filepath, cube, lerr)) {
+      err = "[HIP_LUT3D_INVALID] " + lerr;
+      return false;
+    }
+    if (cube.size < 2u || cube.rgba.empty()) {
+      err = "[HIP_LUT3D_INVALID] " + lp.filepath + ": LUT size must be >= 2";
+      return false;
+    }
+    const size_t bytes = cube.rgba.size() * sizeof(float);
+    if (!d.reserve(d.lut, bytes, false, d.ram_floor_mb, "3D LUT", err)) return false;
+    if (hipMemcpy(d.lut.ptr, cube.rgba.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+      err = "[HIP_UPLOAD_FAILED] 3D LUT";
+      return false;
+    }
+    d.lut_dim = cube.size;
+    std::memcpy(d.lut_dom_min, cube.domain_min, sizeof(d.lut_dom_min));
+    std::memcpy(d.lut_dom_max, cube.domain_max, sizeof(d.lut_dom_max));
+    d.lut_path = lp.filepath;
+    return true;
+  };
+  auto lut3d_uniforms = [&](uint32_t colorspace, float opacity) {
+    Lut3DUniforms lu{};
+    lu.width = work_w;
+    lu.height = work_h;
+    lu.colorspace = colorspace;
+    lu.has_mask = 0u;
+    lu.opacity = opacity;
+    lu.dom_min.x = d.lut_dom_min[0];
+    lu.dom_min.y = d.lut_dom_min[1];
+    lu.dom_min.z = d.lut_dom_min[2];
+    lu.dom_max.x = d.lut_dom_max[0];
+    lu.dom_max.y = d.lut_dom_max[1];
+    lu.dom_max.z = d.lut_dom_max[2];
+    return lu;
+  };
+
   // HW: Stage 0 — pre-demosaic hot-pixel repair + Stage 1 — pure FP32 RCD / X-Trans.
   if (!info.is_rgb_input) {
     const float wb[3] = {
@@ -602,7 +672,7 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     const float* blk = state.rawprepare.override_levels ? state.rawprepare.black : info.black;
     const float white_lv = state.rawprepare.override_levels ? state.rawprepare.white : info.white;
     const float rcd_inv = 1.0f / std::max(1.0f, std::max({wb[0], wb[1], wb[2]}));
-    const ushort* cfa_src = reinterpret_cast<const ushort*>(d.raw.raw_buffer);
+    const ushort* cfa_src = reinterpret_cast<const ushort*>(d.raw_dev.ptr);
     if (state.hotpixels.enabled) {
       const size_t raw_bytes = size_t(info.raw_width) * info.raw_height * sizeof(uint16_t);
       if (!d.reserve(d.raw_hot, raw_bytes, false, d.ram_floor_mb, "hot-pixel scratch", err))
@@ -665,7 +735,7 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     const FlipCropUniforms fcu = hipd::make_flipcrop_uniforms(full_w, full_h, work_w, work_h,
                                                              flip_mode, 0u, state.crop);
     const float4* src_full = info.is_rgb_input
-                                 ? reinterpret_cast<const float4*>(d.raw.raw_buffer)
+                                 ? reinterpret_cast<const float4*>(d.raw_dev.ptr)
                                  : reinterpret_cast<const float4*>(d.demosaic.ptr);
     const bool fast_transpose = (flip_mode == 5u || flip_mode == 6u) && !state.crop.enabled &&
                                 (work_w == full_h && work_h == full_w);
@@ -962,9 +1032,61 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
       if (!upload(d.dag_aux, packed.shape_aux.data(), packed.shape_aux.size() * sizeof(float),
                   "layer DAG mask shape aux"))
         return false;
+      for (const auto& gl : packed.layers) {
+        // WHY: a mask slot in the packed layer block means the mask runtime is required; the
+        // WHY: earlier scan rejects active masks, so hitting this is a packing surprise and
+        // WHY: must fail loud rather than render the layer unmasked.
+        if ((gl.flags & LAYER_FLAG_MASK_BUFFER) != 0u) {
+          err = "[HIP_OP_UNSUPPORTED] layer mask: the HIP backend has no mask runtime";
+          return false;
+        }
+      }
       constexpr size_t kMaxGroup = 16u;
-      for (size_t start = 0; start < packed.layers.size(); start += kMaxGroup) {
-        const size_t count = std::min(kMaxGroup, packed.layers.size() - start);
+      const MaskEvalUniforms* masks_base =
+          packed.masks.empty() ? reinterpret_cast<const MaskEvalUniforms*>(d.dummy.ptr)
+                               : reinterpret_cast<const MaskEvalUniforms*>(d.dag_masks.ptr);
+      const MaskShapeF32* shapes =
+          packed.shapes.empty() ? reinterpret_cast<const MaskShapeF32*>(d.dummy.ptr)
+                                : reinterpret_cast<const MaskShapeF32*>(d.dag_shapes.ptr);
+      const float2* verts = packed.vertices.empty()
+                                ? reinterpret_cast<const float2*>(d.dummy.ptr)
+                                : reinterpret_cast<const float2*>(d.dag_verts.ptr);
+      const float* curves =
+          d.dag_curves.ptr ? reinterpret_cast<const float*>(d.dag_curves.ptr) : dummy_f;
+      const float* aux = d.dag_aux.ptr ? reinterpret_cast<const float*>(d.dag_aux.ptr) : dummy_f;
+      unsigned int* audit_ptr = reinterpret_cast<unsigned int*>(d.audit_dev.ptr);
+      // WHY: the HIP layer_dag kernel has no LAYER_OP_LUT3D case (Metal splits it out for
+      // WHY: the same reason), so a LUT3D layer is extracted into its own lut3d_apply_f4
+      // WHY: pass exactly like MetalEngine::encode_layer_dag — never silently dropped.
+      // WHY: The final layer group runs through layer_dag_finish_f4 with flags = 0 and
+      // WHY: tail_sbits = 0: its colorin/tail/pack branches stay off, so it applies the same
+      // WHY: layer stack and writes the linear float4 plane, leaving the unfused tonemapper,
+      // WHY: grain, borders and colorout stages after it unchanged.
+      size_t li_index = 0;
+      while (li_index < packed.layers.size()) {
+        if (packed.layers[li_index].op == uint32_t(LAYER_OP_LUT3D)) {
+          const LayerInstance& li = state.layers[size_t(packed.source_index[li_index])];
+          if (!ensure_lut3d(li.lut3d)) return false;
+          const float opacity = li.mask.has_blend
+                                    ? std::clamp(li.mask.blend.opacity / 100.0f, 0.0f, 1.0f)
+                                    : 1.0f;
+          const Lut3DUniforms lu = lut3d_uniforms(uint32_t(li.lut3d.colorspace), opacity);
+          if (!K(bt_hip_launch_lut3d_apply_f4(cur, nxt, dummy_f,
+                                              reinterpret_cast<const float4*>(d.lut.ptr),
+                                              d.lut_dim, &lu, d.stream),
+                 "lut3d_apply_f4"))
+            return false;
+          advance(cur, nxt);
+          ++li_index;
+          continue;
+        }
+        size_t run_end = li_index;
+        while (run_end < packed.layers.size() && (run_end - li_index) < kMaxGroup &&
+               packed.layers[run_end].op != uint32_t(LAYER_OP_LUT3D)) {
+          ++run_end;
+        }
+        const size_t count = run_end - li_index;
+        const bool last_group = (run_end >= packed.layers.size());
         LayerDagUniforms h{};
         h.width = work_w;
         h.height = work_h;
@@ -977,26 +1099,36 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
         h.flags = 0u;
         h.tail_sbits = 0u;
         const LayerGpuLayer* layers =
-            reinterpret_cast<const LayerGpuLayer*>(d.dag_layers.ptr) + start;
+            reinterpret_cast<const LayerGpuLayer*>(d.dag_layers.ptr) + li_index;
         const MaskEvalUniforms* masks =
-            packed.masks.empty()
-                ? reinterpret_cast<const MaskEvalUniforms*>(d.dummy.ptr)
-                : reinterpret_cast<const MaskEvalUniforms*>(d.dag_masks.ptr) + start;
-        const MaskShapeF32* shapes =
-            packed.shapes.empty() ? reinterpret_cast<const MaskShapeF32*>(d.dummy.ptr)
-                                  : reinterpret_cast<const MaskShapeF32*>(d.dag_shapes.ptr);
-        const float2* verts = packed.vertices.empty()
-                                  ? reinterpret_cast<const float2*>(d.dummy.ptr)
-                                  : reinterpret_cast<const float2*>(d.dag_verts.ptr);
-        const float* curves = d.dag_curves.ptr ? reinterpret_cast<const float*>(d.dag_curves.ptr)
-                                               : dummy_f;
-        const float* aux = d.dag_aux.ptr ? reinterpret_cast<const float*>(d.dag_aux.ptr) : dummy_f;
-        if (!K(bt_hip_launch_layer_dag_apply_f4(cur, nxt, &h, layers, masks, shapes, verts, curves,
-                                                dummy_f, dummy_f, dummy_f, dummy_f, dummy_f,
-                                                dummy_f, dummy_f, dummy_f, aux, d.stream),
-               "layer_dag_apply_f4"))
-          return false;
+            packed.masks.empty() ? masks_base : masks_base + li_index;
+        if (last_group) {
+          FusedPointwiseUniforms tail{};
+          tail.width = work_w;
+          tail.height = work_h;
+          const float4* dng_hsm =
+              d.dng_has_hsm ? reinterpret_cast<const float4*>(d.dng_hsm.ptr) : nullptr;
+          const float4* dng_look =
+              d.dng_has_look ? reinterpret_cast<const float4*>(d.dng_look.ptr) : nullptr;
+          const float* dng_tc =
+              d.dng_has_tc ? reinterpret_cast<const float*>(d.dng_tc.ptr) : nullptr;
+          if (!K(bt_hip_launch_layer_dag_finish_f4(
+                     cur, nxt, &h, layers, masks, shapes, verts, curves, dummy_f, dummy_f,
+                     dummy_f, dummy_f, dummy_f, dummy_f, dummy_f, dummy_f, &tail, dng_hsm,
+                     dng_look, dng_tc, audit_ptr, aux,
+                     reinterpret_cast<float4*>(d.dummy.ptr), 0u, 0u, d.stream),
+                 "layer_dag_finish_f4"))
+            return false;
+        } else {
+          if (!K(bt_hip_launch_layer_dag_apply_f4(cur, nxt, &h, layers, masks, shapes, verts,
+                                                  curves, dummy_f, dummy_f, dummy_f, dummy_f,
+                                                  dummy_f, dummy_f, dummy_f, dummy_f, aux,
+                                                  d.stream),
+                 "layer_dag_apply_f4"))
+            return false;
+        }
         advance(cur, nxt);
+        li_index = run_end;
       }
     }
   } else {
@@ -1088,45 +1220,9 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     }
 
     if (state.lut3d.enabled) {
-      if (state.lut3d.filepath.empty()) {
-        err = "[HIP_LUT3D_MISSING] lut3d is enabled but no .cube file path is set";
-        return false;
-      }
-      if (d.lut_path != state.lut3d.filepath || d.lut_dim == 0u) {
-        CubeLut3D cube;
-        std::string lerr;
-        if (!load_cube_lut3d(state.lut3d.filepath, cube, lerr)) {
-          err = "[HIP_LUT3D_INVALID] " + lerr;
-          return false;
-        }
-        if (cube.size < 2u || cube.rgba.empty()) {
-          err = "[HIP_LUT3D_INVALID] " + state.lut3d.filepath + ": LUT size must be >= 2";
-          return false;
-        }
-        const size_t bytes = cube.rgba.size() * sizeof(float);
-        if (!d.reserve(d.lut, bytes, false, d.ram_floor_mb, "3D LUT", err)) return false;
-        if (hipMemcpy(d.lut.ptr, cube.rgba.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
-          err = "[HIP_UPLOAD_FAILED] 3D LUT";
-          return false;
-        }
-        d.lut_dim = cube.size;
-        std::memcpy(d.lut_dom_min, cube.domain_min, sizeof(d.lut_dom_min));
-        std::memcpy(d.lut_dom_max, cube.domain_max, sizeof(d.lut_dom_max));
-        d.lut_path = state.lut3d.filepath;
-      }
+      if (!ensure_lut3d(state.lut3d)) return false;
       d.lut_colorspace = state.lut3d.colorspace;
-      Lut3DUniforms lu{};
-      lu.width = work_w;
-      lu.height = work_h;
-      lu.colorspace = uint32_t(state.lut3d.colorspace);
-      lu.has_mask = 0u;
-      lu.opacity = 1.0f;
-      lu.dom_min.x = d.lut_dom_min[0];
-      lu.dom_min.y = d.lut_dom_min[1];
-      lu.dom_min.z = d.lut_dom_min[2];
-      lu.dom_max.x = d.lut_dom_max[0];
-      lu.dom_max.y = d.lut_dom_max[1];
-      lu.dom_max.z = d.lut_dom_max[2];
+      const Lut3DUniforms lu = lut3d_uniforms(uint32_t(state.lut3d.colorspace), 1.0f);
       if (!K(bt_hip_launch_lut3d_apply_f4(cur, nxt, dummy_f,
                                           reinterpret_cast<const float4*>(d.lut.ptr), d.lut_dim,
                                           &lu, d.stream),

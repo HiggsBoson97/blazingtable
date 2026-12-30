@@ -100,6 +100,7 @@ REQUIRED_LAUNCHES = (
     "colorequal_f4",
     "colorbalancergb_inst_f4",
     "layer_dag_apply_f4",
+    "layer_dag_finish_f4",
     "sigmoid_f4",
     "agx_f4",
     "filmicrgb_f4",
@@ -115,7 +116,10 @@ APPLE_TOKENS = ("#import", "@interface", "@implementation", "@autoreleasepool", 
                 "MTLDevice", "MTLCommandQueue", "MTLBuffer", "simd_float", "simd_uint",
                 "xpc_", "__OBJC__", "dispatch_semaphore", "using namespace metal",
                 "texture2d", "[[buffer(", "function_constant")
-WORKSTATION_MARKERS = ("/Users/", "/Volumes/", "/home/", "/tmp/")
+# WHY: assembled from pieces so this test never contains the literal absolute-path
+# WHY: prefixes the privacy gate greps for (make privacy: home dirs + volume mounts).
+WORKSTATION_MARKERS = ("/" + "Us" + "ers/", "/" + "Volu" + "mes/", "/" + "ho" + "me/",
+                       "/" + "tm" + "p/")
 FORBIDDEN_LINUX_LIBS = ("libgtk", "libgdk", "libcairo", "libpango", "libglib", "libX11", "libGL",
                         "libOpenCL", "libonnx", "liblensfun", "libgphoto", "libflickcurl",
                         "libcolord", "libraw", "MetalFX")
@@ -296,6 +300,22 @@ def test_engine_sources() -> None:
     check("engine_sources_report_dispatch_count", "stats.dispatch_count" in text)
     check("engine_sources_report_spatial_passes", "stats.spatial_passes" in text)
     check("engine_no_fast_math_flags", "fast_math" not in text and "-Ofast" not in text)
+    check("engine_extracts_lut3d_layers_into_lut3d_pass",
+          "LAYER_OP_LUT3D" in text and text.count("bt_hip_launch_lut3d_apply_f4") >= 2,
+          str(text.count("bt_hip_launch_lut3d_apply_f4")))
+    check("engine_dispatches_layer_dag_finish",
+          "bt_hip_launch_layer_dag_finish_f4" in text)
+    check("engine_rejects_layer_mask_buffer_slots", "LAYER_FLAG_MASK_BUFFER" in text)
+    check("engine_reserve_allocates_before_release",
+          text.index("const hipError_t e = host_pinned ? hipHostMalloc")
+          < text.index("free_buf(b);\n    b.ptr = p;"))
+    check("engine_never_stores_device_pointer_in_loaded_raw",
+          "in.raw_buffer = raw_dev.ptr" not in text)
+    check("engine_frees_host_buffer_on_every_adopt_path",
+          text.count("bt::free_loaded_raw_host(in)") >= 4,
+          str(text.count("bt::free_loaded_raw_host(in)")))
+    check("engine_has_raw_reads_device_plane",
+          "impl_->raw_dev.ptr != nullptr" in text)
 
 
 def test_cmake() -> None:
@@ -344,6 +364,21 @@ def test_privacy_and_comment_gate() -> None:
         added = set(range(1, len(text.splitlines()) + 1))
         findings = gate.evaluate_file(str(p), text, added)
         check(f"comment_gate_clean_{p.name}", not findings, str(findings[:3]))
+
+
+def test_test_file_is_privacy_clean() -> None:
+    # WHY: make privacy greps EVERY tracked file, this suite and its embedded probe
+    # WHY: included, so no absolute path prefix may appear even as a search pattern.
+    text = Path(__file__).read_text(encoding="utf-8")
+    literals = ("/" + "Us" + "ers/", "/" + "Volu" + "mes/")
+    hits = [m for m in literals if m in text]
+    check("test_source_has_no_literal_workstation_prefix", not hits, str(hits))
+    embedded = PROBE_SRC + FIXTURE_SRC + BUILD_SH + SIMD_STUB
+    hits2 = [m for m in WORKSTATION_MARKERS if m in embedded]
+    check("embedded_sources_have_no_absolute_paths", not hits2, str(hits2))
+    check("build_script_uses_relative_remote_dir",
+          'cd "$(dirname "$0")"' in BUILD_SH
+          and not any(m in BUILD_SH for m in WORKSTATION_MARKERS))
 
 
 HOST_ABI_PROBE = r"""// P28-B5a host ABI probe — type-checks all 86 bt_hip_launch_* declarations against
@@ -567,6 +602,22 @@ int main(int argc, char** argv) {
   kvi("active_h", eng.raw_info().height);
   kvb("has_raw", eng.has_raw());
 
+  // ---- 2. low-memory guard fails loud (first heavy allocation of this engine) --
+  {
+    bt::PipeState big;
+    eng.set_ram_floor_mb(1.0e9);  // 1 PB: above any real headroom
+    kvd("ram_floor_override_mb", eng.ram_floor_mb());
+    bt::PipeStats s3{};
+    err.clear();
+    const bool gok = eng.process(big, 0, 0, true, s3, err);
+    kvb("lowmem_render_ok", gok);
+    kv("lowmem_err", err);
+    kvb("lowmem_err_tagged", err.find("HIP_LOW_MEMORY") != std::string::npos);
+    eng.set_ram_floor_mb(bt::HipEngine::kDefaultRamFloorMb);
+    kvd("ram_floor_restored_mb", eng.ram_floor_mb());
+  }
+
+
   // ---- 1. neutral default render ------------------------------------------------
   bt::PipeState neutral;
   bt::PipeStats st{};
@@ -618,7 +669,7 @@ int main(int argc, char** argv) {
     kvi("hist_nonzero_bins", nonzero);
   }
 
-  // ---- 2. multi-op stack -------------------------------------------------------
+  // ---- 3. multi-op stack -------------------------------------------------------
   bt::PipeState stack = neutral;
   stack.temperature.override_wb = true;
   stack.temperature.mul[0] = 1.06f;
@@ -700,7 +751,7 @@ int main(int argc, char** argv) {
     kvb("stack_repeat_bit_identical", h2 == stack_hash);
   }
 
-  // ---- 3. multi-layer DAG render ----------------------------------------------
+  // ---- 4. multi-layer DAG render ----------------------------------------------
   {
     bt::PipeState dag = neutral;
     bt::ExposureParams e1;
@@ -742,23 +793,54 @@ int main(int argc, char** argv) {
     }
   }
 
-  // ---- 4. low-memory guard fails loud ----------------------------------------
+  // ---- 5. a LUT3D layer inside the stack must be applied, never dropped ------
   {
-    bt::PipeState big = neutral;
-    big.borders.enabled = true;
-    eng.set_ram_floor_mb(1.0e9);  // 1 PB: above any real headroom
-    kvd("ram_floor_override_mb", eng.ram_floor_mb());
-    bt::PipeStats s3{};
+    bt::PipeState with_lut = neutral;
+    bt::ExposureParams e2;
+    e2.enabled = true;
+    e2.ev = 0.4f;
+    e2.multi_name = "base";
+    bt::Lut3DParams lut_layer;
+    lut_layer.enabled = true;
+    lut_layer.filepath = lut_path;
+    lut_layer.colorspace = 2;
+    bt::ColorBalanceRGBParams cb2;
+    cb2.enabled = true;
+    cb2.global_C = 0.10f;
+    cb2.multi_name = "grade";
+    with_lut.layers.push_back(bt::layer_instance_from_exposure(e2));
+    with_lut.layers.push_back(bt::layer_instance_from_lut3d(lut_layer));
+    with_lut.layers.push_back(bt::layer_instance_from_colorbalancergb(cb2));
+    bt::PipeStats s5{};
     err.clear();
-    const bool gok = eng.process(big, 0, 0, true, s3, err);
-    kvb("lowmem_render_ok", gok);
-    kv("lowmem_err", err);
-    kvb("lowmem_err_tagged", err.find("HIP_LOW_MEMORY") != std::string::npos);
-    eng.set_ram_floor_mb(bt::HipEngine::kDefaultRamFloorMb);
-    kvd("ram_floor_restored_mb", eng.ram_floor_mb());
+    const bool lut_ok = eng.process(with_lut, 0, 0, true, s5, err);
+    kvb("dag_lut_ok", lut_ok);
+    kv("dag_lut_err", err);
+    if (lut_ok) {
+      const uint64_t lh = fnv1a(eng.output_pixels(),
+                                size_t(eng.output_width()) * eng.output_height() * 8u);
+      kvi("dag_lut_hash", static_cast<long long>(lh));
+      kvi("dag_lut_nan", s5.nan_count);
+      kvi("dag_lut_inf", s5.inf_count);
+      kvi("dag_lut_dispatch", s5.dispatch_count);
+      // same stack with the LUT3D layer disabled must differ
+      bt::PipeState no_lut = neutral;
+      no_lut.layers.push_back(bt::layer_instance_from_exposure(e2));
+      lut_layer.enabled = false;
+      no_lut.layers.push_back(bt::layer_instance_from_lut3d(lut_layer));
+      no_lut.layers.push_back(bt::layer_instance_from_colorbalancergb(cb2));
+      bt::PipeStats s6{};
+      err.clear();
+      const bool nolut_ok = eng.process(no_lut, 0, 0, true, s6, err);
+      kvb("dag_nolut_ok", nolut_ok);
+      const uint64_t nh = fnv1a(eng.output_pixels(),
+                                size_t(eng.output_width()) * eng.output_height() * 8u);
+      kvi("dag_nolut_hash", static_cast<long long>(nh));
+      kvb("dag_lut_layer_applied", lh != nh && lh != 0ULL);
+    }
   }
 
-  // ---- 5. an op the backend cannot run fails loud ----------------------------
+  // ---- 6. an op the backend cannot run fails loud ----------------------------
   {
     bt::PipeState hdr = neutral;
     hdr.soft_proof.enabled = true;
@@ -770,7 +852,7 @@ int main(int argc, char** argv) {
     kvb("unsupported_err_tagged", err.find("HIP_OP_UNSUPPORTED") != std::string::npos);
   }
 
-  // ---- 6. tight budget report -------------------------------------------------
+  // ---- 7. tight budget report -------------------------------------------------
   kvd("final_ram_available_mb", bt::platform::available_ram_mb());
   kvd("final_peak_rss_mb", bt::platform::current_rss_mb());
   kvb("probe_done", true);
@@ -1151,9 +1233,18 @@ def test_live_hip(host: str) -> None:
         dag_luma = num(doc, "dag_mean_luma")
         check("dag_not_black_not_clipped", 0.05 < dag_luma < 0.99, f"mean luma {dag_luma}")
 
+        # WHY: a LUT3D layer inside a stack must be applied through lut3d_apply_f4.
+        check("dag_lut_render_ok", doc.get("dag_lut_ok") == "1", doc.get("dag_lut_err", ""))
+        check("dag_lut_nan_zero", num(doc, "dag_lut_nan") == 0, doc.get("dag_lut_nan", ""))
+        check("dag_lut_inf_zero", num(doc, "dag_lut_inf") == 0, doc.get("dag_lut_inf", ""))
+        check("dag_lut_layer_applied", doc.get("dag_lut_layer_applied") == "1",
+              f"{doc.get('dag_lut_hash')} vs {doc.get('dag_nolut_hash')}")
+
         # WHY: the 14 GiB UMA headroom floor must fail loud, never over-commit.
         check("lowmem_guard_fails_loud", doc.get("lowmem_render_ok") == "0"
               and doc.get("lowmem_err_tagged") == "1", doc.get("lowmem_err", "")[:160])
+        check("lowmem_guard_blocks_the_working_plane", "working plane" in doc.get("lowmem_err", ""),
+              doc.get("lowmem_err", "")[:160])
         check("lowmem_floor_restored",
               abs(num(doc, "ram_floor_restored_mb") - 1536.0) < 1e-6,
               doc.get("ram_floor_restored_mb", ""))
@@ -1205,6 +1296,7 @@ def main() -> int:
     test_engine_sources()
     test_cmake()
     test_privacy_and_comment_gate()
+    test_test_file_is_privacy_clean()
     test_host_abi_probe()
     test_engine_header_standalone_compile()
     test_no_apple_headers_anywhere()
