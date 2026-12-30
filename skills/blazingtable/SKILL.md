@@ -5,7 +5,7 @@ description: Render RAW, DNG, HEIC, JPEG, PNG and TIFF files with Blazingtable's
   .xmp subset via --sidecar), batch runner, JSONL agent kernel, curated styles and decisional shoot
   culling. Use for photo rendering, non-destructive grading, batch export, agent-driven editing
   sessions, style handoff and cull ranking.
-version: 0.9.7
+version: 0.9.8
 ---
 
 # blazingtable

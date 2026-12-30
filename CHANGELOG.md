@@ -3,6 +3,26 @@
 All notable changes to Blazingtable are recorded here. Entries cover only merged pull requests, so
 every line traces to a commit on the release branch.
 
+## v0.9.8 — 2026-12-30
+
+The release wraps the 5 merged PRs since `v0.9.7`.
+
+### Added and changed
+
+- **P28-A — pluggable `DecisionBackend` (`local` + BYOK TypeSafe Jev)** (`0dd1c98`, PR #61).
+- **P28-B — AMD CLI ROCm/HIP `gfx1103` backend and cross-SoC parity** (`d2c5a1f`, PR #72).
+- **P29-A — separable 25-tap bilateral, compact `shoot.cull` prompt, zero-copy LibRaw plane and
+  bounded SSD read-ahead** (`9295fbe`, PR #76).
+- **P29-B — Q4 `shoot.cull` eval (`KEEP Q8 DEFAULT`) and CLI `cull --decisional` through
+  `make_decision_backend()`** (`3f4bddc`, PR #79).
+- **P29-C — fused tiled 24 MP `bilat`, HIP stream-slot/stats and Linux `no_prefetch` cleanup**
+  (`e55bfb0`, PR #82).
+
+### Version parity
+
+The engine version is bumped to `0.9.8` across `CMakeLists.txt`, `src/core/version.h`,
+`README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
+
 ## v0.9.7 — 2026-12-29
 
 The release wraps the 13 merged PRs since `v0.9.6`.
