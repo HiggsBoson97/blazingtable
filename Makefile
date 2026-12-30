@@ -71,6 +71,8 @@ PY_SUITES_FAST := \
 	tests/test_p26_survey_control_bar.py \
 	tests/test_p28_decision_backend.py \
 	tests/test_p28b_b1_platform_cmake.py \
+	tests/test_p28b_b1_platform_cmake.py \
+	tests/test_p28b_b2_portable_io.py \
 	tests/test_p28b_b3_uniforms_abi.py \
 	tests/test_p28b_b4a_hip_p0.py
 
