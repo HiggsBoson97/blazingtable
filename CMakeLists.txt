@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.9.7 LANGUAGES C CXX)
+project(blazingtable VERSION 0.9.8 LANGUAGES C CXX)
 
 # Objective-C++ (Metal / CoreML / AppKit bridges) exists on Apple platforms only.
 if(APPLE)

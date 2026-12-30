@@ -4,20 +4,44 @@ Updated at the end of every merged package. It is the one file a new agent reads
 
 ## Current state
 
-- **Engine version:** `0.9.7` (release prep on top of `main @ 7d25684`, wrapping the 13 merged
-  PRs since `v0.9.6` — P16 through P27-A plus the smart adaptive CI gate).
-- **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.7)` — mirrored in
+- **Engine version:** `0.9.8` (release prep on top of `main @ e55bfb0`, wrapping the 5 merged
+  PRs since `v0.9.7` — P28-A, P28-B and P29-A/B/C — plus the `test_p23` stress-flake fix bundled
+  in the same `integ-v098` PR).
+- **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.8)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `issue-56` (built on `main @ 7d25684`), the
-  `v0.9.7` release prep — version parity, `CHANGELOG.md`, Formula URL, package and clean-room
-  verification. Prior package `integ-p26` (Issues `#46`–`#49`) is unchanged below.
-- **Earlier package:** `integ-p26` (built on `main @ 1d84d79`), merging Issues `#46` (P26-1
-  scene-intel ordering/NaN hardening), `#47` (P26-2 Survey control-bar chip truncation), `#48`
-  (P26-3 `PipeDocument+Studio.swift` EOF newline) and `#49` (P26-4 100-ARW soak deadline-framed
-  RPC reads). Gate verdict: **PASS** after the round-2 P26-2 control-bar fix (#47 slider identity
-  swap) — see P26 section.
+- **Branch/worktree for this package:** `issue-84` (built on `main @ e55bfb0`), the
+  `v0.9.8` release prep — version parity, `CHANGELOG.md`, Formula URL, package and clean-room
+  verification. No git tag is created here: tagging plus the Homebrew `sha256` pin follow the merge of
+  `integ-v098` into `main`. Prior package `integ-p29c` (Issues `#80`, `#81`) is unchanged below.
+- **Earlier package:** `integ-p29c` (closes `#80`, `#81`), P29-C fused tiled 24 MP bilateral and HIP
+  stream-slot/stats cleanup, stacked on `integ-p29a` (`#73`–`#75`), `integ-p29b` (`#77`, `#78`),
+  `integ-p28b` (`#62`–`#71`) and `issue-60` (`#61`), all unchanged below.
 
+
+## v0.9.8 Release Prep (`issue-84`, base `main @ e55bfb0`)
+
+- **Version parity `0.9.7 -> 0.9.8`:** `CMakeLists.txt`, `src/core/version.h`,
+  `skills/blazingtable/SKILL.md`, `README.md` (engine-version line now summarizes P28-A/B + P29-A/B/C;
+  the "Known limits" first item now names the P28-B headless Linux CLI), `Formula/blazingtable.rb`
+  (tag archive URL moved to `v0.9.8.tar.gz`; the `sha256` line is dropped here and pinned in the
+  follow-up commit right after the `v0.9.8` tag is cut) and `tests/test_p28b_b6b_linux_cli.py`
+  (probe-compile `-DBLAZINGTABLE_VERSION` literal only, no logic or tolerance touched).
+- **`CHANGELOG.md`:** prepends `## v0.9.8 — 2026-12-30`, documenting only the 5 verified merged PRs
+  since `v0.9.7` (`#61` P28-A, `#72` P28-B, `#76` P29-A, `#79` P29-B, `#82` P29-C).
+- **No tag in this branch:** tagging and the Homebrew `sha256` pin follow the merge of `integ-v098`
+  to `main`. `tests/test_p23_batch_and_engine_lock.py` is untouched (its stress-flake fix is the
+  sibling slice of the same PR).
+- **Verification:** `make build NATIVE=OFF`, `make package`, `make check-fast NATIVE=OFF` and
+  `make audit` pass (61/61 `PY_SUITES_FAST`, `REPO_PARITY failures=0`, 0 forbidden libs, 0 tracked
+  absolute paths, `bench-smoke` PASS: render 46.9 ms, replay 44.1 ms, scrub p50 2.20 ms, export
+  6.2 ms). The unpacked `dist/blazingtable-v0.9.8-macos-arm64.tar.gz` (`sha256 ba26db19…`) was
+  checked in a clean temp directory with an empty `HOME`: `--version` and `version` = `0.9.8`,
+  `otool -L` 0 forbidden libs, 0 absolute local path strings, `models verify --model
+  hs-decide-1-flash` exit `4` `[MODEL_NOT_INSTALLED]`, synthetic 800x600 DNG render exit `0` with
+  `nan_count == 0` and `inf_count == 0`, and the render log plus `agent --describe` both report
+  `0.9.8`. `git grep "0\.9\.7"` now matches only historical `CHANGELOG.md`/`session-recap.md`
+  entries plus the v0.9.7 -> v0.9.8 transition prose.
 
 ## P29-C1 Fused tiled bilateral, HIP stream-slot/stats cleanup (`issue-80`)
 

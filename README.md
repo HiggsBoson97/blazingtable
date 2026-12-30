@@ -7,7 +7,7 @@ Engine, and `hs-decide-1-flash` (MLX Q8, 0 generated tokens, resident helper `to
 path is blocked — see `impossible/ane-full-hs-decide-1-flash.md`) — with zero third-party editor code, zero cheap
 fallbacks, zero legacy UI toolkits, and zero ONNX Runtime.
 
-- **Engine version:** `0.9.7` (P16–P27-A: persistent warm-AI shoot residency with Wave 2 oracles, heterogeneous ANE||GPU overlap and a narrowed CoreML lock, pro retouch + programmable color engine + live GPU scopes + ICC soft-proof, smart adaptive 3-tier CI gate with a diff-level comment gate, pre-ingest `.btcache` feature cache + compiled layer DAG + inverse grading, full-codebase audit + FSM hardening + Apple Silicon M4 wins, the `hs-decide-1-flash` MLX Q8 decisional engine with AI culling, Survey Mode, crop/styles and `.xmp` sidecars, warm decisional residency + MLX batching, one-command `hs-decide-1-flash` install + `batch_infer` RPC, Survey reliability + scrub gate + Vision determinism + 100-ARW soak)
+- **Engine version:** `0.9.8` (P28-A–P29-C on top of the v0.9.7 P16–P27-A engine: pluggable `DecisionBackend` with a BYOK TypeSafe Jev transport, the AMD CLI ROCm/HIP `gfx1103` backend and cross-SoC parity, separable 25-tap bilateral, the compact `shoot.cull` prompt, zero-copy LibRaw plane + bounded SSD read-ahead, Q4 `shoot.cull` eval that keeps `Q8` the default, and the fused tiled 24 MP `bilat` pass)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) is the authoritative native sidecar; `--sidecar btgrade|xmp|both` adds an optional portable `.xmp` interoperability subset (rating, label, keywords, crs develop fields) that never replaces it and never encodes the op array
@@ -251,7 +251,9 @@ peak RSS.
 
 ## Known limits (honest list)
 
-1. **Apple Silicon only** — arm64 macOS with Metal 4. No Intel Mac, Linux, or Windows.
+1. **The shipped app is Apple Silicon only** — arm64 macOS with Metal 4. No Intel Mac or Windows. The
+   P28-B headless Linux CLI (ROCm/HIP `gfx1103` or CPU compute) builds from the same sources and ships
+   no CoreML runtime, so every Apple-only neural stage fails loud there.
 2. **Camera support is decoder-bound.** A brand-new camera whose compression neither LibRaw nor
    Apple `CIRAWFilter` understands fails loudly with `UNSUPPORTED_RAW_COMPRESSION` and the
    camera/compression identity; it is never silently substituted by an 8-bit preview.
