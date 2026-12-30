@@ -72,6 +72,23 @@ bool load_raw_zero_copy(id<MTLDevice> device,
                         LoadedRaw& out,
                         std::string& err);
 
+/// Loads a RAW whose container bytes are already in DRAM (a batch read-ahead buffer)
+/// instead of reading the file again. `bytes`/`size` are the whole container and must
+/// stay valid for the duration of the call; `path` still identifies the frame for the
+/// TIFF metadata scan, the RGB-container check and every diagnostic. When the in-memory
+/// container cannot be decoded the exact on-disk ladder runs instead, so pixels and
+/// error text are byte-identical to `load_raw_zero_copy`, only without the SSD read.
+bool load_raw_zero_copy_from_memory(id<MTLDevice> device,
+                                    const std::string& path,
+                                    const void* bytes,
+                                    size_t size,
+                                    LoadedRaw& out,
+                                    std::string& err);
+
+/// True when `path` names a genuine RGB container (HEIC/JPG/PNG/TIFF/WebP) that
+/// ImageIO decodes, i.e. a file the in-memory LibRaw path cannot consume.
+bool raw_path_is_rgb_container(const std::string& path);
+
 // Loads an external 16-bit/8-bit PNG or PFM raster mask for the `rasterfile` op.
 // Enforces exact sensor dimension match when expected_w > 0 && expected_h > 0.
 bool load_raster_mask_zero_copy(id<MTLDevice> device,

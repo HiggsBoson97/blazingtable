@@ -33,8 +33,11 @@
 #include "metal/metal_engine.h"
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #else
 #include "hip/hip_engine.h"
 #include "platform/platform_compat.h"
@@ -42,13 +45,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -284,6 +290,174 @@ static size_t estimate_raw_budget_bytes(const std::string& path) {
 }
 #endif  // __APPLE__ — ByteBudget reserve estimate of the Metal ring pipeline
 
+#if defined(__APPLE__)
+/// Reads a whole file into one buffer, read-only: the source RAW is opened O_RDONLY and
+/// never modified, exactly like the loader's own file read it replaces.
+static std::shared_ptr<std::vector<uint8_t>> read_file_bytes(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return nullptr;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    ::close(fd);
+    return nullptr;
+  }
+  auto buf = std::make_shared<std::vector<uint8_t>>(size_t(st.st_size));
+  size_t got = 0;
+  while (got < buf->size()) {
+    const ssize_t n = ::read(fd, buf->data() + got, buf->size() - got);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      ::close(fd);
+      return nullptr;
+    }
+    got += size_t(n);
+  }
+  ::close(fd);
+  return buf;
+}
+
+// WHY: P29-3 — a cold USB SSD hands a 28-40 MB ARW over at ~50 ms/file and every frame
+// WHY: paid that latency serially inside its own decode, so a cold batch ran at the
+// WHY: SSD's pace. One background thread now streams the job files in job order while
+// WHY: the frame already decoded renders on the GPU, and the decode step consumes those
+// WHY: bytes straight from DRAM instead of re-reading the file.
+class RawReadAhead {
+ public:
+  static constexpr size_t kMaxInflightFiles = 2;
+  static constexpr size_t kMaxInflightBytes = 256ULL * 1024ULL * 1024ULL;
+
+  // WHY: the per-file sizes come from the caller's job list so the byte cap is enforced
+  // WHY: before a read starts rather than after the bytes have already landed in DRAM.
+  RawReadAhead(std::vector<std::string> paths, std::vector<size_t> sizes)
+      : paths_(std::move(paths)),
+        sizes_(std::move(sizes)),
+        state_(paths_.size(), State::Idle),
+        bytes_(paths_.size()),
+        worker_(&RawReadAhead::run, this) {}
+
+  ~RawReadAhead() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+  }
+
+  RawReadAhead(const RawReadAhead&) = delete;
+  RawReadAhead& operator=(const RawReadAhead&) = delete;
+
+  /// Returns job `i`'s container bytes, owned by the caller and freed the moment the
+  /// decode is done, or nullptr when the file is not prefetched/failed: the caller then
+  /// decodes straight from disk and reports the failure exactly as before. The handed-out
+  /// bytes keep their read-ahead slot charged until the decoder drops them, so the 2-file /
+  /// 256 MiB cap bounds the bytes live in decoder hands, not only the ones still queued.
+  std::shared_ptr<std::vector<uint8_t>> acquire(size_t i) {
+    if (i >= paths_.size()) return nullptr;
+    std::shared_ptr<std::vector<uint8_t>> owned;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] {
+        return stop_ || state_[i] == State::Ready || state_[i] == State::Failed ||
+               state_[i] == State::Skip || state_[i] == State::Done;
+      });
+      if (state_[i] != State::Ready) {
+        finish_locked(i);
+        return nullptr;
+      }
+      owned = std::move(bytes_[i]);
+      state_[i] = State::Handed;
+    }
+    // SAFETY: the slot stays charged until the decoder drops its last reference to these
+    // SAFETY: bytes, so every handed-out buffer is counted in kMaxInflightFiles and
+    // SAFETY: kMaxInflightBytes; run_batch joins every decoder before the read-ahead dies.
+    return std::shared_ptr<std::vector<uint8_t>>(
+        owned.get(), [this, i, keep = owned](std::vector<uint8_t>* p) {
+          (void)p;
+          (void)keep;
+          std::lock_guard<std::mutex> lk(mu_);
+          finish_locked(i);
+        });
+  }
+
+ private:
+  enum class State : uint8_t { Idle, Reading, Ready, Failed, Skip, Handed, Done };
+
+  // SAFETY: a slot reserved by the worker for job `i` is refunded exactly once: when its
+  // SAFETY: bytes are dropped, or when a consumer finds there were never any; the state
+  // SAFETY: machine charges and refunds each slot at most once.
+  void finish_locked(size_t i) {
+    if (state_[i] == State::Ready || state_[i] == State::Failed ||
+        state_[i] == State::Handed) {
+      if (inflight_files_ > 0) --inflight_files_;
+      inflight_bytes_ -= std::min(inflight_bytes_, sizes_[i]);
+    }
+    state_[i] = State::Done;
+    bytes_[i].reset();
+    cv_.notify_all();
+  }
+
+  void run() {
+    for (size_t i = 0; i < paths_.size(); ++i) {
+      const size_t sz = sizes_[i];
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        // SAFETY: a file above the whole read-ahead budget is never buffered here, so
+        // SAFETY: kMaxInflightBytes stays a hard bound instead of an estimate and the
+        // SAFETY: job simply falls back to the on-disk decode.
+        if (sz == 0 || sz > kMaxInflightBytes) {
+          state_[i] = State::Skip;
+          cv_.notify_all();
+          continue;
+        }
+        cv_.wait(lk, [&] {
+          return stop_ || (inflight_files_ < kMaxInflightFiles &&
+                           inflight_bytes_ + sz <= kMaxInflightBytes);
+        });
+        if (stop_) return;
+        ++inflight_files_;
+        inflight_bytes_ += sz;
+        state_[i] = State::Reading;
+      }
+      auto buf = read_file_bytes(paths_[i]);
+      std::lock_guard<std::mutex> lk(mu_);
+      state_[i] = buf ? State::Ready : State::Failed;
+      bytes_[i] = std::move(buf);
+      cv_.notify_all();
+    }
+  }
+
+  std::vector<std::string> paths_;
+  std::vector<size_t> sizes_;
+  std::vector<State> state_;
+  std::vector<std::shared_ptr<std::vector<uint8_t>>> bytes_;
+  size_t inflight_files_ = 0;
+  size_t inflight_bytes_ = 0;
+  bool stop_ = false;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::thread worker_;
+};
+
+// WHY: both batch pipelines must report the same failure text and the same pixels, so
+// WHY: the read-ahead bytes and the on-disk path funnel through one loader here.
+static bool load_job_into_engine(bt::MetalEngine& eng, RawReadAhead* read_ahead, size_t i,
+                                 const std::string& raw_path, std::string& err) {
+  if (read_ahead) {
+    auto bytes = read_ahead->acquire(i);
+    if (bytes && !bytes->empty()) {
+      bt::LoadedRaw raw;
+      const bool ok = bt::load_raw_zero_copy_from_memory(eng.device(), raw_path, bytes->data(),
+                                                        bytes->size(), raw, err);
+      if (!ok) return false;
+      eng.set_preloaded_raw(std::move(raw));
+      return true;
+    }
+  }
+  return eng.load_raw(raw_path, err);
+}
+#endif  // __APPLE__ — bounded SSD read-ahead
+
 static bt::OutputColorSpace resolve_effective_ocs(const bt::PipeState& st) {
   return (st.colorout.display_p3 && st.colorout.color_space == bt::OutputColorSpace::SRGB)
              ? bt::OutputColorSpace::DisplayP3
@@ -333,6 +507,8 @@ void batch_usage(FILE* out) {
       "  --ai-cache-mb N               Warm-AI CoreML residency budget in MiB (default 2048)\n"
       "  --ai-idle-sec N               evict a resident CoreML model idle for N s (default 600)\n"
       "  --budget-mb N                 force the decode/export ByteBudget cap in MiB (throttling test)\n"
+      "  --no-prefetch                 disable the background SSD read-ahead that overlaps the next\n"
+      "                                RAW read with the current frame's decode and GPU render\n"
       "  --json                        Emit the machine-readable report\n"
       "  --version, --help\n"
       "\n"
@@ -359,6 +535,7 @@ int run_batch(int argc, char** argv) {
     long long ai_cache_mb = -1;      // < 0 = keep the Warm-AI default budget
     long long ai_idle_sec = -1;      // < 0 = keep the Warm-AI default idle TTL
     size_t budget_mb_override = 0;   // 0 = default 384/512 MiB ByteBudget caps
+    bool no_prefetch = false;        // --no-prefetch: A/B the SSD read-ahead off
 
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
@@ -440,6 +617,7 @@ int run_batch(int argc, char** argv) {
         continue;
       }
       if (a == "--no-grade-autoload") { autoload = false; continue; }
+      if (a == "--no-prefetch") { no_prefetch = true; continue; }
       if (a == "--sidecar") {
         const char* v = next("--sidecar");
         if (!bt::parse_sidecar_mode(v, sidecar_mode)) {
@@ -568,6 +746,27 @@ int run_batch(int argc, char** argv) {
     const double t_all0 = now_ms();
 #if defined(__APPLE__)
     const std::string metallib = bt::resolve_metallib_path();
+    // WHY: P29-3 — the read-ahead starts before Metal/CoreML init, so the first cold
+    // WHY: frame's SSD latency hides behind the engine warm-up instead of being paid
+    // WHY: after it; a single-job batch has nothing to overlap and stays untouched.
+    std::unique_ptr<RawReadAhead> read_ahead;
+    if (!no_prefetch && jobs.size() > 1) {
+      std::vector<std::string> ra_paths;
+      std::vector<size_t> ra_sizes;
+      ra_paths.reserve(jobs.size());
+      ra_sizes.reserve(jobs.size());
+      for (const auto& j : jobs) {
+        ra_paths.push_back(j.raw_path);
+        std::error_code ec;
+        const auto fsz = std::filesystem::file_size(j.raw_path, ec);
+        // WHY: ImageIO decodes RGB containers from the file itself, so buffering one
+        // WHY: here would be a read no decode step ever consumes.
+        ra_sizes.push_back((ec || bt::raw_path_is_rgb_container(j.raw_path)) ? size_t(0)
+                                                                             : size_t(fsz));
+      }
+      read_ahead = std::make_unique<RawReadAhead>(std::move(ra_paths), std::move(ra_sizes));
+    }
+    RawReadAhead* const read_ahead_p = read_ahead.get();
 #endif
 
     if (parallel_workers <= 1) {
@@ -585,7 +784,13 @@ int run_batch(int argc, char** argv) {
           m.idx = jobs[i].idx;
           m.wf_idx = jobs[i].wf_idx;
           std::string jerr;
-          if (!eng.load_raw(jobs[i].raw_path, jerr)) {
+#if defined(__APPLE__)
+            const bool loaded =
+                load_job_into_engine(eng, read_ahead_p, i, jobs[i].raw_path, jerr);
+#else
+            const bool loaded = eng.load_raw(jobs[i].raw_path, jerr);
+#endif
+            if (!loaded) {
             std::fprintf(stderr, "error[IMAGE_LOAD_FAILED] %s: %s\n", jobs[i].raw_path.c_str(), jerr.c_str());
             m.total_ms = now_ms() - t0;
             continue;
@@ -711,7 +916,21 @@ int run_batch(int argc, char** argv) {
               DecodedItem item;
               item.job_i = i;
               std::string derr;
-              item.ok = bt::load_raw_zero_copy(dev, jobs_ptr[i].raw_path, item.raw, derr);
+              // WHY: the bytes the read-ahead already pulled off the SSD decode straight
+              // WHY: from DRAM; when there are none (failed read, RGB container, single
+              // WHY: job, --no-prefetch) the loader reads the file exactly as before.
+              auto ra_bytes = read_ahead_p ? read_ahead_p->acquire(i) : nullptr;
+              if (ra_bytes) {
+                item.ok = bt::load_raw_zero_copy_from_memory(dev, jobs_ptr[i].raw_path,
+                                                             ra_bytes->data(), ra_bytes->size(),
+                                                             item.raw, derr);
+              } else {
+                item.ok = bt::load_raw_zero_copy(dev, jobs_ptr[i].raw_path, item.raw, derr);
+              }
+              // SAFETY: the file bytes are dropped before the item is queued, so a
+              // SAFETY: read-ahead slot frees the moment its decode finishes and never
+              // SAFETY: rides along with the decoded frame.
+              ra_bytes.reset();
               if (!item.ok) {
                 std::fprintf(stderr, "job %d: load failed: %s\n", jobs_ptr[i].idx, derr.c_str());
                 dec_budget_p->adjust(res_dec, 0);
