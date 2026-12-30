@@ -453,7 +453,7 @@ extern "C" __global__ void local_contrast_f4(const float4* src, float4* dst, Loc
   dst[idx] = bt_f4(bt_max(out, 0.0f), 1.0f);
 }
 
-/// Exact 2D bilateral finish: unit-stride SIMD coalesced 1x2 vertical tiling.
+/// Range-guided separable bilateral finish (detail / midtone fulcrum transfer).
 static __device__ inline float4 bilat_finish_px(float3 c, float3 bacc, float bw, LocalContrastUniforms u) {
   const float3 base = bacc / bt_max(bw, 1e-6f);
   float3 out;
@@ -471,62 +471,132 @@ static __device__ inline float4 bilat_finish_px(float3 c, float3 bacc, float bw,
   return bt_f4(bt_max(out, 0.0f), 1.0f);
 }
 
-extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, float4* dst, LocalContrastUniforms u) {
+// Range-guided separable bilateral (two 25-tap passes instead of 625 gated taps).
+// WHY: the exact 2D joint bilateral needs one exp2 + one dot per tap, 625 gated
+// WHY: taps per output pixel, and measured 67% of a 24 MP render. The 2D range
+// WHY: gate does not factor across the two image axes, so the filter is split:
+// WHY:   pass 1 (u.mode == 1) filters each row against its own centre pixel and
+// WHY:          stores the gated row ratio;
+// WHY:   pass 2 (u.mode == 2) filters those row ratios down each column, gated
+// WHY:          by the raw column pixel, then applies the unchanged transfer.
+// WHY: What survives is the second-order within-row deviation times the column
+// WHY: colour step; the spatial Gaussian, range sigma and detail/fulcrum finish
+// WHY: stay identical to the brute-force pass. Pass selection rides in u.mode
+// WHY: because LocalContrastUniforms is ABI-locked at 32 bytes and bilat never
+// WHY: used that slot; src/metal/modern_iops_fp32.metal mirrors every constant.
+// WHY: both passes tile a 1x2 pixel pair per thread (columns on the row pass,
+// WHY: rows on the column pass) so one loaded tap feeds two output pixels.
+extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid, float4* dst,
+                                           LocalContrastUniforms u) {
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
-  const uint gx = gid.x, gy0 = gid.y * 2u;
-  if (gx >= u.width || gy0 >= u.height) return;
+  const uint gx = gid.x;
   const int W = int(u.width), H = int(u.height);
   const float sig_s = bt_clamp(u.f3, 0.25f, 12.0f), sig_r = bt_clamp(u.f2, 0.01f, 4.0f);
   const int rs = bt_clamp(int(ceil(2.0f * sig_s)), 1, 12);
-  const uint gy1 = bt_min(gy0 + 1u, u.height - 1u);
-  const float3 c0 = bt_xyz(src[gy0 * u.width + gx]);
-  const float3 c1 = bt_xyz(src[gy1 * u.width + gx]);
   constexpr float kLog2E = 1.4426950408889634f;
   const float inv2ss_l2 = kLog2E / (2.0f * sig_s * sig_s);
   const float inv2sr_l2 = kLog2E / (2.0f * sig_r * sig_r);
-  float3 b0 = bt_splat3(0.0f), b1 = bt_splat3(0.0f);
-  float w0 = 0.0f, w1 = 0.0f;
-  const bool interior = (int(gx) >= rs && int(gx) + rs < W && int(gy0) >= rs && int(gy0) + rs + 1 < H);
-  if (interior) {
-    const float rs2 = float(rs * rs) * inv2ss_l2;
-    const float4* rp = src + uint(int(gy0) - rs) * u.width + gx;
-    for (int dx = -rs; dx <= rs; ++dx) {
-      const float3 p = bt_xyz(rp[dx]);
-      const float3 d = p - c0;
-      const float w = exp2(-rs2 - float(dx * dx) * inv2ss_l2 - bt_dot(d, d) * inv2sr_l2);
-      b0 += p * w; w0 += w;
-    }
-    rp += u.width;
-    for (int sy = -rs + 1; sy <= rs; ++sy, rp += u.width) {
-      const float ndy0 = -float(sy * sy) * inv2ss_l2;
-      const float ndy1 = -float((sy - 1) * (sy - 1)) * inv2ss_l2;
-      for (int dx = -rs; dx <= rs; ++dx) {
-        const float3 p = bt_xyz(rp[dx]);
-        const float ndx2 = float(dx * dx) * inv2ss_l2;
-        const float3 d0 = p - c0;
+  if (u.mode <= 1u) {
+    const uint gy = gid.y;
+    const uint gx0 = gx * 2u;
+    if (gx0 >= u.width || gy >= u.height) return;
+    const uint gx1 = bt_min(gx0 + 1u, u.width - 1u);
+    const uint row = gy * u.width;
+    const float3 c0 = bt_xyz(src[row + gx0]);
+    const float3 c1 = bt_xyz(src[row + gx1]);
+    float3 a0 = bt_splat3(0.0f), a1 = bt_splat3(0.0f);
+    float w0 = 0.0f, w1 = 0.0f;
+    if (int(gx0) >= rs && int(gx0) + rs + 1 < W) {
+      const float rs2 = float(rs * rs) * inv2ss_l2;
+      const float4* rp = src + row + (gx0 - uint(rs));
+      {
+        const float3 p = bt_xyz(rp[0]);
+        const float3 d = p - c0;
+        const float k = exp2(-rs2 - bt_dot(d, d) * inv2sr_l2);
+        a0 += p * k; w0 += k;
+      }
+      rp += 1u;
+      for (int sx = -rs + 1; sx <= rs + 1; ++sx, rp += 1u) {
+        const float3 p = bt_xyz(rp[0]);
+        const float ndx1 = -float((sx - 1) * (sx - 1)) * inv2ss_l2;
         const float3 d1 = p - c1;
-        const float k0 = exp2(ndy0 - ndx2 - bt_dot(d0, d0) * inv2sr_l2);
-        const float k1 = exp2(ndy1 - ndx2 - bt_dot(d1, d1) * inv2sr_l2);
-        b0 += p * k0; w0 += k0; b1 += p * k1; w1 += k1;
+        const float k1 = exp2(ndx1 - bt_dot(d1, d1) * inv2sr_l2);
+        a1 += p * k1; w1 += k1;
+        if (sx <= rs) {
+          const float ndx0 = -float(sx * sx) * inv2ss_l2;
+          const float3 d0 = p - c0;
+          const float k0 = exp2(ndx0 - bt_dot(d0, d0) * inv2sr_l2);
+          a0 += p * k0; w0 += k0;
+        }
+      }
+    } else {
+      for (int dx = -rs; dx <= rs + 1; ++dx) {
+        const float3 p = bt_xyz(src[row + uint(bt_clamp(int(gx0) + dx, 0, W - 1))]);
+        if (dx <= rs) {
+          const float3 d0 = p - c0;
+          const float k0 = exp2(-float(dx * dx) * inv2ss_l2 - bt_dot(d0, d0) * inv2sr_l2);
+          a0 += p * k0; w0 += k0;
+        }
+        if (dx >= -rs + 1) {
+          const float3 d1 = p - c1;
+          const float k1 = exp2(-float((dx - 1) * (dx - 1)) * inv2ss_l2 - bt_dot(d1, d1) * inv2sr_l2);
+          a1 += p * k1; w1 += k1;
+        }
       }
     }
-    for (int dx = -rs; dx <= rs; ++dx) {
-      const float3 p = bt_xyz(rp[dx]);
-      const float3 d = p - c1;
-      const float w = exp2(-rs2 - float(dx * dx) * inv2ss_l2 - bt_dot(d, d) * inv2sr_l2);
-      b1 += p * w; w1 += w;
+    dst[row + gx0] = bt_f4(a0 / bt_max(w0, 1e-6f), 1.0f);
+    if (gx0 + 1u < u.width) dst[row + gx1] = bt_f4(a1 / bt_max(w1, 1e-6f), 1.0f);
+    return;
+  }
+  const uint gy0 = gid.y * 2u;
+  if (gx >= u.width || gy0 >= u.height) return;
+  const uint gy1 = bt_min(gy0 + 1u, u.height - 1u);
+  const float3 c0 = bt_xyz(src[gy0 * u.width + gx]);
+  const float3 c1 = bt_xyz(src[gy1 * u.width + gx]);
+  float3 b0 = bt_splat3(0.0f), b1 = bt_splat3(0.0f);
+  float w0 = 0.0f, w1 = 0.0f;
+  const bool interior = (int(gy0) >= rs && int(gy0) + rs + 1 < H);
+  if (interior) {
+    const float rs2 = float(rs * rs) * inv2ss_l2;
+    const float4* sp = src + uint(int(gy0) - rs) * u.width + gx;
+    const float4* mp = mid + uint(int(gy0) - rs) * u.width + gx;
+    {
+      const float3 v = bt_xyz(sp[0]);
+      const float3 m = bt_xyz(mp[0]);
+      const float3 d = v - c0;
+      const float k = exp2(-rs2 - bt_dot(d, d) * inv2sr_l2);
+      b0 += m * k; w0 += k;
+    }
+    sp += u.width; mp += u.width;
+    for (int sy = -rs + 1; sy <= rs + 1; ++sy, sp += u.width, mp += u.width) {
+      const float3 v = bt_xyz(sp[0]);
+      const float3 m = bt_xyz(mp[0]);
+      const float ndy1 = -float((sy - 1) * (sy - 1)) * inv2ss_l2;
+      const float3 d1 = v - c1;
+      const float k1 = exp2(ndy1 - bt_dot(d1, d1) * inv2sr_l2);
+      b1 += m * k1; w1 += k1;
+      if (sy <= rs) {
+        const float ndy0 = -float(sy * sy) * inv2ss_l2;
+        const float3 d0 = v - c0;
+        const float k0 = exp2(ndy0 - bt_dot(d0, d0) * inv2sr_l2);
+        b0 += m * k0; w0 += k0;
+      }
     }
   } else {
     for (int dy = -rs; dy <= rs + 1; ++dy) {
-      const uint row = uint(bt_clamp(int(gy0) + dy, 0, H - 1)) * u.width;
-      const float ndy0 = -float(dy * dy) * inv2ss_l2;
-      const float ndy1 = -float((dy - 1) * (dy - 1)) * inv2ss_l2;
+      const uint row = uint(bt_clamp(int(gy0) + dy, 0, H - 1)) * u.width + gx;
+      const float3 v = bt_xyz(src[row]);
+      const float3 m = bt_xyz(mid[row]);
       const bool r0 = (dy <= rs), r1 = (dy >= -rs + 1);
-      for (int dx = -rs; dx <= rs; ++dx) {
-        const float3 p = bt_xyz(src[row + uint(bt_clamp(int(gx) + dx, 0, W - 1))]);
-        const float ndx2 = float(dx * dx) * inv2ss_l2;
-        if (r0) { const float3 d0 = p - c0; const float k0 = exp2(ndy0 - ndx2 - bt_dot(d0, d0) * inv2sr_l2); b0 += p * k0; w0 += k0; }
-        if (r1) { const float3 d1 = p - c1; const float k1 = exp2(ndy1 - ndx2 - bt_dot(d1, d1) * inv2sr_l2); b1 += p * k1; w1 += k1; }
+      if (r0) {
+        const float3 d0 = v - c0;
+        const float k0 = exp2(-float(dy * dy) * inv2ss_l2 - bt_dot(d0, d0) * inv2sr_l2);
+        b0 += m * k0; w0 += k0;
+      }
+      if (r1) {
+        const float3 d1 = v - c1;
+        const float k1 = exp2(-float((dy - 1) * (dy - 1)) * inv2ss_l2 - bt_dot(d1, d1) * inv2sr_l2);
+        b1 += m * k1; w1 += k1;
       }
     }
   }
@@ -710,15 +780,106 @@ extern "C" int bt_hip_launch_local_contrast_f4(
   return int(hipGetLastError());
 }
 
+namespace {
+// WHY: the two-pass range-guided bilateral stages its row ratios in one
+// WHY: work-resolution device plane, the launcher ABI is frozen at
+// WHY: (src, dst, uniforms, stream) by the P28-B kernel probes, and HipEngine
+// WHY: owns one non-blocking stream per engine while portable batch lanes call
+// WHY: the launcher from several host threads at once. A process-global plane
+// WHY: would let one lane's row pass overwrite another lane's ratios, so the
+// WHY: plane is keyed by stream and its own lock serialises that stream's pair.
+// WHY: The TU may only include pointwise_math.hip.h, so the table and its spin
+// WHY: locks use plain statics plus compiler atomics instead of std containers.
+constexpr int kBilatMaxStreams = 32;
+
+struct BilatPlaneSlot {
+  hipStream_t stream = nullptr;
+  float4* ptr = nullptr;
+  size_t bytes = 0;
+  int lock = 0;
+};
+
+BilatPlaneSlot g_bilat_slots[kBilatMaxStreams];
+int g_bilat_table_lock = 0;
+
+void bilat_spin(int* lock) {
+  while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) != 0) {
+    while (__atomic_load_n(lock, __ATOMIC_RELAXED) != 0) {}
+  }
+}
+
+void bilat_spin_release(int* lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); }
+
+// WHY: slots are never recycled, so a returned pointer stays valid after the
+// WHY: table lock is dropped; callers then hold the slot's own lock.
+BilatPlaneSlot* bilat_plane_slot(hipStream_t stream) {
+  bilat_spin(&g_bilat_table_lock);
+  BilatPlaneSlot* free_slot = nullptr;
+  BilatPlaneSlot* found = nullptr;
+  for (int i = 0; i < kBilatMaxStreams; ++i) {
+    if (g_bilat_slots[i].stream == stream) { found = &g_bilat_slots[i]; break; }
+    if (!g_bilat_slots[i].stream && !free_slot) free_slot = &g_bilat_slots[i];
+  }
+  if (!found && free_slot) {
+    free_slot->stream = stream;
+    found = free_slot;
+  }
+  bilat_spin_release(&g_bilat_table_lock);
+  return found;
+}
+
+// WHY: caller holds the slot lock, so this plane is only ever touched by
+// WHY: launches queued on its own stream.
+float4* bilat_mid_plane(BilatPlaneSlot& slot, size_t bytes, hipStream_t stream) {
+  if (slot.bytes >= bytes) return slot.ptr;
+  if (slot.ptr) {
+    // SAFETY: the previous frame's column pass on this stream still reads the
+    // SAFETY: old plane, so the stream is drained before hipFree replaces it.
+    (void)hipStreamSynchronize(stream);
+    (void)hipFree(slot.ptr);
+    slot.ptr = nullptr;
+    slot.bytes = 0;
+  }
+  void* p = nullptr;
+  if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
+  slot.ptr = static_cast<float4*>(p);
+  slot.bytes = bytes;
+  return slot.ptr;
+}
+}  // namespace
+
 extern "C" int bt_hip_launch_bilat_l1_1x2_f4(
     const float4* src, float4* dst, const LocalContrastUniforms* u, hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->width, u->height);
-  // HW: the kernel processes a 1x2 vertical pixel pair per thread, so the grid
-  // HW: carries half the height exactly like the Metal dispatch (h + 1) / 2.
+  // WHY: range-guided separable bilateral = row pass, then column pass that
+  // WHY: gates by the raw column pixel and applies the detail transfer. Two
+  // WHY: 25-tap passes replace the 625-tap joint loop; see the kernel comment.
+  BilatPlaneSlot* slot = bilat_plane_slot(stream);
+  // WHY: more concurrent bilat streams than slots would alias one plane across
+  // WHY: lanes, so the launcher fails loud instead of racing.
+  if (!slot) return int(hipErrorOutOfMemory);
+  bilat_spin(&slot->lock);
+  float4* plane = bilat_mid_plane(*slot, size_t(u->width) * u->height * sizeof(float4), stream);
+  if (!plane) {
+    bilat_spin_release(&slot->lock);
+    return int(hipErrorMemoryAllocation);
+  }
+  LocalContrastUniforms uh = *u;
+  uh.mode = 1u;
+  // HW: the row pass processes a 1x2 horizontal pixel pair per thread, so the
+  // HW: grid carries half the width like the Metal dispatch (w + 1) / 2.
+  hipLaunchKernelGGL(bilat_l1_1x2_f4, bt_hip_grid((u->width + 1u) / 2u, u->height), bt_hip_blocks(),
+                     0, stream, src, src, plane, uh);
+  // HW: the column pass processes a 1x2 vertical pixel pair per thread, so the
+  // HW: grid carries half the height exactly like the Metal dispatch (h + 1) / 2.
+  LocalContrastUniforms uv = *u;
+  uv.mode = 2u;
   hipLaunchKernelGGL(bilat_l1_1x2_f4, bt_hip_grid(u->width, (u->height + 1u) / 2u), bt_hip_blocks(),
-                     0, stream, src, dst, *u);
-  return int(hipGetLastError());
+                     0, stream, src, plane, dst, uv);
+  const int rc = int(hipGetLastError());
+  bilat_spin_release(&slot->lock);
+  return rc;
 }
 
 extern "C" int bt_hip_launch_blurs_censor_f4(
