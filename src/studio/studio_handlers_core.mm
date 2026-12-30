@@ -37,14 +37,15 @@ bt::CullTelemetryInput decisional_telemetry_input_from(const bt::CullResult& r) 
   return in;
 }
 
-/// Deterministic telemetry packet the decisional helper reads (no guessed values).
+/// P29: the compact deterministic telemetry packet the decisional helper reads (no guessed
+/// values). The flat packet drops the provenance prose, the nested wrapper and the thumbnail
+/// box the image tokens already carry, and prints two decimals, so every decision cue
+/// survives at a quarter fewer state tokens (154 -> 114 marked tokens measured). The frame
+/// id stays "frame-0": the helper rejects an image asset no text names.
 std::string decisional_state_json(const bt::CullResult& r, const std::string& frame_id) {
   std::ostringstream os;
-  os << std::fixed << std::setprecision(3);
+  os << std::fixed << std::setprecision(2);
   os << "{\"frame\":\"" << json_escape(frame_id) << "\""
-     << ",\"camera\":\"cull preview (imageio-rgb)\""
-     << ",\"telemetry\":{\"thumb_w\":" << r.thumb_w
-     << ",\"thumb_h\":" << r.thumb_h
      << ",\"raw_sharpness\":" << r.raw_sharpness
      << ",\"focus_sharpness\":" << r.focus_sharpness
      << ",\"face_count\":" << r.face_count
@@ -55,7 +56,7 @@ std::string decisional_state_json(const bt::CullResult& r, const std::string& fr
      << ",\"shadow_clip_pct\":" << r.clip_lo_pct
      << ",\"iso\":" << r.iso
      << ",\"horizon_angle_deg\":" << r.horizon_angle_deg
-     << "}}";
+     << "}";
   return os.str();
 }
 
@@ -94,19 +95,16 @@ bool decisional_request_for(const bt::CullResult& r, const std::string& thumb_b6
   builder.set_fast(fast_long_side);
   builder.set_long_side(int(long_side));
   builder.add_noul("blur",
-                   "Is the photo blurred by camera shake or missed focus? Judge the image itself, "
-                   "not the telemetry.",
-                   "the photo has crisp focus and sharp detail",
-                   "the photo is soft, out of focus, or smeared by motion blur");
-  builder.add_score("keeper", "Rate the photo as a keeper for a client gallery on a 1 to 10 scale.",
-                    {"1 = reject", "2 = poor", "3 = below average", "4 = average", "5 = decent",
-                     "6 = good", "7 = strong", "8 = very good", "9 = excellent",
-                     "10 = portfolio-grade keeper"});
+                   "Blurred by camera shake or missed focus? Judge the image itself, not the telemetry.",
+                   "crisp focus, sharp detail",
+                   "soft, out of focus, or motion blur");
+  builder.add_score("keeper", "Rate the photo as a keeper for a client gallery on a 1-10 scale.",
+                    {"1 reject", "2 poor", "3 below average", "4 average", "5 decent", "6 good",
+                     "7 strong", "8 very good", "9 excellent", "10 keeper"});
   builder.add_noul("underexposed",
-                   "Is the photo underexposed by at least one stop (too dark, shadow detail crushed)?");
-  builder.add_noul("highlights_clipped",
-                   "Are the highlights clipped so that bright detail cannot be recovered?");
-  builder.add_noul("noisy", "Is the photo visibly noisy or grainy from high ISO?");
+                   "Is the photo underexposed by a stop or more (too dark, shadow detail crushed)?");
+  builder.add_noul("highlights_clipped", "Highlights clipped beyond recovery?");
+  builder.add_noul("noisy", "Visibly noisy or grainy from high ISO?");
   if (!builder.ok() || !builder.build(req, err)) {
     if (!builder.error().empty()) err = builder.error();
     return false;
