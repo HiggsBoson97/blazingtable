@@ -6,9 +6,12 @@ NSURLSession transport live against an ephemeral 127.0.0.1 Python HTTP server:
 
   * the POST /v1/decisions body matches the exact TypeSafe Jev schema (model, state,
     typed questions with criteria, optional images map, string fallback for bad state);
-  * the Authorization bearer header is sent when a key is configured and omitted when not;
+  * the Authorization bearer header is sent when a key is configured and omitted when not, and
+    plain http:// reaches the mock server through the POSIX HTTP/1.1 transport (chunked,
+    interim 1xx, EOF-terminated, announcement and streaming caps, timeout, redirect refusal);
   * answers decode into DecisionOutcome (noul / score / choice, probabilities, confidence,
-    calibrated routes, unresolved [0.35, 0.65] noul band, usage tokens, latency_ms);
+    calibrated routes, unresolved [0.35, 0.65] noul band, usage tokens, latency_ms), with
+    score probabilities accepted both as an array and as the "0".."N-1" object key form;
   * HTTP 401/500, malformed JSON, non-finite numbers, out-of-range probabilities, missing
     question ids, oversized bodies, cross-host redirects and timeouts fail loudly;
   * the API key never appears in an error, status_light_json() or last_log();
@@ -215,6 +218,7 @@ def answer_variant(question: str, replacement) -> bytes:
 
 TIMEOUT_DELAY_S = 6.0
 BIG_BODY = b'{"answers":{},"pad":"' + b"x" * (5 * 1024 * 1024) + b'"}'
+CHUNK_SIZE = 97
 
 REQUESTS: list[dict] = []
 LOCK = threading.Lock()
@@ -251,6 +255,32 @@ def response_for(case: str, record: dict):
         return 200, BIG_BODY, 0.0, {}
     if case == "redirect":
         return 302, b"", 0.0, {"Location": f"http://localhost:{PORT}/elsewhere/v1/decisions"}
+    if case == "probs_array":
+        return 200, answer_variant("keeper", {"probabilities": [0.05, 0.14, 0.81]}), 0.0, {}
+    if case == "probs_object":
+        return 200, answer_variant("keeper", {"probabilities": {"0": 0.05, "1": 0.14, "2": 0.81}}), 0.0, {}
+    if case == "obj_missing_key":
+        return 200, answer_variant("keeper", {"probabilities": {"0": 0.05, "2": 0.81}}), 0.0, {}
+    if case == "obj_extra_key":
+        return 200, answer_variant(
+            "keeper", {"probabilities": {"0": 0.05, "1": 0.14, "2": 0.81, "3": 0.0}}), 0.0, {}
+    if case == "obj_gap_key":
+        return 200, answer_variant("keeper", {"probabilities": {"0": 0.05, "1": 0.14, "late": 0.81}}), 0.0, {}
+    if case == "obj_out_of_range":
+        return 200, answer_variant("keeper", {"probabilities": {"0": 0.05, "1": 0.14, "2": 1.4}}), 0.0, {}
+    if case == "obj_text_value":
+        return 200, answer_variant("keeper", {"probabilities": {"0": 0.05, "1": 0.14, "2": "high"}}), 0.0, {}
+    if case == "obj_inf_value":
+        return 200, envelope(OK_ANSWERS).replace(b"[0.05, 0.14, 0.81]",
+                                                 b'{"0": 0.05, "1": 0.14, "2": 1e999}'), 0.0, {}
+    if case == "chunked_ok":
+        return 200, envelope(OK_ANSWERS), 0.0, {"__chunked__": "1"}
+    if case == "interim_ok":
+        return 200, envelope(OK_ANSWERS), 0.0, {"__interim__": "1"}
+    if case == "eof_ok":
+        return 200, envelope(OK_ANSWERS), 0.0, {"__eof__": "1"}
+    if case == "big_chunked":
+        return 200, BIG_BODY, 0.0, {"__chunked__": "1"}
     return 200, envelope(OK_ANSWERS), 0.0, {}
 
 
@@ -271,18 +301,33 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             REQUESTS.append(record)
         status, body, delay, headers = response_for(case, record)
+        chunked = headers.pop("__chunked__", None) is not None
+        interim = headers.pop("__interim__", None) is not None
+        eof_terminated = headers.pop("__eof__", None) is not None
         if delay:
             time.sleep(delay)
         try:
+            if interim:
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
             self.send_response(status)
             for key, value in headers.items():
                 self.send_header(key, value)
-            self.send_header("Content-Length", str(len(body)))
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            elif not eof_terminated:
+                self.send_header("Content-Length", str(len(body)))
             if body:
                 self.send_header("Content-Type", "application/json")
             self.end_headers()
-            if body:
+            if chunked:
+                for start in range(0, len(body), CHUNK_SIZE):
+                    piece = body[start:start + CHUNK_SIZE]
+                    self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+            elif body:
                 self.wfile.write(body)
+            if eof_terminated:
+                self.close_connection = True
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -605,6 +650,12 @@ def test_fail_loud(probe: Path) -> None:
         ("bad_choice_probs", "for option 'none'"),
         ("bad_score_probs", "2 probabilities for 3 options"),
         ("bad_usage", "usage.prompt_tokens is not a finite integer"),
+        ("obj_missing_key", "carries 2 probabilities for 3 options"),
+        ("obj_extra_key", "carries 4 probabilities for 3 options"),
+        ("obj_gap_key", "has no probability keyed '2'"),
+        ("obj_out_of_range", "probability keyed '2' is not a finite number in [0, 1]"),
+        ("obj_text_value", "probability keyed '2' is not a finite number in [0, 1]"),
+        ("obj_inf_value", "probability keyed '2' is not a finite number in [0, 1]"),
     ]
     for case, needle in cases:
         doc = probe_case(probe, case, "infer", jev_env(case))
@@ -639,6 +690,122 @@ def test_fail_loud(probe: Path) -> None:
         check("cross_host_redirect_refused",
               outcome.get("ok") is False and "redirect refused" in (outcome.get("err") or ""),
               f"code={outcome.get('code')} err={outcome.get('err')}")
+
+
+def answers_by_id(doc: dict) -> dict:
+    log = (doc.get("outcome") or {}).get("log") or {}
+    return {a["id"]: a for a in log.get("answers") or []}
+
+
+def test_object_keyed_probabilities(probe: Path) -> None:
+    array_doc = probe_case(probe, "probs_array", "infer", jev_env("probs_array"))
+    object_doc = probe_case(probe, "probs_object", "infer", jev_env("probs_object"))
+    if not (array_doc and object_doc):
+        return
+    array_outcome = array_doc.get("outcome") or {}
+    object_outcome = object_doc.get("outcome") or {}
+    check("object_probs_outcome_ok", object_outcome.get("ok") is True,
+          str(object_outcome.get("err")))
+    keeper = answers_by_id(object_doc).get("keeper") or {}
+    check("object_probs_keeper_probabilities",
+          keeper.get("probabilities") == {"0": 0.05, "1": 0.14, "2": 0.81},
+          json.dumps(keeper.get("probabilities")))
+    check("object_probs_keeper_route",
+          keeper.get("route") == "accept" and keeper.get("reason") == "score_confident",
+          json.dumps(keeper))
+    array_keeper = answers_by_id(array_doc).get("keeper") or {}
+    check("object_probs_match_array_form",
+          array_keeper.get("probabilities") == keeper.get("probabilities"),
+          json.dumps(keeper.get("probabilities")))
+    check("object_probs_full_log_identical",
+          json.dumps(array_outcome.get("log"), sort_keys=True)
+          == json.dumps(object_outcome.get("log"), sort_keys=True),
+          json.dumps(object_outcome.get("log"))[:300])
+    check("object_probs_no_api_key",
+          API_KEY not in json.dumps(object_doc), "token leaked into the object-keyed decode")
+
+
+def test_plain_http_transport(probe: Path) -> None:
+    doc = probe_case(probe, "chunked_ok", "infer", jev_env("chunked_ok"))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        check("plain_http_chunked_ok", outcome.get("ok") is True, str(outcome.get("err")))
+        keeper = answers_by_id(doc).get("keeper") or {}
+        check("plain_http_chunked_probabilities",
+              close((keeper.get("probabilities") or {}).get("2"), 0.81),
+              json.dumps(keeper.get("probabilities")))
+        check("plain_http_chunked_one_request", len(requests_for("chunked_ok")) == 1,
+              str(len(requests_for("chunked_ok"))))
+
+    doc = probe_case(probe, "interim_ok", "infer", jev_env("interim_ok"))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        check("plain_http_interim_100_ignored", outcome.get("ok") is True, str(outcome.get("err")))
+        check("plain_http_interim_answers_present",
+              set(answers_by_id(doc)) == {"sharp", "keeper", "crop"},
+              str(sorted(answers_by_id(doc))))
+
+    doc = probe_case(probe, "eof_ok", "infer", jev_env("eof_ok"))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        check("plain_http_eof_terminated_ok", outcome.get("ok") is True, str(outcome.get("err")))
+        keeper = answers_by_id(doc).get("keeper") or {}
+        check("plain_http_eof_terminated_probabilities",
+              close((keeper.get("probabilities") or {}).get("0"), 0.05),
+              json.dumps(keeper.get("probabilities")))
+
+    doc = probe_case(probe, "big_announced", "infer", jev_env("big"))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        check("plain_http_large_content_length_too_large",
+              outcome.get("ok") is False and "TOO_LARGE" in (outcome.get("err") or ""),
+              f"code={outcome.get('code')} err={(outcome.get('err') or '')[:200]}")
+
+    doc = probe_case(probe, "big_streamed", "infer", jev_env("big_chunked"))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        check("plain_http_chunked_body_cap_too_large",
+              outcome.get("ok") is False and "TOO_LARGE" in (outcome.get("err") or ""),
+              f"code={outcome.get('code')} err={(outcome.get('err') or '')[:200]}")
+
+    doc = probe_case(probe, "plain_timeout", "infer", jev_env("timeout", timeout_ms=300))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        check("plain_http_timeout_code",
+              outcome.get("ok") is False and outcome.get("code") == "DECISION_TIMEOUT"
+              and "timed out after 300 ms" in (outcome.get("err") or ""),
+              f"code={outcome.get('code')} err={outcome.get('err')}")
+
+    doc = probe_case(probe, "redirect_plain", "infer", jev_env("redirect"))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        check("plain_http_cross_host_redirect_refused",
+              outcome.get("ok") is False and "redirect refused" in (outcome.get("err") or ""),
+              f"code={outcome.get('code')} err={outcome.get('err')}")
+        origin = requests_for("redirect")
+        check("plain_http_redirect_bearer_only_to_origin",
+              any(r["authorization"] == f"Bearer {API_KEY}" for r in origin),
+              str([r["authorization"] for r in origin]))
+        check("plain_http_redirect_target_never_called", not requests_for("elsewhere"),
+              str(requests_for("elsewhere")))
+
+    doc = probe_case(probe, "plain_http_401", "infer", jev_env("http401"))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        message = outcome.get("err") or ""
+        check("plain_http_401_passthrough",
+              outcome.get("ok") is False and outcome.get("code") == "DECISION_FAILED"
+              and "HTTP 401" in message and "invalid api key" in message, message[:200])
+        check("plain_http_401_body_token_redacted", API_KEY not in message,
+              "the echoed Authorization header leaked into the error")
+
+    doc = probe_case(probe, "plain_http_500", "infer", jev_env("http500"))
+    if doc:
+        outcome = doc.get("outcome") or {}
+        message = outcome.get("err") or ""
+        check("plain_http_500_passthrough",
+              outcome.get("ok") is False and outcome.get("code") == "DECISION_FAILED"
+              and "HTTP 500" in message and "harness failure" in message, message[:200])
 
 
 def test_scrub_pause_gate(probe: Path) -> None:
@@ -816,6 +983,8 @@ def main() -> int:
             test_authorization_omitted(probe)
             test_review_band(probe)
             test_fail_loud(probe)
+            test_object_keyed_probabilities(probe)
+            test_plain_http_transport(probe)
             test_scrub_pause_gate(probe)
             test_redact_helpers(probe)
             test_backend_alias(probe)

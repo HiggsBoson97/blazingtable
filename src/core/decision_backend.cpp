@@ -358,23 +358,51 @@ bool decode_jev_payload(const JsonVal& root, const DecisionRequest& req,
         return false;
       }
       const JsonVal* probabilities = answer->get("probabilities");
-      if (probabilities == nullptr || !probabilities->is_arr()) {
-        err = "answer '" + label + " has no probabilities array";
+      if (probabilities == nullptr) {
+        err = "answer '" + label + " has no probabilities array or object";
         return false;
       }
-      if (probabilities->arr.size() != question.options.size()) {
-        err = "answer '" + label + " carries " + std::to_string(probabilities->arr.size()) +
-              " probabilities for " + std::to_string(question.options.size()) + " options";
-        return false;
-      }
-      for (size_t level = 0; level < probabilities->arr.size(); ++level) {
-        const JsonVal& item = probabilities->arr[level];
-        if (!item.is_num() || !probability_in_unit_range(item.num)) {
-          err = "answer '" + label + " probability at level " + std::to_string(level) +
-                " is not a finite number in [0, 1]";
+      if (probabilities->is_arr()) {
+        if (probabilities->arr.size() != question.options.size()) {
+          err = "answer '" + label + " carries " + std::to_string(probabilities->arr.size()) +
+                " probabilities for " + std::to_string(question.options.size()) + " options";
           return false;
         }
-        entry.probabilities[level] = item.num;
+        for (size_t level = 0; level < probabilities->arr.size(); ++level) {
+          const JsonVal& item = probabilities->arr[level];
+          if (!item.is_num() || !probability_in_unit_range(item.num)) {
+            err = "answer '" + label + " probability at level " + std::to_string(level) +
+                  " is not a finite number in [0, 1]";
+            return false;
+          }
+          entry.probabilities[level] = item.num;
+        }
+      } else if (probabilities->is_obj()) {
+        // WHY: the live Jev oracle and tools/decide_worker.py key score probabilities by the
+        // WHY: option index as "0".."N-1", so the exact key set is required and no level
+        // WHY: is ever defaulted to zero.
+        if (probabilities->obj.size() != question.options.size()) {
+          err = "answer '" + label + " carries " + std::to_string(probabilities->obj.size()) +
+                " probabilities for " + std::to_string(question.options.size()) + " options";
+          return false;
+        }
+        for (size_t level = 0; level < question.options.size(); ++level) {
+          const std::string key = std::to_string(level);
+          const auto found = probabilities->obj.find(key);
+          if (found == probabilities->obj.end()) {
+            err = "answer '" + label + " has no probability keyed '" + key + "'";
+            return false;
+          }
+          if (!found->second.is_num() || !probability_in_unit_range(found->second.num)) {
+            err = "answer '" + label + " probability keyed '" + key +
+                  "' is not a finite number in [0, 1]";
+            return false;
+          }
+          entry.probabilities[level] = found->second.num;
+        }
+      } else {
+        err = "answer '" + label + " has no probabilities array or object";
+        return false;
       }
       entry.score = score;
       entry.confidence = confidence;
