@@ -76,6 +76,7 @@ PY_SUITES_FAST := \
 	tests/test_p28b_b4a_hip_p0.py \
 	tests/test_p28b_b4b_hip_core.py \
 	tests/test_p28b_b4c_hip_aux.py \
+	tests/test_p28b_b5a_hip_engine.py \
 	tests/test_p28b_b5b_linux_silicon.py
 
 PY_SUITES_AI := \
