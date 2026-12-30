@@ -158,6 +158,22 @@ def read(rel: str) -> str:
 
 # WHY: a minimal C-like scanner blanks comments while keeping line structure, strings and
 # WHY: character literals, so the guard audit reads code and never a comment.
+def session_host_shim() -> str:
+    """#70's non-Apple SessionHost signature, derived from the tracked header at run time.
+
+    WHY: src/studio/session_host.h belongs to #70 and still declares SessionHost(MetalEngine*).
+    WHY: #70 types that handle as bt::ComputeEngine* on non-Apple builds, so the portable CLI
+    WHY: call site (bt::SessionHost server(&engine, ...)) only compiles once that lands. This
+    WHY: untracked scratch header reproduces #70's signature in the remote probe dir so the
+    WHY: coordinated &engine wiring is proven today, with zero tracked shim in the repo.
+    """
+    text = read("src/studio/session_host.h")
+    text = text.replace("class MetalEngine;", "class MetalEngine;\nclass ComputeEngine;")
+    text = text.replace("SessionHost(MetalEngine* engine,", "SessionHost(ComputeEngine* engine,")
+    text = text.replace("MetalEngine* engine_ = nullptr;", "ComputeEngine* engine_ = nullptr;")
+    return text
+
+
 def strip_comments(text: str) -> str:
     out: list[str] = []
     i = 0
@@ -443,12 +459,50 @@ def test_portable_engine_wiring() -> None:
     render_code = strip_comments(read("src/cli/render_cli.mm"))
     render_info, _ = guard_lines(render_code)
     render_non_apple = "\n".join(line for _ln, _a, non, line in render_info if non)
-    check("render_session_host_fails_loud_off_apple",
-          "SESSION_HOST_UNAVAILABLE" in render_non_apple, "SESSION_HOST_UNAVAILABLE")
     check("render_match_solver_drops_metal_handle_off_apple",
           "bt::solve_match_look(match_look_refs, input_path, ml_opts, state, ml_rep)"
           in render_non_apple and "&engine)" not in render_non_apple,
           "match solver call shape")
+    # WHY: the warm-session host is ONE call site for both platforms: it constructs the
+    # WHY: shared CliEngine (MetalEngine on Apple, HipEngine elsewhere) and hands &engine to
+    # WHY: bt::SessionHost, which #70 types as ComputeEngine* off Apple. Neither the host
+    # WHY: branch nor the POSIX self-pipe plumbing may sit behind an Apple-only guard.
+    host_lines = [(lineno, apple, non, line) for lineno, apple, non, line in render_info
+                  if "bt::SessionHost server(&engine" in line
+                  or "bt::cli::CliEngine engine;" in line
+                  or "cli_engine_init(engine, derr)" in line]
+    check("render_session_host_on_shared_path",
+          len(host_lines) >= 3 and all(not apple and not non for _l, apple, non, _t in host_lines),
+          str([(ln, a, n) for ln, a, n, _t in host_lines]))
+    check("render_session_host_passes_shared_engine",
+          "bt::SessionHost server(&engine, &shared_state, &shared_raw_path, &shared_mutex);"
+          in render_code)
+    check("render_no_session_host_fail_loud_stub", "SESSION_HOST_UNAVAILABLE" not in render_code)
+    signal_code = [(lineno, apple, non, line) for lineno, apple, non, line in render_info
+                   if re.search(r"\b(?:g_warm_signal_pipe|g_warm_signal_received|on_warm_signal"
+                                r"|install_warm_signal)\b", line)]
+    check("render_warm_signal_plumbing_on_shared_path",
+          len(signal_code) >= 10 and all(not apple and not non for _l, apple, non, _t in signal_code),
+          f"{len(signal_code)} lines, guarded="
+          f"{[(ln, a, n) for ln, a, n, _t in signal_code if a or n][:4]}")
+    check("render_session_host_start_and_poll_shared",
+          "server.start(serve_session, derr)" in render_code
+          and "server.is_running()" in render_code and "server.stop();" in render_code)
+
+
+def test_session_host_shim() -> None:
+    shim = session_host_shim()
+    check("shim_declares_compute_engine_handle",
+          "SessionHost(ComputeEngine* engine," in shim and "class ComputeEngine;" in shim,
+          shim[:200])
+    check("shim_has_no_metal_engine_handle", "MetalEngine* engine_" not in shim)
+    check("shim_keeps_host_surface",
+          all(token in shim for token in ("bool start(", "void stop()", "bool is_running()")),
+          "SessionHost surface")
+    tracked = read("src/studio/session_host.h")
+    check("tracked_session_host_untouched_by_this_issue",
+          "SessionHost(MetalEngine* engine," in tracked and "ComputeEngine*" not in tracked,
+          "the tracked header still carries #70's pre-merge signature")
 
 
 def test_source_contract() -> None:
@@ -458,6 +512,7 @@ def test_source_contract() -> None:
     test_apple_tokens_guarded()
     test_non_apple_includes_hip()
     test_portable_engine_wiring()
+    test_session_host_shim()
 
 
 # WHY: live Linux checks, syntax-compiling all 9 TUs with g++ 15.2 on the gfx1103 box.
@@ -484,7 +539,9 @@ def compile_flags(strict: bool) -> str:
              "-Wall", "-Wextra", "-Werror=uninitialized"]
     if not strict:
         flags.append("-Wno-unused-parameter")
-    flags += ["-I", "src", "-I", "support", "-I", "third_party/libraw"]
+    # WHY: probe_shim carries the untracked studio/session_host.h with #70's non-Apple
+    # WHY: ComputeEngine* signature, so it must precede -I src.
+    flags += ["-I", "probe_shim", "-I", "src", "-I", "support", "-I", "third_party/libraw"]
     flags += BASE_DEFINES
     return " ".join(flags)
 
@@ -513,8 +570,12 @@ def test_live_linux(host: str) -> None:
         support = staging / "support" / "simd"
         support.mkdir(parents=True)
         (support / "simd.h").write_text(SIMD_STUB, encoding="utf-8")
+        shim = staging / "probe_shim" / "studio"
+        shim.mkdir(parents=True)
+        (shim / "session_host.h").write_text(session_host_shim(), encoding="utf-8")
 
-        proc = ssh(host, f"mkdir -p {REMOTE_DIR}/probe {REMOTE_DIR}/support/simd")
+        proc = ssh(host, f"mkdir -p {REMOTE_DIR}/probe {REMOTE_DIR}/support/simd "
+                         f"{REMOTE_DIR}/probe_shim/studio")
         check("linux_ssh_reachable", proc.returncode == 0, (proc.stderr or b"").decode()[-300:])
         if proc.returncode != 0:
             return
@@ -531,7 +592,7 @@ def test_live_linux(host: str) -> None:
             assert res.returncode == 0, (res.stderr or b"")[-400:]
 
         push(["src"], ROOT)
-        push(["probe", "support"], staging)
+        push(["probe", "support", "probe_shim"], staging)
 
         # WHY: pass 1 is CMake COMMON_FLAGS parity: 0 errors AND 0 warnings per TU.
         proc = ssh(host, f"sh {REMOTE_DIR}/probe/build_parity.sh", timeout=3600)
@@ -559,9 +620,10 @@ def test_live_linux(host: str) -> None:
         # WHY: pass 3 is the preprocessor dependency audit: no Apple header is reachable.
         audit = []
         simd_reach = []
+        shim_reached = []
         for rel in CLI_TUS:
-            cmd = (f"cd {REMOTE_DIR} && g++ -M -x c++ -std=c++20 -I src -I support "
-                   f"-I third_party/libraw {' '.join(BASE_DEFINES)} {rel}")
+            cmd = (f"cd {REMOTE_DIR} && g++ -M -x c++ -std=c++20 -I probe_shim -I src "
+                   f"-I support -I third_party/libraw {' '.join(BASE_DEFINES)} {rel}")
             dep = ssh(host, cmd, timeout=600)
             text = ((dep.stdout or b"") + (dep.stderr or b"")).decode(errors="replace")
             for header in FORBIDDEN_HEADERS:
@@ -571,7 +633,13 @@ def test_live_linux(host: str) -> None:
                 simd_reach.append(rel)
                 if "support/simd/simd.h" not in text:
                     audit.append(f"{rel} -> simd/simd.h resolved outside the portable stub")
+            if "probe_shim/studio/session_host.h" in text:
+                shim_reached.append(rel)
         check("linux_no_apple_headers_reachable", not audit, "; ".join(audit[:5]))
+        # WHY: render_cli.mm must resolve studio/session_host.h through the #70 shim, which is
+        # WHY: what proves the coordinated SessionHost(ComputeEngine*) + &engine wiring.
+        check("linux_render_cli_uses_session_host_shim",
+              shim_reached == ["src/cli/render_cli.mm"], f"shim reached by {shim_reached}")
         check("linux_simd_header_only_the_portable_stub", bool(simd_reach) and not audit,
               f"simd stub reached by {len(simd_reach)} TU(s)")
 

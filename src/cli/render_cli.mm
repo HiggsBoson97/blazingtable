@@ -97,9 +97,11 @@ struct PrewarmGuard {
 
 }  // namespace
 
-#if defined(__APPLE__)
 namespace {
 
+// WHY: the warm-session self-pipe plumbing is plain POSIX (pipe/fcntl/sigaction/poll), not
+// WHY: an Apple API, so it stays compiled on every host: --serve-session runs the same
+// WHY: listener loop over bt::MetalEngine on macOS and bt::HipEngine everywhere else.
 // SAFETY: the warm-session listener is the only resident process and must exit
 // SAFETY: cleanly on SIGTERM/SIGINT, so the socket is unlinked and a stale socket
 // SAFETY: never blocks a respawn. The handler only flips a sig_atomic_t flag and
@@ -129,7 +131,6 @@ bool install_warm_signal(int sig, void (*handler)(int)) {
 }
 
 }  // namespace
-#endif  // __APPLE__ — warm-session self-pipe signal plumbing
 
 namespace bt {
 namespace cli {
@@ -485,17 +486,19 @@ int run_render(int argc, char** argv) {
     // WHY: the warm-session listener is the ONLY resident process Blazingtable
     // WHY: has; there is no separate daemon binary.
     if (!serve_session.empty()) {
-#if defined(__APPLE__)
-      bt::cli::CliEngine eng;
+      // WHY: the resident host runs on whichever engine this build links: CliEngine is
+      // WHY: bt::MetalEngine on macOS and bt::HipEngine everywhere else, and SessionHost
+      // WHY: takes the platform's engine handle, so one call site serves both hosts.
+      bt::cli::CliEngine engine;
       std::string derr;
-      if (!cli_engine_init(eng, derr)) {
+      if (!cli_engine_init(engine, derr)) {
         return fail_fast(kExitBackendUnavailable, kEngineInitFailedCode, derr);
       }
       bt::PipeState shared_state;
       shared_state.enable_fusion = true;
       std::string shared_raw_path;
       std::mutex shared_mutex;
-      bt::SessionHost server(&eng, &shared_state, &shared_raw_path, &shared_mutex);
+      bt::SessionHost server(&engine, &shared_state, &shared_raw_path, &shared_mutex);
       if (::pipe(g_warm_signal_pipe) != 0) {
         return fail_fast(kExitFailure, "SIGNAL_PIPE_FAILED", std::strerror(errno));
       }
@@ -528,16 +531,6 @@ int run_render(int argc, char** argv) {
       g_warm_signal_pipe[0] = -1;
       g_warm_signal_pipe[1] = -1;
       return kExitOk;
-#else
-      // WHY: The resident warm-session host is the Metal engine server (studio/session_host.mm)
-      // WHY: that owns the MTLDevice, the socket, the per-session lock and the worker thread; no
-      // WHY: portable build compiles one. Fail loud here instead of binding a socket that could
-      // WHY: never answer, and keep --session <name> itself working: that side is the plain Unix
-      // WHY: socket client, which every build speaks.
-      return fail_fast(kExitBackendUnavailable, "SESSION_HOST_UNAVAILABLE",
-                       "serving a warm session needs the Apple Metal engine; this build can "
-                       "attach to a warm session with --session but cannot host one");
-#endif
     }
 
     // Pre-init instant subcommands (< 5 ms)
