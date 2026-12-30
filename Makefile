@@ -83,7 +83,8 @@ PY_SUITES_FAST := \
 	tests/test_p29_bilat_perf_parity.py \
 	tests/test_p29_compact_cull_prompt.py \
 	tests/test_p29_zerocopy_libraw.py \
-	tests/test_p29b_cli_decision_backend.py
+	tests/test_p29b_cli_decision_backend.py \
+	tests/test_p29c_bilat_15ms.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \
