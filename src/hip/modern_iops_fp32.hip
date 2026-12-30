@@ -75,18 +75,21 @@ static __device__ inline float3 lin_rec2020_to_srgb_oetf(float3 rgb) {
   const float3 v = bt_clamp(float3(r, g, b), 0.0f, 1.0f);
   const float3 lo = v * 12.92f;
   const float3 hi = bt_splat3(1.055f) * bt_pow(bt_max(v, 1e-7f), bt_splat3(1.0f / 2.4f)) - bt_splat3(0.055f);
-  return float3(v.x <= 0.0031308f ? hi.x : lo.x,
-                v.y <= 0.0031308f ? hi.y : lo.y,
-                v.z <= 0.0031308f ? hi.z : lo.z);
+  // WHY: MSL select(hi, lo, c) == (c ? lo : hi), so the linear segment wins below
+  // WHY: the knee -- identical to apply_oetf() in pointwise_math.hip.h.
+  return float3(v.x <= 0.0031308f ? lo.x : hi.x,
+                v.y <= 0.0031308f ? lo.y : hi.y,
+                v.z <= 0.0031308f ? lo.z : hi.z);
 }
 
 static __device__ inline float3 srgb_oetf_to_lin_rec2020(float3 s) {
   s = bt_clamp(s, 0.0f, 1.0f);
   const float3 lo = s / 12.92f;
   const float3 hi = bt_pow((s + bt_splat3(0.055f)) / bt_splat3(1.055f), bt_splat3(2.4f));
-  const float3 lin = float3(s.x <= 0.04045f ? hi.x : lo.x,
-                            s.y <= 0.04045f ? hi.y : lo.y,
-                            s.z <= 0.04045f ? hi.z : lo.z);
+  // WHY: MSL select(hi, lo, c) == (c ? lo : hi) -- identical to apply_eotf_inv().
+  const float3 lin = float3(s.x <= 0.04045f ? lo.x : hi.x,
+                            s.y <= 0.04045f ? lo.y : hi.y,
+                            s.z <= 0.04045f ? lo.z : hi.z);
   return float3(
       0.6274039f * lin.x + 0.3292830f * lin.y + 0.0433131f * lin.z,
       0.0690973f * lin.x + 0.9195404f * lin.y + 0.0113623f * lin.z,

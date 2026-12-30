@@ -342,6 +342,15 @@ def test_numerics_contract() -> None:
           "0.008856451679f" in hip_text("diff_grading_fp32"))
     check("scopes_hue_targets_preserved",
           "0.0859f" in hip_text("scopes_fp32") and "0.0174532925f" in hip_text("scopes_fp32"))
+    # WHY: MSL select(hi, lo, c) is (c ? lo : hi); the sRGB transfer helpers must
+    # WHY: keep that polarity or the default colorspace-0 LUT3D path inverts.
+    mi_code = strip_comments(mi)
+    check("srgb_transfer_select_polarity_preserved",
+          "v.x <= 0.0031308f ? lo.x : hi.x" in mi_code and
+          "s.x <= 0.04045f ? lo.x : hi.x" in mi_code and
+          "v.x <= 0.0031308f ? hi.x : lo.x" not in mi_code and
+          "s.x <= 0.04045f ? hi.x : lo.x" not in mi_code,
+          "lin_rec2020_to_srgb_oetf / srgb_oetf_to_lin_rec2020 must use lo below the knee")
 
 
 def test_offline() -> None:
@@ -603,6 +612,40 @@ void test_lut3d() {
   }
   emit("lut3d_identity_max_err", double(max_err));
   audit_f4(out, "lut3d");
+}
+
+// WHY: colorspace 0 (sRGB, the Lut3DParams default) is the path that routes through
+// WHY: lin_rec2020_to_srgb_oetf / srgb_oetf_to_lin_rec2020; an identity 3D LUT must
+// WHY: round-trip scene-linear values, which pins the Metal select(hi, lo, c) polarity.
+void test_lut3d_srgb() {
+  const uint N = 17, W = 4, H = 1, NP = W * H;
+  const std::vector<bt_float4> lut = make_identity_lut_centred(N);
+  const float probes[W] = {0.05f, 0.18f, 0.5f, 0.9f};
+  std::vector<bt_float4> h_src(static_cast<size_t>(NP), f4v(0, 0, 0, 1));
+  for (uint x = 0; x < W; ++x) h_src[x] = f4v(probes[x], probes[x], probes[x], 1.0f);
+  const float4* d_src = upload_f4(h_src);
+  float4* d_dst = reinterpret_cast<float4*>(d_new(size_t(NP) * sizeof(bt_float4)));
+  const float* d_mask = reinterpret_cast<const float*>(d_new(size_t(NP) * sizeof(float)));
+  const float4* d_lut = reinterpret_cast<const float4*>(upload_raw(lut.data(),
+                                                   lut.size() * sizeof(bt_float4)));
+  Lut3DUniforms u{};
+  u.width = W; u.height = H; u.colorspace = 0u; u.has_mask = 0u; u.opacity = 1.0f;
+  u.dom_min = f4v(0, 0, 0, 0);
+  u.dom_max = f4v(1, 1, 1, 0);
+  note("lut3d_srgb", bt_hip_launch_lut3d_apply_f4(d_src, d_dst, d_mask, d_lut, N, &u, nullptr));
+  (void)hipDeviceSynchronize();
+  const std::vector<bt_float4> out = download_f4(d_dst, NP);
+  float max_err = 0.0f;
+  for (size_t i = 0; i < out.size(); ++i) {
+    max_err = std::max(max_err, std::fabs(out[i].x - h_src[i].x));
+    max_err = std::max(max_err, std::fabs(out[i].y - h_src[i].y));
+    max_err = std::max(max_err, std::fabs(out[i].z - h_src[i].z));
+  }
+  emit("lut3d_srgb_identity_max_err", double(max_err));
+  emit("lut3d_srgb_0p18", double(out[1].x));
+  emit("lut3d_srgb_0p5", double(out[2].x));
+  emit("lut3d_srgb_0p9", double(out[3].x));
+  audit_f4(out, "lut3d_srgb");
 }
 
 void test_modern_misc() {
@@ -1056,6 +1099,7 @@ int main() {
   fflush(stdout);
 
   test_lut3d();
+  test_lut3d_srgb();
   test_modern_misc();
   test_grain_and_borders();
   test_layer_dag();
@@ -1149,6 +1193,15 @@ def test_live_hip() -> None:
           values.get("lut3d_nan") == "0" and values.get("lut3d_inf") == "0",
           f"err={values.get('lut3d_identity_max_err')} nan={values.get('lut3d_nan')} "
           f"inf={values.get('lut3d_inf')}")
+    check("lut3d_srgb_default_colorspace_identity_exact",
+          float(values.get("lut3d_srgb_identity_max_err", "1")) < 1e-5 and
+          abs(float(values.get("lut3d_srgb_0p18", "1")) - 0.18) < 1e-5 and
+          abs(float(values.get("lut3d_srgb_0p5", "1")) - 0.5) < 1e-5 and
+          abs(float(values.get("lut3d_srgb_0p9", "1")) - 0.9) < 1e-5 and
+          values.get("lut3d_srgb_nan") == "0" and values.get("lut3d_srgb_inf") == "0",
+          f"err={values.get('lut3d_srgb_identity_max_err')} "
+          f"0.18={values.get('lut3d_srgb_0p18')} 0.5={values.get('lut3d_srgb_0p5')} "
+          f"0.9={values.get('lut3d_srgb_0p9')}")
 
     check("borders_enlarge_clean",
           values.get("borders_nan") == "0" and values.get("borders_inf") == "0" and
