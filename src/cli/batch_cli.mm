@@ -21,14 +21,25 @@
 #include "core/raw_loader.h"
 #include "core/sidecar_mode.h"
 #include "core/xmp_sidecar.h"
-#include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/media_export.h"
 #include "silicon/neural_denoise_sr.h"
+
+// WHY: macOS runs the 3-stage ring pipeline on GCD with two lean MetalEngine lanes and reads
+// WHY: peak RSS from the Mach task info. Every other host (portable C++20 + HIP) drives
+// WHY: bt::HipEngine through the same bt::ComputeEngine contract on std::thread lanes and asks
+// WHY: bt::platform for the resident set, so no Apple header is reachable from this TU.
+#if defined(__APPLE__)
+#include "metal/metal_engine.h"
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#else
+#include "hip/hip_engine.h"
+#include "platform/platform_compat.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -40,9 +51,11 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 static double peak_rss_mb() {
+#if defined(__APPLE__)
   mach_task_basic_info info;
   mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
   if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
@@ -50,7 +63,39 @@ static double peak_rss_mb() {
     return double(info.resident_size_max) / (1024.0 * 1024.0);
   }
   return 0.0;
+#else
+  // WHY: bt::platform reads VmRSS from /proc/self/status; 0.0 means the query itself failed,
+  // WHY: which is reported as 0 MB instead of a fabricated number.
+  return bt::platform::current_rss_mb();
+#endif
 }
+
+// WHY: Warm-AI prewarm overlap: on macOS the CoreML load runs on a GCD queue while the engine
+// WHY: initialises and the first RAW decodes, so frames 1..N are warm. The portable backend has
+// WHY: no CoreML residency (BT_COREML_ENABLED=0), so the same handle is an inert no-op there
+// WHY: instead of pretending to warm a model that cannot exist.
+#if defined(__APPLE__)
+struct PrewarmHandle {
+  dispatch_group_t grp = nil;
+
+  void spawn(const bt::cli::AiPrewarmPlan& plan) {
+    grp = dispatch_group_create();
+    bt::cli::AiPrewarmPlan plan_copy = plan;
+    dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      @autoreleasepool { bt::cli::run_ai_prewarm(plan_copy); }
+    });
+  }
+
+  void wait() {
+    if (grp) dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+  }
+};
+#else
+struct PrewarmHandle {
+  void spawn(const bt::cli::AiPrewarmPlan&) {}
+  void wait() {}
+};
+#endif
 
 struct Job {
   int idx = 0;
@@ -96,6 +141,10 @@ struct JobMetric {
 //
 // Keep this in lock-step with metal_engine.mm: any change there must land here.
 // -----------------------------------------------------------------------------
+// WHY: The geometry mirror below predicts the exact ring-slot size the Apple async pipeline hands
+// WHY: MetalEngine::submit_async(). The portable pipeline reads the geometry back from the engine
+// WHY: itself, so it needs no prediction and the two helpers exist on the Apple path only.
+#if defined(__APPLE__)
 static uint32_t resolve_effective_flip_mode(const bt::FlipParams& fp, const bt::RawImageInfo& info) {
   // Mirrors the engine's resolve_effective_flip(): the grade's `flip` op overrides
   // the EXIF/LibRaw orientation; -1 means ORIENTATION_AUTO (follow the file).
@@ -176,6 +225,7 @@ static void expected_export_geometry(const bt::LoadedRaw& raw, const bt::PipeSta
 
   out_w = ow; out_h = oh;
 }
+#endif  // __APPLE__ — Metal ring-slot geometry mirror
 
 struct DecodedItem {
   size_t job_i = 0;
@@ -224,6 +274,7 @@ class ByteBudget {
   std::condition_variable cv_;
 };
 
+#if defined(__APPLE__)
 static size_t estimate_raw_budget_bytes(const std::string& path) {
   std::error_code ec;
   const auto fsz = std::filesystem::file_size(path, ec);
@@ -231,6 +282,7 @@ static size_t estimate_raw_budget_bytes(const std::string& path) {
   // Compressed/uncompressed RAW unpacks ~1.5-2.5x file size in u16; clamp sensibly.
   return std::clamp<size_t>(size_t(fsz) * 2ULL, 16ULL * 1024ULL * 1024ULL, 192ULL * 1024ULL * 1024ULL);
 }
+#endif  // __APPLE__ — ByteBudget reserve estimate of the Metal ring pipeline
 
 static bt::OutputColorSpace resolve_effective_ocs(const bt::PipeState& st) {
   return (st.colorout.display_p3 && st.colorout.color_space == bt::OutputColorSpace::SRGB)
@@ -292,7 +344,7 @@ void batch_usage(FILE* out) {
 }  // namespace
 
 int run_batch(int argc, char** argv) {
-  @autoreleasepool {
+  BT_CLI_SCOPE {
     std::vector<std::string> inputs;
     std::string out_dir;
     std::string ext = "jpg";
@@ -319,7 +371,12 @@ int run_batch(int argc, char** argv) {
       };
       if (a == "--help" || a == "-h") { batch_usage(stdout); return kExitOk; }
       if (a == "--version" || a == "-V") {
+#if defined(__APPLE__)
         std::printf("%s %s (batch)\n", kBinaryName, BLAZINGTABLE_VERSION);
+#else
+        std::printf("%s %s (batch, %s compute, %s decide)\n", kBinaryName, BLAZINGTABLE_VERSION,
+                    kComputeBackendName, kDecisionBackendName);
+#endif
         return kExitOk;
       }
       if (a == "--out-ext") { ext = next("--out-ext"); continue; }
@@ -493,30 +550,36 @@ int run_batch(int argc, char** argv) {
     // Metal init and the first RAW decode, so frames 1..N run warm.
     bt::cli::AiPrewarmPlan prewarm_plan;
     for (const auto& st : parsed_states) prewarm_plan.merge(bt::cli::plan_ai_prewarm(st));
-    dispatch_group_t prewarm_group = dispatch_group_create();
-    if (!prewarm_plan.empty()) {
-      bt::cli::AiPrewarmPlan plan_copy = prewarm_plan;
-      dispatch_group_async(prewarm_group,
-                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                             @autoreleasepool { bt::cli::run_ai_prewarm(plan_copy); }
-                           });
+    PrewarmHandle prewarm;
+    if (!prewarm_plan.empty()) prewarm.spawn(prewarm_plan);
+
+#if !defined(__APPLE__)
+    // WHY: The decode/export ByteBudget only exists in the Apple ring pipeline; the portable path
+    // WHY: has no GPU ring to throttle, so say so instead of pretending the cap was applied.
+    if (budget_mb_override != 0) {
+      std::fprintf(stderr,
+                   "warning[BYTE_BUDGET_UNAVAILABLE]: --budget-mb caps the Apple decode/export "
+                   "ring and is not applied by the portable batch pipeline\n");
     }
+#endif
 
     std::vector<JobMetric> metrics(jobs.size());
     std::atomic<bool> any_model_missing{false};
     const double t_all0 = now_ms();
+#if defined(__APPLE__)
     const std::string metallib = bt::resolve_metallib_path();
+#endif
 
     if (parallel_workers <= 1) {
-      bt::MetalEngine eng;
+      bt::cli::CliEngine eng;
       std::string err;
-      if (!eng.init(metallib, err)) {
-        std::fprintf(stderr, "error[METAL_INIT_FAILED]: %s\n", err.c_str());
+      if (!cli_engine_init(eng, err)) {
+        std::fprintf(stderr, "error[%s]: %s\n", kEngineInitFailedCode, err.c_str());
         return kExitBackendUnavailable;
       }
-      dispatch_group_wait(prewarm_group, DISPATCH_TIME_FOREVER);
+      prewarm.wait();
       for (size_t i = 0; i < jobs.size(); ++i) {
-        @autoreleasepool {
+        BT_CLI_SCOPE {
           const double t0 = now_ms();
           auto& m = metrics[i];
           m.idx = jobs[i].idx;
@@ -562,6 +625,7 @@ int run_batch(int argc, char** argv) {
         }
       }
     } else {
+#if defined(__APPLE__)
       // ======================================================================
       // BYTE-BOUNDED 3-STAGE ASYNC RING-BUFFERED PIPELINE
       //   Stage 1: N CPU GCD RAW decoders -> byte-bounded Shared RAW queue
@@ -669,7 +733,7 @@ int run_batch(int argc, char** argv) {
         });
       }
 
-      dispatch_group_wait(prewarm_group, DISPATCH_TIME_FOREVER);
+      prewarm.wait();
 
       // Optional Stage 2a: single dedicated ANE lane (concurrency=1) for
       // ai_raw_denoise (Ansel). Disabled completely when no job needs Ansel so
@@ -968,6 +1032,92 @@ int run_batch(int argc, char** argv) {
         dispatch_group_wait(ane_group, DISPATCH_TIME_FOREVER);
       }
       dispatch_group_wait(export_group, DISPATCH_TIME_FOREVER);
+
+#else
+      // WHY: portable parallel pipeline (non-Apple). One HIP device serves one command
+      // WHY: stream per engine, so --parallel N runs N worker threads, each owning its own
+      // WHY: bt::HipEngine lane and pulling the next unclaimed job from one atomic counter.
+      // WHY: Decode, render and export all go through the same bt::ComputeEngine and
+      // WHY: media-export surface the single-worker path uses, so the report and the per-job
+      // WHY: metrics keep exactly the same shape whatever N is.
+      prewarm.wait();
+      const size_t n_jobs = jobs.size();
+      const int n_lanes = std::max(1, std::min<int>(parallel_workers, int(n_jobs)));
+      std::atomic<size_t> next_job{0};
+      std::mutex lane_mtx;
+      bool lane_init_failed = false;
+      std::string lane_init_err;
+      {
+        std::vector<std::thread> lanes;
+        lanes.reserve(size_t(n_lanes));
+        for (int lane = 0; lane < n_lanes; ++lane) {
+          lanes.emplace_back([&] {
+            bt::cli::CliEngine eng;
+            std::string lerr;
+            if (!cli_engine_init(eng, lerr)) {
+              std::lock_guard<std::mutex> lk(lane_mtx);
+              lane_init_failed = true;
+              if (lane_init_err.empty()) lane_init_err = lerr;
+              return;
+            }
+            for (;;) {
+              const size_t i = next_job.fetch_add(1);
+              if (i >= n_jobs) return;
+              const double t0 = now_ms();
+              auto& m = metrics[i];
+              m.idx = jobs[i].idx;
+              m.wf_idx = jobs[i].wf_idx;
+              std::string jerr;
+              if (!eng.load_raw(jobs[i].raw_path, jerr)) {
+                std::fprintf(stderr, "error[IMAGE_LOAD_FAILED] %s: %s\n", jobs[i].raw_path.c_str(),
+                             jerr.c_str());
+                m.total_ms = now_ms() - t0;
+                continue;
+              }
+              m.load_ms = eng.raw_info().load_ms;
+              bt::PipeStats st;
+              if (!eng.process(parsed_states[i], vp_w, vp_h, is16, st, jerr)) {
+                if (jerr.find("[MODEL_NOT_INSTALLED]") != std::string::npos) {
+                  any_model_missing = true;
+                  std::fprintf(stderr, "error[MODEL_NOT_INSTALLED] %s: %s\n",
+                               jobs[i].raw_path.c_str(), jerr.c_str());
+                } else {
+                  std::fprintf(stderr, "error[RENDER_FAILED] %s: %s\n", jobs[i].raw_path.c_str(),
+                               jerr.c_str());
+                }
+                m.total_ms = now_ms() - t0;
+                continue;
+              }
+              m.gpu_ms = st.gpu_ms;
+              m.pipe_ms = st.wall_ms;
+              m.dispatches = st.dispatch_count;
+              if (do_export) {
+                const bt::OutputColorSpace effective_ocs = resolve_effective_ocs(parsed_states[i]);
+                const bt::ExportMetadata meta = make_batch_export_meta(eng.raw_info());
+                if (!bt::export_image_media_engine(jobs[i].out_path, fmt, eng.output_pixels(),
+                                                   eng.output_width(), eng.output_height(),
+                                                   effective_ocs, float(quality) / 100.0f,
+                                                   m.export_ms, jerr,
+                                                   parsed_states[i].colorout.icc_file,
+                                                   parsed_states[i].colorout.intent, &meta)) {
+                  std::fprintf(stderr, "error[EXPORT_FAILED] %s: %s\n", jobs[i].out_path.c_str(),
+                               jerr.c_str());
+                  m.total_ms = now_ms() - t0;
+                  continue;
+                }
+              }
+              m.total_ms = now_ms() - t0;
+              m.ok = true;
+            }
+          });
+        }
+        for (auto& t : lanes) t.join();
+      }
+      if (lane_init_failed) {
+        std::fprintf(stderr, "error[%s]: %s\n", kEngineInitFailedCode, lane_init_err.c_str());
+        return kExitBackendUnavailable;
+      }
+#endif
     }
 
     const double wall_total_ms = now_ms() - t_all0;
@@ -998,12 +1148,18 @@ int run_batch(int argc, char** argv) {
         "{\n"
         "  \"photos_ok\": %d, \"photos_total\": %zu, \"workers\": %d, \"export_ext\": \"%s\",\n"
         "  \"sidecar_mode\": \"%s\",\n"
+#if !defined(__APPLE__)
+        "  \"compute_backend\": \"%s\", \"decide_backend\": \"%s\",\n"
+#endif
         "  \"wall_total_ms\": %.1f, \"wall_total_s\": %.3f, \"amortized_ms_per_photo\": %.2f, \"photos_per_sec\": %.2f,\n"
         "  \"avg_load_ms\": %.2f, \"avg_gpu_ms\": %.2f, \"avg_pipe_ms\": %.2f, \"avg_export_ms\": %.2f,\n"
         "  \"peak_rss_mb\": %.1f,\n"
         "  \"ai_cache\": %s,\n"
         "  \"workflows\": [\n",
         ok_cnt, jobs.size(), parallel_workers, ext.c_str(), bt::sidecar_mode_name(sidecar_mode),
+#if !defined(__APPLE__)
+        kComputeBackendName, kDecisionBackendName,
+#endif
         wall_total_ms, wall_total_ms / 1000.0,
         ok_cnt ? wall_total_ms / ok_cnt : 0.0, photos_per_sec,
         ok_cnt ? sum_load / ok_cnt : 0.0, ok_cnt ? sum_gpu / ok_cnt : 0.0,

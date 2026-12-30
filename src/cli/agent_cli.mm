@@ -26,7 +26,12 @@
 #include <string>
 #include <unistd.h>
 
+// WHY: The Studio Kernel is a PIMPL C++ surface, so this adapter needs no Apple framework:
+// WHY: macOS keeps the Foundation umbrella it has always pulled in, every other host compiles
+// WHY: the identical file as plain C++20.
+#if defined(__APPLE__)
 #include <Foundation/Foundation.h>
+#endif
 
 namespace {
 
@@ -113,7 +118,7 @@ namespace bt {
 namespace cli {
 
 int run_agent(int argc, char** argv) {
-  @autoreleasepool {
+  BT_CLI_SCOPE {
     std::string store = "./studio-store";
     std::string metallib;
     std::string session;
@@ -137,7 +142,12 @@ int run_agent(int argc, char** argv) {
         return std::string(argv[++i]);
       };
       if (a == "--version" || a == "-V") {
+#if defined(__APPLE__)
         std::printf("%s %s (Studio Kernel)\n", kBinaryName, BLAZINGTABLE_VERSION);
+#else
+        std::printf("%s %s (Studio Kernel, %s compute, %s decide)\n", kBinaryName,
+                    BLAZINGTABLE_VERSION, kComputeBackendName, kDecisionBackendName);
+#endif
         return kExitOk;
       }
       if (a == "--help" || a == "-h") { usage(stdout); return kExitOk; }

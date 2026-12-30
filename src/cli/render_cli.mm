@@ -21,7 +21,6 @@
 #include "core/scene_intel.h"
 #include "core/sidecar_mode.h"
 #include "core/xmp_sidecar.h"
-#include "metal/metal_engine.h"
 #include "silicon/ai_residency.h"
 #include "silicon/ane_engine.h"
 #include "silicon/media_export.h"
@@ -30,8 +29,19 @@
 #include "silicon/neural_denoise_sr.h"
 #include "studio/grade_graph.h"
 #include "studio/session_host.h"
+
+// WHY: macOS runs the compute stage through MetalEngine and overlaps CoreML prewarm on a
+// WHY: GCD queue. Every other host (portable C++20 + HIP) drives bt::HipEngine through the
+// WHY: same bt::ComputeEngine contract and has no CoreML residency to overlap.
+#if defined(__APPLE__)
+#include "metal/metal_engine.h"
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
+#else
+#include "hip/hip_engine.h"
+#include "platform/platform_compat.h"
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -63,6 +73,7 @@ static int32_t parse_icc_intent(const std::string& s) {
   return 0;  // PERCEPTUAL
 }
 
+#if defined(__APPLE__)
 struct PrewarmGuard {
   dispatch_group_t grp = nil;
   bool active = false;
@@ -76,11 +87,21 @@ struct PrewarmGuard {
 
   ~PrewarmGuard() { wait(); }
 };
+#else
+// WHY: CoreML residency does not exist on the portable backend (BT_COREML_ENABLED=0), so
+// WHY: there is no asynchronous model load to wait for and no group to join.
+struct PrewarmGuard {
+  void wait() {}
+};
+#endif
 
 }  // namespace
 
 namespace {
 
+// WHY: the warm-session self-pipe plumbing is plain POSIX (pipe/fcntl/sigaction/poll), not
+// WHY: an Apple API, so it stays compiled on every host: --serve-session runs the same
+// WHY: listener loop over bt::MetalEngine on macOS and bt::HipEngine everywhere else.
 // SAFETY: the warm-session listener is the only resident process and must exit
 // SAFETY: cleanly on SIGTERM/SIGINT, so the socket is unlinked and a stale socket
 // SAFETY: never blocks a respawn. The handler only flips a sig_atomic_t flag and
@@ -116,7 +137,7 @@ namespace cli {
 
 int run_render(int argc, char** argv) {
   const double t_boot = now_ms();
-  @autoreleasepool {
+  BT_CLI_SCOPE {
     if (argc < 2) { print_usage(); return 1; }
 
     std::vector<std::string> pos;
@@ -212,7 +233,12 @@ int run_render(int argc, char** argv) {
       };
 
       if (a == "--version" || a == "-v") {
+#if defined(__APPLE__)
         std::printf("%s %s (Apple Silicon Metal 4 FP32)\n", kBinaryName, BLAZINGTABLE_VERSION);
+#else
+        std::printf("%s %s (portable C++20, %s compute, %s decide)\n", kBinaryName,
+                    BLAZINGTABLE_VERSION, kComputeBackendName, kDecisionBackendName);
+#endif
         return kExitOk;
       } else if (a == "--help" || a == "-h") {
         if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -460,16 +486,19 @@ int run_render(int argc, char** argv) {
     // WHY: the warm-session listener is the ONLY resident process Blazingtable
     // WHY: has; there is no separate daemon binary.
     if (!serve_session.empty()) {
-      bt::MetalEngine eng;
+      // WHY: the resident host runs on whichever engine this build links: CliEngine is
+      // WHY: bt::MetalEngine on macOS and bt::HipEngine everywhere else, and SessionHost
+      // WHY: takes the platform's engine handle, so one call site serves both hosts.
+      bt::cli::CliEngine engine;
       std::string derr;
-      if (!eng.init(bt::resolve_metallib_path(), derr)) {
-        return fail_fast(kExitBackendUnavailable, "METAL_INIT_FAILED", derr);
+      if (!cli_engine_init(engine, derr)) {
+        return fail_fast(kExitBackendUnavailable, kEngineInitFailedCode, derr);
       }
       bt::PipeState shared_state;
       shared_state.enable_fusion = true;
       std::string shared_raw_path;
       std::mutex shared_mutex;
-      bt::SessionHost server(&eng, &shared_state, &shared_raw_path, &shared_mutex);
+      bt::SessionHost server(&engine, &shared_state, &shared_raw_path, &shared_mutex);
       if (::pipe(g_warm_signal_pipe) != 0) {
         return fail_fast(kExitFailure, "SIGNAL_PIPE_FAILED", std::strerror(errno));
       }
@@ -779,6 +808,7 @@ int run_render(int argc, char** argv) {
         plan.masks.push_back(std::move(sub));
       }
 
+#if defined(__APPLE__)
       if (!plan.empty()) {
         prewarm_guard.grp = dispatch_group_create();
         prewarm_guard.active = true;
@@ -790,13 +820,19 @@ int run_render(int argc, char** argv) {
           }
         });
       }
+#else
+      // WHY: The portable backend has no CoreML residency (BT_COREML_ENABLED=0), so an AI op
+      // WHY: is refused by the engine itself instead of being pre-warmed behind the render.
+      (void)plan;
+#endif
     }
 
-    // Initialize Metal 4 FP32 Engine ONCE across the entire batch!
-    bt::MetalEngine engine;
+    // WHY: Initialize the compute engine ONCE across the entire batch: Metal 4 FP32 on Apple,
+    // WHY: bt::HipEngine on every other host, both behind the same bt::ComputeEngine contract.
+    bt::cli::CliEngine engine;
     std::string err;
-    if (!engine.init(bt::resolve_metallib_path(), err))
-      return fail_fast(kExitBackendUnavailable, "METAL_INIT_FAILED", err);
+    if (!cli_engine_init(engine, err))
+      return fail_fast(kExitBackendUnavailable, kEngineInitFailedCode, err);
 
     std::vector<std::string> batch_jsons;
     for (const auto& input_path : inputs) {
@@ -888,7 +924,15 @@ int run_render(int argc, char** argv) {
         if (!ml_opts.group_normalize && !ml_opts.group_tone && !ml_opts.group_color) {
           return fail_fast(kExitUsage, "INVALID_ARG", "--match-groups must include at least one of normalize,tone,color");
         }
+#if defined(__APPLE__)
         if (!bt::solve_match_look(match_look_refs, input_path, ml_opts, state, ml_rep, &engine)) {
+#else
+        // WHY: core/scene_intel.h declares the solver against the Metal engine handle: only the
+        // WHY: Apple solver renders candidate looks on a real engine, while the portable entry
+        // WHY: point refuses loud with MATCH_SOLVER_UNSUPPORTED_ON_LINUX, so the CLI never hands
+        // WHY: it an engine handle it does not take.
+        if (!bt::solve_match_look(match_look_refs, input_path, ml_opts, state, ml_rep)) {
+#endif
           return fail_fast(kExitGradeRejected, "MATCH_LOOK_FAILED", ml_rep.error);
         }
       } else if (auto_grade) {
@@ -1107,6 +1151,10 @@ int run_render(int argc, char** argv) {
            << ",\"backend\":\"" << bt::raw_backend_json_name(engine.raw_diagnostic().backend) << "\""
            << ",\"compression\":" << engine.raw_diagnostic().compression
            << ",\"fp32_pipeline\":true"
+#if !defined(__APPLE__)
+           // WHY: Diagnostics name the backend this binary was built into (METAL/HIP/CPU).
+           << ",\"compute_backend\":\"" << kComputeBackendName << "\""
+#endif
            << ",\"geometry\":{\"raw_width\":" << info.raw_width << ",\"raw_height\":" << info.raw_height
            << ",\"raw_crop_left\":" << info.crop_left << ",\"raw_crop_top\":" << info.crop_top
            << ",\"rawprepare_width\":" << info.rawprepare_width << ",\"rawprepare_height\":" << info.rawprepare_height

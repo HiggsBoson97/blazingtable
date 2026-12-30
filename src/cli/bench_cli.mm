@@ -12,9 +12,19 @@
 
 #include "core/btgrade_codec.h"
 #include "core/raw_loader.h"
-#include "metal/metal_engine.h"
 #include "silicon/media_export.h"
+
+// WHY: macOS benchmarks the Apple Silicon Metal 4 path. Every other host measures the same
+// WHY: stages through bt::HipEngine behind the identical bt::ComputeEngine contract, so the
+// WHY: report shape and the honest per-stage numbers are the same on both.
+#if defined(__APPLE__)
+#include "metal/metal_engine.h"
 #import <Foundation/Foundation.h>
+#else
+#include "hip/hip_engine.h"
+#include "platform/platform_compat.h"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -36,7 +46,7 @@ struct ScrubResult {
   double peak_rss_mb = 0;
 };
 
-static ScrubResult run_scrub(bt::MetalEngine& eng,
+static ScrubResult run_scrub(bt::cli::CliEngine& eng,
                              bt::PipeState state,
                              uint32_t vp_w,
                              uint32_t vp_h,
@@ -112,7 +122,7 @@ void bench_usage(FILE* out) {
 }  // namespace
 
 int run_bench(int argc, char** argv) {
-  @autoreleasepool {
+  BT_CLI_SCOPE {
     std::string raw_path;
     std::string grade_path;
     std::string out_dir = std::filesystem::temp_directory_path().string();
@@ -130,7 +140,12 @@ int run_bench(int argc, char** argv) {
       };
       if (a == "--help" || a == "-h") { bench_usage(stdout); return kExitOk; }
       if (a == "--version" || a == "-V") {
+#if defined(__APPLE__)
         std::printf("%s %s (bench)\n", kBinaryName, BLAZINGTABLE_VERSION);
+#else
+        std::printf("%s %s (bench, %s compute, %s decide)\n", kBinaryName, BLAZINGTABLE_VERSION,
+                    kComputeBackendName, kDecisionBackendName);
+#endif
         return kExitOk;
       }
       if (a == "--frames") { frames = std::max(1, std::atoi(next("--frames"))); continue; }
@@ -159,10 +174,10 @@ int run_bench(int argc, char** argv) {
     const double t_boot = now_ms();
     StdoutJsonGuard json_guard(json_only);
 
-    bt::MetalEngine eng;
+    bt::cli::CliEngine eng;
     std::string err;
-    if (!eng.init(bt::resolve_metallib_path(), err)) {
-      std::fprintf(stderr, "error[METAL_INIT_FAILED]: %s\n", err.c_str());
+    if (!cli_engine_init(eng, err)) {
+      std::fprintf(stderr, "error[%s]: %s\n", kEngineInitFailedCode, err.c_str());
       return kExitBackendUnavailable;
     }
     const double cold_init_ms = now_ms() - t_boot;
@@ -217,6 +232,9 @@ int run_bench(int argc, char** argv) {
     json_guard.restore();
     std::printf(
         "{\n"
+#if !defined(__APPLE__)
+        "  \"compute_backend\": \"%s\", \"decide_backend\": \"%s\",\n"
+#endif
         "  \"cold_init_ms\": %.2f,\n"
         "  \"raw_load_ms\": %.2f,\n"
         "  \"cold_to_first_frame_ms\": %.2f,\n"
@@ -228,6 +246,9 @@ int run_bench(int argc, char** argv) {
         "  \"ane_coreml\": {\"used_ane\": %s, \"ane_ms\": %.2f, \"frame_with_ane_ms\": %.2f},\n"
         "  \"peak_rss_mb\": %.1f\n"
         "}\n",
+#if !defined(__APPLE__)
+        kComputeBackendName, kDecisionBackendName,
+#endif
         cold_init_ms, eng.raw_info().load_ms,
         cold_init_ms + eng.raw_info().load_ms + vp_mbp_fused.first_frame_ms,
         vp_mbp_fused.first_frame_ms, vp_mbp_fused.p50_ms, vp_mbp_fused.p95_ms, vp_mbp_fused.p99_ms,
