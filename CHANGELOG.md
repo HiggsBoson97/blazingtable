@@ -5,7 +5,8 @@ every line traces to a commit on the release branch.
 
 ## v0.9.8 — 2026-12-30
 
-The release wraps the 5 merged PRs since `v0.9.7`.
+The release wraps the 5 merged PRs since `v0.9.7` plus the P23 stress-probe fix bundled in this
+release PR.
 
 ### Added and changed
 
@@ -17,6 +18,12 @@ The release wraps the 5 merged PRs since `v0.9.7`.
   `make_decision_backend()`** (`3f4bddc`, PR #79).
 - **P29-C — fused tiled 24 MP `bilat`, HIP stream-slot/stats and Linux `no_prefetch` cleanup**
   (`e55bfb0`, PR #82).
+
+### Stability
+
+- **P23 engine-lock stress probe** — lease lifecycle churn against `infer()`/`batch_infer()` in
+  `tests/test_p23_batch_and_engine_lock.py` with strict attempt-answer checks (closes #83,
+  `20/20` consecutive runs and `5/5` under full CPU load).
 
 ### Version parity
 

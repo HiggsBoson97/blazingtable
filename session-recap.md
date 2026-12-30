@@ -10,16 +10,15 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.8)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `issue-84` (built on `main @ e55bfb0`), the
-  `v0.9.8` release prep — version parity, `CHANGELOG.md`, Formula URL, package and clean-room
-  verification. No git tag is created here: tagging plus the Homebrew `sha256` pin follow the merge of
-  `integ-v098` into `main`. Prior package `integ-p29c` (Issues `#80`, `#81`) is unchanged below.
+- **Branch/worktree for this package:** `integ-v098` (built on `main @ e55bfb0`), bundling
+  `issue-83` (`test_p23` stress-probe lease fix) and `issue-84` (`v0.9.8` release prep — version
+  parity, `CHANGELOG.md`, Formula URL, package and clean-room verification). No git tag is created
+  here: tagging plus the Homebrew `sha256` pin follow the merge of `integ-v098` into `main`.
 - **Earlier package:** `integ-p29c` (closes `#80`, `#81`), P29-C fused tiled 24 MP bilateral and HIP
   stream-slot/stats cleanup, stacked on `integ-p29a` (`#73`–`#75`), `integ-p29b` (`#77`, `#78`),
   `integ-p28b` (`#62`–`#71`) and `issue-60` (`#61`), all unchanged below.
 
-
-## v0.9.8 Release Prep (`issue-84`, base `main @ e55bfb0`)
+## v0.9.8 Release Prep & Stability (`integ-v098`, base `main @ e55bfb0`)
 
 - **Version parity `0.9.7 -> 0.9.8`:** `CMakeLists.txt`, `src/core/version.h`,
   `skills/blazingtable/SKILL.md`, `README.md` (engine-version line now summarizes P28-A/B + P29-A/B/C;
@@ -29,9 +28,12 @@ Updated at the end of every merged package. It is the one file a new agent reads
   (probe-compile `-DBLAZINGTABLE_VERSION` literal only, no logic or tolerance touched).
 - **`CHANGELOG.md`:** prepends `## v0.9.8 — 2026-12-30`, documenting only the 5 verified merged PRs
   since `v0.9.7` (`#61` P28-A, `#72` P28-B, `#76` P29-A, `#79` P29-B, `#82` P29-C).
-- **No tag in this branch:** tagging and the Homebrew `sha256` pin follow the merge of `integ-v098`
-  to `main`. `tests/test_p23_batch_and_engine_lock.py` is untouched (its stress-flake fix is the
-  sibling slice of the same PR).
+- **Bundled stability fix (`issue-83`, closes `#83`):** `tests/test_p23_batch_and_engine_lock.py`
+  now leases lifecycle churn (`start`/`stop`/`infer`/`batch_infer`) under a mutex/cv matching the
+  `shoot.cull` pattern, with strict `stress_every_infer_attempt_answered` and
+  `stress_every_batch_attempt_answered` assertions (`20/20` consecutive runs PASS, `5/5` under full
+  CPU load). No git tag is created in this branch: tagging and the Homebrew `sha256` pin follow the
+  merge of `integ-v098` to `main`.
 - **Verification:** `make build NATIVE=OFF`, `make package`, `make check-fast NATIVE=OFF` and
   `make audit` pass (61/61 `PY_SUITES_FAST`, `REPO_PARITY failures=0`, 0 forbidden libs, 0 tracked
   absolute paths, `bench-smoke` PASS: render 46.9 ms, replay 44.1 ms, scrub p50 2.20 ms, export
