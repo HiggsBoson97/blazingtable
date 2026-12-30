@@ -21,8 +21,9 @@ endif()
 # byte what every previous release produced; each other variant is one -D flag away:
 #   Apple GUI+CLI : (default) BT_COMPUTE_BACKEND=METAL BT_BUILD_GUI=ON
 #   Apple CLI     : -DBT_BUILD_GUI=OFF
-#   AMD GUI+CLI   : -DBT_COMPUTE_BACKEND=HIP -DBT_DECISION_BACKEND=LOCAL_HIP
-#   AMD CLI       : -DBT_COMPUTE_BACKEND=HIP -DBT_DECISION_BACKEND=LOCAL_HIP -DBT_BUILD_GUI=OFF
+#   AMD GUI+CLI   : -DBT_COMPUTE_BACKEND=HIP -DBT_DECISION_BACKEND=LOCAL_HIP -DBT_ENABLE_COREML=OFF
+#   AMD CLI       : -DBT_COMPUTE_BACKEND=HIP -DBT_DECISION_BACKEND=LOCAL_HIP -DBT_ENABLE_COREML=OFF -DBT_BUILD_GUI=OFF
+#   Linux CLI     : -DBT_COMPUTE_BACKEND=CPU -DBT_DECISION_BACKEND=JEV_HTTP -DBT_ENABLE_COREML=OFF -DBT_BUILD_GUI=OFF
 set(BT_COMPUTE_BACKEND "METAL" CACHE STRING "Compute backend: METAL | HIP | CPU")
 set_property(CACHE BT_COMPUTE_BACKEND PROPERTY STRINGS METAL HIP CPU)
 set(BT_DECISION_BACKEND "MLX" CACHE STRING "Decisional backend: MLX | JEV_HTTP | LOCAL_HIP")
@@ -257,11 +258,30 @@ add_custom_command(
 add_custom_target(metal_shaders ALL DEPENDS ${METAL_LIB})
 endif()
 
+# P28-B2: the 5 core I/O + colour/intel TUs are Apple Objective-C++ on macOS and portable
+# C++20 everywhere else (vendored static LibRaw + zlib + libjpeg-turbo, zero Apple framework).
+if(APPLE)
+  set(BT_P28B2_IO_SOURCES
+    src/core/raw_loader.mm
+    src/core/raster_mask_loader.mm
+    src/core/scene_intel.mm
+    src/silicon/media_export.mm
+    src/silicon/icc_softproof.mm
+  )
+else()
+  set(BT_P28B2_IO_SOURCES
+    src/core/raw_loader_linux.cpp
+    src/core/raster_mask_loader_linux.cpp
+    src/core/scene_intel_linux.cpp
+    src/silicon/media_export_linux.cpp
+    src/silicon/icc_softproof_linux.cpp
+  )
+endif()
+
 # Core engine static library
 add_library(blazingtable_core STATIC
-  src/core/raw_loader.mm
+  ${BT_P28B2_IO_SOURCES}
   src/core/camera_profiles.cpp
-  src/core/raster_mask_loader.mm
   src/core/dng_color.cpp
   src/core/module_catalog.cpp            # P20 W2: canonical registry entry point
   src/core/module_catalog_ops.cpp        # P20 W2: canonical OpSpec table + per-op param helpers
@@ -276,7 +296,6 @@ add_library(blazingtable_core STATIC
   src/core/json.h
   src/core/lut_loader.cpp
   src/studio/session_host.mm
-  src/core/scene_intel.mm
   # P18 Track A — cross-photo sensor dust radar
   src/core/dust_radar.mm
   # P21 — decisional cull policy, crop/style library, portable .xmp subset + sidecar selector
@@ -320,8 +339,6 @@ add_library(blazingtable_core STATIC
   src/silicon/sam31_mask_engine.mm
   src/silicon/model_manager.mm
   src/silicon/neural_denoise_sr.mm
-  src/silicon/media_export.mm
-  src/silicon/icc_softproof.mm
   # P21 — hs-decide-1-flash MLX Q8 decisional client (resident tools/decide_worker.py helper)
   src/silicon/decisional_engine.mm
   # P28-A — macOS NSURLSession transport for the BYOK Jev POST /v1/decisions backend
@@ -349,6 +366,13 @@ set_source_files_properties(
   src/silicon/neural_denoise_sr.mm
   src/silicon/icc_softproof.mm
   src/silicon/feature_cache.mm
+  # P28-B2 portable Linux I/O + colour/intel TUs: sample -> float mapping, PNG/JPEG sample
+  # packing and the DNG colour fold all stay IEEE-754 exact.
+  src/core/raw_loader_linux.cpp
+  src/core/raster_mask_loader_linux.cpp
+  src/core/scene_intel_linux.cpp
+  src/silicon/media_export_linux.cpp
+  src/silicon/icc_softproof_linux.cpp
   PROPERTIES COMPILE_OPTIONS "-fno-fast-math"
 )
 # P19 Track C: the inverse-grade solver owns Metal dispatch, so this TU is Objective-C++.

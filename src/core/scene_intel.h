@@ -20,8 +20,9 @@ struct CullResult {
   double cpu_ms = 0.0;  // per-item CLOCK_THREAD_CPUTIME_ID (never the batch wall time)
   double wall_ms = 0.0; // per-item elapsed wall time
   std::string burst_id; // burst grouping (>= 2.0 s gap starts a new burst)
-  // Preview decode backend: "imageio-rgb" (Media Engine / ImageIO thumbnail,
-  // the only path culling uses) or "failed" when no preview could be decoded.
+  /// Preview decode backend. macOS: "imageio-rgb" (Media Engine / ImageIO thumbnail, the
+  /// only path culling uses). Linux (P28-B2): "libraw-thumb" for a RAW's embedded preview
+  /// and "turbojpeg-jpeg" for a plain JPEG. "failed" when no preview could be decoded.
   std::string backend = "failed";
 
   // Focus & Vision ANE Face/Eye telemetry
@@ -93,7 +94,16 @@ class MetalEngine;
 class MetalEngine;
 #endif
 
-// Parallel Apple Silicon shoot culling (embedded previews + Vision ANE eye/face + focus + 256-bin histogram).
+/// P28-B2 Linux/portable cull (scene_intel_linux.cpp): the same parallel decode, burst
+/// grouping, Laplacian focus, 256-bin histogram, dHash and composite score, driven by
+/// the LibRaw preview instead of ImageIO. The Vision-only fields (`face_count`,
+/// `eyes_open`, `eyes_detected_count`, `eyes_closed_count`, `eye_closed_confidence`,
+/// `min_eye_aspect_ratio`, `has_subject_box`, `horizon_angle_deg`) stay at their
+/// unknown sentinels — no Linux face/eye/horizon model exists, so none are invented.
+/// `solve_match_look` / `solve_auto_grade` need the GPU inverse-grade solver and fail
+/// loud on Linux until the HIP engine lands.
+///
+/// Parallel Apple Silicon shoot culling (embedded previews + Vision ANE eye/face + focus + 256-bin histogram).
 /// Decodes each frame once, fills `burst_id` from capture timestamps and returns the
 /// results ranked by `cull_score` (descending).
 std::vector<CullResult> cull_images(const std::vector<std::string>& paths, double& out_total_ms);
