@@ -535,9 +535,7 @@ int run_batch(int argc, char** argv) {
     long long ai_cache_mb = -1;      // < 0 = keep the Warm-AI default budget
     long long ai_idle_sec = -1;      // < 0 = keep the Warm-AI default idle TTL
     size_t budget_mb_override = 0;   // 0 = default 384/512 MiB ByteBudget caps
-#if defined(__APPLE__)
-    bool no_prefetch = false;        // --no-prefetch: A/B the SSD read-ahead off
-#endif
+    [[maybe_unused]] bool no_prefetch = false;  // --no-prefetch: A/B the SSD read-ahead off
 
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
@@ -619,12 +617,7 @@ int run_batch(int argc, char** argv) {
         continue;
       }
       if (a == "--no-grade-autoload") { autoload = false; continue; }
-      if (a == "--no-prefetch") {
-#if defined(__APPLE__)
-        no_prefetch = true;
-#endif
-        continue;
-      }
+      if (a == "--no-prefetch") { no_prefetch = true; continue; }
       if (a == "--sidecar") {
         const char* v = next("--sidecar");
         if (!bt::parse_sidecar_mode(v, sidecar_mode)) {
