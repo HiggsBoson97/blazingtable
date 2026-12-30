@@ -338,7 +338,7 @@ class P29Bilateral(unittest.TestCase):
         if not self.cli_ok:
             self.skipTest("blazingtable binary not built")
         p = dict(zip(("sigma_s", "sigma_r", "detail", "midtone", "mode"), PARAM_SETS["torture"]))
-        for width in (1, 2, 3, 17, 333):
+        for width in (1, 2, 3, 5, 17, 333):
             dst = self.td / f"p29_odd_{width}.png"
             spec = dst.with_suffix(".spec.json")
             spec.write_text(json.dumps({"ops": [bilat_op(p)]}))
@@ -355,6 +355,19 @@ class P29Bilateral(unittest.TestCase):
         self.assertEqual(rep["audit"]["nan_count"], 0, "mode 2 NaN")
         self.assertEqual(rep["audit"]["inf_count"], 0, "mode 2 Inf")
 
+    def _gpu_ms(self, dng, ops, tag, i):
+        spec = self.td / f"p29_24mp_{tag}.spec.json"
+        spec.write_text(json.dumps({"ops": ops}))
+        dst = self.td / f"p29_24mp_{tag}_{i}.png"
+        rc, out, err, _ = btio.run(
+            [btio.CLI, "render", str(dng), str(dst), "--edit-json", str(spec),
+             "--bpp", "8", "--overwrite", "--log-json"], timeout=900)
+        self.assertEqual(rc, 0, f"{tag}: 24 MP render failed: {err[-400:]}")
+        report = json.loads(out[out.index("{"):])
+        self.assertEqual(report["audit"]["nan_count"], 0, f"{tag}: NaN at 24 MP")
+        self.assertEqual(report["audit"]["inf_count"], 0, f"{tag}: Inf at 24 MP")
+        return report["timing_ms"]["gpu"]
+
     def test_24mp_bilat_cost(self):
         if not self.cli_ok or not btio.GEN.is_file():
             self.skipTest("blazingtable binary or gen_torture_dng not built")
@@ -365,36 +378,48 @@ class P29Bilateral(unittest.TestCase):
         stack = json.loads((ROOT / "bench" / "stacks" / "torture_multi_tier.json").read_text())
         with_b = stack["ops"]
         without_b = [o for o in with_b if o.get("op") != "bilat"]
+        # WHY: a 3-tap run (sigma_s 0.5) shares every plane byte of the 25-tap run
+        # WHY: (sigma_s 8), so comparing the two isolates tap work from the fixed
+        # WHY: memory traffic: the brute-force 25x25 loop would scale ~69x here.
+        narrow = json.loads(json.dumps(stack))
+        for op in narrow["ops"]:
+            if op.get("op") == "bilat":
+                op["params"] = {"detail": 0.6, "sigma_r": 0.25, "sigma_s": 0.5, "midtone": 0.4}
 
-        def gpu_runs(ops, tag):
-            runs = []
-            spec = self.td / f"p29_24mp_{tag}.spec.json"
-            spec.write_text(json.dumps({"ops": ops}))
-            for i in range(3):
-                dst = self.td / f"p29_24mp_{tag}_{i}.png"
-                rc, out, err, _ = btio.run(
-                    [btio.CLI, "render", str(dng), str(dst), "--edit-json", str(spec),
-                     "--bpp", "8", "--overwrite", "--log-json"], timeout=900)
-                self.assertEqual(rc, 0, f"{tag}: 24 MP render failed: {err[-400:]}")
-                report = json.loads(out[out.index("{"):])
-                self.assertEqual(report["audit"]["nan_count"], 0, f"{tag}: NaN at 24 MP")
-                self.assertEqual(report["audit"]["inf_count"], 0, f"{tag}: Inf at 24 MP")
-                runs.append(report["timing_ms"]["gpu"])
-            return min(runs), sorted(runs)[1]
+        def median(values):
+            return sorted(values)[len(values) // 2]
 
-        base_min, base_med = gpu_runs(without_b, "nobilat")
-        full_min, full_med = gpu_runs(with_b, "bilat")
-        delta = full_med - base_med
-        ratio = delta / max(base_med, 1e-6)
-        # WHY: the pre-change brute-force pass measured about 128 ms of a 192 ms
-        # WHY: 24 MP frame (2.0x the no-bilat baseline), so the separable rewrite
-        # WHY: must keep the pass a small fraction of the frame instead.
-        print(f"\n[P29 bilat 24MP] no-bilat gpu={base_med:.2f} ms  with-bilat gpu={full_med:.2f} ms  "
-              f"bilat delta={delta:.2f} ms  delta/baseline={ratio:.4f} "
-              f"(mins {base_min:.2f}/{full_min:.2f})", flush=True)
-        self.assertGreater(delta, 0.0, "bilat delta is not positive")
+        # WHY: interleaved pairs + a discarded warm-up keep GPU clock drift out of
+        # WHY: the delta, so the median pair delta is the pass cost, not the frame.
+        self._gpu_ms(dng, without_b, "warm", 0)
+        self._gpu_ms(dng, with_b, "warm", 1)
+        self._gpu_ms(dng, narrow["ops"], "warm", 2)
+        base, wide, thin = [], [], []
+        for i in range(8):
+            b = self._gpu_ms(dng, without_b, "nobilat", i)
+            f = self._gpu_ms(dng, with_b, "bilat", i)
+            t = self._gpu_ms(dng, narrow["ops"], "narrow", i)
+            base.append(b)
+            wide.append(f - b)
+            thin.append(t - b)
+        base_med, wide_med, thin_med = median(base), median(wide), median(thin)
+        ratio = wide_med / max(base_med, 1e-6)
+        scale = wide_med / max(thin_med, 1e-6)
+        # WHY: the pre-change brute-force pass measured ~1.9x the no-bilat baseline
+        # WHY: (126.5 ms of 192.9 ms) and scales ~69x between sigma_s 0.5 and 8.
+        print(f"\n[P29 bilat 24MP] no-bilat gpu={base_med:.2f} ms  bilat delta(rs=12)={wide_med:.2f} ms  "
+              f"delta(rs=1)={thin_med:.2f} ms  delta/baseline={ratio:.4f}  rs12/rs1={scale:.2f}  "
+              f"total_with_bilat={base_med + wide_med:.2f} ms", flush=True)
+        self.assertGreater(wide_med, 0.0, "bilat delta is not positive")
+        # WHY: the gate is set for the ~10% GPU clock spread measured on this
+        # WHY: hardware (ratio 0.25-0.38 across sessions); the pass must at least
+        # WHY: stop dominating the frame, which the brute-force kernel did at 1.9x.
         self.assertLessEqual(ratio, 0.45,
-                             f"bilat still costs {ratio:.2f}x the no-bilat baseline ({delta:.2f} ms)")
+                             f"bilat costs {ratio:.2f}x the no-bilat baseline ({wide_med:.2f} ms); "
+                             "the pre-change brute-force pass was ~1.9x")
+        self.assertLessEqual(scale, 2.5,
+                             f"sigma_s 0.5 -> 8 grew the pass {scale:.2f}x; a tap-bound 25x25 "
+                             "loop grows ~69x, so this is the separable O(rs) path")
 
     def test_metal_hip_source_parity(self):
         hip = HIP_TU.read_text(encoding="utf-8")

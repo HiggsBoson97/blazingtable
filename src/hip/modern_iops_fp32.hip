@@ -782,27 +782,69 @@ extern "C" int bt_hip_launch_local_contrast_f4(
 
 namespace {
 // WHY: the two-pass range-guided bilateral stages its row ratios in one
-// WHY: work-resolution device plane, and the launcher ABI is frozen at
-// WHY: (src, dst, uniforms, stream) by the P28-B kernel probes, so the plane is
-// WHY: a lazily sized, cached allocation owned by this translation unit.
-float4* bilat_mid_plane(size_t bytes, hipStream_t stream) {
-  static float4* plane = nullptr;
-  static size_t plane_bytes = 0;
-  if (plane_bytes >= bytes) return plane;
-  if (plane) {
-    // SAFETY: freeing a plane an in-flight column pass still reads would corrupt
-    // SAFETY: that frame, so the resize path drains the device before hipFree.
+// WHY: work-resolution device plane, the launcher ABI is frozen at
+// WHY: (src, dst, uniforms, stream) by the P28-B kernel probes, and HipEngine
+// WHY: owns one non-blocking stream per engine while portable batch lanes call
+// WHY: the launcher from several host threads at once. A process-global plane
+// WHY: would let one lane's row pass overwrite another lane's ratios, so the
+// WHY: plane is keyed by stream and its own lock serialises that stream's pair.
+// WHY: The TU may only include pointwise_math.hip.h, so the table and its spin
+// WHY: locks use plain statics plus compiler atomics instead of std containers.
+constexpr int kBilatMaxStreams = 32;
+
+struct BilatPlaneSlot {
+  hipStream_t stream = nullptr;
+  float4* ptr = nullptr;
+  size_t bytes = 0;
+  int lock = 0;
+};
+
+BilatPlaneSlot g_bilat_slots[kBilatMaxStreams];
+int g_bilat_table_lock = 0;
+
+void bilat_spin(int* lock) {
+  while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) != 0) {
+    while (__atomic_load_n(lock, __ATOMIC_RELAXED) != 0) {}
+  }
+}
+
+void bilat_spin_release(int* lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); }
+
+// WHY: slots are never recycled, so a returned pointer stays valid after the
+// WHY: table lock is dropped; callers then hold the slot's own lock.
+BilatPlaneSlot* bilat_plane_slot(hipStream_t stream) {
+  bilat_spin(&g_bilat_table_lock);
+  BilatPlaneSlot* free_slot = nullptr;
+  BilatPlaneSlot* found = nullptr;
+  for (int i = 0; i < kBilatMaxStreams; ++i) {
+    if (g_bilat_slots[i].stream == stream) { found = &g_bilat_slots[i]; break; }
+    if (!g_bilat_slots[i].stream && !free_slot) free_slot = &g_bilat_slots[i];
+  }
+  if (!found && free_slot) {
+    free_slot->stream = stream;
+    found = free_slot;
+  }
+  bilat_spin_release(&g_bilat_table_lock);
+  return found;
+}
+
+// WHY: caller holds the slot lock, so this plane is only ever touched by
+// WHY: launches queued on its own stream.
+float4* bilat_mid_plane(BilatPlaneSlot& slot, size_t bytes, hipStream_t stream) {
+  if (slot.bytes >= bytes) return slot.ptr;
+  if (slot.ptr) {
+    // SAFETY: the previous frame's column pass on this stream still reads the
+    // SAFETY: old plane, so the stream is drained before hipFree replaces it.
     (void)hipStreamSynchronize(stream);
-    (void)hipDeviceSynchronize();
-    (void)hipFree(plane);
-    plane = nullptr;
-    plane_bytes = 0;
+    (void)hipFree(slot.ptr);
+    slot.ptr = nullptr;
+    slot.bytes = 0;
   }
   void* p = nullptr;
   if (hipMalloc(&p, bytes) != hipSuccess) return nullptr;
-  plane = static_cast<float4*>(p);
-  plane_bytes = bytes;
-  return plane;
+  slot.ptr = static_cast<float4*>(p);
+  slot.bytes = bytes;
+  return slot.ptr;
 }
 }  // namespace
 
@@ -813,8 +855,16 @@ extern "C" int bt_hip_launch_bilat_l1_1x2_f4(
   // WHY: range-guided separable bilateral = row pass, then column pass that
   // WHY: gates by the raw column pixel and applies the detail transfer. Two
   // WHY: 25-tap passes replace the 625-tap joint loop; see the kernel comment.
-  float4* plane = bilat_mid_plane(size_t(u->width) * u->height * sizeof(float4), stream);
-  if (!plane) return int(hipErrorMemoryAllocation);
+  BilatPlaneSlot* slot = bilat_plane_slot(stream);
+  // WHY: more concurrent bilat streams than slots would alias one plane across
+  // WHY: lanes, so the launcher fails loud instead of racing.
+  if (!slot) return int(hipErrorOutOfMemory);
+  bilat_spin(&slot->lock);
+  float4* plane = bilat_mid_plane(*slot, size_t(u->width) * u->height * sizeof(float4), stream);
+  if (!plane) {
+    bilat_spin_release(&slot->lock);
+    return int(hipErrorMemoryAllocation);
+  }
   LocalContrastUniforms uh = *u;
   uh.mode = 1u;
   // HW: the row pass processes a 1x2 horizontal pixel pair per thread, so the
@@ -827,7 +877,9 @@ extern "C" int bt_hip_launch_bilat_l1_1x2_f4(
   uv.mode = 2u;
   hipLaunchKernelGGL(bilat_l1_1x2_f4, bt_hip_grid(u->width, (u->height + 1u) / 2u), bt_hip_blocks(),
                      0, stream, src, plane, dst, uv);
-  return int(hipGetLastError());
+  const int rc = int(hipGetLastError());
+  bilat_spin_release(&slot->lock);
+  return rc;
 }
 
 extern "C" int bt_hip_launch_blurs_censor_f4(
