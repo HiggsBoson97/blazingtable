@@ -10,7 +10,13 @@
 
 namespace bt {
 
+#if defined(__APPLE__)
 class MetalEngine;
+#else
+/// WHY: the headless Linux session host drives the portable compute-engine contract, so the
+/// WHY: header names the backend-neutral type and never pulls a Metal header or ObjC++ in.
+class ComputeEngine;
+#endif
 
 /// Canonical per-user Unix domain socket path:
 ///   /tmp/blazingtable_<uid>_<sanitized_session>.sock
@@ -52,11 +58,19 @@ struct SessionDecisionalConfig {
 /// stop() merely signals the self-pipe and joins the worker thread.
 class SessionHost {
  public:
+#if defined(__APPLE__)
   SessionHost(MetalEngine* engine,
               PipeState* shared_state,
               std::string* shared_raw_path,
               std::mutex* shared_mutex,
               std::function<void()> on_state_updated = nullptr);
+#else
+  SessionHost(ComputeEngine* engine,
+              PipeState* shared_state,
+              std::string* shared_raw_path,
+              std::mutex* shared_mutex,
+              std::function<void()> on_state_updated = nullptr);
+#endif
   ~SessionHost();
 
   bool start(const std::string& session_name, std::string& err);
@@ -85,7 +99,11 @@ class SessionHost {
   void worker_loop(Listener listener);
   std::string handle_request(const std::string& line, bool& out_should_shutdown);
 
+#if defined(__APPLE__)
   MetalEngine* engine_ = nullptr;
+#else
+  ComputeEngine* engine_ = nullptr;
+#endif
   PipeState* state_ = nullptr;
   std::string* raw_path_ = nullptr;
   std::mutex* mu_ = nullptr;

@@ -217,6 +217,16 @@ struct HipEngine::Impl {
                   &dag_shapes, &dag_verts, &dag_curves, &dag_aux, &dummy, &audit_dev, &audit_host,
                   &hist, &out_pack, &hdr_linear};
     for (Buf* b : all) free_buf(*b);
+    /// WHY: the LUT cache identity lives beside the device buffer, so releasing the buffer
+    /// WHY: must clear it too — otherwise a shutdown()/init() cycle keeps a stale
+    /// WHY: lut_path/lut_dim entry that ensure_lut3d() would trust while d.lut.ptr is null.
+    lut_dim = 0u;
+    lut_path.clear();
+    lut_colorspace = 0;
+    for (int i = 0; i < 3; ++i) {
+      lut_dom_min[i] = 0.0f;
+      lut_dom_max[i] = 1.0f;
+    }
     if (ev_start) { (void)hipEventDestroy(ev_start); ev_start = nullptr; }
     if (ev_stop) { (void)hipEventDestroy(ev_stop); ev_stop = nullptr; }
     if (stream) { (void)hipStreamDestroy(stream); stream = nullptr; }
@@ -623,7 +633,7 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
       err = "[HIP_LUT3D_MISSING] lut3d is enabled but no .cube file path is set";
       return false;
     }
-    if (d.lut_path == lp.filepath && d.lut_dim != 0u) return true;
+    if (d.lut_path == lp.filepath && d.lut_dim != 0u && d.lut.ptr != nullptr) return true;
     CubeLut3D cube;
     std::string lerr;
     if (!load_cube_lut3d(lp.filepath, cube, lerr)) {
@@ -635,9 +645,28 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
       return false;
     }
     const size_t bytes = cube.rgba.size() * sizeof(float);
+    /// SAFETY: a second, different .cube in the SAME stack replaces the shared device LUT,
+    /// SAFETY: so the stream is drained first: every already-enqueued lut3d pass that read
+      /// SAFETY: the previous table has completed before hipMalloc/hipFree or the upload can
+      /// SAFETY: touch d.lut, and the upload below is ordered on d.stream behind them.
+    const hipError_t sync_before = hipStreamSynchronize(d.stream);
+    if (sync_before != hipSuccess) {
+      err = std::string("[HIP_LUT3D_SYNC_FAILED] ") + lp.filepath + ": " +
+            hipGetErrorString(sync_before);
+      return false;
+    }
     if (!d.reserve(d.lut, bytes, false, d.ram_floor_mb, "3D LUT", err)) return false;
-    if (hipMemcpy(d.lut.ptr, cube.rgba.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+    if (hipMemcpyAsync(d.lut.ptr, cube.rgba.data(), bytes, hipMemcpyHostToDevice, d.stream) !=
+        hipSuccess) {
       err = "[HIP_UPLOAD_FAILED] 3D LUT";
+      return false;
+    }
+    /// SAFETY: cube.rgba is a host buffer that dies with this lambda call, so the async
+    /// SAFETY: copy must be complete before returning — no caller may read a pending upload.
+    const hipError_t sync_after = hipStreamSynchronize(d.stream);
+    if (sync_after != hipSuccess) {
+      err = std::string("[HIP_LUT3D_SYNC_FAILED] ") + lp.filepath + ": " +
+            hipGetErrorString(sync_after);
       return false;
     }
     d.lut_dim = cube.size;
