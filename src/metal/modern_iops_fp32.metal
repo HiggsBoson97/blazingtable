@@ -437,8 +437,20 @@ kernel void local_contrast_f4(device const float4* src [[buffer(0)]],
   dst[idx] = float4(max(out, 0.0f), 1.0f);
 }
 
-// Exact 2D Bilateral Filter: zero-SRAM, unit-stride SIMD coalesced 1x2 vertical
-// tiling with interior unclipped fast-path and single-exp2 spatial+range weight.
+// WHY: range-guided separable bilateral — two 25-tap passes instead of 625
+// WHY: gated taps. The exact 2D joint bilateral needs one exp2 + one dot per
+// WHY: tap, 625 gated
+// WHY: taps per output pixel, and measured 67% of a 24 MP render. The 2D range
+// WHY: gate does not factor across the two image axes, so the filter is split:
+// WHY:   pass 1 (u.mode == 1) filters each row against its own centre pixel and
+// WHY:          stores the gated row ratio;
+// WHY:   pass 2 (u.mode == 2) filters those row ratios down each column, gated
+// WHY:          by the raw column pixel, then applies the unchanged transfer.
+// WHY: What survives is the second-order within-row deviation times the column
+// WHY: colour step; the spatial Gaussian, range sigma and detail/fulcrum finish
+// WHY: stay identical to the brute-force pass. Pass selection rides in u.mode
+// WHY: because LocalContrastUniforms is ABI-locked at 32 bytes and bilat never
+// WHY: used that slot; src/hip/modern_iops_fp32.hip mirrors every constant.
 static inline float4 bilat_finish_px(float3 c, float3 bacc, float bw, constant LocalContrastUniforms& u) {
   const float3 base = bacc / max(bw, 1e-6f);
   float3 out;
@@ -456,62 +468,123 @@ static inline float4 bilat_finish_px(float3 c, float3 bacc, float bw, constant L
   return float4(max(out, 0.0f), 1.0f);
 }
 
+/// bilat_l1_1x2_f4 — range-guided separable bilateral, unit-stride coalesced.
+/// Both passes tile a 1x2 pixel pair per thread (columns on the row pass, rows on
+/// the column pass) so one loaded tap feeds two output pixels.
+/// src = working-space frame, mid = row-ratio staging plane, dst = result.
 kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
-                            device float4* dst [[buffer(1)]],
-                            constant LocalContrastUniforms& u [[buffer(2)]],
+                            device const float4* mid [[buffer(1)]],
+                            device float4* dst [[buffer(2)]],
+                            constant LocalContrastUniforms& u [[buffer(3)]],
                             uint2 gid [[thread_position_in_grid]]) {
-  const uint gx = gid.x, gy0 = gid.y * 2u;
-  if (gx >= u.width || gy0 >= u.height) return;
+  const uint gx = gid.x;
   const int W = int(u.width), H = int(u.height);
   const float sig_s = clamp(u.f3, 0.25f, 12.0f), sig_r = clamp(u.f2, 0.01f, 4.0f);
   const int rs = clamp(int(ceil(2.0f * sig_s)), 1, 12);
-  const uint gy1 = min(gy0 + 1u, u.height - 1u);
-  const float3 c0 = src[gy0 * u.width + gx].rgb;
-  const float3 c1 = src[gy1 * u.width + gx].rgb;
   constexpr float kLog2E = 1.4426950408889634f;
   const float inv2ss_l2 = kLog2E / (2.0f * sig_s * sig_s);
   const float inv2sr_l2 = kLog2E / (2.0f * sig_r * sig_r);
-  float3 b0 = 0.0f, b1 = 0.0f; float w0 = 0.0f, w1 = 0.0f;
-  const bool interior = (int(gx) >= rs && int(gx) + rs < W && int(gy0) >= rs && int(gy0) + rs + 1 < H);
-  if (interior) {
-    const float rs2 = float(rs * rs) * inv2ss_l2;
-    device const float4* rp = src + uint(int(gy0) - rs) * u.width + gx;
-    for (int dx = -rs; dx <= rs; ++dx) {
-      const float3 p = rp[dx].rgb;
-      const float3 d = p - c0;
-      const float w = exp2(-rs2 - float(dx * dx) * inv2ss_l2 - dot(d, d) * inv2sr_l2);
-      b0 += p * w; w0 += w;
-    }
-    rp += u.width;
-    for (int sy = -rs + 1; sy <= rs; ++sy, rp += u.width) {
-      const float ndy0 = -float(sy * sy) * inv2ss_l2;
-      const float ndy1 = -float((sy - 1) * (sy - 1)) * inv2ss_l2;
-      for (int dx = -rs; dx <= rs; ++dx) {
-        const float3 p = rp[dx].rgb;
-        const float ndx2 = float(dx * dx) * inv2ss_l2;
-        const float3 d0 = p - c0, d1 = p - c1;
-        const float k0 = exp2(ndy0 - ndx2 - dot(d0, d0) * inv2sr_l2);
-        const float k1 = exp2(ndy1 - ndx2 - dot(d1, d1) * inv2sr_l2);
-        b0 += p * k0; w0 += k0; b1 += p * k1; w1 += k1;
+  if (u.mode <= 1u) {
+    const uint gy = gid.y;
+    const uint gx0 = gx * 2u;
+    if (gx0 >= u.width || gy >= u.height) return;
+    const uint gx1 = min(gx0 + 1u, u.width - 1u);
+    const uint row = gy * u.width;
+    const float3 c0 = src[row + gx0].rgb;
+    const float3 c1 = src[row + gx1].rgb;
+    float3 a0 = float3(0.0f), a1 = float3(0.0f);
+    float w0 = 0.0f, w1 = 0.0f;
+    if (int(gx0) >= rs && int(gx0) + rs + 1 < W) {
+      const float rs2 = float(rs * rs) * inv2ss_l2;
+      device const float4* rp = src + row + (gx0 - uint(rs));
+      {
+        const float3 p = rp[0].rgb;
+        const float3 d = p - c0;
+        const float k = exp2(-rs2 - dot(d, d) * inv2sr_l2);
+        a0 += p * k; w0 += k;
+      }
+      rp += 1u;
+      for (int sx = -rs + 1; sx <= rs + 1; ++sx, rp += 1u) {
+        const float3 p = rp[0].rgb;
+        const float ndx1 = -float((sx - 1) * (sx - 1)) * inv2ss_l2;
+        const float3 d1 = p - c1;
+        const float k1 = exp2(ndx1 - dot(d1, d1) * inv2sr_l2);
+        a1 += p * k1; w1 += k1;
+        if (sx <= rs) {
+          const float ndx0 = -float(sx * sx) * inv2ss_l2;
+          const float3 d0 = p - c0;
+          const float k0 = exp2(ndx0 - dot(d0, d0) * inv2sr_l2);
+          a0 += p * k0; w0 += k0;
+        }
+      }
+    } else {
+      for (int dx = -rs; dx <= rs + 1; ++dx) {
+        const float3 p = src[row + uint(clamp(int(gx0) + dx, 0, W - 1))].rgb;
+        if (dx <= rs) {
+          const float3 d0 = p - c0;
+          const float k0 = exp2(-float(dx * dx) * inv2ss_l2 - dot(d0, d0) * inv2sr_l2);
+          a0 += p * k0; w0 += k0;
+        }
+        if (dx >= -rs + 1) {
+          const float3 d1 = p - c1;
+          const float k1 = exp2(-float((dx - 1) * (dx - 1)) * inv2ss_l2 - dot(d1, d1) * inv2sr_l2);
+          a1 += p * k1; w1 += k1;
+        }
       }
     }
-    for (int dx = -rs; dx <= rs; ++dx) {
-      const float3 p = rp[dx].rgb;
-      const float3 d = p - c1;
-      const float w = exp2(-rs2 - float(dx * dx) * inv2ss_l2 - dot(d, d) * inv2sr_l2);
-      b1 += p * w; w1 += w;
+    dst[row + gx0] = float4(a0 / max(w0, 1e-6f), 1.0f);
+    if (gx0 + 1u < u.width) dst[row + gx1] = float4(a1 / max(w1, 1e-6f), 1.0f);
+    return;
+  }
+  const uint gy0 = gid.y * 2u;
+  if (gx >= u.width || gy0 >= u.height) return;
+  const uint gy1 = min(gy0 + 1u, u.height - 1u);
+  const float3 c0 = src[gy0 * u.width + gx].rgb;
+  const float3 c1 = src[gy1 * u.width + gx].rgb;
+  float3 b0 = float3(0.0f), b1 = float3(0.0f);
+  float w0 = 0.0f, w1 = 0.0f;
+  const bool interior = (int(gy0) >= rs && int(gy0) + rs + 1 < H);
+  if (interior) {
+    const float rs2 = float(rs * rs) * inv2ss_l2;
+    device const float4* sp = src + uint(int(gy0) - rs) * u.width + gx;
+    device const float4* mp = mid + uint(int(gy0) - rs) * u.width + gx;
+    {
+      const float3 v = sp[0].rgb;
+      const float3 m = mp[0].rgb;
+      const float3 d = v - c0;
+      const float k = exp2(-rs2 - dot(d, d) * inv2sr_l2);
+      b0 += m * k; w0 += k;
+    }
+    sp += u.width; mp += u.width;
+    for (int sy = -rs + 1; sy <= rs + 1; ++sy, sp += u.width, mp += u.width) {
+      const float3 v = sp[0].rgb;
+      const float3 m = mp[0].rgb;
+      const float ndy1 = -float((sy - 1) * (sy - 1)) * inv2ss_l2;
+      const float3 d1 = v - c1;
+      const float k1 = exp2(ndy1 - dot(d1, d1) * inv2sr_l2);
+      b1 += m * k1; w1 += k1;
+      if (sy <= rs) {
+        const float ndy0 = -float(sy * sy) * inv2ss_l2;
+        const float3 d0 = v - c0;
+        const float k0 = exp2(ndy0 - dot(d0, d0) * inv2sr_l2);
+        b0 += m * k0; w0 += k0;
+      }
     }
   } else {
     for (int dy = -rs; dy <= rs + 1; ++dy) {
-      const uint row = uint(clamp(int(gy0) + dy, 0, H - 1)) * u.width;
-      const float ndy0 = -float(dy * dy) * inv2ss_l2;
-      const float ndy1 = -float((dy - 1) * (dy - 1)) * inv2ss_l2;
+      const uint row = uint(clamp(int(gy0) + dy, 0, H - 1)) * u.width + gx;
+      const float3 v = src[row].rgb;
+      const float3 m = mid[row].rgb;
       const bool r0 = (dy <= rs), r1 = (dy >= -rs + 1);
-      for (int dx = -rs; dx <= rs; ++dx) {
-        const float3 p = src[row + uint(clamp(int(gx) + dx, 0, W - 1))].rgb;
-        const float ndx2 = float(dx * dx) * inv2ss_l2;
-        if (r0) { const float3 d0 = p - c0; const float k0 = exp2(ndy0 - ndx2 - dot(d0, d0) * inv2sr_l2); b0 += p * k0; w0 += k0; }
-        if (r1) { const float3 d1 = p - c1; const float k1 = exp2(ndy1 - ndx2 - dot(d1, d1) * inv2sr_l2); b1 += p * k1; w1 += k1; }
+      if (r0) {
+        const float3 d0 = v - c0;
+        const float k0 = exp2(-float(dy * dy) * inv2ss_l2 - dot(d0, d0) * inv2sr_l2);
+        b0 += m * k0; w0 += k0;
+      }
+      if (r1) {
+        const float3 d1 = v - c1;
+        const float k1 = exp2(-float((dy - 1) * (dy - 1)) * inv2ss_l2 - dot(d1, d1) * inv2sr_l2);
+        b1 += m * k1; w1 += k1;
       }
     }
   }
