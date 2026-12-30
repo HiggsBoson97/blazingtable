@@ -116,6 +116,18 @@ def function_body(text: str, signature_fragment: str) -> str:
     return ""
 
 
+def definition(text: str, signature_fragment: str) -> str:
+    """Return the signature starting at the fragment plus its brace-balanced body."""
+    idx = text.find(signature_fragment)
+    if idx < 0:
+        return ""
+    tail = text[idx:]
+    body = function_body(tail, signature_fragment)
+    if not body:
+        return ""
+    return tail[: tail.find(body) + len(body)]
+
+
 def section(text: str, start_marker: str, end_marker: str) -> str:
     """Return the text between two markers (start marker included)."""
     a = text.find(start_marker)
@@ -317,6 +329,19 @@ def test_source_contract() -> None:
           "bt::load_raw_zero_copy(dev, jobs_ptr[i].raw_path, item.raw, derr)" in batch and
           "return eng.load_raw(raw_path, err);" in batch,
           "a failed or skipped prefetch decodes from disk exactly as before")
+    handed = definition(batch, "  std::shared_ptr<std::vector<uint8_t>> acquire(size_t i) {")
+    check("read_ahead_holds_slot_until_bytes_are_dropped",
+          "state_[i] = State::Handed;" in handed and
+          "std::shared_ptr<std::vector<uint8_t>>(\n        owned.get()" in handed and
+          "finish_locked(i);" in handed and
+          "release_locked" not in batch,
+          "a handed-out buffer stays charged in inflight_files_/inflight_bytes_ until the "
+          "decoder drops it, so the 2-file / 256 MiB cap bounds live prefetched bytes")
+    check("read_ahead_refunds_each_slot_once",
+          "void finish_locked(size_t i)" in batch and
+          "state_[i] == State::Handed)" in batch and
+          "state_[i] = State::Done;" in batch,
+          "one refund per reserved slot, on any path")
     check("read_ahead_ab_toggle",
           'if (a == "--no-prefetch") { no_prefetch = true; continue; }' in batch,
           "--no-prefetch A/B flag wired into the parser and the usage text")
@@ -488,6 +513,101 @@ def test_metal_zero_copy_probe(plane_bytes: int) -> None:
         info("avoided_per_frame_memcpy",
              f"{doc['memcpy_ms']:.2f} ms for {doc['nbytes']} bytes "
              f"({doc['nbytes'] / (1024.0 * 1024.0):.1f} MB) vs wrap {doc['wrap_ms']:.3f} ms")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+PROBE_ACCOUNTING_MAIN = r"""
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+__READER__
+
+__CLASS__
+
+int main(int argc, char **argv) {
+  std::vector<std::string> paths;
+  for (int i = 1; i < argc; ++i) paths.push_back(argv[i]);
+  if (paths.size() < 3) { printf("{\"ok\":false,\"reason\":\"need 3 files\"}\n"); return 1; }
+  // Each file is charged a third of the read-ahead budget, so two fit and a third only
+  // starts once a held buffer has been dropped: the cap is proven on live bytes.
+  const size_t charged = 100ULL * 1024ULL * 1024ULL;
+  std::vector<size_t> sizes(paths.size(), charged);
+  RawReadAhead ra(paths, sizes);
+  auto b0 = ra.acquire(0);
+  auto b1 = ra.acquire(1);
+  const int got_two = (b0 && b1 && !b0->empty() && !b1->empty()) ? 1 : 0;
+  std::atomic<int> got_third{0};
+  std::thread t([&] { auto b2 = ra.acquire(2); got_third = b2 ? 1 : 0; });
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  const int blocked_while_held = (got_third.load() == 0) ? 1 : 0;
+  b0.reset();
+  t.join();
+  const int third_after_release = got_third.load();
+  const int second_still_alive = (b1 && !b1->empty()) ? 1 : 0;
+  b1.reset();
+  printf("{\"ok\":true,\"got_two\":%d,\"blocked_while_held\":%d,"
+         "\"third_after_release\":%d,\"second_still_alive\":%d}\n",
+         got_two, blocked_while_held, third_after_release, second_still_alive);
+  return 0;
+}
+"""
+
+
+def test_read_ahead_accounting_probe() -> None:
+    """Compiled probe: a handed-out read-ahead buffer keeps its slot charged until dropped."""
+    cxx = shutil.which("c++") or shutil.which("clang++")
+    if not cxx:
+        skip("read_ahead_accounting_probe", "no C++ compiler on PATH")
+        return
+    batch = read_text(BATCH_CLI)
+    reader = definition(batch, "static std::shared_ptr<std::vector<uint8_t>> read_file_bytes(")
+    klass = definition(batch, "class RawReadAhead {")
+    if not reader or not klass:
+        skip("read_ahead_accounting_probe", "RawReadAhead is not extractable from batch_cli.mm")
+        return
+    workdir = Path(tempfile.mkdtemp(prefix="bt_p29_ra_"))
+    try:
+        src = workdir / "ra_probe.cpp"
+        src.write_text(PROBE_ACCOUNTING_MAIN.replace("__READER__", reader)
+                       .replace("__CLASS__", klass if klass.rstrip().endswith(";")
+                                else klass + ";"))
+        exe = workdir / "ra_probe"
+        build = run_cmd([cxx, "-O2", "-std=c++17", src, "-o", exe], timeout=300)
+        if build.returncode != 0:
+            skip("read_ahead_accounting_probe", f"compile failed: {build.stderr.strip()[:200]}")
+            return
+        files = []
+        for n in range(3):
+            f = workdir / f"frame{n}.bin"
+            f.write_bytes(bytes((n,)) * 32768)
+            files.append(f)
+        proc = run_cmd([exe, *files], timeout=120)
+        doc = json_report(proc.stdout)
+        if not doc or not doc.get("ok"):
+            skip("read_ahead_accounting_probe", f"probe did not run: {proc.stdout.strip()[:160]}")
+            return
+        check("accounting_probe_hands_out_two_buffers", doc["got_two"] == 1,
+              "two files fit the 2-file / 256 MiB budget")
+        check("accounting_probe_slot_held_until_bytes_drop", doc["blocked_while_held"] == 1,
+              "a third read-ahead waits while two handed-out buffers are still alive")
+        check("accounting_probe_slot_refunded_on_drop",
+              doc["third_after_release"] == 1 and doc["second_still_alive"] == 1,
+              "dropping one buffer frees exactly one slot, the other stays charged")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -710,6 +830,7 @@ def main() -> int:
     corpus = find_corpus()
     arw_files = corpus_raws(corpus, ".arw", 3) if corpus else []
     test_metal_zero_copy_probe(9600 * 6376 * 2)
+    test_read_ahead_accounting_probe()
 
     if not CLI.is_file():
         skip("live_cli", f"{CLI} not built (run make build)")

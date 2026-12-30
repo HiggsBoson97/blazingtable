@@ -349,34 +349,50 @@ class RawReadAhead {
 
   /// Returns job `i`'s container bytes, owned by the caller and freed the moment the
   /// decode is done, or nullptr when the file is not prefetched/failed: the caller then
-  /// decodes straight from disk and reports the failure exactly as before.
+  /// decodes straight from disk and reports the failure exactly as before. The handed-out
+  /// bytes keep their read-ahead slot charged until the decoder drops them, so the 2-file /
+  /// 256 MiB cap bounds the bytes live in decoder hands, not only the ones still queued.
   std::shared_ptr<std::vector<uint8_t>> acquire(size_t i) {
     if (i >= paths_.size()) return nullptr;
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait(lk, [&] {
-      return stop_ || state_[i] == State::Ready || state_[i] == State::Failed ||
-             state_[i] == State::Skip;
-    });
-    if (state_[i] != State::Ready) {
-      release_locked(i);
-      return nullptr;
+    std::shared_ptr<std::vector<uint8_t>> owned;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] {
+        return stop_ || state_[i] == State::Ready || state_[i] == State::Failed ||
+               state_[i] == State::Skip || state_[i] == State::Done;
+      });
+      if (state_[i] != State::Ready) {
+        finish_locked(i);
+        return nullptr;
+      }
+      owned = std::move(bytes_[i]);
+      state_[i] = State::Handed;
     }
-    auto buf = std::move(bytes_[i]);
-    release_locked(i);
-    return buf;
+    // SAFETY: the slot stays charged until the decoder drops its last reference to these
+    // SAFETY: bytes, so every handed-out buffer is counted in kMaxInflightFiles and
+    // SAFETY: kMaxInflightBytes; run_batch joins every decoder before the read-ahead dies.
+    return std::shared_ptr<std::vector<uint8_t>>(
+        owned.get(), [this, i, keep = owned](std::vector<uint8_t>* p) {
+          (void)p;
+          (void)keep;
+          std::lock_guard<std::mutex> lk(mu_);
+          finish_locked(i);
+        });
   }
 
  private:
-  enum class State : uint8_t { Idle, Reading, Ready, Failed, Skip, Taken };
+  enum class State : uint8_t { Idle, Reading, Ready, Failed, Skip, Handed, Done };
 
-  // SAFETY: a slot reserved by the worker is released exactly once, either here when the
-  // SAFETY: consumer takes (or skips) it or when the worker refuses the file outright.
-  void release_locked(size_t i) {
-    if (state_[i] == State::Ready || state_[i] == State::Failed) {
+  // SAFETY: a slot reserved by the worker for job `i` is refunded exactly once: when its
+  // SAFETY: bytes are dropped, or when a consumer finds there were never any; the state
+  // SAFETY: machine charges and refunds each slot at most once.
+  void finish_locked(size_t i) {
+    if (state_[i] == State::Ready || state_[i] == State::Failed ||
+        state_[i] == State::Handed) {
       if (inflight_files_ > 0) --inflight_files_;
       inflight_bytes_ -= std::min(inflight_bytes_, sizes_[i]);
     }
-    state_[i] = State::Taken;
+    state_[i] = State::Done;
     bytes_[i].reset();
     cv_.notify_all();
   }
