@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <mach/mach.h>
+#import <malloc/malloc.h>
 #include <libraw/libraw.h>
 #include <algorithm>
 #include <chrono>
@@ -381,7 +382,15 @@ static id<MTLBuffer> adopt_libraw_raw_plane(id<MTLDevice> device,
   // SAFETY: only while it satisfies the 16 KiB page alignment Metal demands, so the
   // SAFETY: wrapped range is exactly one live allocation LibRaw still owns.
   if (alloc_base != static_cast<void*>(const_cast<uint16_t*>(plane))) return nil;
-  if ((reinterpret_cast<uintptr_t>(plane) % shared_raw_page_bytes()) != 0) return nil;
+  const size_t page = shared_raw_page_bytes();
+  if ((reinterpret_cast<uintptr_t>(plane) % page) != 0) return nil;
+  // WHY: Metal's wrap contract is a whole number of pages, not only a page-aligned base,
+  // WHY: so the wrapped length is rounded up to the next page boundary. The rounding may
+  // WHY: only reach into bytes this very allocation still owns: LibRaw unpacks the plane
+  // WHY: with spare rows into a malloc-backed block, so malloc_size() answers the headroom
+  // WHY: question exactly and refuses adoption whenever the last page would overrun it.
+  const size_t wrapped_len = ((nbytes + page - 1) / page) * page;
+  if (malloc_size(alloc_base) < wrapped_len) return nil;
   // SAFETY: LibRaw frees the plane through its own per-object memory pool
   // SAFETY: (`memmgr.cleanup()` inside recycle()) and the pool has no public way to hand
   // SAFETY: a buffer to a second owner, so the MTLBuffer keeps the LibRaw object alive
@@ -390,7 +399,7 @@ static id<MTLBuffer> adopt_libraw_raw_plane(id<MTLDevice> device,
   LibRaw* owner = lr_owner.release();
   id<MTLBuffer> wrapped =
       [device newBufferWithBytesNoCopy:const_cast<uint16_t*>(plane)
-                                 length:nbytes
+                                 length:wrapped_len
                                 options:MTLResourceStorageModeShared
                             deallocator:^(void* pointer, NSUInteger length) {
                               (void)pointer;
@@ -626,6 +635,21 @@ static bool fill_dng_color_profile(const TiffHeaderScan& scan, const libraw_dng_
   return true;
 }
 
+// WHY: LibRaw reports a short read by printing "<file>: Unexpected end of file" from its
+// WHY: data callback. An in-memory container has no file name, so LibRaw would print
+// WHY: "unknown file: ..." where the on-disk decode of the very same bytes prints the path:
+// WHY: the prefetched batch's stderr would then differ from the same batch without
+// WHY: read-ahead. This handler prints the on-disk text, once per error, byte for byte.
+static void raw_data_error_naming_path(void* data, const char* file, const INT64 offset) {
+  (void)file;
+  const char* name = data ? static_cast<const char*>(data) : "unknown file";
+  if (offset < 0) {
+    std::fprintf(stderr, "%s: Unexpected end of file\n", name);
+  } else {
+    std::fprintf(stderr, "%s: data corrupted at %lld\n", name, static_cast<long long>(offset));
+  }
+}
+
 static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path,
                                  const void* container_bytes, size_t container_size,
                                  const TiffHeaderScan& scan, LoadedRaw& out,
@@ -634,6 +658,12 @@ static bool load_raw_with_libraw(id<MTLDevice> device, const std::string& path,
   // Heap-allocate LibRaw: sizeof(LibRaw) > 512 KB exceeds macOS GCD worker thread stack!
   auto lr_ptr = std::make_unique<LibRaw>();
   LibRaw& lr = *lr_ptr;
+  // WHY: a frame decoded from read-ahead bytes must stream the identical diagnostics as the
+  // WHY: on-disk decode of that container, so the memory attempt names the same path LibRaw
+  // WHY: prints for a file decode instead of its "unknown file" placeholder.
+  if (container_bytes) {
+    lr.set_dataerror_handler(&raw_data_error_naming_path, const_cast<char*>(path.c_str()));
+  }
   // WHY: both entry points identify and unpack the identical container bytes, so a
   // WHY: frame streamed from a batch read-ahead buffer decodes to the same sensor plane.
   int rc = container_bytes ? lr.open_buffer(container_bytes, container_size)

@@ -220,8 +220,24 @@ def test_source_contract() -> None:
 
     check("page_alignment_uses_vm_page_size", "vm_page_size" in mm,
           "strict 16 KiB Apple Silicon page alignment from vm_page_size")
-    check("page_alignment_is_enforced", "% shared_raw_page_bytes()" in adopt,
+    check("page_alignment_is_enforced", "% page)" in adopt and "% page) != 0" in adopt,
           "the wrap is refused unless the plane sits on a page boundary")
+    check("zero_copy_length_is_page_rounded",
+          "const size_t wrapped_len = ((nbytes + page - 1) / page) * page;" in adopt and
+          "length:wrapped_len" in adopt,
+          "the wrapped length is a whole number of pages, as Metal's wrap contract demands")
+    check("zero_copy_checks_allocation_headroom",
+          "malloc_size(alloc_base) < wrapped_len" in adopt,
+          "the rounded length must fit inside the allocation LibRaw still owns")
+    check("zero_copy_uses_malloc_size",
+          "#import <malloc/malloc.h>" in mm,
+          "allocation headroom comes from the platform's own malloc_size()")
+    check("memory_attempt_names_the_path_in_libraw_errors",
+          "raw_data_error_naming_path" in mm and
+          "lr.set_dataerror_handler(&raw_data_error_naming_path," in mm and
+          'std::fprintf(stderr, "%s: Unexpected end of file\\n", name);' in mm,
+          "in-memory LibRaw errors print the path the on-disk decode prints, "
+          "never \"unknown file\"")
     check("adopt_requires_own_allocation_base",
           "imgdata.rawdata.raw_alloc" in adopt and "alloc_base !=" in adopt,
           "only the base of LibRaw's own allocation is adopted")
@@ -344,8 +360,9 @@ int main(int argc, char **argv) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) { printf("{\"ok\":false,\"reason\":\"no Metal device\"}\n"); return 1; }
     const size_t page = (size_t)vm_page_size;
+    const size_t wrapped_len = ((nbytes + page - 1) / page) * page;
     void *plane = NULL;
-    if (posix_memalign(&plane, page, nbytes) != 0 || !plane) {
+    if (posix_memalign(&plane, page, wrapped_len) != 0 || !plane) {
       printf("{\"ok\":false,\"reason\":\"alloc failed\"}\n");
       return 1;
     }
@@ -363,7 +380,7 @@ int main(int argc, char **argv) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
 
     double memcpy_ms = 1e9, wrap_ms = 1e9;
-    unsigned long bad = 0, dealloc_ok = 0, identity = 0, refusals = 0;
+    unsigned long bad = 0, dealloc_ok = 0, identity = 0, refusals = 0, length_ok = 0;
     for (int it = 0; it < 3; ++it) {
       double t0 = now_ms();
       id<MTLBuffer> copy_buf = [dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
@@ -378,7 +395,7 @@ int main(int argc, char **argv) {
       double t2 = now_ms();
       id<MTLBuffer> wrapped =
           [dev newBufferWithBytesNoCopy:plane
-                                 length:nbytes
+                                 length:wrapped_len
                                 options:MTLResourceStorageModeShared
                             deallocator:^(void *pointer, NSUInteger length) {
                               g_dealloc_calls += 1;
@@ -388,6 +405,7 @@ int main(int argc, char **argv) {
       double t3 = now_ms() - t2;
       if (wrapped && t3 < wrap_ms) wrap_ms = t3;
       if (wrapped && wrapped.contents == plane) identity = 1;
+      if (wrapped && (size_t)wrapped.length == wrapped_len) length_ok = 1;
       if (!wrapped) { refusals += 1; continue; }
 
       const size_t padded = ((nbytes + 255u) / 256u) * 256u;
@@ -409,7 +427,7 @@ int main(int argc, char **argv) {
       [out release];
       [wrapped release];
       if (g_dealloc_calls == 1 && g_dealloc_ptr == plane &&
-          g_dealloc_len == (unsigned long)nbytes) dealloc_ok = 1;
+          g_dealloc_len == (unsigned long)wrapped_len) dealloc_ok = 1;
     }
 
     void *misaligned = (void *)((char *)plane + 1024);
@@ -420,11 +438,12 @@ int main(int argc, char **argv) {
     const int misaligned_identity = (bad_wrap && bad_wrap.contents == misaligned) ? 1 : 0;
     bad_wrap = nil;
 
-    printf("{\"ok\":true,\"page\":%zu,\"nbytes\":%zu,\"memcpy_ms\":%.3f,\"wrap_ms\":%.3f,"
-           "\"gpu_mismatch_bytes\":%lu,\"contents_identity\":%lu,\"dealloc_once\":%lu,"
-           "\"wrap_refusals\":%lu,\"misaligned_identity\":%d}\n",
-           page, nbytes, memcpy_ms, wrap_ms, bad, identity, dealloc_ok, refusals,
-           misaligned_identity);
+    printf("{\"ok\":true,\"page\":%zu,\"nbytes\":%zu,\"wrapped_len\":%zu,\"memcpy_ms\":%.3f,"
+           "\"wrap_ms\":%.3f,\"gpu_mismatch_bytes\":%lu,\"contents_identity\":%lu,"
+           "\"length_identity\":%lu,\"dealloc_once\":%lu,\"wrap_refusals\":%lu,"
+           "\"misaligned_identity\":%d}\n",
+           page, nbytes, wrapped_len, memcpy_ms, wrap_ms, bad, identity, length_ok,
+           dealloc_ok, refusals, misaligned_identity);
     free(plane);
   }
   return 0;
@@ -456,6 +475,10 @@ def test_metal_zero_copy_probe(plane_bytes: int) -> None:
         check("probe_page_is_16k", doc["page"] == PAGE_BYTES, f"vm_page_size={doc['page']}")
         check("probe_wrap_is_zero_copy", doc["contents_identity"] == 1,
               "MTLBuffer.contents is the identical host pointer")
+        check("probe_wrap_length_is_page_multiple",
+              doc["wrapped_len"] % doc["page"] == 0 and doc["length_identity"] == 1,
+              f"wrapped length {doc['wrapped_len']} % page {doc['page']} == 0, "
+              f"buffer.length equals it")
         check("probe_gpu_reads_wrapped_plane", doc["gpu_mismatch_bytes"] == 0,
               f"{doc['nbytes']} bytes read back through a compute kernel, 0 mismatches")
         check("probe_deallocator_fires_once_with_identical_pointer", doc["dealloc_once"] == 1,
@@ -581,6 +604,36 @@ def test_failure_reporting_parity(workdir: Path, good: Path) -> None:
     check("failure_text_identical_with_and_without_prefetch",
           texts.get("prefetch") == texts.get("noprefetch"),
           "rc, counts and every stderr line match")
+
+    # WHY: a frame cut short mid-unpack is what makes the speculative in-memory attempt hit
+    # WHY: an EOF that LibRaw's default data callback prints about, so that attempt must not
+    # WHY: add a stderr line: the truncated failure has to read exactly like the disk-only one.
+    trunc_dir = workdir / "err_trunc_in"
+    trunc_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(good, trunc_dir / "good.ARW")
+    payload = good.read_bytes()
+    (trunc_dir / "truncated.ARW").write_bytes(payload[: max(4096, len(payload) * 3 // 5)])
+    trunc = {}
+    for tag, flag in (("prefetch", []), ("noprefetch", ["--no-prefetch"])):
+        outdir = workdir / f"err_trunc_{tag}"
+        proc, doc = batch_json([str(trunc_dir), str(outdir), "--parallel", "1",
+                                "--out-ext", "jpg", "--width", "512", *flag])
+        if doc is None:
+            check(f"truncated_{tag}_fails_loudly", False,
+                  f"rc={proc.returncode} stdout={proc.stdout.strip()[:160]}")
+            return
+        lines = [re.sub(r"[0-9]+", "NUM", line) for line in proc.stderr.splitlines()
+                 if line.strip()]
+        trunc[tag] = (proc.returncode, doc.get("photos_ok"), doc.get("photos_total"), lines)
+        check(f"truncated_{tag}_decodes_like_the_disk_path",
+              proc.returncode == 0 and doc.get("photos_ok") == 2 and
+              any("truncated.ARW: Unexpected end of file" in line for line in lines),
+              f"{doc.get('photos_ok')}/{doc.get('photos_total')} exported, rc={proc.returncode}, "
+              f"stderr={lines[:2]}")
+    check("truncated_frame_stderr_identical_with_and_without_prefetch",
+          trunc.get("prefetch") == trunc.get("noprefetch"),
+          "every stderr line of a short-read frame matches with and without read-ahead: "
+          f"{trunc.get('prefetch', (0, 0, 0, []))[3][:2]}")
 
 
 def test_read_only_sources(inputs: list, workdir: Path) -> None:
