@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.h"
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -83,7 +84,30 @@ bool load_raster_mask_zero_copy(id<MTLDevice> device,
                                 std::string& err);
 #endif
 
-// Validates an external raster mask file header/dimensions BEFORE GPU init (< 1 ms).
+#if !defined(__OBJC__)
+/// Linux/portable host decode (P28-B2). Decodes `path` with the vendored static LibRaw
+/// 0.23+ and fills `out` exactly as `load_raw_zero_copy` does, except the sensor
+/// plane lives in a host allocation instead of a Metal buffer:
+///
+///   * `out.raw_buffer`           uint16_t[raw_width * raw_height], row-major sensor Bayer
+///                               (or X-Trans) plane, no orientation applied.
+///   * `loaded_raw_host_bytes()`  its size in bytes.
+///   * ownership                   the CALLER owns it and must call
+///                               `free_loaded_raw_host(out)` the moment the GPU upload
+///                               is done. A 60 MP Bayer frame is 120 MiB, and the
+///                               headless 14 GiB UMA host must never hold it twice.
+///
+/// `err` is the typed `out.diag.message()`; a failure is never a silent empty buffer.
+bool load_raw_host(const std::string& path, LoadedRaw& out, std::string& err);
+
+/// Releases `out.raw_buffer` and resets the pointer to nullptr. Idempotent.
+void free_loaded_raw_host(LoadedRaw& out);
+
+/// Byte size of `out.raw_buffer`, or 0 when nothing is loaded.
+size_t loaded_raw_host_bytes(const LoadedRaw& out);
+#endif
+
+/// Validates an external raster mask file header/dimensions BEFORE GPU init (< 1 ms).
 bool probe_raster_mask_dims(const std::string& path,
                             uint32_t& out_w,
                             uint32_t& out_h,

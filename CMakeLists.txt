@@ -1,36 +1,77 @@
 cmake_minimum_required(VERSION 3.25)
-project(blazingtable VERSION 0.9.7 LANGUAGES C CXX OBJCXX)
+project(blazingtable VERSION 0.9.7 LANGUAGES C CXX)
+
+# Objective-C++ (Metal / CoreML / AppKit bridges) exists on Apple platforms only.
+if(APPLE)
+  enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_OBJCXX_STANDARD 20)
-set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+if(APPLE)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+endif()
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Native Apple Silicon M-series tuning (opt-in via -DBLAZINGTABLE_NATIVE_CPU=ON for local builds;
-# portable Apple Silicon arm64 default for distributable bottles / release tarballs)
-option(BLAZINGTABLE_NATIVE_CPU "Tune for host CPU (-mcpu=native)" OFF)
+# P28-B1 platform matrix. The default below is the shipping Apple GUI+CLI build, byte for
+# byte what every previous release produced; each other variant is one -D flag away:
+#   Apple GUI+CLI : (default) BT_COMPUTE_BACKEND=METAL BT_BUILD_GUI=ON
+#   Apple CLI     : -DBT_BUILD_GUI=OFF
+#   AMD GUI+CLI   : -DBT_COMPUTE_BACKEND=HIP -DBT_DECISION_BACKEND=LOCAL_HIP -DBT_ENABLE_COREML=OFF
+#   AMD CLI       : -DBT_COMPUTE_BACKEND=HIP -DBT_DECISION_BACKEND=LOCAL_HIP -DBT_ENABLE_COREML=OFF -DBT_BUILD_GUI=OFF
+#   Linux CLI     : -DBT_COMPUTE_BACKEND=CPU -DBT_DECISION_BACKEND=JEV_HTTP -DBT_ENABLE_COREML=OFF -DBT_BUILD_GUI=OFF
+set(BT_COMPUTE_BACKEND "METAL" CACHE STRING "Compute backend: METAL | HIP | CPU")
+set_property(CACHE BT_COMPUTE_BACKEND PROPERTY STRINGS METAL HIP CPU)
+set(BT_DECISION_BACKEND "MLX" CACHE STRING "Decisional backend: MLX | JEV_HTTP | LOCAL_HIP")
+set_property(CACHE BT_DECISION_BACKEND PROPERTY STRINGS MLX JEV_HTTP LOCAL_HIP)
+option(BT_BUILD_GUI "Build the native SwiftUI + MetalKit app bundle" ON)
+option(BT_ENABLE_COREML "Enable the CoreML AI stages (Apple Silicon)" ON)
+set(BT_HIP_ARCH "gfx1103" CACHE STRING "AMD HIP target architecture")
+
+set(BT_COMPUTE_BACKENDS METAL HIP CPU)
+set(BT_DECISION_BACKENDS MLX JEV_HTTP LOCAL_HIP)
+if(NOT BT_COMPUTE_BACKEND IN_LIST BT_COMPUTE_BACKENDS)
+  message(FATAL_ERROR "BT_COMPUTE_BACKEND='${BT_COMPUTE_BACKEND}' is invalid; expected one of: METAL HIP CPU")
+endif()
+if(NOT BT_DECISION_BACKEND IN_LIST BT_DECISION_BACKENDS)
+  message(FATAL_ERROR "BT_DECISION_BACKEND='${BT_DECISION_BACKEND}' is invalid; expected one of: MLX JEV_HTTP LOCAL_HIP")
+endif()
+if(NOT APPLE)
+  if(BT_COMPUTE_BACKEND STREQUAL "METAL")
+    message(FATAL_ERROR "BT_COMPUTE_BACKEND=METAL requires APPLE; use HIP or CPU")
+  endif()
+  if(BT_ENABLE_COREML)
+    message(FATAL_ERROR "BT_ENABLE_COREML=ON requires APPLE; CoreML has no Linux runtime")
+  endif()
+endif()
+
+# Native host tuning (opt-in via -DBLAZINGTABLE_NATIVE_CPU=ON for local builds;
+# portable default for distributable bottles / release tarballs: Apple Silicon arm64,
+# Linux x86-64-v3).
+option(BLAZINGTABLE_NATIVE_CPU "Tune for host CPU" OFF)
 # No -ffast-math: it rewrites std::isfinite()/isnan() guards to constants and relaxes
 # FP reassociation, which would silently delete NaN/Inf validation on the host side.
 # All heavy math runs in Metal 4 FP32 kernels, CoreML and Accelerate, so the host TUs
 # lose nothing. FP-sensitive TUs additionally pin -fno-fast-math below.
-set(COMMON_FLAGS -O3 -fno-fast-math -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror=uninitialized)
-if(BLAZINGTABLE_NATIVE_CPU)
-  list(APPEND COMMON_FLAGS -mcpu=native)
-else()
-  list(APPEND COMMON_FLAGS -mcpu=apple-m1)
-endif()
-
-execute_process(
-  COMMAND brew --prefix
-  OUTPUT_VARIABLE HOMEBREW_PREFIX
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-if(NOT HOMEBREW_PREFIX)
-  set(HOMEBREW_PREFIX "/opt/homebrew")
+set(COMMON_FLAGS -O3 -fno-fast-math -Wall -Wextra -Wno-unused-parameter -Werror=uninitialized)
+if(APPLE)
+  # WHY: -fobjc-arc and -mcpu only exist on the Apple toolchain; the Linux branch uses -march.
+  list(APPEND COMMON_FLAGS -fobjc-arc)
+  if(BLAZINGTABLE_NATIVE_CPU)
+    list(APPEND COMMON_FLAGS -mcpu=native)
+  else()
+    list(APPEND COMMON_FLAGS -mcpu=apple-m1)
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  if(BLAZINGTABLE_NATIVE_CPU)
+    list(APPEND COMMON_FLAGS -march=native)
+  else()
+    list(APPEND COMMON_FLAGS -march=x86-64-v3)
+  endif()
 endif()
 
 # Vendored upstream LibRaw 0.23+ (native Sony A7 V ARW 6.0 / compression 32766)
@@ -38,30 +79,67 @@ endif()
 add_subdirectory(third_party/libraw)
 include_directories(BEFORE ${CMAKE_SOURCE_DIR}/third_party/libraw)
 
-# Locate individual keg prefixes (Homebrew builds sandboxed formulas cleanly with these).
-# jpeg-turbo is keg-only, so its lib dir is not under HOMEBREW_PREFIX/lib: swiftc gets it explicitly.
-foreach(_pkg jpeg-turbo)
+if(APPLE)
   execute_process(
-    COMMAND brew --prefix ${_pkg}
-    OUTPUT_VARIABLE _pkg_prefix
+    COMMAND brew --prefix
+    OUTPUT_VARIABLE HOMEBREW_PREFIX
     OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
   )
-  if(_pkg_prefix AND EXISTS "${_pkg_prefix}/include")
-    include_directories("${_pkg_prefix}/include")
+  if(NOT HOMEBREW_PREFIX)
+    set(HOMEBREW_PREFIX "/opt/homebrew")
   endif()
-  if(_pkg_prefix AND EXISTS "${_pkg_prefix}/lib")
-    link_directories("${_pkg_prefix}/lib")
-    set(JPEG_TURBO_KEG_LIB_FLAG "-L${_pkg_prefix}/lib")
+
+  # Locate individual keg prefixes (Homebrew builds sandboxed formulas cleanly with these).
+  # jpeg-turbo is keg-only, so its lib dir is not under HOMEBREW_PREFIX/lib: swiftc gets it explicitly.
+  foreach(_pkg jpeg-turbo)
+    execute_process(
+      COMMAND brew --prefix ${_pkg}
+      OUTPUT_VARIABLE _pkg_prefix
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if(_pkg_prefix AND EXISTS "${_pkg_prefix}/include")
+      include_directories("${_pkg_prefix}/include")
+    endif()
+    if(_pkg_prefix AND EXISTS "${_pkg_prefix}/lib")
+      link_directories("${_pkg_prefix}/lib")
+      set(JPEG_TURBO_KEG_LIB_FLAG "-L${_pkg_prefix}/lib")
+    endif()
+  endforeach()
+
+  include_directories(
+    ${CMAKE_SOURCE_DIR}/src
+    ${HOMEBREW_PREFIX}/include
+  )
+  link_directories(${HOMEBREW_PREFIX}/lib)
+else()
+  include_directories(${CMAKE_SOURCE_DIR}/src)
+  # Linux has no Homebrew prefix, so every third-party library is located by CMake or
+  # pkg-config. OpenSSL is the SHA-256 provider of src/platform/platform_compat.cpp.
+  find_package(ZLIB REQUIRED)
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  find_package(CURL QUIET)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(TURBOJPEG IMPORTED_TARGET libturbojpeg)
+    pkg_check_modules(LZ4 IMPORTED_TARGET liblz4)
   endif()
-endforeach()
+  set(BT_LINUX_LIBS OpenSSL::Crypto ZLIB::ZLIB)
+  if(TURBOJPEG_FOUND)
+    list(APPEND BT_LINUX_LIBS PkgConfig::TURBOJPEG)
+  endif()
+  if(LZ4_FOUND)
+    list(APPEND BT_LINUX_LIBS PkgConfig::LZ4)
+  endif()
+  if(CURL_FOUND)
+    list(APPEND BT_LINUX_LIBS CURL::libcurl)
+  endif()
+  message(STATUS "blazingtable Linux link libraries: ${BT_LINUX_LIBS}")
+endif()
 
-include_directories(
-  ${CMAKE_SOURCE_DIR}/src
-  ${HOMEBREW_PREFIX}/include
-)
-link_directories(${HOMEBREW_PREFIX}/lib)
-
+# Metal 4 compute kernels compile into spatial_kernels.metallib on the Apple METAL backend only;
+# the HIP / CPU backends and every Linux build have no metallib at all.
+if(APPLE AND BT_COMPUTE_BACKEND STREQUAL "METAL")
 # Compile ALL Metal 4 compute kernels (P0 FP32 + AI FP32 + modern IOPs FP32 + X-Trans) into spatial_kernels.metallib
 set(METAL_GPU_UNIFORMS_HDR ${CMAKE_SOURCE_DIR}/src/metal/gpu_uniforms.h)
 set(METAL_POINTWISE_HDR    ${CMAKE_SOURCE_DIR}/src/metal/pointwise_math.h)
@@ -178,12 +256,83 @@ add_custom_command(
 )
 
 add_custom_target(metal_shaders ALL DEPENDS ${METAL_LIB})
+endif()
 
-# Core Apple Silicon engine static library
+# P28-B2: the 5 core I/O + colour/intel TUs are Apple Objective-C++ on macOS and portable
+# C++20 everywhere else (vendored static LibRaw + zlib + libjpeg-turbo, zero Apple framework).
+if(APPLE)
+  set(BT_P28B2_IO_SOURCES
+    src/core/raw_loader.mm
+    src/core/raster_mask_loader.mm
+    src/core/scene_intel.mm
+    src/silicon/media_export.mm
+    src/silicon/icc_softproof.mm
+  )
+else()
+  set(BT_P28B2_IO_SOURCES
+    src/core/raw_loader_linux.cpp
+    src/core/raster_mask_loader_linux.cpp
+    src/core/scene_intel_linux.cpp
+    src/silicon/media_export_linux.cpp
+    src/silicon/icc_softproof_linux.cpp
+  )
+endif()
+
+# Core engine static library
+if(APPLE)
+  set(BT_PLATFORM_CORE_SOURCES
+    src/core/diff_grader.cpp
+    src/core/dust_radar.mm
+    src/studio/session_host.mm
+    src/studio/studio_kernel.mm
+    src/studio/studio_json.mm
+    src/studio/studio_source.mm
+    src/studio/studio_graph.mm
+    src/studio/studio_handlers_core.mm
+    src/studio/studio_handlers_media.mm
+    src/studio/studio_capi.mm
+    src/metal/shader_fuser.mm
+    src/metal/metal_engine.mm
+    # WHY: P20 W2 audit Medium #15 — the 3.6k-line engine monolith is split into cohesive units;
+    # WHY: every unit compiles under COMMON_FLAGS (-fno-fast-math) like the rest of the core lib.
+    src/metal/metal_engine_helpers.mm
+    src/metal/metal_engine_lifecycle.mm
+    src/metal/metal_engine_masks.mm
+    src/metal/metal_engine_dag.mm
+    src/metal/metal_engine_color.mm
+    src/metal/metal_engine_retouch.mm
+    src/metal/metal_engine_spatial.mm
+    src/silicon/ai_residency.mm
+    src/silicon/ane_engine.mm
+    src/silicon/sam31_tensor_utils.mm
+    src/silicon/sam31_cache_codec.mm
+    src/silicon/sam31_models.mm
+    src/silicon/sam31_mask_engine.mm
+    src/silicon/model_manager.mm
+    src/silicon/neural_denoise_sr.mm
+    # P21 — hs-decide-1-flash MLX Q8 decisional client (resident tools/decide_worker.py helper)
+    src/silicon/decisional_engine.mm
+    # P28-A — macOS NSURLSession transport for the BYOK Jev POST /v1/decisions backend
+    src/silicon/jev_http_backend.mm
+    src/bridge/bt_capi.mm
+  )
+else()
+  set(BT_PLATFORM_CORE_SOURCES
+    src/core/diff_grader_linux.cpp
+    src/core/dust_radar_linux.cpp
+    src/studio/session_host_linux.cpp
+    src/studio/studio_kernel_linux.cpp
+    src/silicon/ai_residency_linux.cpp
+    src/silicon/model_manager_linux.cpp
+    src/silicon/jev_http_backend_linux.cpp
+    src/silicon/stub_coreml_linux.cpp
+  )
+endif()
+
 add_library(blazingtable_core STATIC
-  src/core/raw_loader.mm
+  ${BT_P28B2_IO_SOURCES}
+  ${BT_PLATFORM_CORE_SOURCES}
   src/core/camera_profiles.cpp
-  src/core/raster_mask_loader.mm
   src/core/dng_color.cpp
   src/core/module_catalog.cpp            # P20 W2: canonical registry entry point
   src/core/module_catalog_ops.cpp        # P20 W2: canonical OpSpec table + per-op param helpers
@@ -194,13 +343,8 @@ add_library(blazingtable_core STATIC
   src/core/layer_dag.cpp    # P19 Track B: unlimited multi-instance compiled layer DAG
   src/core/spline_lut.cpp   # P18 Track B: monotone + periodic spline LUT baker
   src/core/btgrade_codec.cpp
-  src/core/diff_grader.cpp
   src/core/json.h
   src/core/lut_loader.cpp
-  src/studio/session_host.mm
-  src/core/scene_intel.mm
-  # P18 Track A — cross-photo sensor dust radar
-  src/core/dust_radar.mm
   # P21 — decisional cull policy, crop/style library, portable .xmp subset + sidecar selector
   src/core/cull_policy.cpp
   # P28-A — pluggable decisional backend (local MLX helper | BYOK Jev POST /v1/decisions)
@@ -208,46 +352,18 @@ add_library(blazingtable_core STATIC
   src/core/decisional_crop_styles.cpp
   src/core/xmp_sidecar.cpp
   src/core/sidecar_mode.cpp
+  # P28-B1 — portable platform shims (sha256 / executable path / RSS / RAM / LZ4 / parallel_for)
+  src/platform/platform_compat.cpp
   src/studio/grade_graph.cpp
   src/studio/edit_ledger.cpp
   src/studio/studio_store.cpp
   src/studio/btgrade_boundary.cpp
-  src/studio/studio_kernel.mm
-  src/studio/studio_json.mm
-  src/studio/studio_source.mm
-  src/studio/studio_graph.mm
-  src/studio/studio_handlers_core.mm
-  src/studio/studio_handlers_media.mm
-  src/studio/studio_capi.mm
-  src/metal/shader_fuser.mm
-  src/metal/metal_engine.mm
-  # WHY: P20 W2 audit Medium #15 — the 3.6k-line engine monolith is split into cohesive units;
-  # WHY: every unit compiles under COMMON_FLAGS (-fno-fast-math) like the rest of the core lib.
-  src/metal/metal_engine_helpers.mm
-  src/metal/metal_engine_lifecycle.mm
-  src/metal/metal_engine_masks.mm
-  src/metal/metal_engine_dag.mm
-  src/metal/metal_engine_color.mm
-  src/metal/metal_engine_retouch.mm
-  src/metal/metal_engine_spatial.mm
-  src/silicon/ai_residency.mm
-  src/silicon/ane_engine.mm
   src/silicon/clip_bpe_tokenizer.cpp
   src/silicon/feature_cache.mm
-  src/silicon/sam31_tensor_utils.mm
-  src/silicon/sam31_cache_codec.mm
-  src/silicon/sam31_models.mm
-  src/silicon/sam31_mask_engine.mm
-  src/silicon/model_manager.mm
-  src/silicon/neural_denoise_sr.mm
-  src/silicon/media_export.mm
-  src/silicon/icc_softproof.mm
-  # P21 — hs-decide-1-flash MLX Q8 decisional client (resident tools/decide_worker.py helper)
-  src/silicon/decisional_engine.mm
-  # P28-A — macOS NSURLSession transport for the BYOK Jev POST /v1/decisions backend
-  src/silicon/jev_http_backend.mm
-  src/bridge/bt_capi.mm
 )
+if(NOT APPLE)
+  set_source_files_properties(src/silicon/feature_cache.mm PROPERTIES LANGUAGE CXX)
+endif()
 target_compile_options(blazingtable_core PRIVATE ${COMMON_FLAGS})
 # DNG color calibration, built-in camera profiles, the LUT parser and the Ansel/SCUNet/RealPLKSR
 # wrappers rely on IEEE-754 NaN/Inf detection (`std::isfinite`) and bit-deterministic FP
@@ -269,44 +385,96 @@ set_source_files_properties(
   src/silicon/neural_denoise_sr.mm
   src/silicon/icc_softproof.mm
   src/silicon/feature_cache.mm
+  # P28-B2 portable Linux I/O + colour/intel TUs: sample -> float mapping, PNG/JPEG sample
+  # packing and the DNG colour fold all stay IEEE-754 exact.
+  src/core/raw_loader_linux.cpp
+  src/core/raster_mask_loader_linux.cpp
+  src/core/scene_intel_linux.cpp
+  src/silicon/media_export_linux.cpp
+  src/silicon/icc_softproof_linux.cpp
+  src/core/diff_grader_linux.cpp
+  src/core/dust_radar_linux.cpp
+  src/studio/session_host_linux.cpp
+  src/studio/studio_kernel_linux.cpp
+  src/silicon/ai_residency_linux.cpp
+  src/silicon/model_manager_linux.cpp
+  src/silicon/jev_http_backend_linux.cpp
+  src/silicon/stub_coreml_linux.cpp
   PROPERTIES COMPILE_OPTIONS "-fno-fast-math"
 )
 # P19 Track C: the inverse-grade solver owns Metal dispatch, so this TU is Objective-C++.
-set_source_files_properties(src/core/diff_grader.cpp PROPERTIES LANGUAGE OBJCXX)
+if(APPLE)
+  set_source_files_properties(src/core/diff_grader.cpp PROPERTIES LANGUAGE OBJCXX)
+endif()
 # PUBLIC: every target that links the core (CLIs, app, tests) must report the SAME
-# version, so the macro travels with the library.
-target_compile_definitions(blazingtable_core PUBLIC BLAZINGTABLE_VERSION="${PROJECT_VERSION}")
-add_dependencies(blazingtable_core metal_shaders)
-
-set(APPLE_FRAMEWORKS
-  "-framework Foundation"
-  "-framework Metal"
-  "-framework MetalPerformanceShaders"
-  "-framework MetalKit"
-  "-framework CoreGraphics"
-  "-framework ImageIO"
-  "-framework CoreImage"
-  "-framework CoreVideo"
-  "-framework CoreML"
-  "-framework Vision" # scene_intel.mm offline cull face/eye detection only; never AI masking
-  "-framework Accelerate"
-  "-framework UniformTypeIdentifiers"
-  "-framework QuartzCore"
-  "-framework AppKit"
+# version, so the macro travels with the library. The backend matrix travels too, so a
+# translation unit can report the variant it was built into without a second header.
+target_compile_definitions(blazingtable_core PUBLIC
+  BLAZINGTABLE_VERSION="${PROJECT_VERSION}"
+  BT_COMPUTE_BACKEND_NAME="${BT_COMPUTE_BACKEND}"
+  BT_DECISION_BACKEND_NAME="${BT_DECISION_BACKEND}"
+  BT_HIP_ARCH_NAME="${BT_HIP_ARCH}"
+  BT_BUILD_GUI_ENABLED=$<BOOL:${BT_BUILD_GUI}>
+  BT_COREML_ENABLED=$<BOOL:${BT_ENABLE_COREML}>
 )
+if(TARGET metal_shaders)
+  add_dependencies(blazingtable_core metal_shaders)
+endif()
 
-target_link_libraries(blazingtable_core PUBLIC
-  blazingtable_libraw
-  turbojpeg
-  z
-  "-lcompression"
-  ${APPLE_FRAMEWORKS}
-)
+if(NOT APPLE AND BT_COMPUTE_BACKEND STREQUAL "HIP")
+  set(CMAKE_HIP_ARCHITECTURES "${BT_HIP_ARCH}")
+  enable_language(HIP)
+  add_subdirectory(src/hip)
+endif()
+
+if(APPLE)
+  set(APPLE_FRAMEWORKS
+    "-framework Foundation"
+    "-framework Metal"
+    "-framework MetalPerformanceShaders"
+    "-framework MetalKit"
+    "-framework CoreGraphics"
+    "-framework ImageIO"
+    "-framework CoreImage"
+    "-framework CoreVideo"
+    "-framework CoreML"
+    "-framework Vision" # scene_intel.mm offline cull face/eye detection only; never AI masking
+    "-framework Accelerate"
+    "-framework UniformTypeIdentifiers"
+    "-framework QuartzCore"
+    "-framework AppKit"
+  )
+
+  target_link_libraries(blazingtable_core PUBLIC
+    blazingtable_libraw
+    turbojpeg
+    z
+    "-lcompression"
+    ${APPLE_FRAMEWORKS}
+  )
+else()
+  target_link_libraries(blazingtable_core PUBLIC
+    blazingtable_libraw
+    ${BT_LINUX_LIBS}
+  )
+  if(TARGET bt_hip_engine)
+    target_link_libraries(blazingtable_core PUBLIC bt_hip_engine)
+    set(BT_CORE_LINK_LIBS
+      $<LINK_GROUP:RESCAN,blazingtable_core,bt_hip_engine>
+      bt_hip_p0 bt_hip_core bt_hip_aux
+    )
+  else()
+    set(BT_CORE_LINK_LIBS blazingtable_core)
+  endif()
+endif()
+if(APPLE)
+  set(BT_CORE_LINK_LIBS blazingtable_core)
+endif()
 
 # ONE binary: `blazingtable` dispatches to render / batch / agent / cull / bench /
 # models / schema / docs. Every adapter links the same core, so there is no second
 # executable to install, ship or keep in sync.
-add_executable(blazingtable
+set(BT_CLI_SOURCES
   src/cli/main.mm
   src/cli/render_cli.mm
   src/cli/batch_cli.mm
@@ -318,35 +486,51 @@ add_executable(blazingtable
   src/cli/cache_cli.mm
   src/cli/match_cli.mm
 )
+if(NOT APPLE)
+  set_source_files_properties(${BT_CLI_SOURCES} PROPERTIES LANGUAGE CXX)
+endif()
+add_executable(blazingtable ${BT_CLI_SOURCES})
 target_compile_options(blazingtable PRIVATE ${COMMON_FLAGS})
-target_link_libraries(blazingtable PRIVATE blazingtable_core)
+target_link_libraries(blazingtable PRIVATE ${BT_CORE_LINK_LIBS})
 
 # Synthetic torture DNG generator (regression fixture for the decode/render gate)
 add_executable(gen_torture_dng bench/gen_torture_dng.cpp)
 target_compile_options(gen_torture_dng PRIVATE -O3)
 
-add_executable(p1_bridge_probe bench/p1_bridge_probe.mm)
-target_compile_options(p1_bridge_probe PRIVATE ${COMMON_FLAGS})
-target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
+if(APPLE)
+  add_executable(p1_bridge_probe bench/p1_bridge_probe.mm)
+  target_compile_options(p1_bridge_probe PRIVATE ${COMMON_FLAGS})
+  target_link_libraries(p1_bridge_probe PRIVATE blazingtable_core)
+endif()
 
 # Studio Kernel core proofs (hashes, ledger, store CAS, .btgrade boundary)
 add_executable(test_studio_core bench/test_studio_core.cpp)
 target_compile_options(test_studio_core PRIVATE ${COMMON_FLAGS})
 set_source_files_properties(bench/test_studio_core.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
-target_link_libraries(test_studio_core PRIVATE blazingtable_core)
+target_link_libraries(test_studio_core PRIVATE ${BT_CORE_LINK_LIBS})
 
 # Studio Kernel C ABI probe (proves the header is plain C/C++, and the ABI is a
 # thin pass-through to the same kernel `blazingtable agent` uses)
 add_executable(test_studio_capi bench/test_studio_capi.cpp)
 target_compile_options(test_studio_capi PRIVATE ${COMMON_FLAGS})
-target_link_libraries(test_studio_capi PRIVATE blazingtable_core)
+target_link_libraries(test_studio_capi PRIVATE ${BT_CORE_LINK_LIBS})
 
 # Live-drawable probe: ViewOptions must never alter a rendered drawable
-add_executable(test_studio_drawable bench/test_studio_drawable.mm)
-target_compile_options(test_studio_drawable PRIVATE ${COMMON_FLAGS})
-target_link_libraries(test_studio_drawable PRIVATE blazingtable_core)
+if(APPLE)
+  add_executable(test_studio_drawable bench/test_studio_drawable.mm)
+  target_compile_options(test_studio_drawable PRIVATE ${COMMON_FLAGS})
+  target_link_libraries(test_studio_drawable PRIVATE blazingtable_core)
+endif()
 
-# Native Swift + MetalKit GUI + macOS .app bundle
+# Native Swift + MetalKit GUI + macOS .app bundle (BT_BUILD_GUI=ON on Apple only:
+# -DBT_BUILD_GUI=OFF is the Apple CLI variant, one binary and zero SwiftUI target).
+if(BT_BUILD_GUI AND NOT APPLE)
+  message(STATUS "BT_BUILD_GUI=ON has no target on this platform yet: the app bundle is the Apple SwiftUI + MetalKit build")
+endif()
+if(BT_BUILD_GUI AND APPLE AND NOT BT_COMPUTE_BACKEND STREQUAL "METAL")
+  message(STATUS "the app bundle is MetalKit, so BT_COMPUTE_BACKEND=${BT_COMPUTE_BACKEND} builds the CLI only")
+endif()
+if(BT_BUILD_GUI AND APPLE AND BT_COMPUTE_BACKEND STREQUAL "METAL")
 set(APP_BIN    ${CMAKE_BINARY_DIR}/blazingtable-app)
 set(APP_BUNDLE ${CMAKE_BINARY_DIR}/Blazingtable.app)
 set(INFO_PLIST ${CMAKE_BINARY_DIR}/Info.plist)
@@ -403,17 +587,24 @@ add_custom_command(
   COMMENT "Building native Swift + MetalKit Blazingtable.app bundle"
 )
 add_custom_target(blazingtable-app-target ALL DEPENDS ${APP_BIN} ${APP_BUNDLE}/Contents/MacOS/Blazingtable)
+endif()
 
-# Standard install layout (Homebrew & tarball ready): ONE binary in bin/, the app bundle,
-# the metallib and the model converter script in share/blazingtable.
+# Standard install layout (Homebrew & tarball ready): ONE binary in bin/, the app bundle
+# when that variant builds one, the metallib and the model converter script in share/blazingtable.
 include(GNUInstallDirs)
 install(TARGETS blazingtable
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(FILES ${METAL_LIB} tools/convert_v090_models.py tools/decide_worker.py
+set(BT_SHARE_FILES tools/convert_v090_models.py tools/decide_worker.py)
+if(TARGET metal_shaders)
+  list(INSERT BT_SHARE_FILES 0 ${METAL_LIB})
+endif()
+install(FILES ${BT_SHARE_FILES}
   DESTINATION ${CMAKE_INSTALL_DATADIR}/blazingtable
 )
-install(DIRECTORY ${APP_BUNDLE}
-  DESTINATION ${CMAKE_INSTALL_DATADIR}/blazingtable
-  USE_SOURCE_PERMISSIONS
-)
+if(TARGET blazingtable-app-target)
+  install(DIRECTORY ${APP_BUNDLE}
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/blazingtable
+    USE_SOURCE_PERMISSIONS
+  )
+endif()

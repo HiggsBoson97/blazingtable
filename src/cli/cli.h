@@ -23,14 +23,92 @@
 #include "core/types.h"
 #include "core/version.h"
 
+// WHY: P28-B6b — macOS keeps driving bt::MetalEngine exactly as it always has, while every
+// WHY: other host (the portable C++20 Linux build) drives bt::HipEngine behind the same
+// WHY: bt::ComputeEngine contract, so a command adapter cannot tell the two apart and
+// WHY: cannot drift from the shared exit-code and JSON diagnostic surface.
+#if defined(__APPLE__)
+#include "metal/metal_engine.h"
+#else
+#include "hip/hip_engine.h"
+#endif
+
 #include <string>
+#include <string_view>
 #include <vector>
+
+// WHY: Autorelease-pool scope of a whole command body: a real @autoreleasepool on macOS and
+// WHY: a plain block scope everywhere else, where there is no Objective-C runtime to drain.
+#if defined(__APPLE__)
+#define BT_CLI_SCOPE @autoreleasepool
+#else
+#define BT_CLI_SCOPE
+#endif
 
 namespace bt {
 namespace cli {
 
 // The single source of truth for the binary name.
 constexpr const char* kBinaryName = "blazingtable";
+
+/// P28-B6b — the backend this binary was built with.
+///
+/// CMake propagates BT_COMPUTE_BACKEND_NAME / BT_DECISION_BACKEND_NAME publicly, so a
+/// translation unit reports the variant it was built into instead of guessing from the
+/// host it happens to run on.
+#if defined(BT_COMPUTE_BACKEND_NAME)
+inline constexpr const char* kComputeBackendName = BT_COMPUTE_BACKEND_NAME;
+#elif defined(__APPLE__)
+inline constexpr const char* kComputeBackendName = "METAL";
+#else
+inline constexpr const char* kComputeBackendName = "HIP";
+#endif
+
+#if defined(BT_DECISION_BACKEND_NAME)
+inline constexpr const char* kDecisionBackendName = BT_DECISION_BACKEND_NAME;
+#elif defined(__APPLE__)
+inline constexpr const char* kDecisionBackendName = "MLX";
+#else
+inline constexpr const char* kDecisionBackendName = "JEV_HTTP";
+#endif
+
+/// The one compute engine this build links: MetalEngine on Apple, HipEngine elsewhere.
+#if defined(__APPLE__)
+using CliEngine = bt::MetalEngine;
+#else
+using CliEngine = bt::HipEngine;
+#endif
+
+/// Typed init-failure code of that engine. The macOS value is byte-identical to the one
+/// the Metal build always printed, so every script grepping error[METAL_INIT_FAILED]
+/// keeps matching.
+#if defined(__APPLE__)
+inline constexpr const char* kEngineInitFailedCode = "METAL_INIT_FAILED";
+#else
+inline constexpr const char* kEngineInitFailedCode = "HIP_INIT_FAILED";
+#endif
+
+/// BT_COMPUTE_BACKEND=CPU has no GPU engine behind it; the CLI refuses loud rather than
+/// rendering on a host loop that is not this product.
+inline constexpr bool compute_backend_is_cpu() {
+  return std::string_view(kComputeBackendName) == "CPU";
+}
+
+/// Initialises the engine for a command: macOS resolves the metallib and calls
+/// MetalEngine::init(), every other host opens the HIP device. False plus err on
+/// failure, and the caller maps it to kExitBackendUnavailable.
+inline bool cli_engine_init(CliEngine& engine, std::string& err) {
+#if defined(__APPLE__)
+  return engine.init(bt::resolve_metallib_path(), err);
+#else
+  if (compute_backend_is_cpu()) {
+    err = "[COMPUTE_BACKEND_UNAVAILABLE] this binary was built with BT_COMPUTE_BACKEND=CPU; "
+          "the CLI drives bt::HipEngine only";
+    return false;
+  }
+  return engine.init(err);
+#endif
+}
 
 // `.btgrade` sidecar suffix (never a legacy XML sidecar).
 constexpr const char* kGradeExtension = ".btgrade";

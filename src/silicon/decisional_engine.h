@@ -24,6 +24,8 @@
 ///     with [MODEL_NOT_INSTALLED]; there is no text-only, Vision or non-neural fallback.
 ///
 /// This header is plain C++17 (no Apple framework types) so a .cpp can drive it.
+/// Every platform question (helper script next to the executable) goes through
+/// src/platform/platform_compat.h, so no Apple header is needed to include this.
 
 #include <atomic>
 #include <condition_variable>

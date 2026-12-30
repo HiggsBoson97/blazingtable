@@ -33,6 +33,7 @@ import btio  # noqa: E402
 CLI = btio.CLI
 ENGINE_H = ROOT / "src" / "silicon" / "decisional_engine.h"
 ENGINE_MM = ROOT / "src" / "silicon" / "decisional_engine.mm"
+PLATFORM_CPP = ROOT / "src" / "platform" / "platform_compat.cpp"
 MODEL_MANAGER_MM = ROOT / "src" / "silicon" / "model_manager.mm"
 HANDLERS_MM = ROOT / "src" / "studio" / "studio_handlers_core.mm"
 WORKER_PATH = ROOT / "tools" / "decide_worker.py"
@@ -440,7 +441,7 @@ def build_engine_objects() -> bool:
     flags = ["-std=c++17", "-O2", "-fno-fast-math", "-fobjc-arc", "-Wall", "-Wextra",
              "-Wno-unused-parameter", "-I", str(ROOT / "src")]
     ok = True
-    for source in (ENGINE_MM, MODEL_MANAGER_MM):
+    for source in (ENGINE_MM, MODEL_MANAGER_MM, PLATFORM_CPP):
         obj = OUT_DIR / (source.stem + ".o")
         proc = subprocess.run([clang, *flags, "-c", str(source), "-o", str(obj)],
                               capture_output=True, text=True, timeout=300)
@@ -468,7 +469,8 @@ def build_probe(name: str, source: str) -> Path | None:
         return None
     binary = OUT_DIR / name
     link = subprocess.run([clang, str(obj), str(OUT_DIR / "decisional_engine.o"),
-                           str(OUT_DIR / "model_manager.o"), "-framework", "Foundation",
+                           str(OUT_DIR / "model_manager.o"), str(OUT_DIR / "platform_compat.o"),
+                           "-framework", "Foundation", "-lcompression", "-lz",
                            "-o", str(binary)],
                           capture_output=True, text=True, timeout=300)
     if not check(f"probe_links_{name}", link.returncode == 0, (link.stderr or "")[-300:]):

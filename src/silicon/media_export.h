@@ -94,6 +94,12 @@ inline bool export_image_media_engine(const std::string& out_path,
       quality, out_ms, err);
 }
 
+/// P28-B2 Linux/portable surface (media_export_linux.cpp, pure C++20 + zlib +
+/// libjpeg-turbo, zero Apple framework): `export_image_media_engine` writes PNG8/PNG16
+/// (direct zlib, iCCP + eXIf chunks) and JPEG (`tjCompress2`, APP1 EXIF + APP2 ICC).
+/// TIFF8, TIFF16, HEIF_HW, the ISO 21496-1 gain map and PQ10 don't have a Linux container
+/// encoder yet, so they fail with an explicit `UNSUPPORTED_EXPORT_FORMAT` error instead
+/// of silently writing a different format.
 ExportFormat detect_export_format(const std::string& path, int bpp_hint = 16);
 
 }  // namespace bt

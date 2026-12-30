@@ -8,8 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
-#include <dispatch/dispatch.h>
 
 namespace {
 
@@ -168,7 +168,7 @@ static bool write_dng(const std::string& path, uint32_t width, uint32_t height, 
   constexpr float kRange = kWhite - kBlack;
 
   uint16_t* raw_ptr = raw.data();
-  dispatch_apply(height, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t y) {
+  auto fill_row = [&](size_t y) {
     const float v = (float(y) + 0.5f) / float(height);
     const bool odd_y = (y & 1u) != 0;
     uint16_t* row = raw_ptr + y * width;
@@ -205,7 +205,19 @@ static bool write_dng(const std::string& path, uint32_t width, uint32_t height, 
       dn = std::clamp(dn, 0.0f, kWhite);
       row[x] = uint16_t(dn + 0.5f);
     }
-  });
+  };
+  const unsigned hw = std::thread::hardware_concurrency();
+  const size_t nthreads = std::max<size_t>(1, std::min<size_t>(hw ? hw : 1, std::min<size_t>(16, height)));
+  std::vector<std::thread> workers;
+  workers.reserve(nthreads);
+  for (size_t t = 0; t < nthreads; ++t) {
+    const size_t y0 = (size_t(height) * t) / nthreads;
+    const size_t y1 = (size_t(height) * (t + 1)) / nthreads;
+    workers.emplace_back([&, y0, y1]() {
+      for (size_t y = y0; y < y1; ++y) fill_row(y);
+    });
+  }
+  for (auto& w : workers) w.join();
 
   // Build DNG 1.4 IFD0 (tags MUST be strictly ascending)
   const uint32_t pixel_bytes = width * height * 2;

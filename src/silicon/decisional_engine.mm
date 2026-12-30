@@ -1,10 +1,10 @@
 #include "silicon/decisional_engine.h"
 
 #include "core/json.h"
+#include "platform/platform_compat.h"
 #include "silicon/model_manager.h"
 
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -113,18 +113,14 @@ std::string find_decide_worker_script() {
     if (fs::is_regular_file(env_p, ec)) return fs::weakly_canonical(fs::path(env_p), ec).string();
   }
   std::vector<fs::path> candidates;
-  uint32_t size = 0;
-  _NSGetExecutablePath(nullptr, &size);
-  if (size > 0) {
-    std::string exe_buf(size, '\0');
-    if (_NSGetExecutablePath(exe_buf.data(), &size) == 0) {
-      const fs::path exe_dir = fs::weakly_canonical(fs::path(exe_buf.c_str()), ec).parent_path();
-      if (!exe_dir.empty()) {
-        candidates.push_back(exe_dir / "tools" / "decide_worker.py");
-        candidates.push_back(exe_dir.parent_path() / "tools" / "decide_worker.py");
-        candidates.push_back(exe_dir.parent_path().parent_path() / "tools" / "decide_worker.py");
-        candidates.push_back(exe_dir.parent_path() / "share" / "blazingtable" / "decide_worker.py");
-      }
+  const std::string exe_path = platform::executable_path();
+  if (!exe_path.empty()) {
+    const fs::path exe_dir = fs::weakly_canonical(fs::path(exe_path), ec).parent_path();
+    if (!exe_dir.empty()) {
+      candidates.push_back(exe_dir / "tools" / "decide_worker.py");
+      candidates.push_back(exe_dir.parent_path() / "tools" / "decide_worker.py");
+      candidates.push_back(exe_dir.parent_path().parent_path() / "tools" / "decide_worker.py");
+      candidates.push_back(exe_dir.parent_path() / "share" / "blazingtable" / "decide_worker.py");
     }
   }
   // WHY: the packaged app launches with cwd "/" and no tools/ beside its bundle, so the helper

@@ -25,6 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 JSON_H = ROOT / "src" / "core" / "json.h"
 ENGINE_MM = ROOT / "src" / "silicon" / "decisional_engine.mm"
+PLATFORM_CPP = ROOT / "src" / "platform" / "platform_compat.cpp"
 MODEL_MANAGER_MM = ROOT / "src" / "silicon" / "model_manager.mm"
 OUT_DIR = Path(tempfile.gettempdir()) / "bt_p24"
 PASS, FAIL = 0, 0
@@ -440,7 +441,7 @@ def build_engine_objects() -> bool:
         return False
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     ok = True
-    for source in (ENGINE_MM, MODEL_MANAGER_MM):
+    for source in (ENGINE_MM, MODEL_MANAGER_MM, PLATFORM_CPP):
         obj = OUT_DIR / (source.stem + ".o")
         proc = subprocess.run([compiler, *cpp_flags(), "-c", str(source), "-o", str(obj)],
                               capture_output=True, text=True, timeout=300)
@@ -466,7 +467,8 @@ def build_batch_probe() -> Path | None:
         return None
     binary = OUT_DIR / "p24_batch_probe"
     link = subprocess.run([compiler, str(obj), str(OUT_DIR / "decisional_engine.o"),
-                           str(OUT_DIR / "model_manager.o"), "-framework", "Foundation",
+                           str(OUT_DIR / "model_manager.o"), str(OUT_DIR / "platform_compat.o"),
+                           "-framework", "Foundation", "-lcompression", "-lz",
                            "-o", str(binary)],
                           capture_output=True, text=True, timeout=300)
     if not check("batch_probe_links", link.returncode == 0, (link.stderr or "")[-300:]):

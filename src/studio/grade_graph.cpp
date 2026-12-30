@@ -5,8 +5,7 @@
 
 #include "core/module_catalog.h"
 #include "core/types.h"  // mask-state bit flags (MASK_STATE_*)
-
-#include <CommonCrypto/CommonDigest.h>
+#include "platform/platform_compat.h"
 
 #include <algorithm>
 #include <cctype>
@@ -327,9 +326,7 @@ GradeParamValue read_param(Reader& r) {
 }  // namespace
 
 std::string sha256_hex(const void* data, size_t size) {
-  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-  CC_SHA256(data, static_cast<CC_LONG>(size), digest);
-  return to_hex(std::vector<uint8_t>(digest, digest + CC_SHA256_DIGEST_LENGTH));
+  return platform::sha256_bytes(data, size);
 }
 
 std::string sha256_hex(const std::vector<uint8_t>& bytes) {

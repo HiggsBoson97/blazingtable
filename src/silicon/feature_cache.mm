@@ -1,9 +1,13 @@
 #include "silicon/feature_cache.h"
 
 #include "core/time_util.h"
+#include "platform/platform_compat.h"
 
+#if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
-#include <compression.h>
+#else
+#include <openssl/evp.h>
+#endif
 #include <zlib.h>
 
 #include <algorithm>
@@ -181,15 +185,46 @@ std::string lower_hex_key(const std::string& key) {
   return out;
 }
 
-void sha256_update_chunked(CC_SHA256_CTX& ctx, const void* data, size_t len) {
-  const uint8_t* p = static_cast<const uint8_t*>(data);
-  while (len > 0) {
-    const CC_LONG chunk = CC_LONG(std::min<size_t>(len, size_t(1u << 30)));
-    CC_SHA256_Update(&ctx, p, chunk);
-    p += chunk;
-    len -= chunk;
+struct Sha256Stream {
+#if defined(__APPLE__)
+  CC_SHA256_CTX ctx{};
+  Sha256Stream() { CC_SHA256_Init(&ctx); }
+  void update(const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    while (len > 0) {
+      const CC_LONG chunk = CC_LONG(std::min<size_t>(len, size_t(1u << 30)));
+      CC_SHA256_Update(&ctx, p, chunk);
+      p += chunk;
+      len -= chunk;
+    }
   }
-}
+  void final(uint8_t digest[32]) { CC_SHA256_Final(digest, &ctx); }
+#else
+  EVP_MD_CTX* ctx = nullptr;
+  Sha256Stream() : ctx(EVP_MD_CTX_new()) {
+    if (ctx) EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr);
+  }
+  ~Sha256Stream() {
+    if (ctx) EVP_MD_CTX_free(ctx);
+  }
+  Sha256Stream(const Sha256Stream&) = delete;
+  Sha256Stream& operator=(const Sha256Stream&) = delete;
+  void update(const void* data, size_t len) {
+    if (!ctx) return;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    while (len > 0) {
+      const size_t chunk = std::min<size_t>(len, size_t(1u << 30));
+      EVP_DigestUpdate(ctx, p, chunk);
+      p += chunk;
+      len -= chunk;
+    }
+  }
+  void final(uint8_t digest[32]) {
+    unsigned int out_len = 0;
+    if (ctx) EVP_DigestFinal_ex(ctx, digest, &out_len);
+  }
+#endif
+};
 
 void sha256_hex_bytes(const uint8_t digest[32], char out_hex[65]) {
   static const char* kHex = "0123456789abcdef";
@@ -348,9 +383,8 @@ bool read_entry_file(const fs::path& path,
 
   out_payload.resize(size_t(hdr.raw_bytes));
   if (hdr.codec == kCodecLz4) {
-    const size_t decoded = compression_decode_buffer(out_payload.data(), out_payload.size(),
-                                                     stored.data(), stored.size(), nullptr,
-                                                     COMPRESSION_LZ4);
+    const size_t decoded = platform::lz4_decompress(stored.data(), stored.size(),
+                                                    out_payload.data(), out_payload.size());
     if (decoded != out_payload.size()) {
       if (err) *err = "lz4_decode_failed";
       return false;
@@ -369,10 +403,9 @@ bool read_entry_file(const fs::path& path,
   }
   if (verify_sha_all || out_payload.size() <= kShaHotVerifyLimit) {
     uint8_t digest[32];
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    sha256_update_chunked(ctx, out_payload.data(), out_payload.size());
-    CC_SHA256_Final(digest, &ctx);
+    Sha256Stream sha;
+    sha.update(out_payload.data(), out_payload.size());
+    sha.final(digest);
     if (std::memcmp(digest, hdr.sha256, 32) != 0) {
       if (err) *err = "sha256_mismatch";
       return false;
@@ -464,10 +497,9 @@ bool map_entry_file(const fs::path& path,
     }
     if (hdr.raw_bytes <= kShaHotVerifyLimit) {
       uint8_t digest[32];
-      CC_SHA256_CTX ctx;
-      CC_SHA256_Init(&ctx);
-      sha256_update_chunked(ctx, payload, size_t(hdr.raw_bytes));
-      CC_SHA256_Final(digest, &ctx);
+      Sha256Stream sha;
+      sha.update(payload, size_t(hdr.raw_bytes));
+      sha.final(digest);
       if (std::memcmp(digest, hdr.sha256, 32) != 0) {
         ::munmap(map, size_t(file_size));
         if (err) *err = "sha256_mismatch";
@@ -671,10 +703,9 @@ FeatureCache::FeatureCache(const FeatureCacheOptions& opts) : opts_(opts) {}
 
 std::string FeatureCache::sha256_hex(const void* data, size_t len) {
   uint8_t digest[32];
-  CC_SHA256_CTX ctx;
-  CC_SHA256_Init(&ctx);
-  if (data && len > 0) sha256_update_chunked(ctx, data, len);
-  CC_SHA256_Final(digest, &ctx);
+  Sha256Stream sha;
+  if (data && len > 0) sha.update(data, len);
+  sha.final(digest);
   char hex[65];
   sha256_hex_bytes(digest, hex);
   return std::string(hex, 64);
@@ -689,10 +720,9 @@ std::string FeatureCache::make_key(const uint8_t* frame_pixels,
                                    uint32_t exif_orientation,
                                    const std::string& encoder_id,
                                    const std::string& encoder_version) {
-  CC_SHA256_CTX ctx;
-  CC_SHA256_Init(&ctx);
+  Sha256Stream sha;
   auto mix_bytes = [&](const void* data, size_t len) {
-    if (len > 0) sha256_update_chunked(ctx, data, len);
+    if (len > 0) sha.update(data, len);
   };
   auto mix_u32 = [&](uint32_t v) { mix_bytes(&v, sizeof(v)); };
   auto mix_u64 = [&](uint64_t v) { mix_bytes(&v, sizeof(v)); };
@@ -720,7 +750,7 @@ std::string FeatureCache::make_key(const uint8_t* frame_pixels,
   if (frame_pixels && frame_bytes > 0) mix_bytes(frame_pixels, frame_bytes);
 
   uint8_t digest[32];
-  CC_SHA256_Final(digest, &ctx);
+  sha.final(digest);
   char hex[65];
   sha256_hex_bytes(digest, hex);
   return std::string(hex, 64);
@@ -860,8 +890,7 @@ bool FeatureCache::put_with_codec(const std::string& key,
   } else if ((requested == CacheCodec::Lz4 || requested == CacheCodec::Auto) && len >= 64) {
     const size_t cap = len + len / 8 + 65536;
     compressed.resize(cap);
-    const size_t enc = compression_encode_buffer(compressed.data(), cap, payload, len, nullptr,
-                                                COMPRESSION_LZ4);
+    const size_t enc = platform::lz4_compress(payload, len, compressed.data(), cap);
     // WHY: Auto keeps LZ4 only when it removes at least 1/8 of the payload; a marginal
     // WHY: compressor win is not worth giving up the zero-copy mmap view of a big entry
     // WHY: (the 0.51x matte and 0.025x const_762 qualify, the 55.7 MB FPN container does
@@ -898,10 +927,9 @@ bool FeatureCache::put_with_codec(const std::string& key,
   hdr.stored_bytes = uint64_t(stored_bytes);
   hdr.crc32 = crc32_bytes(payload, len);
   {
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    sha256_update_chunked(ctx, payload, len);
-    CC_SHA256_Final(hdr.sha256, &ctx);
+    Sha256Stream sha;
+    sha.update(payload, len);
+    sha.final(hdr.sha256);
   }
   std::memcpy(hdr.key, key_bytes, 32);
   BtcacheHeaderV2 hdr_v2{};

@@ -67,6 +67,25 @@ bool decode_raster_mask_file_f32(const std::string& path,
                                  uint32_t& out_h,
                                  std::string& err);
 
+#if !defined(__OBJC__)
+/// Linux/portable host counterpart of `load_raster_mask_oriented_zero_copy` (P28-B2):
+/// decodes `path` (PNG 8/16-bit gray or RGB/RGBA via zlib, or PFM 'Pf'/'PF') and
+/// writes tightly packed row-major float [0..1] in exact sensor layout
+/// (sensor_w x sensor_h) into `out_pixels`. `space` is "sensor" (default: requires an
+/// exact sensor match) or "upright" (accepts the upright dims, resamples an
+/// aspect-matched raster within 1.5%, then rotates upright -> sensor for EXIF 1/3/6/8).
+/// Mismatched dimensions fail loudly naming both sensor and upright dimensions.
+bool load_raster_mask_oriented_f32(const std::string& path,
+                                   const std::string& space,
+                                   uint32_t sensor_w,
+                                   uint32_t sensor_h,
+                                   uint32_t exif_orientation,
+                                   std::vector<float>& out_pixels,
+                                   uint32_t& out_w,
+                                   uint32_t& out_h,
+                                   std::string& err);
+#endif
+
 #ifdef __OBJC__
 // Loads an external raster mask (PNG 8/16-bit or PFM) directly into a zero-copy
 // MTLResourceStorageModeShared float32 buffer in exact sensor layout (sensor_w x sensor_h).
