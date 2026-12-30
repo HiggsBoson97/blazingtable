@@ -72,10 +72,11 @@ void MetalEngine::encode_mask_f4(RenderCtx& ctx, id<MTLBuffer> img_buf, id<MTLBu
 }
 
 
-bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf, const AiMaskSpec& spec,
-                                           float opacity, bool invert_override, const CropParams& crop,
-                                           const AShiftLensUniforms* geo_alu, bool geo_has_warp) {
-  const double t0 = now_ms();
+bool MetalEngine::prepare_ai_mask_preview(RenderCtx& ctx, id<MTLBuffer> img_buf, const CropParams& crop,
+                                          const AShiftLensUniforms* geo_alu, bool geo_has_warp,
+                                          uint32_t& out_pw, uint32_t& out_ph,
+                                          id<MTLBuffer> __strong& out_bgra,
+                                          uint64_t& out_frame_key) {
   const uint32_t max_side = 1280u, w = ctx.work_w, h = ctx.work_h;
   id<MTLBuffer> sensor_img = ai_preview_sensor_frame();
   const uint32_t sensor_w = ctx.full_w, sensor_h = ctx.full_h;
@@ -163,6 +164,31 @@ bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf
     if (can_snapshot) ai_preview_bgra_cache_.store(frame_key, raw_generation_);
     else ai_preview_bgra_cache_.invalidate();
   }
+  out_pw = pw; out_ph = ph; out_bgra = prev_buf; out_frame_key = frame_key;
+  return true;
+}
+
+bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf, const AiMaskSpec& spec,
+                                           float opacity, bool invert_override, const CropParams& crop,
+                                           const AShiftLensUniforms* geo_alu, bool geo_has_warp) {
+  const double t0 = now_ms();
+  const uint32_t w = ctx.work_w, h = ctx.work_h;
+  id<MTLBuffer> sensor_img = ai_preview_sensor_frame();
+  const uint32_t sensor_w = ctx.full_w, sensor_h = ctx.full_h;
+  const bool can_snapshot = (sensor_img != nil) && sensor_w > 0 && sensor_h > 0;
+  const simd_float4 crop_v{crop.enabled ? crop.cx : 0.0f, crop.enabled ? crop.cy : 0.0f,
+                           crop.enabled ? crop.cw : 1.0f, crop.enabled ? crop.ch : 1.0f};
+  auto flush_wait = [&](const char* tag) -> bool {
+    flush_cb(queue_, ctx, true, tag);
+    if (ctx.failed()) { ctx.err = ctx.sync_err; return false; }
+    return true;
+  };
+  uint32_t pw = 0, ph = 0;
+  id<MTLBuffer> prev_buf = nil;
+  uint64_t frame_key = 0;
+  if (!prepare_ai_mask_preview(ctx, img_buf, crop, geo_alu, geo_has_warp, pw, ph, prev_buf, frame_key)) {
+    return false;
+  }
 
   AiMaskRefineUniforms ru{};
   ru.width = w; ru.height = h;
@@ -182,13 +208,31 @@ bool MetalEngine::compute_ai_mask_into_buf(RenderCtx& ctx, id<MTLBuffer> img_buf
   double encoder_ms = 0.0, prompt_ms = 0.0, birefnet_ms = 0.0;
   double disk_load_ms = 0.0;
   bool disk_cache_hit = false, biref_disk_cache_hit = false;
-    if (!ane_->compute_ai_mask_f32(pbytes, pw, ph, 1u, sam_spec, coarse_buf, mw, mh,
-                                 backend, ane_ms, ctx.err, frame_key, &encoder_ms, &prompt_ms,
-                                 &birefnet_ms, &disk_cache_hit, &biref_disk_cache_hit,
-                                 &disk_load_ms) || !coarse_buf) {
+  // WHY: P30-1 — everything encoded so far (demosaic, base colour/spatial work, preview passes) is
+  // WHY: independent of the mask, so it is submitted BEFORE the host-blocking CoreML call and the
+  // WHY: GPU runs it while the ANE/Neural Engine produces the mask instead of after it. The
+  // WHY: deferred wait below is free (the buffer finished long ago) and still error-checked.
+  id<MTLCommandBuffer> overlap_cb = ctx.has_work() ? ctx.cb : nil;
+  if (overlap_cb != nil) flush_cb(queue_, ctx, false, "ai_mask_overlap");
+  const bool mask_ok =
+      ane_->compute_ai_mask_f32(pbytes, pw, ph, 1u, sam_spec, coarse_buf, mw, mh,
+                                backend, ane_ms, ctx.err, frame_key, &encoder_ms, &prompt_ms,
+                                &birefnet_ms, &disk_cache_hit, &biref_disk_cache_hit,
+                                &disk_load_ms) && coarse_buf;
+  if (overlap_cb != nil) {
+    [overlap_cb waitUntilCompleted];
+    if (!ctx.failed() && overlap_cb.error) {
+      NSString* odesc = overlap_cb.error.localizedDescription;
+      const char* otext = (odesc != nil && odesc.UTF8String != nullptr) ? odesc.UTF8String
+                                                                       : "unknown Metal error";
+      ctx.mark_failed(std::string("Metal command buffer error (ai_mask_overlap): ") + otext);
+    }
+  }
+  if (!mask_ok) {
     if (ctx.err.empty()) ctx.err = "AI mask CoreML inference failed";
     return false;
   }
+  if (ctx.failed()) { ctx.err = ctx.sync_err; return false; }
 
   // WHY: Encode guided refinement directly onto ctx.enc (zero CPU/GPU sync bubble unless host export needs it).
   ru.raw_mask_w = mw; ru.raw_mask_h = mh;

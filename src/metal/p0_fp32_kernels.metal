@@ -999,10 +999,14 @@ kernel void denoise_dual_sram_f4(device const float4* src [[buffer(0)]],
   const uint ltid = tid.y * 16u + tid.x;
   constexpr float kLog2E = 1.4426950408889634f;
   const float inv_s_l2 = kLog2E / max(u.f0, 1e-5f);
+  const uint src_flip = u.param0;
   for (uint k = ltid; k < 576u; k += 256u) {
     int gx = clamp(bx + int(k % 24u), 0, W - 1);
     int gy = clamp(by + int(k / 24u), 0, H - 1);
-    float3 p = src[uint(gy) * u.width + uint(gx)].rgb;
+    const uint idx = (src_flip == 0u) ? (uint(gy) * u.width + uint(gx))
+                   : (src_flip == 6u) ? (uint(W - 1 - gx) * u.height + uint(gy))
+                                      : (uint(gx) * u.height + uint(H - 1 - gy));
+    float3 p = src[idx].rgb;
     tAr[k] = p.r; tAg[k] = p.g; tAb[k] = p.b;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

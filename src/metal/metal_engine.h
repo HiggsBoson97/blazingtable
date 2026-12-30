@@ -277,6 +277,18 @@ class MetalEngine : public ComputeEngine {
   id<MTLBuffer> ai_preview_sensor_frame() const {
     return raw_.info.is_rgb_input ? raw_.raw_buffer : buf_demosaic_f4_;
   }
+  /// WHY: P30-1 — the ANE preview (1280 px snapshot + BGRA hand-off) depends only on the
+  /// WHY: pre-flip sensor frame, so execute() builds it before the base spatial chain and the
+  /// WHY: CoreML call then overlaps that chain on the GPU instead of waiting behind it.
+  bool prepare_ai_mask_preview(RenderCtx& ctx,
+                               id<MTLBuffer> img_buf,
+                               const CropParams& crop,
+                               const AShiftLensUniforms* geo_alu,
+                               bool geo_has_warp,
+                               uint32_t& out_pw,
+                               uint32_t& out_ph,
+                               id<MTLBuffer> __strong& out_bgra,
+                               uint64_t& out_frame_key);
   bool compute_ai_mask_into_buf(RenderCtx& ctx,
                                 id<MTLBuffer> img_buf,
                                 const AiMaskSpec& spec,
@@ -322,7 +334,7 @@ class MetalEngine : public ComputeEngine {
                                 id<MTLBuffer> exp_mask,
                                 id<MTLBuffer> cb_mask,
                                 bool advance_after);
-  bool encode_spatial_stages(RenderCtx& ctx, const PipeState& state);
+  bool encode_spatial_stages(RenderCtx& ctx, const PipeState& state, uint32_t span = 0u);
   // P18 Track A — retouch stage (runs inside encode_spatial_stages before the
   // spatial cache swap, so color scrubs never pay for it).
   bool encode_retouch_stage(RenderCtx& ctx, const PipeState& state,
