@@ -35,13 +35,25 @@ Updated at the end of every merged package. It is the one file a new agent reads
   **`86-89 -> 80.6-84.9 ms`**. The `<= 15.0 ms` target sits inside the run-to-run band and is not
   reliably met: after the plane traffic was removed the pass is bounded by the exact FP32 tap work
   (50 taps/px x 3 channels, ~13 instructions each) plus the 775 MB src/dst floor, not by DRAM volume.
-  Measured candidate table (rs=12, 24.24 MP, delta ms / dE2000 p99 vs the pre-change render):
-  brute-force 25x25 `135.52` / n/a (P29-A); separable two-pass plane `23.83` recorded, `31.59` here
-  / reference; half-resolution staging *not shipped* (FP16 is banned by the P28-B FP32 contract);
-  fused per-column rolling strip `78.2` (ring stride killed L1/L2 locality) and its global-ring form
-  `148.1`; fused 32x32 tile `30.2` (row halo 1.75x); fused chunked tile `30.15 -> 14.04` after the
-  chunked ring cut the halo to 1.023x / `0.000000` (bit-exact) and `0.0026` against the float32
-  separable reference model.
+  Measured candidate frontier (`4024x6024`, rs=12, torture stack, same-session interleaved A/B;
+  dE2000 p50/p95/p99/max against the float32 separable reference on the torture fixture; DRAM is
+  the logical plane traffic at 24.24 MP, one plane = 387.8 MB):
+
+  | candidate | DRAM | shape | delta ms | dE p50 | dE p95 | dE p99 | dE max |
+  |---|---|---|---|---|---|---|---|
+  | brute-force 25x25 joint | 775.6 MB | 625 taps/px, 1 pass | 169 (135.52 P29-A) | 0.0052 | 0.1730 | 0.4811 | 15.38 |
+  | separable two-pass, FP32 plane (pre-change) | 1939 MB | 5 planes | 23.83 rec. / 31.59 here | 0.0009 | 0.0020 | 0.0026 | 14.77 |
+  | separable two-pass, half-height mid plane (2x down, nearest up) | 1357 MB | 2 passes, 0.5 row work | 17.7 | 0.0525 | 0.1523 | 0.3562 | 14.81 |
+  | fused per-column rolling strip, shared ring | 775.6 MB | 1 pass, 25-row ring | 78.2 | 0.0009 | 0.0020 | 0.0026 | 14.77 |
+  | fused per-column strip, global per-strip ring | 853 MB | 1 pass, 77 MB ring | 148.1 | 0.0009 | 0.0020 | 0.0026 | 14.77 |
+  | fused 32x32 tile | 775.6 MB (+1.75x src halo) | 1 pass, threadgroup ring | 30.2 | 0.0009 | 0.0020 | 0.0026 | 14.77 |
+  | fused chunked tile (shipped) | 775.6 MB (+1.023x src halo) | 1 pass, threadgroup ring, 32x32 chunks | 11.3-20.9 (median 14.0-18.2) | 0.0009 | 0.0020 | 0.0026 | 14.77 |
+
+  (The near-black clamp makes `max` 14.8 for every exact variant; `p50/p95/p99` are identical
+  because every exact variant is bit-exact with the pre-change render. FP16 staging was rejected
+  by the P28-B pure-FP32 contract, and the downsampled mid plane fails the `p99 <= 0.05` gate by
+  7x while buying no time, so `<= 15.0 ms` is bounded by exact-FP32 tap arithmetic plus the
+  775.6 MB src/dst floor, not by DRAM volume.)
 - **HIP cleanup (same slice):** `src/hip/modern_iops_fp32.hip` replaces the fixed 32-slot
   `g_bilat_slots` array with an intrusive heap list under one atomic spin lock (nodes never move,
   so a slot pointer stays valid after the table lock is dropped; no fixed stream cap, no static

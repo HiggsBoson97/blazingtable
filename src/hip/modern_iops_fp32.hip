@@ -560,7 +560,6 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
   const float inv2sr_l2 = kLog2E / (2.0f * sig_r * sig_r);
   constexpr int kTileW = 32;
   constexpr int kTileH = 32;
-  constexpr int kChunks = 32;
   constexpr int kTileRows = kTileH + 24;
   extern __shared__ float4 m_ring[];
   if (u.mode <= 1u) {
@@ -619,16 +618,21 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
     // WHY: P29-C — the two-pass path staged a full-resolution float4 row plane
     // WHY: (387.8 MB at 24.24 MP) and read src twice, so DRAM traffic was five
     // WHY: planes (1.94 GB, 23.83 ms). This tile keeps the row-filter rows of its
-    // WHY: columns in a 2rs+1-deep threadgroup ring, so src is read once and dst
+    // WHY: columns in a 56-row threadgroup ring (kTileH + 2rs), so src is read once and dst
     // WHY: written once. Every tap order, spatial/range exponent, clamp bound and
     // WHY: bilat_finish_px is unchanged, so the result matches the two-pass path
     // WHY: tap for tap.
-    // HW: 32x16 threads hold one 32x32 chunk; a block walks kChunks chunks down its
-    // HW: column tile and refills only the kTileH rows that scrolled out of the ring.
+    // HW: 32x16 threads hold one 32x32 chunk; a block walks as many chunks as its
+    // HW: row slice needs and refills only the kTileH rows that scrolled out of
+    // HW: the ring. The slice comes from the grid's y extent, so no host/kernel
+    // HW: chunk count can drift, and a wrong threadgroup shape bails out.
+    if (int(blockDim.x) != kTileW || int(blockDim.y) != kTileH / 2) return;
     const int tx = int(threadIdx.x);
     const int ty = int(threadIdx.y);
     const int x0 = int(blockIdx.x) * kTileW;
-    const int block_y = int(blockIdx.y) * kTileH * kChunks;
+    const int nblocks = int(gridDim.y);
+    const int chunks = bt_max(1, (H + nblocks * kTileH - 1) / (nblocks * kTileH));
+    const int block_y = int(blockIdx.y) * kTileH * chunks;
     const int ti = int(threadIdx.y) * kTileW + int(threadIdx.x);
     const int pairs = kTileW / 2;
     const int stride = kTileW * kTileH / 2;
@@ -645,7 +649,7 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
           if (cx + 1 < W) m_ring[slot * kTileW + 2 * cpair + 1] = pr.hi;
         }
       }
-      for (int chunk = 0; chunk < kChunks; ++chunk) {
+      for (int chunk = 0; chunk < chunks; ++chunk) {
         const int chunk_y = block_y + chunk * kTileH;
         if (chunk > 0 && chunk_y < H) {
           const int row_local = int(ti) / pairs;

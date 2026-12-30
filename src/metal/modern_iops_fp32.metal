@@ -538,13 +538,16 @@ static inline BilatRowPair bilat_row_pair(device const float4* src, uint width, 
 /// full-resolution plane between two passes.
 /// src = working-space frame, mid = row-ratio staging plane, dst = result.
 /// HW: the fused path dispatches 32x16 threadgroups over 32x32 tiles and reads
-/// HW: gpos/ti for the tile origin and the thread's slot in it.
+/// HW: gpos/ti for the tile origin and the thread's slot in it, tpg for the
+/// HW: threadgroup shape guard and ntg for the row-block count.
 kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
                             device const float4* mid [[buffer(1)]],
                             device float4* dst [[buffer(2)]],
                             constant LocalContrastUniforms& u [[buffer(3)]],
                             uint2 gid [[thread_position_in_grid]],
                             uint2 gpos [[threadgroup_position_in_grid]],
+                            uint2 tpg [[threads_per_threadgroup]],
+                            uint2 ntg [[threadgroups_per_grid]],
                             uint ti [[thread_index_in_threadgroup]]) {
   const uint gx = gid.x;
   const int W = int(u.width), H = int(u.height);
@@ -555,7 +558,6 @@ kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
   const float inv2sr_l2 = kLog2E / (2.0f * sig_r * sig_r);
   constexpr int kTileW = 32;
   constexpr int kTileH = 32;
-  constexpr int kChunks = 32;
   constexpr int kTileRows = kTileH + 24;
   threadgroup float4 m_ring[kTileRows * kTileW];
   if (u.mode <= 1u) {
@@ -618,12 +620,17 @@ kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
     // WHY: and dst written once. Every tap order, spatial/range exponent, clamp
     // WHY: bound and bilat_finish_px is unchanged, so the result matches the
     // WHY: two-pass path tap for tap.
-    // HW: 32x16 threads hold one 32x32 chunk; a block walks kChunks chunks down its
-    // HW: column tile and refills only the kTileH rows that scrolled out of the ring.
+    // HW: 32x16 threads hold one 32x32 chunk; a block walks as many chunks as its
+    // HW: row slice needs and refills only the kTileH rows that scrolled out of
+    // HW: the ring. The slice comes from the grid's y extent, so no host/kernel
+    // HW: chunk count can drift, and a wrong threadgroup shape bails out.
+    if (int(tpg.x) != kTileW || int(tpg.y) != kTileH / 2) return;
     const int tx = int(ti) % kTileW;
     const int ty = int(ti) / kTileW;
     const int x0 = int(gpos.x) * kTileW;
-    const int block_y = int(gpos.y) * kTileH * kChunks;
+    const int nblocks = int(ntg.y);
+    const int chunks = max(1, (H + nblocks * kTileH - 1) / (nblocks * kTileH));
+    const int block_y = int(gpos.y) * kTileH * chunks;
     const int pairs = kTileW / 2;
     const int stride = kTileW * kTileH / 2;
     if (block_y < H) {
@@ -639,7 +646,7 @@ kernel void bilat_l1_1x2_f4(device const float4* src [[buffer(0)]],
           if (cx + 1 < W) m_ring[slot * kTileW + 2 * cpair + 1] = pr.hi;
         }
       }
-      for (int chunk = 0; chunk < kChunks; ++chunk) {
+      for (int chunk = 0; chunk < chunks; ++chunk) {
         const int chunk_y = block_y + chunk * kTileH;
         if (chunk > 0 && chunk_y < H) {
           const int row_local = int(ti) / pairs;
