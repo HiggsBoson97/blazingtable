@@ -387,19 +387,19 @@ void* d_new(size_t bytes) {
     fflush(stdout);
     exit(9);
   }
-  hipMemset(p, 0, bytes);
+  (void)hipMemset(p, 0, bytes);
   return p;
 }
 
 float4* upload_f4(const std::vector<bt_float4>& v) {
   float4* d = reinterpret_cast<float4*>(d_new(v.size() * sizeof(bt_float4)));
-  if (!v.empty()) hipMemcpy(d, v.data(), v.size() * sizeof(bt_float4), hipMemcpyHostToDevice);
+  if (!v.empty()) (void)hipMemcpy(d, v.data(), v.size() * sizeof(bt_float4), hipMemcpyHostToDevice);
   return d;
 }
 
 std::vector<bt_float4> download_f4(const float4* d, size_t n) {
   std::vector<bt_float4> v(n);
-  if (n) hipMemcpy(v.data(), d, n * sizeof(bt_float4), hipMemcpyDeviceToHost);
+  if (n) (void)hipMemcpy(v.data(), d, n * sizeof(bt_float4), hipMemcpyDeviceToHost);
   return v;
 }
 
@@ -431,7 +431,7 @@ void test_rawprepare() {
     }
   }
   ushort* d_raw = reinterpret_cast<ushort*>(d_new(size_t(RW) * RH * sizeof(unsigned short)));
-  hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(unsigned short), hipMemcpyHostToDevice);
+  (void)hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(unsigned short), hipMemcpyHostToDevice);
   float4* d_rgb = reinterpret_cast<float4*>(d_new(size_t(W) * H * sizeof(bt_float4)));
 
   RawPrepFP32Uniforms u{};
@@ -452,7 +452,7 @@ void test_rawprepare() {
 
   const int rc = bt_hip_launch_rawprepare_rcd_singlepass_sram_f4(d_raw, d_rgb, &u, nullptr);
   emit_i("rawprepare_launch_rc", rc);
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   const std::vector<bt_float4> out = download_f4(d_rgb, size_t(W) * H);
   long long nan_cnt = 0, inf_cnt = 0, written = 0;
@@ -493,7 +493,7 @@ void test_colorin_and_exposure() {
   cu.row0.x = 1.0f; cu.row1.y = 1.0f; cu.row2.z = 1.0f;
   emit_i("colorin_launch_rc",
          bt_hip_launch_colorin_f4(d_src, d_mid, &cu, d_dummy, d_dummy, nullptr, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   std::vector<bt_float4> mid = download_f4(d_mid, N);
   double id_err = 0.0;
@@ -513,7 +513,7 @@ void test_colorin_and_exposure() {
   eu.scale = 2.0f;
   eu.opacity = 1.0f;
   emit_i("exposure_launch_rc", bt_hip_launch_exposure_inst_f4(d_mid, d_dst, nullptr, &eu, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   const std::vector<bt_float4> out = download_f4(d_dst, N);
   double ev_err = 0.0, max_v = 0.0;
@@ -567,7 +567,7 @@ void test_view_transforms() {
   au.inset_row0.x = 1.0f; au.inset_row1.y = 1.0f; au.inset_row2.z = 1.0f;
   au.outset_row0.x = 1.0f; au.outset_row1.y = 1.0f; au.outset_row2.z = 1.0f;
   emit_i("agx_launch_rc", bt_hip_launch_agx_f4(d_src, d_agx, &au, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   SigmoidUniforms su{};
   su.width = W;
@@ -581,7 +581,7 @@ void test_view_transforms() {
   su.inset_row0.x = 1.0f; su.inset_row1.y = 1.0f; su.inset_row2.z = 1.0f;
   su.outset_row0.x = 1.0f; su.outset_row1.y = 1.0f; su.outset_row2.z = 1.0f;
   emit_i("sigmoid_launch_rc", bt_hip_launch_sigmoid_f4(d_src, d_sig, &su, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   for (int which = 0; which < 2; ++which) {
     const std::vector<bt_float4> out = download_f4(which == 0 ? d_agx : d_sig, N);
@@ -646,19 +646,19 @@ void test_colorout_pack() {
 
   const ColorOutUniforms u = identity_colorout(W, H, 3u);
   emit_i("pack16_launch_rc", bt_hip_launch_colorout_pack16_f4(d_src, d_p16, d_audit, &u, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
   emit_i("pack8_launch_rc", bt_hip_launch_colorout_pack8_f4(d_src, d_p8, d_audit, &u, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   unsigned int audit[4] = {0, 0, 0, 0};
-  hipMemcpy(audit, d_audit, sizeof(audit), hipMemcpyDeviceToHost);
+  (void)hipMemcpy(audit, d_audit, sizeof(audit), hipMemcpyDeviceToHost);
   emit_i("pack_audit_nan", audit[0]);
   emit_i("pack_audit_inf", audit[1]);
 
   std::vector<unsigned short> p16(size_t(N) * 4);
-  hipMemcpy(p16.data(), d_p16, p16.size() * sizeof(unsigned short), hipMemcpyDeviceToHost);
+  (void)hipMemcpy(p16.data(), d_p16, p16.size() * sizeof(unsigned short), hipMemcpyDeviceToHost);
   std::vector<unsigned char> p8(size_t(N) * 4);
-  hipMemcpy(p8.data(), d_p8, p8.size() * sizeof(unsigned char), hipMemcpyDeviceToHost);
+  (void)hipMemcpy(p8.data(), d_p8, p8.size() * sizeof(unsigned char), hipMemcpyDeviceToHost);
 
   const long long exp16 = (long long)(0.5f * 65535.0f + 0.5f);
   const long long exp8 = (long long)(0.5f * 255.0f + 0.5f);
@@ -709,7 +709,7 @@ void test_fused_vs_unfused() {
 
   const ColorOutUniforms cout_u = identity_colorout(W, H, 3u);
   bt_hip_launch_colorout_pack16_f4(d_unf_b, d_p16_unf, d_audit, &cout_u, nullptr);
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   FusedPointwiseUniforms fu{};
   fu.width = W;
@@ -756,7 +756,7 @@ void test_fused_vs_unfused() {
 
   emit_i("fused_launch_rc",
          bt_hip_launch_fused_pointwise_f4(d_src, d_fused, &fu, &args, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   const std::vector<bt_float4> unf = download_f4(d_unf_b, N);
   const std::vector<bt_float4> fus = download_f4(d_fused, N);
@@ -771,11 +771,11 @@ void test_fused_vs_unfused() {
   args.stage_mask = uint64_t(STAGE_EXPOSURE) | uint64_t(STAGE_AGX) | uint64_t(STAGE_COLOROUT_PACK16);
   emit_i("fused_pack16_launch_rc",
          bt_hip_launch_fused_pointwise_pack16(d_src, d_p16, &fu, &args, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   std::vector<unsigned short> a16(size_t(N) * 4), b16(size_t(N) * 4);
-  hipMemcpy(a16.data(), d_p16, a16.size() * sizeof(unsigned short), hipMemcpyDeviceToHost);
-  hipMemcpy(b16.data(), d_p16_unf, b16.size() * sizeof(unsigned short), hipMemcpyDeviceToHost);
+  (void)hipMemcpy(a16.data(), d_p16, a16.size() * sizeof(unsigned short), hipMemcpyDeviceToHost);
+  (void)hipMemcpy(b16.data(), d_p16_unf, b16.size() * sizeof(unsigned short), hipMemcpyDeviceToHost);
   long long lsb = 0;
   for (size_t i = 0; i < a16.size(); ++i) {
     lsb = std::max(lsb, (long long)std::llabs((long long)a16[i] - (long long)b16[i]));
@@ -783,7 +783,7 @@ void test_fused_vs_unfused() {
   emit_i("fused_pack16_lsb_diff", lsb);
 
   unsigned int audit[4] = {0, 0, 0, 0};
-  hipMemcpy(audit, d_audit, sizeof(audit), hipMemcpyDeviceToHost);
+  (void)hipMemcpy(audit, d_audit, sizeof(audit), hipMemcpyDeviceToHost);
   emit_i("fused_audit_nan", audit[0]);
   emit_i("fused_audit_inf", audit[1]);
 }
@@ -800,10 +800,10 @@ void test_scopes() {
   unsigned int* d_hist = reinterpret_cast<unsigned int*>(d_new(1024 * sizeof(unsigned int)));
   const ColorOutUniforms u = identity_colorout(W, H, 3u);
   emit_i("scopes_launch_rc", bt_hip_launch_compute_scopes_f4(d_src, d_hist, &u, nullptr));
-  hipDeviceSynchronize();
+  (void)hipDeviceSynchronize();
 
   std::vector<unsigned int> hist(1024, 0);
-  hipMemcpy(hist.data(), d_hist, hist.size() * sizeof(unsigned int), hipMemcpyDeviceToHost);
+  (void)hipMemcpy(hist.data(), d_hist, hist.size() * sizeof(unsigned int), hipMemcpyDeviceToHost);
   long long sum[4] = {0, 0, 0, 0}, nonzero = 0;
   for (int ch = 0; ch < 4; ++ch) {
     for (int b = 0; b < 256; ++b) {
@@ -825,8 +825,8 @@ void test_scopes() {
 int main() {
   hipDeviceProp_t prop{};
   int dev = 0;
-  hipGetDevice(&dev);
-  hipGetDeviceProperties(&prop, dev);
+  (void)hipGetDevice(&dev);
+  (void)hipGetDeviceProperties(&prop, dev);
   printf("device_name=%s\n", prop.name);
   printf("device_arch=%s\n", prop.gcnArchName);
   printf("device_cus=%d\n", prop.multiProcessorCount);
@@ -902,6 +902,8 @@ def test_live_hip() -> None:
           (build.stderr or build.stdout)[-1200:])
     if build.returncode != 0:
         return
+    warnings = [ln for ln in (build.stderr or "").splitlines() if "warning:" in ln]
+    check("hipcc_build_is_warning_free", not warnings, str(warnings[:2]))
     check("launcher_symbols_31_on_remote", build.stdout.strip().endswith("31"),
           build.stdout.strip()[-40:])
 
