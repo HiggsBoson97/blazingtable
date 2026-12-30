@@ -221,8 +221,10 @@ if __name__ == "__main__":
 
 STRESS_SOURCE = r'''#include "silicon/decisional_engine.h"
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -260,6 +262,30 @@ int main(int argc, char** argv) {
   std::vector<bt::DecisionRequest> batch_requests;
   batch_requests.reserve(5);
   for (int i = 0; i < 5; ++i) batch_requests.push_back(request);
+  // WHY: a concurrent start()/stop() tears the helper down between two batch_infer chunks, so
+  // WHY: without the lease an inference only ever completed by scheduling luck; churn and inference
+  // WHY: take the lease instead, and an inference starts a stopped engine under it the way shoot.cull does.
+  std::mutex lease_mutex;
+  std::condition_variable lease_cv;
+  bool leased = false;
+  auto acquire_lease = [&] {
+    std::unique_lock<std::mutex> lock(lease_mutex);
+    lease_cv.wait(lock, [&] { return !leased; });
+    leased = true;
+  };
+  auto release_lease = [&] {
+    {
+      std::lock_guard<std::mutex> lock(lease_mutex);
+      leased = false;
+    }
+    lease_cv.notify_all();
+  };
+  auto ensure_running = [&] {
+    if (engine.running()) return;
+    ++start_calls;
+    std::string err;
+    if (engine.start(cfg, err)) ++started_ok;
+  };
   const int kThreads = 6;
   std::vector<std::thread> workers;
   workers.reserve(kThreads);
@@ -269,11 +295,15 @@ int main(int argc, char** argv) {
         const int op = (t + i) % 6;
         if (op == 0) {
           ++start_calls;
+          acquire_lease();
           std::string err;
           if (engine.start(cfg, err)) ++started_ok;
+          release_lease();
         } else if (op == 1) {
           ++stop_calls;
+          acquire_lease();
           engine.stop();
+          release_lease();
         } else if (op == 2) {
           ++status_calls;
           const bt::DecisionalStatus st = engine.status();
@@ -285,12 +315,18 @@ int main(int argc, char** argv) {
           engine.evict(&err);
         } else if (op == 4) {
           ++infer_calls;
+          acquire_lease();
+          ensure_running();
           bt::DecisionOutcome out;
           if (engine.infer(request, out)) ++infer_ok;
+          release_lease();
         } else {
           ++batch_calls;
+          acquire_lease();
+          ensure_running();
           std::vector<bt::DecisionOutcome> outs;
           if (engine.batch_infer(batch_requests, outs)) ++batch_ok;
+          release_lease();
         }
       }
     });
@@ -566,6 +602,7 @@ def test_lifecycle_stress() -> None:
     rounds = 3
     exits_zero, no_crash, threads_done, starts_ok = [], [], [], []
     infer_ok_ok, batch_ok_ok, starts_match, no_overlap = [], [], [], []
+    infer_all, batch_all = [], []
     no_leak, no_orphan = [], []
     details = []
     for round_idx in range(rounds):
@@ -581,10 +618,9 @@ def test_lifecycle_stress() -> None:
         stderr = proc.stderr or ""
         match = re.search(r"started_ok=(\d+) start_calls=(\d+)", out)
         started_ok = int(match.group(1)) if match else -1
-        ok_match = re.search(r"infer_ok=(\d+)", out)
-        infer_ok = int(ok_match.group(1)) if ok_match else -1
-        batch_match = re.search(r"batch_ok=(\d+)", out)
-        batch_ok = int(batch_match.group(1)) if batch_match else -1
+        calls = re.search(r"infer_calls=(\d+) infer_ok=(\d+) batch_calls=(\d+) batch_ok=(\d+)", out)
+        infer_calls, infer_ok, batch_calls, batch_ok = (
+            [int(v) for v in calls.groups()] if calls else [-1, -1, -1, -1])
         starts = lines_of(state / "starts.log")
         overlaps = lines_of(state / "overlaps.log")
         leftover = sorted(p.name for p in (state / "live").iterdir()) if (state / "live").is_dir() else []
@@ -595,12 +631,15 @@ def test_lifecycle_stress() -> None:
         starts_ok.append(started_ok > 0)
         infer_ok_ok.append(infer_ok >= 1)
         batch_ok_ok.append(batch_ok >= 1)
+        infer_all.append(infer_ok == infer_calls and infer_calls > 0)
+        batch_all.append(batch_ok == batch_calls and batch_calls > 0)
         starts_match.append(len(starts) == started_ok)
         no_overlap.append(not overlaps)
         no_leak.append(not leftover)
         no_orphan.append(not orphans)
         details.append(f"r{round_idx}:rc={proc.returncode} started_ok={started_ok} "
-                       f"starts={len(starts)} infer_ok={infer_ok} batch_ok={batch_ok} overlaps={len(overlaps)} "
+                       f"starts={len(starts)} infer_ok={infer_ok}/{infer_calls} "
+                       f"batch_ok={batch_ok}/{batch_calls} overlaps={len(overlaps)} "
                        f"leftover={len(leftover)} orphans={len(orphans)} "
                        f"{(stderr + out).strip()[-120:]}")
     summary = "; ".join(details)
@@ -612,6 +651,10 @@ def test_lifecycle_stress() -> None:
           summary if not all(infer_ok_ok) else "")
     check("stress_batch_completed_while_lifecycle_churned", all(batch_ok_ok),
           summary if not all(batch_ok_ok) else "")
+    check("stress_every_infer_attempt_answered", all(infer_all),
+          summary if not all(infer_all) else "")
+    check("stress_every_batch_attempt_answered", all(batch_all),
+          summary if not all(batch_all) else "")
     check("stress_starts_match_successful_calls", all(starts_match),
           summary if not all(starts_match) else "")
     check("stress_no_overlapping_helpers", all(no_overlap), summary if not all(no_overlap) else "")
