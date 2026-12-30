@@ -156,21 +156,31 @@ def read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8")
 
 
+# WHY: the two SessionHost engine-handle shapes this suite must accept: the pre-#70 tracked
+# WHY: header (MetalEngine*) and the integrated one (#70 types the handle as ComputeEngine*
+# WHY: on the non-Apple branch). Both spellings are matched on the declaration, not the class.
+PRE_MERGE_HOST_RE = re.compile(r"SessionHost\(\s*MetalEngine\*\s+engine\s*,")
+POST_MERGE_HOST_RE = re.compile(r"SessionHost\(\s*ComputeEngine\*\s+engine\s*,")
+
+
 # WHY: a minimal C-like scanner blanks comments while keeping line structure, strings and
 # WHY: character literals, so the guard audit reads code and never a comment.
 def session_host_shim() -> str:
     """#70's non-Apple SessionHost signature, derived from the tracked header at run time.
 
-    WHY: src/studio/session_host.h belongs to #70 and still declares SessionHost(MetalEngine*).
-    WHY: #70 types that handle as bt::ComputeEngine* on non-Apple builds, so the portable CLI
-    WHY: call site (bt::SessionHost server(&engine, ...)) only compiles once that lands. This
-    WHY: untracked scratch header reproduces #70's signature in the remote probe dir so the
-    WHY: coordinated &engine wiring is proven today, with zero tracked shim in the repo.
+    WHY: src/studio/session_host.h belongs to #70. While #70 is unmerged the tracked header
+    WHY: still declares SessionHost(MetalEngine*), so this untracked scratch header reproduces
+    WHY: #70's ComputeEngine* signature in the remote probe dir and the coordinated &engine
+    WHY: wiring is proven today, with zero tracked shim in the repo. Once #70 is merged the
+    WHY: tracked header already carries the ComputeEngine* handle and is used verbatim.
     """
     text = read("src/studio/session_host.h")
-    text = text.replace("class MetalEngine;", "class MetalEngine;\nclass ComputeEngine;")
-    text = text.replace("SessionHost(MetalEngine* engine,", "SessionHost(ComputeEngine* engine,")
-    text = text.replace("MetalEngine* engine_ = nullptr;", "ComputeEngine* engine_ = nullptr;")
+    if POST_MERGE_HOST_RE.search(text):
+        return text
+    if PRE_MERGE_HOST_RE.search(text):
+        text = text.replace("class MetalEngine;", "class MetalEngine;\nclass ComputeEngine;")
+        text = text.replace("SessionHost(MetalEngine* engine,", "SessionHost(ComputeEngine* engine,")
+        text = text.replace("MetalEngine* engine_ = nullptr;", "ComputeEngine* engine_ = nullptr;")
     return text
 
 
@@ -491,18 +501,49 @@ def test_portable_engine_wiring() -> None:
 
 
 def test_session_host_shim() -> None:
+    tracked = read("src/studio/session_host.h")
+    pre_merge = bool(PRE_MERGE_HOST_RE.search(tracked))
+    post_merge = bool(POST_MERGE_HOST_RE.search(tracked))
+    # WHY: the tracked header belongs to #70 and is valid in both shapes; the suite only
+    # WHY: needs ONE recognised engine handle, so the integrated tree stays green.
+    check("tracked_session_host_declares_engine_handle",
+          pre_merge or post_merge, "unrecognised SessionHost engine handle")
     shim = session_host_shim()
     check("shim_declares_compute_engine_handle",
-          "SessionHost(ComputeEngine* engine," in shim and "class ComputeEngine;" in shim,
+          bool(POST_MERGE_HOST_RE.search(shim)) and "class ComputeEngine;" in shim,
           shim[:200])
-    check("shim_has_no_metal_engine_handle", "MetalEngine* engine_" not in shim)
+    shim_info, shim_problems = guard_lines(strip_comments(shim))
+    check("shim_guards_balanced", not shim_problems, "; ".join(shim_problems[:3]))
+    metal_handle = [(ln, apple) for ln, apple, _non, line in shim_info
+                    if "MetalEngine* engine_" in line]
+    # WHY: a Metal engine handle may only survive inside an Apple-true branch; the portable
+    # WHY: translation unit reads the ComputeEngine* handle on every other branch.
+    check("shim_metal_engine_handle_only_on_apple",
+          all(apple for _ln, apple in metal_handle), str(metal_handle))
+    check("shim_compute_engine_handle_usable_off_apple",
+          any(not apple and "ComputeEngine* engine_" in line
+              for _l, apple, _non, line in shim_info),
+          "no ComputeEngine* engine_ outside an Apple-true branch")
     check("shim_keeps_host_surface",
           all(token in shim for token in ("bool start(", "void stop()", "bool is_running()")),
           "SessionHost surface")
-    tracked = read("src/studio/session_host.h")
-    check("tracked_session_host_untouched_by_this_issue",
-          "SessionHost(MetalEngine* engine," in tracked and "ComputeEngine*" not in tracked,
-          "the tracked header still carries #70's pre-merge signature")
+    if post_merge:
+        # WHY: with #70 merged the portable call site compiles against the tracked header
+        # WHY: itself, so the scratch shim must be an exact copy of it.
+        check("shim_matches_tracked_header_once_merged", shim == tracked,
+              "shim diverges from the integrated header")
+        info, problems = guard_lines(strip_comments(tracked))
+        check("tracked_session_host_guards_balanced", not problems, "; ".join(problems[:3]))
+        compute_on_apple = [ln for ln, apple, _non, line in info
+                            if apple and "ComputeEngine" in line]
+        check("tracked_session_host_compute_engine_off_apple",
+              not compute_on_apple
+              and any("ComputeEngine" in line for _l, apple, non, line in info if non),
+              f"ComputeEngine on Apple lines {compute_on_apple}")
+    else:
+        check("tracked_session_host_pre_merge_shape",
+              "MetalEngine* engine_" in tracked and "ComputeEngine*" not in tracked,
+              "the tracked header still carries #70's pre-merge signature")
 
 
 def test_source_contract() -> None:
