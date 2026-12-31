@@ -1,11 +1,10 @@
 class Blazingtable < Formula
   desc "Native Apple Silicon (Metal 4 + CoreML + Media Engine) RAW studio with .btgrade sidecars"
   homepage "https://github.com/HiggsBoson97/blazingtable"
-  # The pinned v0.9.8 tag archive for this release; the sha256 below is pinned
-  # from the release workflow's checksum step for the tag tarball, so a Homebrew
-  # install fetches exactly the shipped source.
-  url "https://github.com/HiggsBoson97/blazingtable/archive/refs/tags/v0.9.8.tar.gz"
-  sha256 "0a9aa49b4b65458df8a804883618ed6f9409a5cebf8bd708c8c04867902153f5"
+  # The pinned v0.9.9 tag archive for this release; the sha256 line is pinned in
+  # the follow-up commit from the release workflow's checksum step for the tag
+  # tarball, so a Homebrew install fetches exactly the shipped source.
+  url "https://github.com/HiggsBoson97/blazingtable/archive/refs/tags/v0.9.9.tar.gz"
   license "GPL-3.0-or-later"
   head "https://github.com/HiggsBoson97/blazingtable.git", branch: "main"
 

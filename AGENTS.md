@@ -54,7 +54,7 @@ third-party editor's sidecars, catalogs, config, or code.
 | `src/cli/`, `src/app/` | `blazingtable` dispatcher + adapters; SwiftUI + MetalKit 120 Hz darkroom |
 | `skills/blazingtable/` | Authoritative agent skill (`SKILL.md` + `references/ops-and-grade.md`) |
 | `tests/`, `bench/` | Behavioral/contract suites; `btio.py`, `edit_contract.py`, fixture generator, stacks |
-| `scripts/`, `tools/`, `design_system/`, `impossible/` | `check_repo_parity.py` gate; `convert_v090_models.py` + `decide_worker.py` (installed to `share/blazingtable/`); UI design-system docs; blocked-approach records (e.g. ANE `hs-decide-1-flash`) |
+| `scripts/`, `tools/`, `design_system/`, `impossible/` | `check_repo_parity.py` gate; `convert_v090_models.py` + `decide_worker.py` (installed to `share/blazingtable/`); UI design-system docs; blocked-approach records (e.g. ANE `hs-decide-1-flash`) indexed by `impossible/AGENTS.md` |
 | `third_party/libraw/` | Vendored static LibRaw 0.23+ |
 | `.github/workflows/`, `Formula/`, `install.sh` | `ci.yml` (PR + `main`), `release.yml` (tag `v*`), Homebrew formula, installer |
 | `CMakeLists.txt`, `Makefile`, `README.md`, `session-recap.md`, `LICENSE`, `.gitignore` | Build graph + flags, single-command gates, contract docs, handoff capsule, GPL-3.0, ignore list |
