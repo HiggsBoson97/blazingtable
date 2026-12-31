@@ -18,6 +18,30 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Earlier package:** `integ-p30` (PR `#92`), `integ-v098` (PR `#85` + PR `#88`), `integ-p29c`,
   `integ-p29a`, `integ-p29b`, `integ-p28b`, and `issue-60`.
 
+## P32-1 Jev `"assets"` Wire Format, Blind-Answer Guard & Keeper EV (`issue-96`)
+
+- **Root cause:** `jev_request_json` (`src/core/decision_backend.cpp`) emitted `"images": {name: b64}`
+  while `decisional_engine.mm`, `tools/decide_worker.py` and the `decide-engine` oracle read
+  `"assets": {name: {"type": "image", "data_base64": b64}}`; the oracle silently ignored the
+  unknown key, answered HTTP `200` with `engine_metrics.multimodal=false` and ran blind
+  (`keeper` EV `2.68`, `blur` `0.822`, `policy={picks:0, reviews:48, rejects:52}`).
+- **Fix:** the wire body now emits the canonical typed `"assets"` map (omitted when no image is
+  attached); `decode_jev_payload` rejects a response whose `engine_metrics.multimodal` is
+  explicitly `false` when the request carried an image (a response without `engine_metrics`
+  still decodes), and a `score` answer reports the expected level `sum(level * p[level])` of
+  its distribution when the distribution sums to `1 ± 0.02`, matching local
+  `hs-decide-1-flash` `expected_level()`. The local M4 Q8 backend stays the default.
+- **Tests:** new `tests/test_p32_jev_assets_multimodal.py` (wired into `PY_SUITES_FAST`)
+  proves the typed `assets` body, the `multimodal=false` fail-loud, the no-metrics and
+  no-asset compatibility paths and the keeper EV parity; `test_p28`/`test_p29b` mock
+  expectations moved to the canonical `assets` shape and EV keeper values.
+- **Measured live (`d1-2B@catherine`, `http://100.115.32.3:18081/v1/decisions`):**
+  `100` real `.ARW` frames, `0` errors, `54.7 s` wall / `total_ms 53282`
+  (`30.4 ms/img`), `summary={picks:28, reviews:64, rejects:8}`,
+  `policy_summary={picks:0, reviews:74, rejects:26, unresolved:74}`, `keeper` EV mean
+  `3.37` (max `5.52`); `multimodal=true`, BLACK `under 0.976` > WHITE `0.254`, and the
+  sampled `.ARW` keeper EV `4.27-4.59`.
+
 ## P31 — `catherine` `gfx1103` Demosaic & Spatial `%SOL` (`integ-p31`, base `main @ 448e5e2`)
 
 - **Root cause & fusion (`#93`, `P31-1`):** Splits `d.hist` into device-local `hist_dev` (VRAM,

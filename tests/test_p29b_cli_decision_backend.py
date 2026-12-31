@@ -6,7 +6,8 @@ Every assertion drives the shipped `build/blazingtable` binary against an epheme
 
   * BLAZINGTABLE_DECIDE_BACKEND=jev_http sends one POST /v1/decisions per frame with the
     bearer token, the typed five-question contract, the "frame-0" state packet and the
-    base64 JPEG in the "images" map, and never needs local hs-decide-1-flash weights;
+    base64 JPEG in the canonical "assets" map, and never needs local hs-decide-1-flash
+    weights;
   * the report keeps every legacy cull --json key and adds the honest decision_backend
     block (backend, model_id, model_start_ms, decision_mode);
   * keeper/blur answers on the wire decide keeper_score_1to10 / blur_noul;
@@ -90,6 +91,11 @@ def skip(name: str, why: str) -> None:
     print(f"[SKIP] {name}: {why}", flush=True)
 
 
+def expected_level(probabilities) -> float:
+    """The expected level sum(level * p[level]) the wire distribution implies."""
+    return sum(level * probability for level, probability in enumerate(probabilities))
+
+
 def envelope(answers, model: str = "jev-latest") -> bytes:
     return json.dumps({
         "model": model,
@@ -119,11 +125,15 @@ def summarise(raw: bytes) -> dict:
         return {"parsed": False}
     if not isinstance(payload, dict):
         return {"parsed": False}
-    images = payload.get("images") if isinstance(payload.get("images"), dict) else {}
+    assets = payload.get("assets") if isinstance(payload.get("assets"), dict) else {}
     questions = payload.get("questions") if isinstance(payload.get("questions"), dict) else {}
+    images = {name: entry.get("data_base64") for name, entry in assets.items()
+              if isinstance(entry, dict) and isinstance(entry.get("data_base64"), str)}
     return {
         "parsed": True,
         "top_keys": sorted(payload.keys()),
+        "asset_types": {name: entry.get("type") for name, entry in assets.items()
+                        if isinstance(entry, dict)},
         "model": payload.get("model"),
         "state": payload.get("state"),
         "question_ids": list(questions.keys()),
@@ -309,10 +319,14 @@ def test_jev_http_round_trip(shoot: Path, tmp: Path, frames: int) -> dict:
     check("jev_http_items_hybrid_mode",
           all(it.get("decision_mode") == "hybrid_decisional" for it in items),
           str([it.get("decision_mode") for it in items]))
+    # WHY: the wire score is the expected level sum(level * p[level]) of the distribution,
+    # WHY: exactly what the local hs-decide-1-flash helper reports, plus one for the 1..10 report.
+    keeper_expected = expected_level(KEEPER_PROBS_EIGHT) + 1.0
     check("jev_http_keeper_parsed_from_wire",
           all(1.0 <= float(it["keeper_score_1to10"]) <= 10.0 for it in items)
-          and all(abs(float(it["keeper_score_1to10"]) - 9.0) <= 0.051 for it in items),
-          str([it.get("keeper_score_1to10") for it in items]))
+          and all(abs(float(it["keeper_score_1to10"]) - keeper_expected) <= 0.051
+                  for it in items),
+          f"{[it.get('keeper_score_1to10') for it in items]} expected {keeper_expected:.3f}")
     check("jev_http_blur_noul_parsed_from_wire",
           all(abs(float(it["blur_noul"]) - 0.06) <= 1e-6 for it in items),
           str([it.get("blur_noul") for it in items]))
@@ -336,8 +350,11 @@ def test_jev_http_round_trip(shoot: Path, tmp: Path, frames: int) -> dict:
     check("jev_http_request_model_default", all(b.get("model") == "jev-latest" for b in bodies),
           str([b.get("model") for b in bodies]))
     check("jev_http_request_top_keys",
-          all(b.get("top_keys") == ["images", "model", "questions", "state"] for b in bodies),
+          all(b.get("top_keys") == ["assets", "model", "questions", "state"] for b in bodies),
           str([b.get("top_keys") for b in bodies][:2]))
+    check("jev_http_assets_are_typed_images",
+          all(b.get("asset_types") == {"frame-0": "image"} for b in bodies),
+          str([b.get("asset_types") for b in bodies][:2]))
     check("jev_http_request_question_ids", all(b.get("question_ids") == QUESTION_IDS
                                                for b in bodies),
           str([b.get("question_ids") for b in bodies][:1]))
@@ -370,9 +387,11 @@ def test_jev_http_alt_answers(shoot: Path, tmp: Path) -> None:
     if not isinstance(doc, dict):
         return
     items = doc.get("items") or []
+    # WHY: same expected-level rule on the second distribution, so nothing is hardcoded.
+    alt_expected = expected_level(KEEPER_PROBS_TWO) + 1.0
     check("jev_alt_keeper_moved",
-          all(abs(float(it["keeper_score_1to10"]) - 3.0) <= 0.051 for it in items),
-          str([it.get("keeper_score_1to10") for it in items]))
+          all(abs(float(it["keeper_score_1to10"]) - alt_expected) <= 0.051 for it in items),
+          f"{[it.get('keeper_score_1to10') for it in items]} expected {alt_expected:.3f}")
     check("jev_alt_blur_moved",
           all(abs(float(it["blur_noul"]) - 0.71) <= 1e-6 for it in items),
           str([it.get("blur_noul") for it in items]))

@@ -5,7 +5,8 @@ Compiles a focused C++ probe against blazingtable_core and drives the real macOS
 NSURLSession transport live against an ephemeral 127.0.0.1 Python HTTP server:
 
   * the POST /v1/decisions body matches the exact TypeSafe Jev schema (model, state,
-    typed questions with criteria, optional images map, string fallback for bad state);
+    typed questions with criteria, optional typed assets map, string fallback for bad
+    state);
   * the Authorization bearer header is sent when a key is configured and omitted when not, and
     plain http:// reaches the mock server through the POSIX HTTP/1.1 transport (chunked,
     interim 1xx, EOF-terminated, announcement and streaming caps, timeout, redirect refusal);
@@ -281,6 +282,10 @@ def response_for(case: str, record: dict):
         return 200, envelope(OK_ANSWERS), 0.0, {"__eof__": "1"}
     if case == "big_chunked":
         return 200, BIG_BODY, 0.0, {"__chunked__": "1"}
+    if case == "blind_multimodal":
+        blind = json.loads(envelope(OK_ANSWERS))
+        blind["engine_metrics"] = {"multimodal": False}
+        return 200, json.dumps(blind).encode(), 0.0, {}
     return 200, envelope(OK_ANSWERS), 0.0, {}
 
 
@@ -488,15 +493,16 @@ def test_request_schema(probe: Path) -> None:
     check("shapes_state_is_parsed_object",
           image_body.get("state") == {"asset": "thumb_a", "iso": 640, "shutter": "1/60"},
           json.dumps(image_body.get("state")))
-    check("shapes_images_map_present", image_body.get("images") == {"thumb_a": "aGVsbG8="},
-          json.dumps(image_body.get("images")))
+    check("shapes_assets_map_present",
+          image_body.get("assets") == {"thumb_a": {"type": "image", "data_base64": "aGVsbG8="}},
+          json.dumps(image_body.get("assets")))
     check("shapes_model_default", image_body.get("model") == "jev-latest", str(image_body.get("model")))
     noul = (image_body.get("questions") or {}).get("clean", {})
     check("shapes_noul_without_criteria", noul == {"type": "noul", "instructions": "is the frame free of sensor dust?"},
           json.dumps(noul))
     check("shapes_bad_state_becomes_string", raw_body.get("state") == "telemetry=not-json",
           json.dumps(raw_body.get("state")))
-    check("shapes_no_images_key_when_no_assets", "images" not in raw_body, json.dumps(raw_body))
+    check("shapes_no_assets_key_when_no_assets", "assets" not in raw_body, json.dumps(raw_body))
 
 
 def test_ok_roundtrip(probe: Path) -> None:
@@ -528,7 +534,9 @@ def test_ok_roundtrip(probe: Path) -> None:
     check("infer_noul_probabilities_derived",
           close(probs.get("true"), 0.92) and close(probs.get("false"), 0.08), json.dumps(probs))
     keeper = answers["keeper"]
-    check("infer_score_value", close(keeper.get("score"), 2.0), str(keeper.get("score")))
+    # WHY: the reported score is the expected level 0*0.05 + 1*0.14 + 2*0.81, matching the
+    # WHY: local hs-decide-1-flash expected_level() instead of decide-engine's integer 2.
+    check("infer_score_value", close(keeper.get("score"), 1.76), str(keeper.get("score")))
     check("infer_score_route_accept",
           keeper.get("route") == "accept" and keeper.get("reason") == "score_confident",
           json.dumps(keeper))
@@ -560,9 +568,10 @@ def test_ok_roundtrip(probe: Path) -> None:
     check("wire_state_object",
           body.get("state") == {"asset": "thumb_a", "iso": 100, "shutter": "1/500",
                                 "aperture": 2.8}, json.dumps(body.get("state")))
-    check("wire_images_map", body.get("images") == {"thumb_a": "aGVsbG8="},
-          json.dumps(body.get("images")))
-    check("wire_top_level_keys", sorted(body) == ["images", "model", "questions", "state"],
+    check("wire_assets_map",
+          body.get("assets") == {"thumb_a": {"type": "image", "data_base64": "aGVsbG8="}},
+          json.dumps(body.get("assets")))
+    check("wire_top_level_keys", sorted(body) == ["assets", "model", "questions", "state"],
           json.dumps(sorted(body)))
     questions = body.get("questions") or {}
     check("wire_questions_keyed_by_id", set(questions) == {"sharp", "keeper", "crop"},
@@ -656,6 +665,7 @@ def test_fail_loud(probe: Path) -> None:
         ("obj_out_of_range", "probability keyed '2' is not a finite number in [0, 1]"),
         ("obj_text_value", "probability keyed '2' is not a finite number in [0, 1]"),
         ("obj_inf_value", "probability keyed '2' is not a finite number in [0, 1]"),
+        ("blind_multimodal", "engine_metrics.multimodal=false"),
     ]
     for case, needle in cases:
         doc = probe_case(probe, case, "infer", jev_env(case))
