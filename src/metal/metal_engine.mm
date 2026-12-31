@@ -106,6 +106,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
   pc_bind_bloom_q4_ = nil;
   pc_bind_mask_hal_ = nil;
   scopes_rendered_ = false;
+  scopes_hist_valid_ = false;
   auto abort_render = [&](const std::string& msg) { invalidate_cache_state(); err = msg; return false; };
 
   // WHY: P21 Wave 2 — the gate wait above means any earlier interactive frame has completed,
@@ -212,8 +213,12 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
   for (const auto& te : state.toneequal_instances) if (te.mask.ai.enabled) any_inst_ai_mask = true;
   const bool has_ai_ops = state.ane.mask.enabled || state.ane.ai_subject_mask ||
                           state.ane.rgb_denoise.enabled || state.ane.upscale.enabled || any_inst_ai_mask;
-  const bool has_hdr_or_edr = state.colorout.hdr_gainmap || state.colorout.hdr_pq ||
-                              state.colorout.edr_linear || state.colorout.clipping_zebras || drawable_tex != nil;
+  // WHY: P33-1 — the scene-linear HDR readbacks need the graded plane itself, so they must not
+  // WHY: ride a fused pass; every drawable is also routed down the tail path (below), which is
+  // WHY: why the fused-scope test asks THIS scalar and not has_hdr_or_edr.
+  const bool scene_linear_hdr = state.colorout.hdr_gainmap || state.colorout.hdr_pq ||
+                                state.colorout.edr_linear;
+  const bool has_hdr_or_edr = scene_linear_hdr || state.colorout.clipping_zebras || drawable_tex != nil;
     // WHY: P18 Track C — an active ICC soft proof runs its own colorout pass (3D LUT +
     // WHY: gamut warning), so an export must take the tail path, not the fused pack stage.
     const bool soft_proof_path = state.soft_proof.enabled;
@@ -262,9 +267,22 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     seg_u.width = work_w; seg_u.height = work_h;
     id<MTLBuffer> seg_exp_mask = buf_dummy_f32_, seg_cb_mask = buf_dummy_f32_;
 
-    auto flush_segment = [&](uint32_t out_mode_bit = 0u, id<MTLBuffer> custom_pack_out = nil) -> bool {
-      if (seg_sbits == 0u && out_mode_bit == 0u) return true;
+    auto flush_segment = [&](uint32_t out_mode_bit = 0u, id<MTLBuffer> custom_pack_out = nil,
+                             bool fused_scopes = false) -> bool {
+      if (seg_sbits == 0u && out_mode_bit == 0u && !fused_scopes) return true;
       if (out_mode_bit != 0u) { seg_sbits |= out_mode_bit; fill_colorout_stage(state, seg_u); }
+      // WHY: P33-1 — the pass that owns the graded frame also merges the threadgroup 1024-bin
+      // WHY: scope histogram (fc_pack_scopes), so the live scopes cost no second plane read.
+      // WHY: The bins are the mode-0 OETF of the graded pixel, so this segment needs the
+      // WHY: colorout matrices even when it does not pack (grade-only drawable frames).
+      if (fused_scopes) {
+        seg_sbits |= STAGE_FUSED_SCOPES;
+        if (out_mode_bit == 0u) fill_colorout_stage(state, seg_u);
+        // WHY: encode_pointwise_segment's bind table ends at index 15 and the encoder keeps
+        // WHY: its compute bindings across dispatches, so index 16 is bound here once for the
+        // WHY: fused scope-histogram buffer the P33-1 kernels merge their bins into.
+        [ctx.enc setBuffer:buf_scopes_hist_ offset:0 atIndex:16];
+      }
       seg_u.flags = seg_sbits; seg_u.mask_flags = seg_mbits;
       if (!encode_pointwise_segment(ctx, seg_sbits, seg_mbits, seg_u, cur, nxt, custom_pack_out, nil,
                                     seg_exp_mask, seg_cb_mask, true)) return false;
@@ -755,11 +773,28 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
                               " bytes, have " + std::to_string(custom_out_buf.length));
         }
       }
-      if (!flush_segment(pack_16bit ? STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8, target_out)) {
+      // WHY: P33-1 — the fused pack grades, packs AND histograms the frame in one dispatch, so
+      // WHY: the 1024-bin scopes come out of the same full-plane read that writes the output (the
+      // WHY: standalone compute_scopes_f4 leg of the P31 HIP reference pair is the second read
+      // WHY: this wins back). Cleared on the host before the commit, so no dispatch pays for it.
+      const bool fused_scopes = ctx.fusion_allowed && buf_scopes_hist_ != nil;
+      if (fused_scopes) std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
+      if (!flush_segment(pack_16bit ? STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8, target_out,
+                         fused_scopes)) {
         [ctx.enc endEncoding]; return abort_render(err);
       }
+      scopes_hist_valid_ = fused_scopes;
     } else {
-      if (!flush_segment()) { [ctx.enc endEncoding]; return abort_render(err); }
+      // WHY: P33-1 — the fused grade pass over the native working grid samples the exact 2x2
+      // WHY: grid compute_scopes_f4 walks, so when nothing re-frames the plane after the grade
+      // WHY: (borders / enlarge canvas / neural upscale / soft-proof / scene-linear HDR) and
+      // WHY: fusion is on, the histogram rides the grade dispatch and the standalone scopes
+      // WHY: pass below is skipped. Every other caller keeps the standalone compute_scopes_f4.
+      const bool scopes_fused = drawable_tex != nil && ctx.fusion_allowed && !has_borders &&
+                                !has_upscale && !scene_linear_hdr && !soft_proof_path &&
+                                buf_scopes_hist_ != nil;
+      if (scopes_fused) std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
+      if (!flush_segment(0u, nil, scopes_fused)) { [ctx.enc endEncoding]; return abort_render(err); }
       uint32_t out_w = work_w, out_h = work_h;
       id<MTLBuffer> final_f4 = cur;
 
@@ -852,7 +887,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       }
 
       if (drawable_tex != nil) {
-        std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
+        if (!scopes_fused) std::memset(buf_scopes_hist_.contents, 0, sizeof(uint32_t) * 1024);
         if (soft_proof_on) {
           spu.flags |= 2u;
           bind_dispatch(ctx.enc, pso_softproof_blit_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
@@ -866,8 +901,14 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
           bind_dispatch(ctx.enc, pso_blit_f4_, uint32_t(drawable_tex.width), uint32_t(drawable_tex.height),
                         ctx, {final_f4, buf_audit_}, &cou, sizeof(cou), {drawable_tex});
         }
-        bind_dispatch(ctx.enc, pso_scopes_f4_, (out_w + 1u) / 2u, (out_h + 1u) / 2u,
-                      ctx, {final_f4, buf_scopes_hist_}, &cou, sizeof(cou));
+        // WHY: P33-1 — the fused grade merged the same 1024 bins over the same native 2x2
+          // WHY: samples, so the standalone scopes pass (and its full-plane read) is skipped;
+          // WHY: soft-proof, borders/upscale and --no-fusion keep it as the reference.
+        if (!scopes_fused) {
+          bind_dispatch(ctx.enc, pso_scopes_f4_, (out_w + 1u) / 2u, (out_h + 1u) / 2u,
+                        ctx, {final_f4, buf_scopes_hist_}, &cou, sizeof(cou));
+        }
+        scopes_hist_valid_ = true;
 
         // WHY: Live GPU pro scopes: clear densities -> scatter -> render textures.
         ProScopeClearUniforms clr{256u * 256u, 256u * 128u, 384u * 128u, 0u};
@@ -913,6 +954,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
         scopes_rendered_ = true;
       } else {
         id<MTLBuffer> target_out = custom_out_buf ? custom_out_buf : buf_out_pack_;
+        scopes_hist_valid_ = false;
         if (custom_out_buf) {
           const size_t need = size_t(out_w) * out_h * (pack_16bit ? 8u : 4u);
           if (custom_out_buf.length < need) {
@@ -1143,7 +1185,10 @@ const void* MetalEngine::output_pixels() const { return buf_out_pack_ ? buf_out_
 const float* MetalEngine::linear_hdr_pixels() const { return buf_hdr_linear_f4_ ? static_cast<const float*>(buf_hdr_linear_f4_.contents) : nullptr; }
 const uint8_t* MetalEngine::hdr_gainmap_pixels() const { return buf_hdr_gainmap_u8_ ? static_cast<const uint8_t*>(buf_hdr_gainmap_u8_.contents) : nullptr; }
 bool MetalEngine::copy_scopes_histogram(uint32_t out_hist1024[1024]) const {
-  if (!buf_scopes_hist_ || !out_hist1024) return false;
+  // WHY: P33-1 — the histogram is valid only when this render produced it (fused grade, fused
+  // WHY: pack or the standalone scopes pass); a render that never touched it must not hand back
+  // WHY: a previous frame's bins.
+  if (!buf_scopes_hist_ || !out_hist1024 || !scopes_hist_valid_) return false;
   std::memcpy(out_hist1024, buf_scopes_hist_.contents, sizeof(uint32_t) * 1024);
   return true;
 }

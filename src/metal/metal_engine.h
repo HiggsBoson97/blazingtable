@@ -76,6 +76,12 @@ struct CacheCommit {
 // WHY: P20 W2 audit Medium #11 — command-buffer lifecycle is an explicit phase FSM.
 enum class CmdBufPhase : uint8_t { Empty = 0, Encoding = 1, Submitted = 2, Completed = 3, Failed = 4 };
 
+// WHY: P33-1 — action bit (not a catalogue stage) carried in the fuser stage word for a pass
+// WHY: that also fills the 1024-bin scope histogram; shader_fuser.mm compiles it into the
+// WHY: fc_pack_scopes function constant (index 33). Sits beside STAGE_HAL_EXTRACT's bit 29 so
+// WHY: the shared portable stage enum and its ABI stay untouched.
+inline constexpr uint32_t STAGE_FUSED_SCOPES = 1u << 30u;
+
 // Locate spatial_kernels.metallib across dev builds, Homebrew Cellar (../share/blazingtable),
 // Blazingtable.app/Contents/Resources, and $BLAZINGTABLE_METALLIB.
 std::string resolve_metallib_path(const std::string& explicit_hint = "");
@@ -574,6 +580,9 @@ class MetalEngine : public ComputeEngine {
   std::string softproof_profile_label_;
   bool softproof_lut_gamut_valid_ = false;
   bool scopes_rendered_ = false;
+  // WHY: P33-1 — true only when the last render filled buf_scopes_hist_ (fused grade/pack or
+  // WHY: the standalone compute_scopes_f4 reference), so a stale frame's bins are never served.
+  bool scopes_hist_valid_ = false;
   id<MTLBuffer> buf_hdr_linear_f4_ = nil;
   id<MTLBuffer> buf_hdr_gainmap_u8_ = nil;
   id<MTLBuffer> buf_out_pack_ = nil;
