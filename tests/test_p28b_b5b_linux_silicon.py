@@ -1061,7 +1061,9 @@ def evaluate_probe(doc: dict, label: str, raw_stdout: str = "") -> None:
           abs(float(doc.get("infer_noul", 0)) - 0.91) < 1e-6
           and doc.get("infer_noul_route") == "accept",
           f"{doc.get('infer_noul')} / {doc.get('infer_noul_route')}")
-    check(p + "decisions_score_value", abs(float(doc.get("infer_score", 0)) - 8.5) < 1e-6,
+    # WHY: the score is the expected level of the wire distribution [0.05, 0.95], the same
+    # WHY: expected_level() the local hs-decide-1-flash helper reports, not the integer 8.5.
+    check(p + "decisions_score_value", abs(float(doc.get("infer_score", 0)) - 0.95) < 1e-6,
           str(doc.get("infer_score")))
     check(p + "decisions_choice_value", doc.get("infer_choice") == "16x9",
           str(doc.get("infer_choice")))

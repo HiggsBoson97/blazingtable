@@ -235,7 +235,10 @@ std::string jev_request_json(const DecisionBackendConfig& cfg, const DecisionReq
   }
   out += "}";
   if (!req.asset_base64.empty()) {
-    out += ",\"images\":{";
+    // WHY: the whole Jev ecosystem (decisional_engine.mm, tools/decide_worker.py and the
+    // WHY: decide-engine oracle) reads named images from the typed "assets" map; a bare
+    // WHY: "images" map is silently ignored, so the model answers blind with HTTP 200.
+    out += ",\"assets\":{";
     bool first = true;
     for (const auto& entry : req.asset_base64) {
       if (entry.first.empty()) {
@@ -244,7 +247,8 @@ std::string jev_request_json(const DecisionBackendConfig& cfg, const DecisionReq
       }
       if (!first) out += ",";
       first = false;
-      out += json_quote(entry.first) + ":" + json_quote(entry.second);
+      out += json_quote(entry.first) + ":{\"type\":\"image\",\"data_base64\":" +
+             json_quote(entry.second) + "}";
     }
     out += "}";
   }
@@ -267,6 +271,21 @@ bool decode_jev_payload(const JsonVal& root, const DecisionRequest& req,
   if (answers == nullptr || !answers->is_obj()) {
     err = "jev response has no answers object";
     return false;
+  }
+  // WHY: decide-engine answers HTTP 200 with engine_metrics.multimodal=false whenever it
+  // WHY: could not read the attached image, so a blind answer would otherwise decode as a
+  // WHY: confident verdict; a response without engine_metrics stays compatible.
+  if (!req.asset_base64.empty()) {
+    const JsonVal* metrics = root.get("engine_metrics");
+    const JsonVal* multimodal = metrics != nullptr && metrics->is_obj()
+                                    ? metrics->get("multimodal")
+                                    : nullptr;
+    if (multimodal != nullptr && multimodal->is_bool() && !multimodal->b) {
+      err = "jev response reports engine_metrics.multimodal=false for a request carrying " +
+            std::to_string(req.asset_base64.size()) +
+            " image asset(s): the model answered blind, so the answer is rejected";
+      return false;
+    }
   }
 
   DecisionLog log;
@@ -404,7 +423,17 @@ bool decode_jev_payload(const JsonVal& root, const DecisionRequest& req,
         err = "answer '" + label + " has no probabilities array or object";
         return false;
       }
-      entry.score = score;
+      // WHY: decide-engine reports a coarse integer 'score' beside the full level
+      // WHY: distribution, while local hs-decide-1-flash reports the expected level
+      // WHY: sum(level * p[level]); taking the expected value keeps the two backends on the
+      // WHY: same keeper scale, and a distribution that does not sum near 1 falls back.
+      double expected_level = 0.0;
+      double mass = 0.0;
+      for (size_t level = 0; level < entry.probabilities.size(); ++level) {
+        expected_level += double(level) * entry.probabilities[level];
+        mass += entry.probabilities[level];
+      }
+      entry.score = (mass >= 0.98 && mass <= 1.02) ? expected_level : score;
       entry.confidence = confidence;
     } else {
       const JsonVal* choice = answer->get("choice");
