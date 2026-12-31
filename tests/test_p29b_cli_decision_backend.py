@@ -38,6 +38,9 @@ CLI = BUILD / "blazingtable"
 API_KEY = "sk-jev-p29b-harness-SECRET-4b1e77"
 QUESTION_IDS = ["blur", "keeper", "underexposed", "highlights_clipped", "noisy"]
 QUESTION_TYPES = ["noul", "score", "noul", "noul", "noul"]
+# WHY: P32-2 withholds the four uncalibrated telemetry proxies from the state packet, so the
+# WHY: wire body carries the frame box, faces, eyes and clipping only.
+WITHHELD_STATE_KEYS = ("raw_sharpness", "focus_sharpness", "mean_luma", "iso")
 LEGACY_ITEM_KEYS = ("path", "ok", "backend", "cull_score", "pick_flag", "eyes_open",
                     "focus_sharpness", "raw_sharpness", "face_count", "burst_id",
                     "cpu_ms", "wall_ms")
@@ -366,7 +369,11 @@ def test_jev_http_round_trip(shoot: Path, tmp: Path, frames: int) -> dict:
           str([b.get("question_criteria_width") for b in bodies][:1]))
     check("jev_http_state_packet_is_json_object",
           all(isinstance(b.get("state"), dict) and b["state"].get("frame") == "frame-0"
-              and "raw_sharpness" in b["state"] and "iso" in b["state"] for b in bodies),
+              and "face_count" in b["state"] and "highlight_clip_pct" in b["state"]
+              and "thumb_w" in b["state"] and "thumb_h" in b["state"] for b in bodies),
+          str(bodies[0].get("state") if bodies else ""))
+    check("jev_http_state_withholds_poisoning_telemetry",
+          all(not any(key in b["state"] for key in WITHHELD_STATE_KEYS) for b in bodies),
           str(bodies[0].get("state") if bodies else ""))
     check("jev_http_image_slot_named_frame_zero",
           all(b.get("image_names") == ["frame-0"] for b in bodies),

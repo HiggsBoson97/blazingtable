@@ -42,21 +42,22 @@ bt::CullTelemetryInput decisional_telemetry_input_from(const bt::CullResult& r) 
 /// thumbnail box, which the model ties to its noise cue (dropping it drifts noisy by +0.03
 /// in a 32-frame A/B), plus the frame id "frame-0": the helper rejects an image asset no
 /// text names.
+///
+/// P32-2: raw_sharpness, focus_sharpness, mean_luma and iso are withheld on purpose. They
+/// are uncalibrated proxies on a scale the VLM cannot verify against the pixels, and the
+/// policy already blends 0.20 * telemetry on its own, so sending them anchors the model
+/// against its own vision (d1-2B keeper 4.33 / blur 0.76 with them, 5.26 / 0.37 without).
 std::string decisional_state_json(const bt::CullResult& r, const std::string& frame_id) {
   std::ostringstream os;
   os << std::fixed << std::setprecision(2);
   os << "{\"frame\":\"" << json_escape(frame_id) << "\""
      << ",\"thumb_w\":" << r.thumb_w
      << ",\"thumb_h\":" << r.thumb_h
-     << ",\"raw_sharpness\":" << r.raw_sharpness
-     << ",\"focus_sharpness\":" << r.focus_sharpness
      << ",\"face_count\":" << r.face_count
      << ",\"eyes_open\":" << (r.eyes_open ? "true" : "false")
      << ",\"eye_closed_confidence\":" << r.eye_closed_confidence
-     << ",\"mean_luma\":" << r.mean_luma
      << ",\"highlight_clip_pct\":" << r.clip_hi_pct
      << ",\"shadow_clip_pct\":" << r.clip_lo_pct
-     << ",\"iso\":" << r.iso
      << "}";
   return os.str();
 }
