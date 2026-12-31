@@ -4,19 +4,42 @@ Updated at the end of every merged package. It is the one file a new agent reads
 
 ## Current state
 
-- **Engine version:** `0.9.8` (release prep on top of `main @ e55bfb0`, wrapping the 5 merged
-  PRs since `v0.9.7` — P28-A, P28-B and P29-A/B/C — plus the `test_p23` stress-flake fix bundled
-  in the same `integ-v098` PR).
+- **Engine version:** `0.9.8` (`integ-p30` stacked on `main @ 7d720a8`, bundling `#89`, `#90`, and
+  `#91` with two round-3 HIP correctness fixes verified on Mac M4 + `catherine` `gfx1103`).
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.8)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-v098` (built on `main @ e55bfb0`), bundling
-  `issue-83` (`test_p23` stress-probe lease fix) and `issue-84` (`v0.9.8` release prep — version
-  parity, `CHANGELOG.md`, Formula URL, package and clean-room verification). No git tag is created
-  here: tagging plus the Homebrew `sha256` pin follow the merge of `integ-v098` into `main`.
-- **Earlier package:** `integ-p29c` (closes `#80`, `#81`), P29-C fused tiled 24 MP bilateral and HIP
-  stream-slot/stats cleanup, stacked on `integ-p29a` (`#73`–`#75`), `integ-p29b` (`#77`, `#78`),
-  `integ-p28b` (`#62`–`#71`) and `issue-60` (`#61`), all unchanged below.
+- **Branch/worktree for this package:** `integ-p30` (built on `main @ 7d720a8`), closing `#89`
+  (M4 Metal transpose/denoise fold + GPU/ANE async overlap), `#90` (`gfx1103` `.hsaco` ELF
+  `TOTAL_SPILLS=0` & `private_segment_fixed_size=0` gate across all 87 kernels), and `#91` (`gfx1103`
+  SDMA async staging, fused pointwise segment, TMU 3D LUT cache, plus `borders` `final_f4` refresh
+  and post-segment linear plane preservation for `compute_scopes_f4`).
+- **Earlier package:** `integ-v098` (PR `#85` + PR `#88`), wrapping `v0.9.8` release prep and
+  `test_p23` stress-flake fix on top of `integ-p29c`, `integ-p29a`, `integ-p29b`, `integ-p28b`, and
+  `issue-60`.
+
+## P30 — Cross-Platform `%SOL` Optimization (`integ-p30`, base `main @ 7d720a8`)
+
+- **Mac M4 Metal 4 (`#89`):** Folds identity / EXIF 5/6 full-res transposes into
+  `denoise_dual_sram_f4` (`u.param0 = 0/5/6`, bit-exact) and submits the sensor-only command buffer
+  before blocking CoreML ANE inference. On 24.24 MP `_DSC0003.ARW`: `full_res_fused` **`35.86 ms`**
+  (was `42.57 ms`, `-15.8%`), `torture_multi_tier.json` **`74.69 ms`** / `4` dispatches (was
+  `82.19 ms` / `5` dispatches, `-9.1%`), `ane_coreml` `serial_delta` **`1.3–13.98 ms`** (was
+  `25.13 ms` serialized).
+- **`catherine` `gfx1103` HIP (`#90` + `#91` + round-3 fixes):** Eliminates all `.hsaco` ELF
+  register spills and private-segment stack across **87/87** kernels (86 `extern "C"` + static
+  `lut3d_apply_tmu_f4`: `vspill=0`, `sspill=0`, `priv=0`), adds dedicated `copy_stream` SDMA async
+  staging, fused pointwise segment (5-stage VGPR-optimal cap), per-stream hardware TMU 3D LUT cache,
+  `final_f4 = cur` refresh after `borders` flush, and keeps `colorout_pack*` after `flush_seg()` so
+  `compute_scopes_f4` reads the exact post-segment linear plane (`403` nonzero bins, matching
+  unfused). On 24.0 MP `t24.dng`: `bare` **`418.05 ms`** (`disp=5`, `fused=2`, was `438.41–449.97 ms`),
+  9-op chain **`441.30 ms`** (`disp=9`, `fused=8`, was `685.69–802.09 ms`, **`1.55×–1.82×` faster**),
+  `borders` centre vs `bare` **`0` differing channels / `0` LSB**.
+- **Cross-SoC parity & culling:** M4 Metal vs `catherine` HIP `ΔE2000`: `bare` & `borders`
+  **`p99=0.000000`** (`mean=0.000016` / `0.000014`), 9-op chain **`p99=0.001699`** (`mean=0.000060`).
+  `d1-2B@catherine` solo 100-ARW burst completed cleanly (`0` errors, `49.27s`, `492.7 ms/img`),
+  but local M4 `hs-decide-1-flash` Q8 remains default because `d1-2B` still skews rejects
+  (`policy={picks:0, reviews:48, rejects:52, unresolved:48}`).
 
 ## v0.9.8 Release Prep & Stability (`integ-v098`, base `main @ e55bfb0`)
 

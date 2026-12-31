@@ -261,6 +261,11 @@ def source_kernels(tu: str) -> list[str]:
     return re.findall(r'extern "C" __global__ void (\w+)\(', text)
 
 
+def source_static_kernels(tu: str) -> list[str]:
+    text = (HIP_DIR / f"{tu}.hip").read_text(encoding="utf-8")
+    return re.findall(r'\bstatic __global__ void (\w+)\(', text)
+
+
 def strip_comments(text: str) -> str:
     out = []
     for line in text.splitlines():
@@ -388,11 +393,17 @@ def tool_available(name: str) -> str | None:
     return None
 
 
-def audit_notes(name: str, notes_text: str, want_kernels: list[str]) -> None:
+def audit_notes(name: str, notes_text: str, want_kernels: list[str],
+                want_static: list[str] | None = None) -> None:
     kernels = parse_kernel_metadata(notes_text)
     got = sorted(kernels)
-    check(f"{name}_kernels_match_source", got == sorted(want_kernels),
-          f"got={got} want={sorted(want_kernels)}")
+    extras = [k for k in got if k not in want_kernels]
+    missing = [k for k in want_kernels if k not in got]
+    static_list = list(want_static or [])
+    unmatched_extras = [k for k in extras if not any(f"{len(s)}{s}" in k for s in static_list)]
+    missing_static = [s for s in static_list if not any(f"{len(s)}{s}" in k for k in extras)]
+    check(f"{name}_kernels_match_source", not missing and not unmatched_extras and not missing_static,
+          f"missing={missing} unmatched_extras={unmatched_extras} missing_static={missing_static}")
     ok, bad = gate_report(kernels)
     check(f"{name}_zero_spills_and_private_segment", ok, "; ".join(bad[:8]))
     metrics = ", ".join(
@@ -437,8 +448,8 @@ def test_live_local() -> None:
             notes = run([tools["llvm-readobj"], "--notes", str(hsaco)])
             check(f"readobj_{tu}_notes", notes.returncode == 0 and "amdhsa.kernels:" in notes.stdout,
                   (notes.stderr or "")[-200:])
-            audit_notes(tu, notes.stdout, source_kernels(tu))
-            kernel_total += len(parse_kernel_metadata(notes.stdout))
+            audit_notes(tu, notes.stdout, source_kernels(tu), source_static_kernels(tu))
+            kernel_total += len(source_kernels(tu))
         check("live_kernel_total_86", kernel_total == KERNEL_TOTAL, f"got {kernel_total}")
 
 
@@ -491,7 +502,7 @@ def test_live_hip(host: str) -> None:
             continue
         warnings = [ln for ln in (res.stderr or "").splitlines() if "warning:" in ln]
         check(f"remote_compile_{tu}_warning_free", not warnings, str(warnings[:2]))
-        audit_notes(f"remote_{tu}", res.stdout, source_kernels(tu))
+        audit_notes(f"remote_{tu}", res.stdout, source_kernels(tu), source_static_kernels(tu))
     ssh_run(host, f"rm -rf {REMOTE_DIR}", timeout=120.0)
 
 
