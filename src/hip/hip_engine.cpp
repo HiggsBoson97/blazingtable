@@ -1575,8 +1575,10 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   float4* final_f4 = cur;
   const bool border_path = state.borders.enabled || state.enlargecanvas.enabled;
   if (border_path) {
-    // WHY: the border pass resamples a fully graded plane, so the segment must land first.
+    // SAFETY: flush_seg() advances cur to the newly written plane, so final_f4 must be
+    // SAFETY: refreshed afterwards or borders_enlarge_f4 resamples pre-segment pixels.
     if (!flush_seg()) return false;
+    final_f4 = cur;
     uint32_t nw = 0, nh = 0;
     const BordersUniforms bu = hipd::make_borders_uniforms(state, work_w, work_h, &nw, &nh);
     if (!d.reserve(d.borders, size_t(nw) * nh * sizeof(float) * 4u, false, d.ram_floor_mb,
@@ -1592,37 +1594,29 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   }
 
   // HW: ColorOut pack16 / pack8 into pinned zero-copy memory plus the GPU NaN/Inf audit.
-  // WHY: the pack rides the same fused dispatch as the grading and view stages unless a
-  // WHY: border/linear-HDR path put another plane in between, so the export costs no extra
-  // WHY: full-frame round trip.
+  // SAFETY: compute_scopes_f4 reads the post-grading linear float4 plane (cur). Fusing
+  // SAFETY: STAGE_COLOROUT_PACK* into seg_sbits only writes the packed surface and leaves
+  // SAFETY: cur at the pre-segment plane, so scopes would histogram ungraded sensor data.
+  // WHY: keep colorout_pack* as its own dispatch after flush_seg() until a dual-output
+  // WHY: or fused-scopes pack kernel exists, so fused and --no-fusion match bit for bit
+  // WHY: on both pixels AND the 1024-bin scopes histogram.
   const size_t pack_need = size_t(out_w) * out_h * (pack_16bit ? 8u : 4u);
   if (!d.reserve(d.out_pack, pack_need, true, d.ram_floor_mb, "packed output", err)) return false;
   const ColorOutUniforms cou = hipd::make_colorout_uniforms(state, out_w, out_h, true);
   unsigned int* audit = reinterpret_cast<unsigned int*>(d.audit_dev.ptr);
-  const bool fuse_colorout = !border_path && !state.colorout.hdr_pq &&
-                             !state.colorout.edr_linear && !state.colorout.hdr_gainmap;
-  if (fuse_colorout) {
-    if (!begin_block(uint64_t(pack_16bit ? STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8)))
+  if (!flush_seg()) return false;
+  if (!border_path) final_f4 = cur;
+  if (pack_16bit) {
+    if (!K(bt_hip_launch_colorout_pack16_f4(final_f4,
+                                            reinterpret_cast<ushort4*>(d.out_pack.ptr), audit,
+                                            &cou, d.stream),
+           "colorout_pack16_f4"))
       return false;
-    hipd::fill_colorout_stage(state, seg_u);
-    if (!flush_seg()) return false;
-    // WHY: the fused pack wrote the pinned output surface; the linear plane is still cur.
-    final_f4 = cur;
   } else {
-    if (!flush_seg()) return false;
-    if (!border_path) final_f4 = cur;
-    if (pack_16bit) {
-      if (!K(bt_hip_launch_colorout_pack16_f4(final_f4,
-                                              reinterpret_cast<ushort4*>(d.out_pack.ptr), audit,
-                                              &cou, d.stream),
-             "colorout_pack16_f4"))
-        return false;
-    } else {
-      if (!K(bt_hip_launch_colorout_pack8_f4(final_f4, reinterpret_cast<uchar4*>(d.out_pack.ptr),
-                                             audit, &cou, d.stream),
-             "colorout_pack8_f4"))
-        return false;
-    }
+    if (!K(bt_hip_launch_colorout_pack8_f4(final_f4, reinterpret_cast<uchar4*>(d.out_pack.ptr),
+                                           audit, &cou, d.stream),
+           "colorout_pack8_f4"))
+      return false;
   }
 
   // HW: live GPU scopes — 1024-bin R/G/B/luma histogram over the final frame.

@@ -177,8 +177,13 @@ def test_fusion_parity_surface() -> None:
     check("engine_caps_view_block_as_a_whole",
           "const uint32_t tail_bits = hipd::fill_view_tail_stages(state, allow_tonemappers, tail_probe);"
           in code and "if (!begin_block(uint64_t(tail_bits))) return false;" in code)
-    check("engine_caps_colorout_pack_through_begin_block",
-          "if (!begin_block(uint64_t(pack_16bit ? STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8)))" in code)
+    check("engine_refreshes_final_f4_after_borders_flush",
+          "if (!flush_seg()) return false;\n    final_f4 = cur;\n    uint32_t nw = 0, nh = 0;"
+          in code)
+    check("engine_flushes_before_colorout_and_scopes",
+          "const bool fuse_colorout" not in code
+          and "if (!flush_seg()) return false;\n  if (!border_path) final_f4 = cur;\n  if (pack_16bit)"
+          in code)
     helpers_code = strip_comments(HELPERS_CPP.read_text(encoding="utf-8"))
     fused_colorout = helpers_code[helpers_code.index("void fill_colorout_stage"):]
     check("helpers_do_not_write_dead_colorout_flags",
@@ -187,9 +192,9 @@ def test_fusion_parity_surface() -> None:
           "if (!flush_seg()) return false;\n      if (!ensure_lut3d(state.lut3d)) return false;" in text)
     check("engine_flushes_before_layer_dag",
           "if (!flush_seg()) return false;\n    LayerDagPackContext pctx;" in text)
-    check("engine_fuses_colorout_pack",
-          "const bool fuse_colorout = !border_path" in code
-          and "STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8" in code)
+    check("engine_colorout_preserves_linear_plane_for_scopes",
+          "bt_hip_launch_colorout_pack16_f4(final_f4" in code
+          and "bt_hip_launch_compute_scopes_f4(final_f4" in code)
     check("engine_mirrors_metal_te_prefusion",
           "const bool te_prefused =" in code and "single_pass_eligible && enabled_te_count == 1u" in code)
     # WHY: the kernel's Pro Color gates read u.flags while the stage graph reads fa.stage_mask,
