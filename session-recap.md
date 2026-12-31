@@ -18,7 +18,7 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `%SOL` (`lens_radial` `68.2 -> 51.9 ms`, `bilat` `36.4 -> 32.7 ms`, `rcd` `27.3 -> 25.7 ms`)
   and the `toneequal_filter_q4_v` scalar map fix (`ΔE2000 p50=p95=p99=0.000000` across all 6
   workloads, M4 Metal 4 vs `catherine` `gfx1103`).
-- **Earlier packages:** `P32` (`#96` + `#98`, `main @ a124e1a`), `integ-p31` (PR `#95`),
+- **Earlier packages:** `P32` (`issue-96` + `issue-98`, `main @ a124e1a`), `integ-p31` (PR `#95`),
   `integ-p30` (PR `#92`), `integ-v098` (PR `#85` + PR `#88`), `integ-p29c`, `integ-p29a`,
   `integ-p29b`, `integ-p28b`, and `issue-60`.
 - **Release status:** `v0.9.9` ready to tag once this release-prep PR merges; the Homebrew `sha256`
@@ -40,10 +40,11 @@ Updated at the end of every merged package. It is the one file a new agent reads
   wall never softens `[MODEL_NOT_INSTALLED]` exit `4`), and a pointer from the `AGENTS.md` folder
   map. `impossible/ane-full-hs-decide-1-flash.md` is untouched.
 - **Verification:** `make build NATIVE=OFF`, `make package`, `make check-fast NATIVE=OFF` and
-  `make audit` pass (66/66 `PY_SUITES_FAST`, `REPO_PARITY failures=0`, 0 forbidden libs, 0 tracked
-  absolute paths, `bench-smoke` PASS: render 47.1 ms, replay 40.8 ms, scrub p50 2.23 ms, export
-  5.5 ms). The unpacked `dist/blazingtable-v0.9.9-macos-arm64.tar.gz` (`sha256 7ba36fa3…`) was
-  checked in a clean temp directory with an empty `HOME`: `--version` and `version` = `0.9.9`,
+  `make audit` pass (71/71 `PY_SUITES_FAST` — the full Makefile list, 66 under `tests/` plus 5
+  under `bench/` — `REPO_PARITY failures=0`, 0 forbidden libs, 0 tracked absolute paths,
+  `bench-smoke` PASS: render 47.1 ms, replay 40.8 ms, scrub p50 2.23 ms, export 5.5 ms). The
+  unpacked `dist/blazingtable-v0.9.9-macos-arm64.tar.gz` (`sha256 7ba36fa3…`) was checked in a
+  clean temp directory with an empty `HOME`: `--version` and `version` = `0.9.9`,
   `otool -L` 0 forbidden libs on both the CLI and the app binary, 0 absolute local path strings,
   `models verify --model hs-decide-1-flash` exit `4` `[MODEL_NOT_INSTALLED]`, synthetic 800x600 DNG
   render exit `0` with `nan_count == 0` and `inf_count == 0`, and the render log `software` plus
