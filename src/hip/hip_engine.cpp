@@ -1633,14 +1633,22 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   // HW: P31-1 — with fusion on (the default) the colorout stage joins the final pointwise
   // HW: segment, so the graded plane is read ONCE: the pack writes the pinned output surface
   // HW: and the scope bins come out of the same dispatch instead of a second full-frame pass
-  // HW: plus 24 M global atomicAdd()s. With fusion off, or when a border/enlarge plane sits
-  // HW: between the grade and the output, the standalone colorout_pack* + compute_scopes_f4
-  // HW: pair runs instead and is the A/B reference: same pixels (bit for bit) and the same
-  // HW: 1024-bin histogram, one dispatch more.
+  // HW: plus 24 M global atomicAdd()s. With fusion off, when a border/enlarge plane sits
+  // HW: between the grade and the output, or when the caller also wants the scene-linear
+  // HW: plane, the standalone colorout_pack* + compute_scopes_f4 pair runs instead and is the
+  // HW: A/B reference: same pixels (bit for bit) and the same 1024-bin histogram, one dispatch
+  // HW: more.
+  // WHY: P31-1 — the fused pack evaluates the whole segment in registers and writes ONLY the
+  // WHY: packed surface: it never materialises the graded float4 plane. A caller that also
+  // WHY: asks for the scene-linear payload (hdr_pq / edr_linear / hdr_gainmap) therefore has to
+  // WHY: take the standalone path, where flush_seg() lands the grade in cur and the pack, the
+  // WHY: scopes and the readback all read that one plane.
+  const bool want_linear = state.colorout.hdr_pq || state.colorout.edr_linear ||
+                           state.colorout.hdr_gainmap;
   const ColorOutUniforms cou = hipd::make_colorout_uniforms(state, out_w, out_h, true);
   unsigned int* audit = reinterpret_cast<unsigned int*>(d.audit_dev.ptr);
   unsigned int* scope_hist = reinterpret_cast<unsigned int*>(d.hist_dev.ptr);
-  const bool fused_pack = state.enable_fusion && !border_path;
+  const bool fused_pack = state.enable_fusion && !border_path && !want_linear;
   if (fused_pack) {
     // WHY: the pack stage is admitted through begin_stage(), so a segment already at the
     // WHY: stage cap flushes first and the colorout stage never rides a dispatch that does
@@ -1652,9 +1660,10 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     seg_u.width = out_w;
     seg_u.height = out_h;
     if (!flush_seg()) return false;
-    // SAFETY: the fused pack writes the packed surface and leaves cur at the graded plane, so
-    // SAFETY: final_f4 is that plane — the linear HDR readback below still sees the grade.
-    final_f4 = cur;
+    // SAFETY: with !want_linear no scene-linear readback runs below, so nothing consumes
+    // SAFETY: final_f4 on this path; cur still points at whatever plane the segment read (the
+    // SAFETY: pre-segment plane when other stages rode the same dispatch) and the packed
+    // SAFETY: surface — the only output of a fused pack — is the kernel's own result.
   } else {
     if (!flush_seg()) return false;
     if (!border_path) final_f4 = cur;
@@ -1677,8 +1686,6 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   }
 
   // HW: scene-linear HDR payload, read back only when the caller asked for one.
-  const bool want_linear = state.colorout.hdr_pq || state.colorout.edr_linear ||
-                           state.colorout.hdr_gainmap;
   if (want_linear) {
     const size_t bytes = size_t(out_w) * out_h * sizeof(float) * 4u;
     if (!d.reserve(d.hdr_linear, bytes, true, d.ram_floor_mb, "linear HDR plane", err))

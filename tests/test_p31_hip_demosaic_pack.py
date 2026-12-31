@@ -172,8 +172,16 @@ def test_fused_colorout_pack_and_scopes() -> None:
     text = ENGINE_CPP.read_text(encoding="utf-8")
     code = strip_comments(text)
     check("engine_fuses_colorout_into_the_final_segment",
-          "const bool fused_pack = state.enable_fusion && !border_path;" in code
+          "const bool fused_pack = state.enable_fusion && !border_path && !want_linear;" in code
           and "hipd::fill_colorout_stage(state, seg_u, true);" in code)
+    # SAFETY: the fused pack never materialises the graded float4 plane, so the scene-linear
+    # SAFETY: readback must not ride it: want_linear alone forces the standalone pair.
+    check("engine_keeps_the_linear_readback_off_the_fused_pack",
+          "const bool want_linear = state.colorout.hdr_pq || state.colorout.edr_linear ||" in code
+          and code.index("const bool want_linear") < code.index("const bool fused_pack"))
+    check("engine_no_longer_claims_the_fused_pack_leaves_a_graded_plane",
+          "leaves cur at the graded plane" not in text
+          and "final_f4 = cur;\n  } else {" not in code)
     check("engine_admits_the_pack_stage_through_the_stage_cap",
           "if (!begin_stage(pack_16bit ? uint64_t(STAGE_COLOROUT_PACK16)" in code)
     check("engine_passes_the_vram_histogram_to_the_fused_pack",
@@ -181,8 +189,16 @@ def test_fused_colorout_pack_and_scopes() -> None:
     check("engine_keeps_the_standalone_pair_as_the_ab_reference",
           "bt_hip_launch_colorout_pack16_f4(final_f4" in code
           and "bt_hip_launch_compute_scopes_f4(final_f4, scope_hist, &cou, d.stream)" in code)
-    check("engine_reports_the_graded_plane_after_the_fused_pack",
-          "// SAFETY: the fused pack writes the packed surface and leaves cur at the graded plane"
+    flat = " ".join(text.replace("//", " ").split())
+    for tag in ("WHY:", "SAFETY:", "HW:", "ABI:", "EXT:"):
+        flat = flat.replace(tag, " ")
+    flat = " ".join(flat.split())
+    check("engine_separates_the_packed_surface_from_the_graded_plane",
+          "evaluates the whole segment in registers and writes ONLY the packed surface" in flat
+          and "it never materialises the graded float4 plane" in flat)
+    check("engine_linear_payload_is_read_off_the_materialised_plane",
+          "if (want_linear) {" in code
+          and "hipMemcpyAsync(d.hdr_linear.ptr, final_f4, bytes, hipMemcpyDeviceToHost, d.stream)"
           in text)
     helpers = strip_comments(HELPERS_CPP.read_text(encoding="utf-8"))
     check("helpers_colorout_stage_takes_the_standalone_plan_flag",
