@@ -43,7 +43,7 @@ BUNDLE_TARGET = "hipv4-amdgcn-amd-amdhsa--gfx1103"
 HIP_FLAGS = "--offload-arch=gfx1103 -O3 -fno-fast-math -ffp-contract=off -std=c++20"
 
 # ABI: the 10 translation units of src/hip/CMakeLists.txt hold 31 + 12 + 12 + 2 + 2 + 6
-# + 6 + 4 + 7 + 4 = 86 kernel entry points.
+# ABI: + 6 + 4 + 7 + 4 = 86 extern "C" kernel entry points.
 TU_NAMES = [
     "p0_fp32_kernels",
     "modern_iops_fp32",
@@ -58,7 +58,7 @@ TU_NAMES = [
 ]
 KERNEL_TOTAL = 86
 
-# The three kernels P30-2 drives to zero spills (all 83 others were already clean).
+# HW: The three kernels P30-2 drives to zero spills (all 83 others were already clean).
 TARGET_KERNELS = ("layer_dag_apply_f4", "layer_dag_finish_f4", "diff_loss_grad_f4")
 
 SPILL_KEYS = (
@@ -97,9 +97,6 @@ def run(cmd, *, timeout: float = 1800.0):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
-# ---------------------------------------------------------------------------
-# amdhsa kernel metadata parsing + gate decision (deterministic, OS independent)
-# ---------------------------------------------------------------------------
 KERNEL_TOP_KEY_RE = re.compile(r"^    \.([a-z_]+):\s*(.*)$")
 KERNEL_ENTRY_RE = re.compile(r"^  - ")
 
@@ -172,9 +169,6 @@ def gate_report(kernels: dict[str, dict[str, str]]) -> tuple[bool, list[str]]:
     return (not bad), bad
 
 
-# ---------------------------------------------------------------------------
-# Offline: source contract + deterministic metadata self-test
-# ---------------------------------------------------------------------------
 SYNTH_CLEAN_NOTES = """File: clean.hsaco
 Format: elf64-amdgpu
 Arch: amdgcn
@@ -301,10 +295,9 @@ def test_offline() -> None:
     for k in TARGET_KERNELS:
         check(f"target_kernel_present_{k}", k in all_names)
 
-    # layer_dag_fp32.hip: everything the two kernels call is force-inlined (an out-of-line
-    # device call on RDNA3 costs a callee-saved scratch frame or SGPR spills), and the
-    # 1408-byte FusedPointwiseUniforms block is staged once per block into LDS so its
-    # kernarg reads stay at their use sites.
+    # HW: layer_dag_fp32.hip force-inlines every helper (out-of-line RDNA3 calls cost a
+    # HW: callee-saved scratch frame or SGPR spills) and stages the 1408-byte uniform block
+    # HW: once per workgroup into LDS so kernarg reads stay at their use sites.
     ld = (HIP_DIR / "layer_dag_fp32.hip").read_text(encoding="utf-8")
     for fn in ("ld_apply_layers", "ld_eval_curves", "ld_eval_colorslice",
                "ld_eval_skinuniformity", "ld_inline_mask_weight", "ld_colorin_rgb",
@@ -324,9 +317,9 @@ def test_offline() -> None:
           "hipLaunchKernelGGL(layer_dag_apply_f4, bt_hip_grid(h->width, h->height)" in ld and
           "hipLaunchKernelGGL(layer_dag_finish_f4, bt_hip_grid(h->width, h->height)" in ld)
 
-    # diff_grading_fp32.hip: no per-lane private parameter/accumulator arrays remain; the
-    # finite-difference parameter override travels as scalar arguments and the 80
-    # accumulators live directly in the shared reduction workspace.
+    # HW: diff_grading_fp32.hip eliminates per-lane private parameter/accumulator arrays;
+    # HW: finite-difference overrides travel as scalar args and the 80 accumulators live
+    # HW: directly in the shared reduction workspace.
     df = (HIP_DIR / "diff_grading_fp32.hip").read_text(encoding="utf-8")
     df_code = strip_comments(df)
     check("diff_no_private_accumulator_array",
@@ -348,8 +341,8 @@ def test_offline() -> None:
     check("diff_uniform_abi_lock_intact",
           "static_assert(sizeof(DiffGradeUniforms) == 92 * sizeof(float)" in df)
 
-    # deterministic gate self-test: the decision logic must pass clean metadata and flag
-    # every spill / private-segment field on dirty metadata.
+    # WHY: deterministic gate self-test verifies clean metadata passes and every spill /
+    # WHY: private-segment field fails on dirty metadata.
     clean = parse_kernel_metadata(SYNTH_CLEAN_NOTES)
     check("parser_reads_clean_kernels",
           sorted(clean) == ["layer_dag_apply_f4", "layer_dag_finish_f4"], str(sorted(clean)))
@@ -377,9 +370,6 @@ def test_offline() -> None:
     check("empty_metadata_is_not_a_pass", gate_report({})[0] is True)
 
 
-# ---------------------------------------------------------------------------
-# Live ELF spill gate (Linux + ROCm, or remote gfx1103 box)
-# ---------------------------------------------------------------------------
 def tool_available(name: str) -> str | None:
     found = shutil.which(name)
     if found:
