@@ -86,6 +86,25 @@ AgXUniforms make_agx_uniforms(uint32_t w, uint32_t h, const AgXParams& p);
 SigmoidUniforms make_sigmoid_uniforms(uint32_t w, uint32_t h, const SigmoidParams& p);
 FilmicUniforms make_filmicrgb_uniforms(uint32_t w, uint32_t h, const FilmicRGBParams& p);
 
+// ABI: P30-3 — the fused pointwise segment's per-stage uniform fillers. They mirror
+// ABI: MetalEngine::fill_*_stage field for field, so the HIP fused pass packs the same
+// ABI: FusedPointwiseUniforms and FusedStageBits as the Metal shader fuser and the two
+// ABI: SoCs stay inside dE2000 p99 <= 0.05.
+void fill_colorin_stage(const float cam_to_rec2020[9], const DngColorProfile& prof,
+                        bool has_hsm, bool has_look, bool has_tc, bool is_rgb_input,
+                        FusedPointwiseUniforms& u);
+void fill_exposure_stage(const ExposureParams& ep, bool has_mask, FusedPointwiseUniforms& u);
+void fill_toneequal_stage(const ToneEqualParams& te, FusedPointwiseUniforms& u);
+void fill_channelmixer_stage(const ChannelMixerRGBParams& cm, FusedPointwiseUniforms& u);
+void fill_colorequal_stage(const ColorEqualParams& ce, FusedPointwiseUniforms& u);
+void fill_colorbalancergb_stage(const ColorBalanceRGBParams& cb, bool has_mask,
+                                FusedPointwiseUniforms& u);
+uint32_t fill_view_tail_stages(const PipeState& state, bool allow_tonemappers,
+                               FusedPointwiseUniforms& u);
+void fill_grain_dither_stage(const PipeState& state, bool pack_16bit,
+                             FusedPointwiseUniforms& u);
+void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u);
+
 FlipCropUniforms make_flipcrop_uniforms(uint32_t src_w, uint32_t src_h, uint32_t dst_w,
                                         uint32_t dst_h, uint32_t flip_mode, uint32_t aa_mode,
                                         const CropParams& crop);

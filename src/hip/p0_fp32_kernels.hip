@@ -992,10 +992,14 @@ extern "C" __global__ void denoise_dual_sram_f4(const float4* src, float4* dst, 
   const uint ltid = tid.y * 16u + tid.x;
   constexpr float kLog2E = 1.4426950408889634f;
   const float inv_s_l2 = kLog2E / bt_max(u.f0, 1e-5f);
+  const uint src_flip = u.param0;
   for (uint k = ltid; k < 576u; k += 256u) {
     int gx = bt_clamp(bx + int(k % 24u), 0, W - 1);
     int gy = bt_clamp(by + int(k / 24u), 0, H - 1);
-    float3 p = bt_xyz(src[uint(gy) * u.width + uint(gx)]);
+    const uint idx = (src_flip == 0u) ? (uint(gy) * u.width + uint(gx))
+                   : (src_flip == 6u) ? (uint(W - 1 - gx) * u.height + uint(gy))
+                                      : (uint(gx) * u.height + uint(H - 1 - gy));
+    float3 p = bt_xyz(src[idx]);
     tAr[k] = p.x; tAg[k] = p.y; tAb[k] = p.z;
   }
   __syncthreads();
@@ -1003,21 +1007,67 @@ extern "C" __global__ void denoise_dual_sram_f4(const float4* src, float4* dst, 
                   int lx, int ly, int st, float thr) -> float3 {
     const int cidx = ly * 24 + lx;
     const float3 c = float3(rT[cidx], gT[cidx], bT[cidx]);
-    constexpr float kw[3] = {0.25f, 0.5f, 0.25f};
+    // HW: P30-3 — the 3x3 range stencil is unrolled with the bilinear tap weights folded
+    // HW: into compile-time constants, so the eight exp2/dot pairs issue back to back with
+    // HW: no centre-pixel branch to schedule around. The accumulation order is unchanged,
+    // HW: so every output is bit-identical to the looped form.
     float3 acc = c * 0.25f;
     float ws = 0.25f;
-    for (int dy = -1; dy <= 1; ++dy) {
-      const int row = (ly + dy * st) * 24 + lx;
-      const float wy = kw[dy + 1];
-      for (int dx = -1; dx <= 1; ++dx) {
-        if (dx == 0 && dy == 0) continue;
-        const int ni = row + dx * st;
-        const float3 p = float3(rT[ni], gT[ni], bT[ni]);
-        const float3 d = p - c;
-        const float w = wy * kw[dx + 1] * exp2(-bt_dot(d, d) * inv_s_l2);
-        acc += p * w;
-        ws += w;
-      }
+    const int n00 = (ly - st) * 24 + lx - st;
+    const int n01 = (ly - st) * 24 + lx;
+    const int n02 = (ly - st) * 24 + lx + st;
+    const int n10 = ly * 24 + lx - st;
+    const int n12 = ly * 24 + lx + st;
+    const int n20 = (ly + st) * 24 + lx - st;
+    const int n21 = (ly + st) * 24 + lx;
+    const int n22 = (ly + st) * 24 + lx + st;
+    {
+      const float3 p = float3(rT[n00], gT[n00], bT[n00]);
+      const float3 d = p - c;
+      const float w = 0.0625f * exp2(-bt_dot(d, d) * inv_s_l2);
+      acc += p * w; ws += w;
+    }
+    {
+      const float3 p = float3(rT[n01], gT[n01], bT[n01]);
+      const float3 d = p - c;
+      const float w = 0.125f * exp2(-bt_dot(d, d) * inv_s_l2);
+      acc += p * w; ws += w;
+    }
+    {
+      const float3 p = float3(rT[n02], gT[n02], bT[n02]);
+      const float3 d = p - c;
+      const float w = 0.0625f * exp2(-bt_dot(d, d) * inv_s_l2);
+      acc += p * w; ws += w;
+    }
+    {
+      const float3 p = float3(rT[n10], gT[n10], bT[n10]);
+      const float3 d = p - c;
+      const float w = 0.125f * exp2(-bt_dot(d, d) * inv_s_l2);
+      acc += p * w; ws += w;
+    }
+    {
+      const float3 p = float3(rT[n12], gT[n12], bT[n12]);
+      const float3 d = p - c;
+      const float w = 0.125f * exp2(-bt_dot(d, d) * inv_s_l2);
+      acc += p * w; ws += w;
+    }
+    {
+      const float3 p = float3(rT[n20], gT[n20], bT[n20]);
+      const float3 d = p - c;
+      const float w = 0.0625f * exp2(-bt_dot(d, d) * inv_s_l2);
+      acc += p * w; ws += w;
+    }
+    {
+      const float3 p = float3(rT[n21], gT[n21], bT[n21]);
+      const float3 d = p - c;
+      const float w = 0.125f * exp2(-bt_dot(d, d) * inv_s_l2);
+      acc += p * w; ws += w;
+    }
+    {
+      const float3 p = float3(rT[n22], gT[n22], bT[n22]);
+      const float3 d = p - c;
+      const float w = 0.0625f * exp2(-bt_dot(d, d) * inv_s_l2);
+      acc += p * w; ws += w;
     }
     const float3 base = acc / bt_max(ws, 1e-6f);
     const float3 det = c - base;

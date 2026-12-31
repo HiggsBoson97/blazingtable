@@ -74,6 +74,9 @@ EXPECTED_PER_TU = {
 }
 
 # WHY: the launchers HipEngine must really dispatch (the stage list of the issue).
+# HW: P30-3 — colorin, toneequal apply, channelmixer, colorequal, sigmoid, agx, filmicrgb and
+# HW: grain run inside the fused pointwise segment (one dispatch per stage run, Metal parity),
+# HW: so the engine dispatches the fused_pointwise_* launchers for them now.
 REQUIRED_LAUNCHES = (
     "rawprepare_rcd_singlepass_sram_f4",
     "xtrans_demosaic_f4",
@@ -89,22 +92,17 @@ REQUIRED_LAUNCHES = (
     "local_contrast_f4",
     "bilat_l1_1x2_f4",
     "blurs_censor_f4",
-    "colorin_f4",
     "exposure_inst_f4",
     "toneequal_q4_extract_f4",
     "toneequal_filter_q4_h",
     "toneequal_filter_q4_v",
-    "toneequal_apply_f4",
-    "channelmixerrgb_f4",
     "lut3d_apply_f4",
-    "colorequal_f4",
     "colorbalancergb_inst_f4",
     "layer_dag_apply_f4",
     "layer_dag_finish_f4",
-    "sigmoid_f4",
-    "agx_f4",
-    "filmicrgb_f4",
-    "grain_dither_f4",
+    "fused_pointwise_f4",
+    "fused_pointwise_pack16",
+    "fused_pointwise_pack8",
     "borders_enlarge_f4",
     "colorout_pack16_f4",
     "colorout_pack8_f4",
@@ -1183,12 +1181,16 @@ def test_live_hip(host: str) -> None:
         check("neutral_output_dims",
               num(doc, "neutral_w") == FIXTURE_W and num(doc, "neutral_h") == FIXTURE_H,
               f"{doc.get('neutral_w')}x{doc.get('neutral_h')}")
-        check("neutral_dispatch_count", num(doc, "neutral_dispatch") >= 5,
+        # HW: P30-3 — the bare render fuses colorin + view transform + colorout pack into one
+        # HW: dispatch, so the count is demosaic, geometry, fused, scopes.
+        check("neutral_dispatch_count", num(doc, "neutral_dispatch") >= 4,
               doc.get("neutral_dispatch", ""))
         check("neutral_nan_zero", num(doc, "neutral_nan") == 0, doc.get("neutral_nan", ""))
         check("neutral_inf_zero", num(doc, "neutral_inf") == 0, doc.get("neutral_inf", ""))
         check("neutral_fp32_pipeline", doc.get("neutral_fp32") == "1")
-        check("neutral_reports_no_fusion", doc.get("neutral_used_fusion") == "0")
+        # HW: P30-3 — the engine now runs the fused pointwise segment, so it must report it.
+        check("neutral_reports_fusion", doc.get("neutral_used_fusion") == "1",
+              doc.get("neutral_used_fusion", ""))
         mean_luma = num(doc, "neutral_mean_luma")
         check("neutral_not_black_not_clipped", 0.05 < mean_luma < 0.98, f"mean luma {mean_luma}")
         check("neutral_has_tonal_range", num(doc, "neutral_luma_buckets") >= 8,

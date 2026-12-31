@@ -222,7 +222,34 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
     ctx.cb = [queue_ commandBuffer];
     ctx.enc = [ctx.cb computeCommandEncoder];
 
-    if (!spatial_cache_.matches(sh, raw_generation_) && !encode_spatial_stages(ctx, state)) {
+    const bool spatial_miss = !spatial_cache_.matches(sh, raw_generation_);
+    uint32_t spatial_span = 0u;
+    // WHY: P30-1 — an AI mask frame needs a 1280 px preview on the host before CoreML can run.
+    // WHY: Building it right after the sensor stage lets the demosaic land in the same submit,
+    // WHY: and the base colour chain below is then encoded into its own command buffer that the
+    // WHY: mask path submits before the blocking ANE call, so the GPU works during the inference.
+    const bool ai_mask_frame = spatial_miss && ai_preview_sensor_frame() != nil &&
+                               (state.ane.mask.enabled || (state.ane.enabled && state.ane.ai_subject_mask) ||
+                                any_inst_ai_mask);
+    if (ai_mask_frame) {
+      if (!encode_spatial_stages(ctx, state, 1u)) {
+        if (ctx.enc) [ctx.enc endEncoding];
+        return abort_render(err);
+      }
+      AShiftLensUniforms pre_geo{};
+      bool pre_need = false, pre_ident = false;
+      build_ashift_lens_uniforms(state, raw_, work_w, work_h, pre_geo, pre_need, pre_ident);
+      uint32_t pre_pw = 0, pre_ph = 0;
+      id<MTLBuffer> pre_bgra = nil;
+      uint64_t pre_key = 0;
+      if (!prepare_ai_mask_preview(ctx, ai_preview_sensor_frame(), state.crop, &pre_geo,
+                                   pre_need && !pre_ident, pre_pw, pre_ph, pre_bgra, pre_key)) {
+        if (ctx.enc) [ctx.enc endEncoding];
+        return abort_render(err);
+      }
+      spatial_span = 2u;
+    }
+    if (spatial_miss && !encode_spatial_stages(ctx, state, spatial_span)) {
       if (ctx.enc) [ctx.enc endEncoding];
       return abort_render(err);
     }
@@ -924,7 +951,7 @@ bool MetalEngine::execute(const PipeState& state, uint32_t viewport_w, uint32_t 
       }
     }
     }
-    [ctx.enc endEncoding];
+      [ctx.enc endEncoding];
 
     if (ctx.failed()) return abort_render(ctx.sync_err);
 

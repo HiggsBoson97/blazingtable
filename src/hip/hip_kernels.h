@@ -13,10 +13,12 @@
 /// types (`hipStream_t`, `float4`, `ushort4`, …) and the portable uniform ABI from
 /// `src/gpu/gpu_uniforms_portable.h`.
 ///
-/// ABI: the three uniform blocks that live inside a kernel translation unit rather
-/// than in the portable header (`BtHipFusedLaunchArgs`, `DiffGradeUniforms`,
-/// `Sam31JbfTapF32`) are forward-declared here because every launcher only takes a
-/// pointer to them; a caller that needs their layout includes the defining header.
+/// ABI: two uniform blocks that live inside a kernel translation unit rather than in
+/// the portable header (`DiffGradeUniforms`, `Sam31JbfTapF32`) are forward-declared
+/// here because every launcher only takes a pointer to them; a caller that needs their
+/// layout includes the defining header. `BtHipFusedLaunchArgs` is spelled out in full
+/// below (byte for byte the layout `pointwise_math.hip.h` defines for the kernel side),
+/// so the portable host engine can fill the fused launch bundle without a device header.
 ///
 /// The uniform blocks are declared inside `namespace bt` and are written qualified
 /// (`bt::RawPrepFP32Uniforms`) — the same type the `.hip` definitions name through
@@ -63,7 +65,28 @@ typedef unsigned long ulong;
 #endif
 
 /// Uniform blocks owned by a single kernel translation unit (pointer parameters only).
-struct BtHipFusedLaunchArgs;
+/// P30-3 — the fused pointwise launch bundle is spelled out here too (byte for byte the
+/// layout `src/hip/pointwise_math.hip.h` defines for the kernel side) so the host engine can
+/// fill it without including a device header.
+struct BtHipFusedLaunchArgs {
+  const float* mask_exp;
+  const float* mask_cb;
+  unsigned int* audit;
+  const bt_float4* dng_hsm;
+  const bt_float4* dng_look;
+  const float* dng_tc;
+  const float* pc_lut;
+  const float* pc_mask_curves;
+  const float* pc_mask_slice;
+  const float* pc_mask_skin;
+  bt_float4* pc_hal_q4;
+  bt_float4* pc_bloom_q4;
+  const float* pc_mask_hal;
+  const float* te_map;
+  uint32_t te_w;
+  uint32_t te_h;
+  uint64_t stage_mask;
+};
 struct DiffGradeUniforms;
 struct Sam31JbfTapF32;
 
@@ -137,6 +160,9 @@ extern "C" int bt_hip_launch_lens_radial_sharpen_v_f4(const float4* src, const f
 extern "C" int bt_hip_launch_hazeremoval_f4(const float4* src, float4* dst, const bt::HazeUniforms* u, hipStream_t stream);
 extern "C" int bt_hip_launch_lut3d_apply_f4(const float4* src, float4* dst, const float* mask_buf, const float4* lut, uint32_t lut_dim,
                                             const bt::Lut3DUniforms* u, hipStream_t stream);
+/// P30-3 — TMU 3D LUT cache invalidation, called by the engine whenever it replaces the
+/// device table behind the same pointer (a second .cube of the same edge dimension).
+extern "C" void bt_lut3d_tex_invalidate(void);
 extern "C" int bt_hip_launch_local_contrast_f4(const float4* src, float4* dst, const bt::LocalContrastUniforms* u, hipStream_t stream);
 extern "C" int bt_hip_launch_bilat_l1_1x2_f4(const float4* src, float4* dst, const bt::LocalContrastUniforms* u, hipStream_t stream);
 extern "C" int bt_hip_launch_blurs_censor_f4(const float4* src, float4* dst, const float* mask_buf, const bt::BlurCensorUniforms* u,

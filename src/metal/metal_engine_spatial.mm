@@ -14,7 +14,7 @@ void MetalEngine::encode_toneequal_map(RenderCtx& ctx, id<MTLBuffer> src, float 
 }
 
 
-bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) {
+bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state, uint32_t span) {
   id<MTLBuffer> cur = buf_ping_f4_, nxt = buf_pong_f4_;
   auto swap_io = [&]() { std::swap(cur, nxt); };
   auto dispatch_spatial_io = [&](id<MTLComputePipelineState> pso, const void* udata, size_t ulen,
@@ -25,7 +25,9 @@ bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) 
   };
 
   // HW: Stage 0 + 1: Pre-Demosaic Bayer + Pure FP32 RCD / X-Trans
-  if (!raw_.info.is_rgb_input) {
+  // WHY: P30-1 — span 1 stops after the sensor stage so execute() can hand the ANE its preview
+  // WHY: before the base colour chain, and span 2 replays that chain only.
+  if (span != 2u && !raw_.info.is_rgb_input) {
     float wb[3] = {
         state.temperature.override_wb ? state.temperature.mul[0] : raw_.info.wb_mul[0],
         state.temperature.override_wb ? state.temperature.mul[1] : raw_.info.wb_mul[1],
@@ -118,15 +120,28 @@ bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) 
       ctx.commit.demosaic.store(dkey, raw_generation_);
     }
   }
+  if (span == 1u) return true;
 
   // HW: Stage 2: EXIF Flip + Crop + Scale (tiled coalesced transpose when 90-deg uncropped 1:1)
-  {
+  const bool fast_transpose = (ctx.fcu_aa_mode == 0u) && (ctx.flip_mode == 5u || ctx.flip_mode == 6u) &&
+                              !state.crop.enabled && (ctx.work_w == ctx.full_h && ctx.work_h == ctx.full_w);
+  const bool identity_flip = (ctx.fcu_aa_mode == 0u) && ctx.flip_mode == 0u && !state.crop.enabled &&
+                             ctx.work_w == ctx.full_w && ctx.work_h == ctx.full_h;
+  const bool denoise_stage = state.denoiseprofile.enabled || state.nlmeans.enabled;
+  const bool geometry_stage = state.ashift.enabled || state.lens.enabled || state.lens.auto_lens ||
+                              state.scalepixels.enabled;
+  const bool retouch_stage = state.retouch.enabled && !state.retouch.spots.empty();
+  // WHY: P30-1 — with nothing between the crop/transpose and the denoise, the denoise kernel reads
+  // WHY: the demosaic/RGB source itself (u.param0 carries the flip mode and its own tile is the
+  // WHY: only halo needed), so the 387.8 MB 24 MP plane between the two passes never leaves memory
+  // WHY: and one threadgroup-tiled dispatch replaces two.
+  const bool fuse_transpose_denoise =
+      (fast_transpose || identity_flip) && denoise_stage && !geometry_stage && !retouch_stage;
+  if (!fuse_transpose_denoise) {
     FlipCropUniforms fcu{ctx.full_w, ctx.full_h, ctx.work_w, ctx.work_h, ctx.flip_mode, ctx.fcu_aa_mode,
                          state.crop.enabled ? state.crop.cx : 0.0f, state.crop.enabled ? state.crop.cy : 0.0f,
                          state.crop.enabled ? state.crop.cw : 1.0f, state.crop.enabled ? state.crop.ch : 1.0f};
     id<MTLBuffer> src_full = raw_.info.is_rgb_input ? raw_.raw_buffer : buf_demosaic_f4_;
-    const bool fast_transpose = (ctx.fcu_aa_mode == 0u) && (ctx.flip_mode == 5u || ctx.flip_mode == 6u) &&
-                                !state.crop.enabled && (ctx.work_w == ctx.full_h && ctx.work_h == ctx.full_w);
     bind_dispatch(ctx.enc, fast_transpose ? pso_flip_transpose_f4_ : pso_flip_crop_f4_, ctx.work_w, ctx.work_h,
                   ctx, {src_full, cur}, &fcu, sizeof(fcu));
   }
@@ -155,10 +170,19 @@ bool MetalEngine::encode_spatial_stages(RenderCtx& ctx, const PipeState& state) 
     if (!encode_retouch_stage(ctx, state, cur, nxt)) return false;
   }
 
-  if (state.denoiseprofile.enabled || state.nlmeans.enabled) {
+  if (denoise_stage) {
     const float str = state.denoiseprofile.enabled ? state.denoiseprofile.strength : (state.nlmeans.strength * 0.02f);
-    SpatialF32Uniforms du{ctx.work_w, ctx.work_h, 0u, 0u, 0.002f * std::max(str, 0.1f), 0.0025f * str, 0.0015f * str, 0.0f};
-    dispatch_spatial_io(pso_denoise_f4_, &du, sizeof(du));
+    if (fuse_transpose_denoise) {
+      SpatialF32Uniforms du{ctx.work_w, ctx.work_h, uint32_t(ctx.flip_mode), 0u,
+                            0.002f * std::max(str, 0.1f), 0.0025f * str, 0.0015f * str, 0.0f};
+      id<MTLBuffer> src_full = raw_.info.is_rgb_input ? raw_.raw_buffer : buf_demosaic_f4_;
+      bind_dispatch(ctx.enc, pso_denoise_f4_, ctx.work_w, ctx.work_h, ctx, {src_full, nxt}, &du, sizeof(du));
+      swap_io();
+      ctx.stats.spatial_passes += 1;
+    } else {
+      SpatialF32Uniforms du{ctx.work_w, ctx.work_h, 0u, 0u, 0.002f * std::max(str, 0.1f), 0.0025f * str, 0.0015f * str, 0.0f};
+      dispatch_spatial_io(pso_denoise_f4_, &du, sizeof(du));
+    }
   }
   if (state.cacorrectrgb.enabled || state.cacorrect.enabled) {
     CaCorrectRgbUniforms cau{ctx.work_w, ctx.work_h, state.cacorrectrgb.enabled ? state.cacorrectrgb.radius : 4.0f,

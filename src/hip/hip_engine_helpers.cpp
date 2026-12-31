@@ -7,6 +7,7 @@
 
 #include "hip/hip_engine.h"
 
+#include "core/dng_color.h"
 #include "core/types.h"
 #include "platform/platform_compat.h"
 
@@ -522,6 +523,163 @@ FilmicUniforms make_filmicrgb_uniforms(uint32_t w, uint32_t h, const FilmicRGBPa
   u.saturation = p.saturation;
   u.output_power = p.output_power;
   return u;
+}
+
+// ABI: P30-3 — fused pointwise segment uniform fillers, one per stage, packed field for
+// ABI: field like MetalEngine::fill_*_stage so both backends build the same uniform block.
+
+void fill_colorin_stage(const float cam_to_rec2020[9], const DngColorProfile& prof,
+                        bool has_hsm, bool has_look, bool has_tc, bool is_rgb_input,
+                        FusedPointwiseUniforms& u) {
+  set_mat3_rows(u.cam_r0, u.cam_r1, u.cam_r2, cam_to_rec2020);
+  u.dng_hsm_dims = (has_hsm && prof.has_hue_sat_map)
+                       ? bt_uint4{prof.hsm_dims[0], prof.hsm_dims[1], prof.hsm_dims[2],
+                                  prof.hsm_encoding}
+                       : bt_uint4{0u, 0u, 0u, 0u};
+  u.dng_look_dims = (has_look && prof.has_look_table)
+                        ? bt_uint4{prof.look_dims[0], prof.look_dims[1], prof.look_dims[2],
+                                   prof.look_encoding}
+                        : bt_uint4{0u, 0u, 0u, 0u};
+  u.dng_has_tc = has_tc ? 1u : 0u;
+  const bool apply_flare = !is_rgb_input && !has_tc &&
+                           !(prof.valid && prof.has_default_black_render &&
+                             prof.default_black_render == 1);
+  u.dng_flare_k = apply_flare ? 0.016f : 0.0f;
+  u.dng_flare_a = apply_flare ? 0.004f : 0.0f;
+  u.dng_flare_s = apply_flare ? ((0.18f + 0.016f) / (0.18f + 0.004f)) : 1.0f;
+}
+
+void fill_exposure_stage(const ExposureParams& ep, bool has_mask, FusedPointwiseUniforms& u) {
+  u.exp_black = ep.black;
+  u.exp_scale = std::exp2(ep.ev);
+  u.exp_blend_mode = ep.mask.has_blend ? ep.mask.blend.blend_mode : 24u;
+  u.exp_opacity = ep.mask.has_blend ? std::clamp(ep.mask.blend.opacity / 100.0f, 0.0f, 1.0f)
+                                    : 1.0f;
+  if (has_mask) u.mask_flags |= 1u; else u.mask_flags &= ~1u;
+}
+
+void fill_toneequal_stage(const ToneEqualParams& te, FusedPointwiseUniforms& u) {
+  std::memcpy(u.te_ev, te.ev, sizeof(u.te_ev));
+  u.te_exposure_boost = te.exposure_boost;
+}
+
+void fill_channelmixer_stage(const ChannelMixerRGBParams& cm, FusedPointwiseUniforms& u) {
+  float m[9];
+  compute_channelmixerrgb_matrix(cm, m);
+  set_mat3_rows(u.cm_r0, u.cm_r1, u.cm_r2, m);
+  u.chmix_clip = cm.clip ? 1.0f : 0.0f;
+  u.chmix_opacity = cm.mask.has_blend ? std::clamp(cm.mask.blend.opacity / 100.0f, 0.0f, 1.0f)
+                                      : 1.0f;
+}
+
+void fill_colorequal_stage(const ColorEqualParams& ce, FusedPointwiseUniforms& u) {
+  constexpr float kDeg = 3.14159265f / 180.0f;
+  u.ce_threshold = ce.threshold;
+  u.ce_smoothing = ce.smoothing_hue;
+  u.ce_hue_shift = ce.hue_shift * kDeg;
+  u.ce_opacity = ce.mask.has_blend ? std::clamp(ce.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+  for (int i = 0; i < 8; ++i) {
+    u.ce_sat[i] = ce.sat[i];
+    u.ce_hue[i] = ce.hue[i] * kDeg;
+    u.ce_bright[i] = ce.bright[i];
+  }
+}
+
+void fill_colorbalancergb_stage(const ColorBalanceRGBParams& cb, bool has_mask,
+                                FusedPointwiseUniforms& u) {
+  u.cb_shadows_Y = cb.shadows_Y; u.cb_shadows_C = cb.shadows_C; u.cb_shadows_H = cb.shadows_H;
+  u.cb_shadows_weight = cb.shadows_weight;
+  u.cb_midtones_Y = cb.midtones_Y; u.cb_midtones_C = cb.midtones_C; u.cb_midtones_H = cb.midtones_H;
+  u.cb_mask_grey = cb.mask_grey_fulcrum;
+  u.cb_highlights_Y = cb.highlights_Y; u.cb_highlights_C = cb.highlights_C;
+  u.cb_highlights_H = cb.highlights_H; u.cb_highlights_weight = cb.highlights_weight;
+  u.cb_global_Y = cb.global_Y; u.cb_global_C = cb.global_C; u.cb_global_H = cb.global_H;
+  u.cb_opacity = cb.mask.has_blend ? std::clamp(cb.mask.blend.opacity / 100.0f, 0.0f, 1.0f) : 1.0f;
+  u.cb_blend_mode = cb.mask.has_blend ? cb.mask.blend.blend_mode : 24u;
+  u.cb_chroma_sh = cb.chroma_shadows; u.cb_chroma_mi = cb.chroma_midtones;
+  u.cb_chroma_hi = cb.chroma_highlights; u.cb_chroma_gl = cb.chroma_global;
+  u.cb_sat_sh = cb.saturation_shadows; u.cb_sat_mi = cb.saturation_midtones;
+  u.cb_sat_hi = cb.saturation_highlights; u.cb_sat_gl = cb.saturation_global;
+  u.cb_brill_sh = cb.brilliance_shadows; u.cb_brill_mi = cb.brilliance_midtones;
+  u.cb_brill_hi = cb.brilliance_highlights; u.cb_brill_gl = cb.brilliance_global;
+  u.cb_vibrance = cb.vibrance; u.cb_grey_fulcrum = cb.grey_fulcrum; u.cb_contrast = cb.contrast;
+  u.cb_hue_rad = cb.hue_angle * 3.14159265f / 180.0f;
+  u.cb_sat_formula = (cb.saturation_formula != 0) ? 1u : 0u;
+  if (has_mask) u.mask_flags |= 2u; else u.mask_flags &= ~2u;
+}
+
+// WHY: only the view transforms the HIP engine can really run join the fused tail; every
+// WHY: other creative op is refused loud by unsupported_op() before this is reached, so
+// WHY: the stage bits here never promise a stage the fused kernel would evaluate with
+// WHY: zeroed uniforms.
+uint32_t fill_view_tail_stages(const PipeState& state, bool allow_tonemappers,
+                               FusedPointwiseUniforms& u) {
+  uint32_t sb = 0u;
+  if (!allow_tonemappers) return sb;
+  if (state.sigmoid.enabled) {
+    sb |= STAGE_SIGMOID;
+    u.sig_color_proc = uint32_t(state.sigmoid.color_processing);
+    u.sig_contrast = state.sigmoid.middle_grey_contrast;
+    u.sig_skew = state.sigmoid.contrast_skewness;
+    u.sig_white = std::max(state.sigmoid.display_white_target * 0.01f, 0.2f);
+    u.sig_black = std::max(state.sigmoid.display_black_target * 0.01f, 0.0f);
+    u.sig_hue_pres = std::clamp(state.sigmoid.hue_preservation * 0.01f, 0.0f, 1.0f);
+    float inset[9], outset[9];
+    build_inset_matrix(state.sigmoid.red_inset, state.sigmoid.green_inset,
+                       state.sigmoid.blue_inset, inset);
+    if (!mat3_inv(inset, outset)) std::memcpy(outset, kIdentity3, sizeof(kIdentity3));
+    set_mat3_rows(u.sig_in0, u.sig_in1, u.sig_in2, inset);
+    set_mat3_rows(u.sig_out0, u.sig_out1, u.sig_out2, outset);
+  }
+  if (state.agx.enabled) {
+    sb |= STAGE_AGX;
+    u.agx_lift = state.agx.look_lift; u.agx_slope = state.agx.look_slope;
+    u.agx_brightness = state.agx.look_brightness; u.agx_sat = state.agx.look_saturation;
+    u.agx_black_ev = state.agx.range_black_relative_ev;
+    u.agx_white_ev = state.agx.range_white_relative_ev;
+    u.agx_pivot_x = state.agx.curve_pivot_x; u.agx_pivot_y = state.agx.curve_pivot_y_linear_output;
+    u.agx_contrast = state.agx.curve_contrast_around_pivot; u.agx_toe_p = state.agx.curve_toe_power;
+    u.agx_sh_p = state.agx.curve_shoulder_power; u.agx_gamma = state.agx.curve_gamma;
+    u.agx_target_black = state.agx.curve_target_display_black_ratio;
+    u.agx_target_white = state.agx.curve_target_display_white_ratio;
+    u.agx_hue_mix = std::clamp(state.agx.look_original_hue_mix_ratio, 0.0f, 1.0f);
+    u.agx_chroma_gain = std::max(state.agx.look_chroma_gain_limit, 0.0f);
+    float inset[9], outset[9];
+    build_agx_matrices(state.agx, inset, outset);
+    set_mat3_rows(u.agx_in0, u.agx_in1, u.agx_in2, inset);
+    set_mat3_rows(u.agx_out0, u.agx_out1, u.agx_out2, outset);
+  }
+  if (state.filmicrgb.enabled) {
+    sb |= STAGE_FILMICRGB;
+    u.filmic_grey = state.filmicrgb.grey_source;
+    u.filmic_black_ev = state.filmicrgb.black_ev;
+    u.filmic_white_ev = state.filmicrgb.white_ev;
+    u.filmic_contrast = state.filmicrgb.contrast;
+    u.filmic_sat = state.filmicrgb.saturation;
+    u.filmic_out_pow = state.filmicrgb.output_power;
+  }
+  return sb;
+}
+
+void fill_grain_dither_stage(const PipeState& state, bool pack_16bit,
+                             FusedPointwiseUniforms& u) {
+  u.grain_en = state.grain.enabled ? 1u : 0u;
+  u.dither_en = state.dither.enabled ? 1u : 0u;
+  u.grain_strength = state.grain.strength * 0.01f;
+  u.grain_scale = state.grain.scale;
+  u.midtones_bias = state.grain.midtones_bias;
+  u.dither_amp = pack_16bit ? (1.0f / 65535.0f) : (1.0f / 255.0f);
+}
+
+void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u) {
+  const ColorOutPlan plan = plan_colorout(state, false);
+  set_mat3_rows(u.out_r0, u.out_r1, u.out_r2, plan.out_rgb_to_display);
+  set_mat3_rows(u.out_ox0, u.out_ox1, u.out_ox2, plan.gamut_out);
+  set_mat3_rows(u.out_ix0, u.out_ix1, u.out_ix2, plan.gamut_in);
+  u.transfer_mode = plan.transfer_mode;
+  // WHY: FusedPointwiseUniforms.flags carries the stage-mask word for the fused kernel, so the
+  // WHY: colorout zebra/headroom bits have no slot here: unsupported_op() refuses clipping
+  // WHY: zebras on this backend, so the fused pack only needs the transfer mode and matrices.
 }
 
 }  // namespace hipd
