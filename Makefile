@@ -87,7 +87,8 @@ PY_SUITES_FAST := \
 	tests/test_p29c_bilat_15ms.py \
 	tests/test_p30_m4_sol_fusion.py \
 	tests/test_p30_hip_elf_spills.py \
-	tests/test_p30_hip_sdma_tmu.py
+	tests/test_p30_hip_sdma_tmu.py \
+	tests/test_p31_hip_spatial_sol.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \
