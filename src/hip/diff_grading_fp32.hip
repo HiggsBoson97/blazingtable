@@ -69,6 +69,13 @@ static constexpr float3 kDiffWhiteD65 = float3(0.95047f, 1.00000f, 1.08883f);
 // =============================================================================
 // Monotone luma curve + DNG toe (exact Metal FP32 expressions)
 // =============================================================================
+#define DIFF_PSIG_PARAMS \
+  float p0, float p1, float p2, float p3, float p4, float p5, float p6, float p7, float p8, \
+      float p9, float p10, float p11, float p12, float p13, float p14, float p15, float p16, \
+      float p17, float p18
+#define DIFF_PSIG_ARGS \
+  p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18
+
 static __device__ inline void diff_luma_knots(float d1, float d3, float d5, float d7, float* knots) {
   const float o1 = 0.125f + d1;
   const float o3 = 0.375f + d3;
@@ -136,7 +143,7 @@ static __device__ inline float diff_curve_apply(const float* knots, const float*
   return pc_tone_decode(bt_max(v2, 0.0f));
 }
 
-static __device__ inline float3 diff_dng_toe(float3 v) {
+static __device__ __attribute__((always_inline)) inline float3 diff_dng_toe(float3 v) {
   const float k = 0.016f;
   const float a = 0.004f;
   const float s = (0.18f + 0.016f) / (0.18f + 0.004f);
@@ -146,7 +153,7 @@ static __device__ inline float3 diff_dng_toe(float3 v) {
   return bt_mix(toe, p, w);
 }
 
-static __device__ inline float3 diff_dng_inv_toe(float3 v) {
+static __device__ __attribute__((always_inline)) inline float3 diff_dng_inv_toe(float3 v) {
   float3 x = bt_max(v, 0.0f);
   for (int i = 0; i < 6; ++i) {
     const float h = 1e-3f;
@@ -161,34 +168,34 @@ static __device__ inline float3 diff_dng_inv_toe(float3 v) {
 // =============================================================================
 // Forward model: the engine's own scene-linear math (pointwise_math.hip.h)
 // =============================================================================
-static __device__ inline float3 diff_forward_scene(float3 src, DiffGradeUniforms u,
-                                                   const float* p) {
+static __device__ __attribute__((always_inline)) inline float3 diff_forward_scene(float3 src, const DiffGradeUniforms& u,
+                                                   DIFF_PSIG_PARAMS) {
   float3 scene = bt_max(src, 0.0f);
   if (u.temp_active != 0u) {
     const float3 flat = (u.wb_toe != 0u) ? diff_dng_inv_toe(scene) : scene;
     const float3 cam = float3(bt_dot(float3(u.wb_cam_inv[0], u.wb_cam_inv[1], u.wb_cam_inv[2]), flat),
                               bt_dot(float3(u.wb_cam_inv[3], u.wb_cam_inv[4], u.wb_cam_inv[5]), flat),
                               bt_dot(float3(u.wb_cam_inv[6], u.wb_cam_inv[7], u.wb_cam_inv[8]), flat));
-    const float gr = exp2(p[1]);
-    const float gb = exp2(p[2]);
+    const float gr = exp2(p1);
+    const float gb = exp2(p2);
     const float3 scaled = float3(cam.x * gr, cam.y, cam.z * gb);
     const float3 out = float3(bt_dot(float3(u.wb_cam[0], u.wb_cam[1], u.wb_cam[2]), scaled),
                               bt_dot(float3(u.wb_cam[3], u.wb_cam[4], u.wb_cam[5]), scaled),
                               bt_dot(float3(u.wb_cam[6], u.wb_cam[7], u.wb_cam[8]), scaled));
     scene = (u.wb_toe != 0u) ? diff_dng_toe(out) : out;
   }
-  scene = pw_exposure(scene, 0.0f, exp2(p[0]), 24u, 1.0f);
+  scene = pw_exposure(scene, 0.0f, exp2(p0), 24u, 1.0f);
   scene = pw_colorbalancergb(scene,
                              0.0f, 0.0f, 0.0f, 1.0f,
                              0.0f, 0.0f, 0.0f, 0.1845f,
                              0.0f, 0.0f, 0.0f, 1.0f,
-                             p[3], p[4], p[5],
+                             p3, p4, p5,
                              0.0f, 0.0f, 0.0f, 0.0f,
-                             0.0f, 0.0f, 0.0f, p[6],
+                             0.0f, 0.0f, 0.0f, p6,
                              0.0f, 0.0f, 0.0f, 0.0f,
-                             0.0f, 0.1845f, p[7], 0.0f, 1u, 1.0f);
+                             0.0f, 0.1845f, p7, 0.0f, 1u, 1.0f);
   float knots[9];
-  diff_luma_knots(p[15], p[16], p[17], p[18], knots);
+  diff_luma_knots(p15, p16, p17, p18, knots);
   if (!diff_knots_identity(knots)) {
     float m[9];
     diff_tone_tangents(knots, m);
@@ -196,8 +203,8 @@ static __device__ inline float3 diff_forward_scene(float3 src, DiffGradeUniforms
     const float Y2 = bt_max(diff_curve_apply(knots, m, Y, m[8]), 0.0f);
     scene = scene * (Y2 / Y);
   }
-  const bool slice_on = (p[8] != 0.0f || p[9] != 0.0f || p[10] != 0.0f || p[11] != 0.0f);
-  const bool skin_on = (p[12] != 0.0f || p[13] != 0.0f || p[14] != 0.0f);
+  const bool slice_on = (p8 != 0.0f || p9 != 0.0f || p10 != 0.0f || p11 != 0.0f);
+  const bool skin_on = (p12 != 0.0f || p13 != 0.0f || p14 != 0.0f);
   if (slice_on || skin_on) {
     const float3 lab = oklab_from_linear(bt_max(scene, 1e-9f));
     float L = lab.x;
@@ -215,11 +222,11 @@ static __device__ inline float3 diff_forward_scene(float3 src, DiffGradeUniforms
                           (1.0f - bt_smoothstep(u.cs_luma_max - edge, u.cs_luma_max + edge, L));
       const float w = wHue * wChroma * wLuma;
       if (w > 1e-6f) {
-        h += p[8] * 0.017453292519943295f * w;
-        C *= bt_max(1.0f + p[9] * w, 0.0f);
-        L *= exp2(p[10] * w);
+        h += p8 * 0.017453292519943295f * w;
+        C *= bt_max(1.0f + p9 * w, 0.0f);
+        L *= exp2(p10 * w);
         const float Cnorm = bt_clamp(C / 0.25f, 0.0f, 1.0f);
-        const float dens = p[11] * w;
+        const float dens = p11 * w;
         L *= exp(-1.6f * dens * Cnorm);
         C *= (1.0f + 0.35f * dens * Cnorm);
         touched = true;
@@ -234,9 +241,9 @@ static __device__ inline float3 diff_forward_scene(float3 src, DiffGradeUniforms
       const float wChroma = bt_smoothstep(0.004f, 0.02f, C);
       const float w = wHue * wChroma;
       if (w > 1e-6f) {
-        h += dh_anchor * bt_clamp(p[12], 0.0f, 1.0f) * w;
-        C = bt_max(bt_mix(C, bt_max(u.sk_anchor_chroma, 0.0f), bt_clamp(p[13], 0.0f, 1.0f) * w), 0.0f);
-        const float ul = bt_clamp(p[14], 0.0f, 1.0f) * w;
+        h += dh_anchor * bt_clamp(p12, 0.0f, 1.0f) * w;
+        C = bt_max(bt_mix(C, bt_max(u.sk_anchor_chroma, 0.0f), bt_clamp(p13, 0.0f, 1.0f) * w), 0.0f);
+        const float ul = bt_clamp(p14, 0.0f, 1.0f) * w;
         if (ul > 1e-6f) {
           const float anchor = bt_max(u.sk_anchor_luma, 1e-3f);
           const float ratio = bt_max(L, 1e-3f) / anchor;
@@ -254,21 +261,21 @@ static __device__ inline float3 diff_forward_scene(float3 src, DiffGradeUniforms
   return scene;
 }
 
-static __device__ inline float diff_srgb_eotf(float c) {
+static __device__ __attribute__((always_inline)) inline float diff_srgb_eotf(float c) {
   c = bt_clamp(c, 0.0f, 1.0f);
   return (c <= 0.04045f) ? (c / 12.92f) : bt_pow((c + 0.055f) / 1.055f, 2.4f);
 }
 
-static __device__ inline float3 diff_display_to_oklab(float3 d) {
+static __device__ __attribute__((always_inline)) inline float3 diff_display_to_oklab(float3 d) {
   const float3 lin = float3(diff_srgb_eotf(d.x), diff_srgb_eotf(d.y), diff_srgb_eotf(d.z));
   const float3 rec = float3(bt_dot(kDiffSrgbToRecR0, lin), bt_dot(kDiffSrgbToRecR1, lin),
                             bt_dot(kDiffSrgbToRecR2, lin));
   return oklab_from_linear(bt_max(rec, 1e-9f));
 }
 
-static __device__ inline float3 diff_forward_oklab(float3 src, DiffGradeUniforms u,
-                                                   const float* p) {
-  const float3 scene = diff_forward_scene(src, u, p);
+static __device__ __attribute__((always_inline)) inline float3 diff_forward_oklab(float3 src, const DiffGradeUniforms& u,
+                                                   DIFF_PSIG_PARAMS) {
+  const float3 scene = diff_forward_scene(src, u, DIFF_PSIG_ARGS);
   const float3 out = float3(bt_dot(kDiffOutR0, scene), bt_dot(kDiffOutR1, scene),
                             bt_dot(kDiffOutR2, scene));
   const float3 srgb = bt_clamp(gamut_compress_out(out, kDiffGamutOx0, kDiffGamutOx1, kDiffGamutOx2,
@@ -279,7 +286,7 @@ static __device__ inline float3 diff_forward_oklab(float3 src, DiffGradeUniforms
   return oklab_from_linear(bt_max(rec, 1e-9f));
 }
 
-static __device__ inline float diff_skin_gate(float3 ref_lab) {
+static __device__ __attribute__((always_inline)) inline float diff_skin_gate(float3 ref_lab) {
   const float C = bt_length2(bt_yz(ref_lab));
   if (!(C > 0.008f)) return 0.0f;
   const float h = atan2(ref_lab.z, ref_lab.y);
@@ -291,7 +298,7 @@ static __device__ inline float diff_skin_gate(float3 ref_lab) {
   return wHue * wChroma * wLuma;
 }
 
-static __device__ inline float3 diff_cielab_from_display(float3 d) {
+static __device__ __attribute__((always_inline)) inline float3 diff_cielab_from_display(float3 d) {
   const float3 lin = float3(diff_srgb_eotf(d.x), diff_srgb_eotf(d.y), diff_srgb_eotf(d.z));
   const float3 xyz = float3(bt_dot(kDiffSrgbToXyzR0, lin), bt_dot(kDiffSrgbToXyzR1, lin),
                             bt_dot(kDiffSrgbToXyzR2, lin));
@@ -306,16 +313,16 @@ static __device__ inline float3 diff_cielab_from_display(float3 d) {
   return float3(116.0f * f.y - 16.0f, 500.0f * (f.x - f.y), 200.0f * (f.y - f.z));
 }
 
-static __device__ inline float diff_deg(float rad) {
+static __device__ __forceinline__ float diff_deg(float rad) {
   return rad * 57.29577951308232f;
 }
 
-static __device__ inline float diff_rad(float deg) {
+static __device__ __forceinline__ float diff_rad(float deg) {
   return deg * 0.017453292519943295f;
 }
 
 /// Exact CIEDE2000 (Sharma 2005) between two CIELAB triples.
-static __device__ inline float diff_de2000(float3 lab1, float3 lab2) {
+static __device__ __attribute__((always_inline)) inline float diff_de2000(float3 lab1, float3 lab2) {
   const float L1 = lab1.x, a1 = lab1.y, b1 = lab1.z;
   const float L2 = lab2.x, a2 = lab2.y, b2 = lab2.z;
   const float C1 = sqrt(a1 * a1 + b1 * b1);
@@ -376,7 +383,6 @@ extern "C" __global__ void diff_loss_grad_f4(const float4* src_lin, const float4
   const uint lid = threadIdx.x;
   const uint tgid = blockIdx.x;
   const uint idx = tgid * uint(kDiffGroupThreads) + lid;
-  const uint npx = u.width * u.height;
   const int kGAll = 0;
   const int kHAll = kDiffParamCount;
   const int kGSkin = 2 * kDiffParamCount;
@@ -384,45 +390,83 @@ extern "C" __global__ void diff_loss_grad_f4(const float4* src_lin, const float4
   const int kLossAll = kDiffAccCount - 4;
   const int kLossSkin = kDiffAccCount - 3;
   const int kGateSum = kDiffAccCount - 2;
-  float acc[kDiffAccCount];
-  for (int a = 0; a < kDiffAccCount; ++a) acc[a] = 0.0f;
+  // WHY: the loss accumulators live straight in the shared reduction workspace and the 19
+  // WHY: finite-difference parameter copies are passed as scalar arguments: the private
+  // WHY: acc[80] plus p0/pp arrays this used to need cost 480 B of private segment per lane.
+  __shared__ float tg[kDiffGroupThreads][kDiffAccCount];
+  for (int a = 0; a < kDiffAccCount; ++a) tg[lid][a] = 0.0f;
+  const uint npx = u.width * u.height;
   if (idx < npx) {
     const float3 src = bt_xyz(src_lin[idx]);
     const float3 ref_disp = bt_clamp(bt_xyz(ref_display[idx]), 0.0f, 1.0f);
     const float3 ref_lab = diff_display_to_oklab(ref_disp);
     const float gate = diff_skin_gate(ref_lab);
-    float p0[kDiffParamCount];
-    for (int j = 0; j < kDiffParamCount; ++j) p0[j] = u.p[j];
-    const float3 lab_base = diff_forward_oklab(src, u, p0);
+    const float p0 = u.p[0];
+    const float p1 = u.p[1];
+    const float p2 = u.p[2];
+    const float p3 = u.p[3];
+    const float p4 = u.p[4];
+    const float p5 = u.p[5];
+    const float p6 = u.p[6];
+    const float p7 = u.p[7];
+    const float p8 = u.p[8];
+    const float p9 = u.p[9];
+    const float p10 = u.p[10];
+    const float p11 = u.p[11];
+    const float p12 = u.p[12];
+    const float p13 = u.p[13];
+    const float p14 = u.p[14];
+    const float p15 = u.p[15];
+    const float p16 = u.p[16];
+    const float p17 = u.p[17];
+    const float p18 = u.p[18];
+    const float3 lab_base = diff_forward_oklab(src, u, DIFF_PSIG_ARGS);
     float3 r = lab_base - ref_lab;
     float e2 = r.x * r.x + r.y * r.y + r.z * r.z;
     if (!isfinite(e2)) {
       e2 = 0.0f;
       r = bt_splat3(0.0f);
     }
-    acc[kLossAll] = e2;
-    acc[kLossSkin] = gate * e2;
-    acc[kGateSum] = gate;
-    float pp[kDiffParamCount];
+    tg[lid][kLossAll] = e2;
+    tg[lid][kLossSkin] = gate * e2;
+    tg[lid][kGateSum] = gate;
     for (int k = 0; k < kDiffParamCount; ++k) {
       const float eps = u.eps[k];
       if (!(eps > 0.0f)) continue;
-      for (int j = 0; j < kDiffParamCount; ++j) pp[j] = p0[j];
-      const float dir = (p0[k] + eps <= u.hi[k]) ? eps : -eps;
-      pp[k] = p0[k] + dir;
-      const float3 lab_k = diff_forward_oklab(src, u, pp);
+      const float pk = u.p[k];
+      const float dir = (pk + eps <= u.hi[k]) ? eps : -eps;
+      const float nv = pk + dir;
+      const float3 lab_k = diff_forward_oklab(
+          src, u,
+          (k == 0) ? nv : p0,
+          (k == 1) ? nv : p1,
+          (k == 2) ? nv : p2,
+          (k == 3) ? nv : p3,
+          (k == 4) ? nv : p4,
+          (k == 5) ? nv : p5,
+          (k == 6) ? nv : p6,
+          (k == 7) ? nv : p7,
+          (k == 8) ? nv : p8,
+          (k == 9) ? nv : p9,
+          (k == 10) ? nv : p10,
+          (k == 11) ? nv : p11,
+          (k == 12) ? nv : p12,
+          (k == 13) ? nv : p13,
+          (k == 14) ? nv : p14,
+          (k == 15) ? nv : p15,
+          (k == 16) ? nv : p16,
+          (k == 17) ? nv : p17,
+          (k == 18) ? nv : p18);
       float3 jac = (lab_k - lab_base) / dir;
       if (!(isfinite(jac.x) && isfinite(jac.y) && isfinite(jac.z))) jac = bt_splat3(0.0f);
       const float gr = bt_dot(r, jac);
       const float hk = bt_dot(jac, jac);
-      acc[kGAll + k] = gr;
-      acc[kHAll + k] = hk;
-      acc[kGSkin + k] = gate * gr;
-      acc[kHSkin + k] = gate * hk;
+      tg[lid][kGAll + k] = gr;
+      tg[lid][kHAll + k] = hk;
+      tg[lid][kGSkin + k] = gate * gr;
+      tg[lid][kHSkin + k] = gate * hk;
     }
   }
-  __shared__ float tg[kDiffGroupThreads][kDiffAccCount];
-  for (int a = 0; a < kDiffAccCount; ++a) tg[lid][a] = acc[a];
   __syncthreads();
   for (uint c = lid; c < uint(kDiffAccCount); c += uint(kDiffGroupThreads)) {
     float s = 0.0f;

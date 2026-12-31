@@ -84,22 +84,19 @@ static __device__ inline float3 ld_jzazbz(float3 rgb) {
 }
 
 /// Blendop v14 inline mask: drawn shapes + JzAzBz/RGB parametric blendif.
-static __device__ inline float ld_inline_mask_weight(float3 rgb, float2 sen_uv,
-                                                     const LayerGpuLayer* L,
-                                                     MaskEvalUniforms mu,
-                                                     const MaskShapeF32* shapes,
-                                                     const float2* vertices,
-                                                     const float* shape_aux) {
-  const uint mask_mode = mu.mask_mode;
-  const bool inclusive = (mu.mask_combine & 2u) != 0u;
+static __device__ __attribute__((always_inline)) inline float ld_inline_mask_weight(
+    float3 rgb, float2 sen_uv, const LayerGpuLayer* L, const MaskEvalUniforms* mu,
+    const MaskShapeF32* shapes, const float2* vertices, const float* shape_aux) {
+  const uint mask_mode = mu->mask_mode;
+  const bool inclusive = (mu->mask_combine & 2u) != 0u;
   float combined = inclusive ? 0.0f : 1.0f;
   bool any_component = false;
 
-  if ((mask_mode & 2u) && mu.shape_count > 0u) {
+  if ((mask_mode & 2u) && mu->shape_count > 0u) {
     any_component = true;
     float drawn = 0.0f;
     const MaskShapeF32* shp = shapes + L->shape_offset;
-    for (uint i = 0; i < mu.shape_count; ++i) {
+    for (uint i = 0; i < mu->shape_count; ++i) {
       const MaskShapeF32* sp = shp + i;
       const uint kind = sp->kind;
       float val = 0.0f;
@@ -119,9 +116,9 @@ static __device__ inline float ld_inline_mask_weight(float3 rgb, float2 sen_uv,
         const float proj = bt_dot2(d, nrm);
         val = bt_smoothstep(-feather, feather, proj);
       } else if (kind == 4u && sp->pt_count >= 3u) {
-        const float aspect = (mu.flip_mode == 5u || mu.flip_mode == 6u)
-                                 ? (float(mu.height) / bt_max(float(mu.width), 1.0f))
-                                 : (float(mu.width) / bt_max(float(mu.height), 1.0f));
+        const float aspect = (mu->flip_mode == 5u || mu->flip_mode == 6u)
+                                 ? (float(mu->height) / bt_max(float(mu->width), 1.0f))
+                                 : (float(mu->width) / bt_max(float(mu->height), 1.0f));
         const float2 p_sc = float2(sen_uv.x * aspect, sen_uv.y);
         bool inside = false;
         float md = 1e9f;
@@ -146,9 +143,9 @@ static __device__ inline float ld_inline_mask_weight(float3 rgb, float2 sen_uv,
           val = 1.0f - bt_smoothstep(0.0f, sp->feather, md);
         }
       } else if (kind == 3u && sp->pt_count >= 1u) {
-        const float aspect = (mu.flip_mode == 5u || mu.flip_mode == 6u)
-                                 ? (float(mu.height) / bt_max(float(mu.width), 1.0f))
-                                 : (float(mu.width) / bt_max(float(mu.height), 1.0f));
+        const float aspect = (mu->flip_mode == 5u || mu->flip_mode == 6u)
+                                 ? (float(mu->height) / bt_max(float(mu->width), 1.0f))
+                                 : (float(mu->width) / bt_max(float(mu->height), 1.0f));
         const float2 p_sc = float2(sen_uv.x * aspect, sen_uv.y);
         float md = 1e9f;
         if (sp->pt_count == 1u) {
@@ -186,14 +183,14 @@ static __device__ inline float ld_inline_mask_weight(float3 rgb, float2 sen_uv,
     combined = inclusive ? bt_max(combined, drawn) : bt_min(combined, drawn);
   }
 
-  if ((mask_mode & 4u) && (mu.blendif & 0x7FFFu)) {
+  if ((mask_mode & 4u) && (mu->blendif & 0x7FFFu)) {
     any_component = true;
     const float3 c = bt_max(rgb, 0.0f);
     const float gray = bt_dot(c, float3(0.2627f, 0.6780f, 0.0593f));
     const float3 jch = ld_jzazbz(c);
     float pm = inclusive ? 0.0f : 1.0f;
     for (uint cidx = 0u; cidx < 15u; ++cidx) {
-      if (!(mu.blendif & (1u << cidx))) continue;
+      if (!(mu->blendif & (1u << cidx))) continue;
       float v = 0.0f;
       if (cidx == 0u || cidx == 4u) v = gray;
       else if (cidx == 1u || cidx == 5u) v = c.x;
@@ -202,20 +199,21 @@ static __device__ inline float ld_inline_mask_weight(float3 rgb, float2 sen_uv,
       else if (cidx == 8u || cidx == 12u) v = jch.x;
       else if (cidx == 9u || cidx == 13u) v = jch.y;
       else if (cidx == 10u || cidx == 14u) v = jch.z;
-      const float boost = exp2(mu.blendif_boost[cidx]);
-      const float f = ld_trap(v / bt_max(boost, 1e-6f), mu.blendif_params[cidx]);
+      const float boost = exp2(mu->blendif_boost[cidx]);
+      const float f = ld_trap(v / bt_max(boost, 1e-6f), mu->blendif_params[cidx]);
       pm = inclusive ? bt_max(pm, f) : bt_min(pm, f);
     }
     combined = inclusive ? bt_max(combined, pm) : bt_min(combined, pm);
   }
 
   if (!any_component) combined = 1.0f;
-  if (mu.mask_combine & 1u) combined = 1.0f - combined;
-  return bt_clamp(combined * mu.opacity, 0.0f, 1.0f);
+  if (mu->mask_combine & 1u) combined = 1.0f - combined;
+  return bt_clamp(combined * mu->opacity, 0.0f, 1.0f);
 }
 
 /// Pro Color curves (luma / RGB / hue families) on the shared 7x256 curve LUT.
-static __device__ inline float3 ld_eval_curves(float3 rgb, const LayerGpuLayer* L,
+static __device__ __attribute__((always_inline)) inline float3 ld_eval_curves(
+    float3 rgb, const LayerGpuLayer* L,
                                                const float* curve_lut, float w) {
   if (w <= 1e-6f) return rgb;
   const uint fl = L->flags;
@@ -260,7 +258,8 @@ static __device__ inline float3 ld_eval_curves(float3 rgb, const LayerGpuLayer* 
   return out;
 }
 
-static __device__ inline float3 ld_eval_colorslice(float3 rgb, const LayerGpuLayer* L, float w) {
+static __device__ __attribute__((always_inline)) inline float3 ld_eval_colorslice(
+    float3 rgb, const LayerGpuLayer* L, float w) {
   if (w <= 1e-6f) return rgb;
   const float3 lab = oklab_from_linear(bt_max(rgb, 1e-9f));
   float Lc = lab.x;
@@ -288,7 +287,8 @@ static __device__ inline float3 ld_eval_colorslice(float3 rgb, const LayerGpuLay
   return bt_max(linear_from_oklab(float3(Lc, C * cos(h), C * sin(h))), 0.0f);
 }
 
-static __device__ inline float3 ld_eval_skinuniformity(float3 rgb, const LayerGpuLayer* L, float w) {
+static __device__ __attribute__((always_inline)) inline float3 ld_eval_skinuniformity(
+    float3 rgb, const LayerGpuLayer* L, float w) {
   if (w <= 1e-6f) return rgb;
   const float3 lab = oklab_from_linear(bt_max(rgb, 1e-9f));
   float Lc = lab.x;
@@ -330,18 +330,12 @@ static __device__ inline const float* ld_mask_buffer(const float* m0, const floa
   return m7;
 }
 
-static __device__ inline float3 ld_apply_layers(float3 rgb, uint idx, float2 sen_uv,
-                                                LayerDagUniforms h,
-                                                const LayerGpuLayer* layers,
-                                                const MaskEvalUniforms* masks,
-                                                const MaskShapeF32* shapes,
-                                                const float2* vertices,
-                                                const float* curve_lut,
-                                                const float* shape_aux,
-                                                const float* m0, const float* m1,
-                                                const float* m2, const float* m3,
-                                                const float* m4, const float* m5,
-                                                const float* m6, const float* m7) {
+static __device__ __attribute__((always_inline)) inline float3 ld_apply_layers(
+    float3 rgb, uint idx, float2 sen_uv, const LayerDagUniforms& h,
+    const LayerGpuLayer* layers, const MaskEvalUniforms* masks, const MaskShapeF32* shapes,
+    const float2* vertices, const float* curve_lut, const float* shape_aux,
+    const float* m0, const float* m1, const float* m2, const float* m3,
+    const float* m4, const float* m5, const float* m6, const float* m7) {
   const uint lcount = h.layer_count;
   for (uint i = 0; i < lcount; ++i) {
     const LayerGpuLayer* L = layers + i;
@@ -363,7 +357,7 @@ static __device__ inline float3 ld_apply_layers(float3 rgb, uint idx, float2 sen
         const float* mb = ld_mask_buffer(m0, m1, m2, m3, m4, m5, m6, m7, L->mask_slot);
         w = bt_clamp(mb[idx], 0.0f, 1.0f);
       } else {
-        w = ld_inline_mask_weight(rgb, sen_uv, L, masks[i], shapes, vertices, shape_aux);
+        w = ld_inline_mask_weight(rgb, sen_uv, L, &masks[i], shapes, vertices, shape_aux);
       }
       if (w <= 1e-6f) continue;
     }
@@ -422,18 +416,19 @@ static __device__ inline float3 ld_apply_layers(float3 rgb, uint idx, float2 sen
   return rgb;
 }
 
-static __device__ inline float3 ld_colorin_rgb(float3 rgb, FusedPointwiseUniforms u,
-                                               const float4* dng_hsm, const float4* dng_look,
-                                               const float* dng_tc) {
+static __device__ __attribute__((always_inline)) inline float3 ld_colorin_rgb(
+    float3 rgb, const FusedPointwiseUniforms& u, const float4* dng_hsm,
+    const float4* dng_look, const float* dng_tc) {
   rgb = float3(bt_dot3(bt_xyz(u.cam_r0), rgb), bt_dot3(bt_xyz(u.cam_r1), rgb),
                bt_dot3(bt_xyz(u.cam_r2), rgb));
-  return dng_apply_profile_colorin(rgb, dng_hsm, u.dng_hsm_dims, dng_look, u.dng_look_dims,
-                                   dng_tc, u.dng_has_tc, u.dng_flare_k, u.dng_flare_s, u.dng_flare_a);
+  return dng_apply_profile_colorin(rgb, dng_hsm, u.dng_hsm_dims, dng_look,
+                                   u.dng_look_dims, dng_tc, u.dng_has_tc,
+                                   u.dng_flare_k, u.dng_flare_s, u.dng_flare_a);
 }
 
 /// Scene-referred tail stages evaluated in the finish pass (bit-exact port).
-static __device__ inline float3 ld_eval_tail(float3 rgb, uint2 gid, float2 uv,
-                                             FusedPointwiseUniforms u, uint bits) {
+static __device__ __attribute__((always_inline)) inline float3 ld_eval_tail(
+    float3 rgb, uint2 gid, float2 uv, const FusedPointwiseUniforms& u, uint bits) {
   if ((bits & STAGE_PRIMARIES) != 0u) {
     rgb = float3(bt_dot3(bt_xyz(u.pr_r0), rgb), bt_dot3(bt_xyz(u.pr_r1), rgb),
                  bt_dot3(bt_xyz(u.pr_r2), rgb));
@@ -580,6 +575,13 @@ extern "C" __global__ void layer_dag_finish_f4(const float4* src, float4* dst, L
                                                const float* dng_tc, unsigned int* audit,
                                                const float* shape_aux, float4* out_buf,
                                                uint out_w, uint out_h) {
+  // WHY: the 1408-byte FusedPointwiseUniforms arrives as a by-value kernarg block that the
+  // WHY: compiler copies into a private alloca and then SROA splits into ~180 entry-block
+  // WHY: uniform loads, which spilled 177 SGPRs on gfx1103. Staging it once per block into
+  // LDS keeps the loads at their use sites: zero private segment, zero spills.
+  __shared__ FusedPointwiseUniforms bt_sh_u;
+  if (threadIdx.x == 0u && threadIdx.y == 0u) bt_sh_u = u;
+  __syncthreads();
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
   if (gid.x >= h.width || gid.y >= h.height) return;
   const uint idx = gid.y * h.width + gid.x;
@@ -588,11 +590,11 @@ extern "C" __global__ void layer_dag_finish_f4(const float4* src, float4* dst, L
   const float2 sen_uv = ld_upright_to_sensor(up_uv, h.flip_mode);
   float3 rgb = bt_xyz(src[idx]);
   if ((h.flags & LAYER_DAG_FLAG_COLORIN) != 0u) {
-    rgb = ld_colorin_rgb(rgb, u, dng_hsm, dng_look, dng_tc);
+    rgb = ld_colorin_rgb(rgb, bt_sh_u, dng_hsm, dng_look, dng_tc);
   }
   rgb = ld_apply_layers(rgb, idx, sen_uv, h, layers, masks, shapes, vertices, curve_lut, shape_aux,
                         m0, m1, m2, m3, m4, m5, m6, m7);
-  if (h.tail_sbits != 0u) rgb = ld_eval_tail(rgb, gid, uv, u, h.tail_sbits);
+  if (h.tail_sbits != 0u) rgb = ld_eval_tail(rgb, gid, uv, bt_sh_u, h.tail_sbits);
 
   const bool write_pack16 = (h.flags & LAYER_DAG_FINISH_PACK16) != 0u;
   const bool write_pack8 = (h.flags & LAYER_DAG_FINISH_PACK8) != 0u;
@@ -600,11 +602,11 @@ extern "C" __global__ void layer_dag_finish_f4(const float4* src, float4* dst, L
   if (write_pack16 || write_pack8 || write_blit) {
     if (bt_any_nan(rgb)) atomicAdd(&audit[0], 1u);
     if (bt_any_inf(rgb)) atomicAdd(&audit[1], 1u);
-    const float3 o = bt_clamp(pw_colorout_oetf(rgb, bt_xyz(u.out_r0), bt_xyz(u.out_r1),
-                                              bt_xyz(u.out_r2), bt_xyz(u.out_ox0),
-                                              bt_xyz(u.out_ox1), bt_xyz(u.out_ox2),
-                                              bt_xyz(u.out_ix0), bt_xyz(u.out_ix1),
-                                              bt_xyz(u.out_ix2), u.transfer_mode), 0.0f, 1.0f);
+    const float3 o = bt_clamp(pw_colorout_oetf(rgb, bt_xyz(bt_sh_u.out_r0), bt_xyz(bt_sh_u.out_r1),
+                                            bt_xyz(bt_sh_u.out_r2), bt_xyz(bt_sh_u.out_ox0),
+                                            bt_xyz(bt_sh_u.out_ox1), bt_xyz(bt_sh_u.out_ox2),
+                                            bt_xyz(bt_sh_u.out_ix0), bt_xyz(bt_sh_u.out_ix1),
+                                            bt_xyz(bt_sh_u.out_ix2), bt_sh_u.transfer_mode), 0.0f, 1.0f);
     if (write_pack16) {
       ushort4* d = reinterpret_cast<ushort4*>(dst);
       d[idx] = ushort4(ushort(o.x * 65535.0f + 0.5f), ushort(o.y * 65535.0f + 0.5f),
