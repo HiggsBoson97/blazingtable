@@ -4,20 +4,129 @@ Updated at the end of every merged package. It is the one file a new agent reads
 
 ## Current state
 
-- **Engine version:** `0.9.8` (`integ-p31` stacked on `main @ 448e5e2` / `P30` PR `#92`, bundling
-  `#93` and `#94` for `catherine` `gfx1103` demosaic, scopes-in-VRAM/LDS-fusion, and spatial
-  `%SOL` verified on Mac M4 + `catherine` `gfx1103`).
+- **Engine version:** `0.9.8` (`integ-p33` stacked on `main @ a124e1a` / `P32`, bundling
+  `#100`, `#101`, `#102`, and `#103` for cross-platform `%SOL` and `catherine` `gfx1103` spatial
+  + `toneequal` parity verified on Mac M4 + `catherine` `gfx1103`).
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.8)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p31` (built on `main @ 448e5e2`), closing `#93`
-  (`hist_dev` VRAM split killing the `84.3×` coherent-host atomic bug, LDS scopes fused into
-  `fused_pointwise_pack*`, `d.out_pack` reserved outside `ev_start..ev_stop`, identity
-  `flip_crop_scale` bypass, `denoise_dual_sram_f4` 32×16/38×22 tile, shared RCD 9-tap window) and
-  `#94` (`bilat_l1_1x2_f4` fused LDS ring dispatch, LDS-staged `lens_radial_blur_h/sharpen_v`).
-- **Earlier package:** `integ-p30` (PR `#92`), `integ-v098` (PR `#85` + PR `#88`), `integ-p29c`,
-  `integ-p29a`, `integ-p29b`, `integ-p28b`, and `issue-60`.
-- **Open package:** `issue-98` (`P32-2`, on `main @ b3b4f2a`) — clean decisional state packet.
+- **Branch/worktree for this package:** `integ-p33` (built on `main @ a124e1a`), closing `#100`
+  (M4 Metal 4 fused `pack+scopes`, removing the standalone `compute_scopes_f4` dispatch on the
+  drawable/preview path), `#101` (`catherine` `gfx1103` six-plane `bilat` LDS ring + packed two-plane
+  `lens_radial` `32×32` tile), `#102` (`catherine` `gfx1103` `float4` LDS sliding-window RCD
+  LPF + shared `|A-B|` gradients + real `~33 GB/s` copy-ceiling accounting), and `#103` (removing
+  the pre-existing HIP `toneequal_filter_q4_v` `float4` / `hipMemcpy2DAsync` de-interleave bug so
+  `8op`/`9op` hold `ΔE2000 p50=p95=p99=0.000000` across M4 Metal 4 vs `catherine` `gfx1103`).
+- **Earlier package:** `P32` (`issue-96` + `issue-98`, `main @ a124e1a`), `integ-p31` (`#93` + `#94`),
+  `integ-p30` (PR `#92`), `integ-v098` (PR `#85` + PR `#88`), `integ-p29c`, `integ-p29a`,
+  `integ-p29b`, `integ-p28b`, and `issue-60`.
+- **Release status:** `v0.9.9` held until `integ-p33` merges so one clean release bundles `P30–P33`.
+
+## P33-4 HIP `toneequal_filter_q4_v` Scalar Map Parity (`issue-103`, base `main @ a124e1a`)
+
+- **Root cause:** `toneequal_filter_q4_v` wrote `float4(lum_ev, ...)` while `hip_engine.cpp`
+  ran a pitched `hipMemcpy2DAsync` trying to de-interleave `.x` into `d.te_map`; off column 0 the
+  layout diverged (`max_diff=8.17` on the `16×12` probe, `dE2000 p99=2.89` on `8op`/`2.84` on
+  `9op` vs M4 Metal 4).
+- **Fix:** `toneequal_filter_q4_v` now writes `dst_map[gid.y * u.map_w + gid.x] = lum_ev;`
+  directly into `d.te_map` (matching Metal's `R32Float` write), deleting the `te_v` scratch buffer
+  and the `hipMemcpy2DAsync` copy.
+- **Verified integrated `integ-p33` parity (`24.0 MP t24.dng`, `catherine` `gfx1103` vs M4 Metal 4):**
+  `bare` (`93.41 ms` vs `36.91 ms`), `bilat` (`129.09 ms` vs `54.18 ms`), `spatial`
+  (`denoise+lens+bilat`: `200.75 ms` vs `88.56 ms`), `toneequal` (`101.40 ms` vs `41.76 ms`),
+  `8op` (`281.91 ms` vs `66.48 ms`, `max_lsb=1`), and `9op` (`326.87 ms` vs `92.13 ms`,
+  `max_lsb=1`) ALL pass **`ΔE2000 p50=p95=p99=0.000000`** (`mean=0.000013–0.000121`, `nan=0, inf=0`).
+  Live probe `tests/test_p33_hip_toneequal_parity.py --live-hip` passes (`max_abs_diff=2.38e-7`,
+  `dE2000 p50=0.000000, p95=0.000003, p99=0.000004`, `legacy_bad=180` rejected);
+  `tests/test_p30_hip_elf_spills.py --live-hip` `99/0` (`TOTAL_SPILLS=0`, `priv=0 B`);
+  `FORBIDDEN_LIBS=0`. (Note: P33-3's `spatial` `155.33 -> 150.46 ms` below measured its
+  isolated pre-`#101` two-op `spatial` fixture, whereas the `200.75 ms` integrated run matches
+  P31's full 3-op `denoise+lens+bilat` stack.)
+
+## P33-1 M4 Metal 4 Fused Pack+Scopes (`issue-100`, base `main @ a124e1a`)
+
+- **Mirror of the P31-1 HIP win (`#93`) on Apple M4:** `fused_pointwise_f4`,
+  `fused_pointwise_pack8` and `fused_pointwise_pack16` accumulate the 1024-bin R/G/B/luma
+  histogram in a `threadgroup atomic_uint scope_bins[1024]` array and merge it with ONE atomic
+  per non-empty bin per threadgroup — through the very `scope_bins4` / `scope_sample_pixel`
+  helpers `compute_scopes_f4` calls, so the fused and standalone histograms cannot drift by a
+  bin. Gated by the `fc_pack_scopes` function constant (index 33) fed from the new
+  `STAGE_FUSED_SCOPES` action bit (`1u << 30`), with the histogram bound at buffer index 16;
+  the action bit is masked out of the fuser op census, so `fused_ops` never moves.
+- **Engine:** the drawable/preview path clears `buf_scopes_hist_` on the host and skips the
+  standalone `compute_scopes_f4` dispatch whenever the fused grade pass owns the graded frame
+  (fusion on, no borders/enlarge, no neural upscale, no scene-linear HDR, no soft proof); the
+  standalone pass stays intact for soft-proof, borders/upscale, HDR readback and `--no-fusion`.
+  The full-res export path populates the same histogram inside the fused pack, and
+  `copy_scopes_histogram` refuses stale bins via `scopes_hist_valid_`.
+- **Measured (M4, interleaved 5-pair medians, synthetic DNGs):** preview path `7` dispatches
+  vs `9` unfused (`8` with the soft-proof fallback, i.e. the fused grade replaces exactly the
+  standalone scopes dispatch), `diff_bins=0` (one `hist_hash` for the fused grade, the fused
+  export pack and standalone `compute_scopes_f4`: `963` nonzero bins, `sum=307200`), `0`
+  differing pixel bytes (drawable `tex_hash` plus 24.24 MP and 60.2 MP PNG `sha256` identical
+  to `a124e1a`), `nan=0, inf=0`. Export medians unchanged within noise: 24.24 MP `torture`
+  `75.26 -> 72.04 ms` (`4` dispatches), 60.2 MP `bare` `90.84 -> 91.22 ms` (`3`),
+  `torture` `176.46 -> 175.03 ms` (`4`), `full_res_fused` `168.73 -> 169.33 ms` (`4`),
+  `retina_2560` `2.03 -> 2.03 ms`, `4K` `3.41 -> 3.41 ms`, RSS within `0.7 MB`.
+- **Tests:** new `tests/test_p33_m4_pack_scopes.py` (wired into `PY_SUITES_FAST`): source
+  contract plus a live Metal probe proving bin parity, pixel parity and the dispatch saving.
+
+## P33-2 `catherine` `gfx1103` Spatial Parity (`issue-101`, base `main @ a124e1a`)
+
+- **Packed two-plane `lens_radial` & `32×32` vertical tile:** `lens_radial_blur_h_f4` writes `yf`/`yc`
+  into two tightly packed FP32 planes (`8 B/px`) inside the unchanged `16 B/px` scratch buffer;
+  `lens_radial_sharpen_v_f4` stages `sh_yf`/`sh_yc` from those planes, recomputes `y0` from the
+  staged `src` tile with the exact `rec2020_y` formula, and widens its block tile `32×16 -> 32×32`.
+- **Six-plane `bilat_l1_1x2_f4` LDS ring:** replaces the padded `float4` ring with six scalar FP32
+  planes (`6 × 56 × 32 × 4 = 43 008 B`) keeping tap order, weights, and `rs<=12` refill coverage exact.
+- **Measured (`catherine` `gfx1103`, `6000×4000`, 9-rep `hipEvent` medians):**
+  `lens_radial_blur_h_f4` `23.56 -> 16.97 ms` (`1.39×`), `lens_radial_sharpen_v_f4`
+  `44.64 -> 34.89 ms` (`1.28×`), `bilat_l1_1x2_f4 (rs=12)` `36.53 -> 32.69 ms` (`1.12×`).
+  Bit-exact parity (`ΔE2000 p50=p95=p99=max=0.000000`, `max_abs=0.000000000`, `nan=0, inf=0`),
+  `86/86` kernels `TOTAL_SPILLS=0`, `priv=0 B`.
+- **Tests:** new `tests/test_p33_hip_spatial_parity.py` (wired into `PY_SUITES_FAST`, `60/0` live).
+
+## P33-3 `catherine` `gfx1103` Demosaic & Denoise Roof (`issue-102`, base `main @ a124e1a`)
+
+- **The `66.0 GB/s` roof in the wave-1 table is not this device's ceiling.** Measured in the same
+  session on the same box: a plain `float4` copy kernel moves `768 MB` in `23.48 ms` = **`32.7 GB/s`**
+  and a `uint16 -> float4` streaming kernel — the exact minimum traffic RCD must move, `48 MB` raw in
+  plus `384 MB` float4 out — moves `432 MB` in `13.35 ms` = **`32.4 GB/s`**. Both sit at **`50 %`** of
+  the `66.0 GB/s` figure, which is the `flip_crop_scale_f4` mis-timing P31-2 already recorded
+  (two planes counted, one moved).
+- **`rawprepare_rcd_singlepass_sram_f4`: `28.30 -> 25.74 ms` (`1.10×`)**, interleaved
+  `hipEventElapsedTime` medians, 9 reps, `6 000×4 000`: `16.8 GB/s` of minimum traffic = **`51 %`**
+  of the measured `32.7 GB/s` ceiling (the `6.5 ms` DRAM floor in the issue assumes the `66 GB/s`
+  figure; at the real ceiling the floor is `13.35 ms`). Bit-exact against the pre-change TU
+  (`0` differing channel values of `96M`, `ΔE2000 p50=p95=p99=0.000000` over `490 776` samples,
+  `nan=0, inf=0`, plus the `613×409` border frame), and end-to-end on 24 MP `t24.dng`:
+  `bare` `96.55 -> 93.44 ms`, `spatial` `155.33 -> 150.46 ms`, both output PNGs byte-identical.
+- **What moved (Default-ON, zero env flags, `VGPR 42`, `LDS 12288 B`, `TOTAL_SPILLS=0`, `priv=0 B`):**
+  the nine-tap LPF step reads the tile as aligned `float4` LDS chunks in a 4-column × 2-row sliding
+  window (88 tasks over the 128 threads, `23 760 -> 11 264` LDS bytes per tile) with the RCD terms and
+  their order untouched; the Green and opposite-R/B gradient steps share their `|A - B|` pairs (real
+  `fabs`); the four shared arrays are `__align__(16)`. P31's fused `pack + scopes` win is intact:
+  `fused_pointwise_pack8` `14.50 ms` vs `24.22 ms` for the pair, `diff_bins=0`, `403` bins.
+- **Honest measured frontier — the kernel is LDS-bandwidth bound, not ALU bound.** Per-tile ablation
+  (steps branch-disabled in the same kernel): load+write floor `14.37 ms` (already at the streaming
+  ceiling), LPF `4.40`, VH `5.09`, Green `4.91`, P/Q high-pass `3.17`, P/Q direction `1.25`,
+  opposite R/B `2.98`, core interpolation `2.11` ms. `--use_fast_math`
+  (which deletes the multi-instruction IEEE divisions) saves only `2.0 ms`, so no bit-exactness was
+  traded for division shortcuts. `VH_dir` is the largest LDS consumer (`27.6 KB/tile`, 18 scalar
+  taps per element) and its nine-tap window is pinned by `tests/test_p31_hip_demosaic_pack.py`, as are
+  the `16×8 / 32×24` and `32×16 / 38×22` tile geometries that set the `6×` halo redundancy.
+- **`denoise_dual_sram_f4`: `28.61 ms`, unchanged, and it is at the DRAM roof.** `26.8 GB/s` of
+  minimum traffic = **`82 %`** of the measured `32.7 GB/s` ceiling; with the pinned `38×22` tile its
+  `1.63×` halo over-read moves `1012 MB`, i.e. `30.9 ms` at the copy ceiling, so the kernel already
+  beats the naive DRAM floor through L2 halo reuse. Ablation: with the global loads disabled it runs
+  `11.65 ms`, so `17 ms` of the `28.7 ms` is the read stream. Column-major block rasterisation to turn
+  the `1.375×` vertical halo into an L2 hit was tried and rejected (`28.61 -> 31.81 ms`: it costs the
+  DRAM page locality the horizontal rasterisation has).
+- **Verification:** `tests/test_p33_hip_rcd_denoise.py --live-hip` `37/0`,
+  `tests/test_p31_hip_demosaic_pack.py --live-hip` `89/0`,
+  `tests/test_p30_hip_elf_spills.py --live-hip` `99/0` (`TOTAL_SPILLS=0`, `priv=0 B` on every
+  kernel), `make audit` clean on macOS (`0` forbidden libs, `0` absolute local paths,
+  `REPO_PARITY failures=0`).
 
 ## P32-2 Clean Decisional State Packet (`issue-98`, base `main @ b3b4f2a`)
 

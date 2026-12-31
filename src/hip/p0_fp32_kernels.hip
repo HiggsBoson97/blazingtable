@@ -66,6 +66,14 @@ __device__ __forceinline__ uint cfa_col(uint x, uint y, uint pat) {
 
 __device__ __forceinline__ float sqf(float x) { return x * x; }
 
+// HW: P33-3 — the RCD nine-tap low-pass sum of one tile element. Kept as its own function so
+// HW: the vector-loading LPF loop below evaluates exactly these terms in exactly this order.
+__device__ __forceinline__ float rcd_lpf9(float up0, float up1, float up2,
+                                         float md0, float md1, float md2,
+                                         float dn0, float dn1, float dn2) {
+  return md1 + 0.5f * (up1 + dn1 + md0 + md2) + 0.25f * (up0 + up2 + dn0 + dn2);
+}
+
 // =============================================================================
 // 1. PURE FP32 SINGLE-PASS SRAM EXACT RCD DEMOSAIC (4-array 16B/px, ZERO FP16!)
 //    16x16 core (256 threads = 8 M4 SIMD groups), 32x32 tile -> 16.0 KB SRAM (2x occupancy).
@@ -81,10 +89,13 @@ extern "C" __global__ void rawprepare_rcd_singlepass_sram_f4(const ushort* raw_i
   constexpr int TH = CH + 16;   // 24
   constexpr int TN = TW * TH;   // 768
   constexpr uint TGS = uint(CW * CH);  // 128
-  __shared__ float cfa[TN];
-  __shared__ float vh[TN];
-  __shared__ float rgb1[TN];
-  __shared__ float tmp[TN];
+  // HW: P33-3 — 16-byte alignment so the vector-loading steps can read the tile as float4
+  // HW: chunks; 768 floats per array is already a multiple of 4, so the LDS footprint stays
+  // HW: exactly 12288 B.
+  __shared__ __align__(16) float cfa[TN];
+  __shared__ __align__(16) float vh[TN];
+  __shared__ __align__(16) float rgb1[TN];
+  __shared__ __align__(16) float tmp[TN];
 
   const int core_x = int(tgid.x * uint(CW));
   const int core_y = int(tgid.y * uint(CH));
@@ -150,15 +161,38 @@ extern "C" __global__ void rawprepare_rcd_singlepass_sram_f4(const ushort* raw_i
   __syncthreads();
 
   // Step 1: Exact RCD LPF on [1..TW-2, 1..TH-2] -> tmp[]
-  constexpr uint kLpfW = uint(TW - 2);
-  constexpr uint kLpfN = kLpfW * uint(TH - 2);
-  for (uint k = ltid; k < kLpfN; k += TGS) {
-    const int lx = int(k % kLpfW) + 1;
-    const int ly = int(k / kLpfW) + 1;
-    const int o = ly * TW + lx;
-    tmp[o] = cfa[o]
-           + 0.5f * (cfa[o - TW] + cfa[o + TW] + cfa[o - 1] + cfa[o + 1])
-           + 0.25f * (cfa[o - TW - 1] + cfa[o - TW + 1] + cfa[o + TW - 1] + cfa[o + TW + 1]);
+  // HW: P33-3 — the nine-tap LPF is a sliding window: one thread owns a 4-column chunk of two
+  // HW: adjacent tile rows (88 tasks over the 128 threads) and reads every tile row as two
+  // HW: aligned float4 LDS chunks, so the tile costs 23760 -> 11264 LDS bytes instead of nine
+  // HW: scalar loads per element. The RCD terms and their order are untouched, so tmp[] is
+  // HW: bit-identical: this is the LDS-bandwidth half of the 27.3 ms kernel, not a filter change.
+  constexpr uint kLpfChunks = 8u;
+  constexpr uint kLpfPairs = uint(TH - 2) / 2u;
+  if (ltid < kLpfChunks * kLpfPairs) {
+    const uint ck = ltid & 7u;
+    const int ly = 1 + 2 * int(ltid >> 3);
+    const int base = int(ck) * 4;
+    const int t2 = (ck == 7u) ? 28 : base + 4;
+    const uint cnt = (ck == 7u) ? 2u : 4u;
+    auto v4 = [&](int row, int col) {
+      return *reinterpret_cast<const float4*>(&cfa[row * TW + col]);
+    };
+    const float4 a0 = v4(ly - 1, base), a1 = v4(ly - 1, t2);
+    const float4 b0 = v4(ly, base), b1 = v4(ly, t2);
+    const float4 c0 = v4(ly + 1, base), c1 = v4(ly + 1, t2);
+    const float4 d0 = v4(ly + 2, base), d1 = v4(ly + 2, t2);
+    auto emit = [&](int row, uint j, float u0, float u1, float u2,
+                    float m0, float m1, float m2, float e0, float e1, float e2) {
+      if (j < cnt) tmp[row * TW + base + 1 + int(j)] = rcd_lpf9(u0, u1, u2, m0, m1, m2, e0, e1, e2);
+    };
+    emit(ly, 0u, a0.x, a0.y, a0.z, b0.x, b0.y, b0.z, c0.x, c0.y, c0.z);
+    emit(ly, 1u, a0.y, a0.z, a0.w, b0.y, b0.z, b0.w, c0.y, c0.z, c0.w);
+    emit(ly, 2u, a0.z, a0.w, a1.x, b0.z, b0.w, b1.x, c0.z, c0.w, c1.x);
+    emit(ly, 3u, a0.w, a1.x, a1.y, b0.w, b1.x, b1.y, c0.w, c1.x, c1.y);
+    emit(ly + 1, 0u, b0.x, b0.y, b0.z, c0.x, c0.y, c0.z, d0.x, d0.y, d0.z);
+    emit(ly + 1, 1u, b0.y, b0.z, b0.w, c0.y, c0.z, c0.w, d0.y, d0.z, d0.w);
+    emit(ly + 1, 2u, b0.z, b0.w, b1.x, c0.z, c0.w, c1.x, d0.z, d0.w, d1.x);
+    emit(ly + 1, 3u, b0.w, b1.x, b1.y, c0.w, c1.x, c1.y, d0.w, d1.x, d1.y);
   }
 
   // Step 2: Exact RCD VH_dir on [4..TW-5, 4..TH-5] -> vh[] (independent of Step 1!)
@@ -205,10 +239,15 @@ extern "C" __global__ void rawprepare_rcd_singlepass_sram_f4(const ushort* raw_i
     const float vhd = (bt_abs(0.5f - vhc) < bt_abs(0.5f - vhn)) ? vhn : vhc;
     const float lfpi = tmp[o];
     const float cfai = cfa[o];
-    const float N_Grad = eps + bt_abs(cfa[o - TW] - cfa[o + TW]) + bt_abs(cfai - cfa[o - w2]) + bt_abs(cfa[o - TW] - cfa[o - w3]) + bt_abs(cfa[o - w2] - cfa[o - w4]);
-    const float S_Grad = eps + bt_abs(cfa[o + TW] - cfa[o - TW]) + bt_abs(cfai - cfa[o + w2]) + bt_abs(cfa[o + TW] - cfa[o + w3]) + bt_abs(cfa[o + w2] - cfa[o + w4]);
-    const float W_Grad = eps + bt_abs(cfa[o - 1] - cfa[o + 1]) + bt_abs(cfai - cfa[o - 2]) + bt_abs(cfa[o - 1] - cfa[o - 3]) + bt_abs(cfa[o - 2] - cfa[o - 4]);
-    const float E_Grad = eps + bt_abs(cfa[o + 1] - cfa[o - 1]) + bt_abs(cfai - cfa[o + 2]) + bt_abs(cfa[o + 1] - cfa[o + 3]) + bt_abs(cfa[o + 2] - cfa[o + 4]);
+    // HW: P33-3 — the north/south and west/east gradients both open with |A - B| of the same
+    // HW: pair, and x - y == -(y - x) exactly in IEEE FP32, so the absolute value is computed
+    // HW: once and reused: same value, same order, one subtraction and one abs saved per pair.
+    const float d_ns = bt_abs(cfa[o - TW] - cfa[o + TW]);
+    const float d_we = bt_abs(cfa[o - 1] - cfa[o + 1]);
+    const float N_Grad = eps + d_ns + bt_abs(cfai - cfa[o - w2]) + bt_abs(cfa[o - TW] - cfa[o - w3]) + bt_abs(cfa[o - w2] - cfa[o - w4]);
+    const float S_Grad = eps + d_ns + bt_abs(cfai - cfa[o + w2]) + bt_abs(cfa[o + TW] - cfa[o + w3]) + bt_abs(cfa[o + w2] - cfa[o + w4]);
+    const float W_Grad = eps + d_we + bt_abs(cfai - cfa[o - 2]) + bt_abs(cfa[o - 1] - cfa[o - 3]) + bt_abs(cfa[o - 2] - cfa[o - 4]);
+    const float E_Grad = eps + d_we + bt_abs(cfai - cfa[o + 2]) + bt_abs(cfa[o + 1] - cfa[o + 3]) + bt_abs(cfa[o + 2] - cfa[o + 4]);
     const float N_Est = cfa[o - TW] * (lfpi + lfpi) / (eps + lfpi + tmp[o - w2]);
     const float S_Est = cfa[o + TW] * (lfpi + lfpi) / (eps + lfpi + tmp[o + w2]);
     const float W_Est = cfa[o - 1]  * (lfpi + lfpi) / (eps + lfpi + tmp[o - 2]);
@@ -287,10 +326,14 @@ extern "C" __global__ void rawprepare_rcd_singlepass_sram_f4(const ushort* raw_i
     const float SE = cfa[o + TW + 1] - rgb1[o + TW + 1];
     const float NE = cfa[o - TW + 1] - rgb1[o - TW + 1];
     const float SW = cfa[o + TW - 1] - rgb1[o + TW - 1];
-    const float NW_G = eps + bt_abs(cfa[o - TW - 1] - cfa[o + TW + 1]) + bt_abs(cfa[o - TW - 1] - cfa[o - w3 - 3]) + bt_abs(g - rgb1[o - w2 - 2]);
-    const float SE_G = eps + bt_abs(cfa[o - TW - 1] - cfa[o + TW + 1]) + bt_abs(cfa[o + TW + 1] - cfa[o + w3 + 3]) + bt_abs(g - rgb1[o + w2 + 2]);
-    const float NE_G = eps + bt_abs(cfa[o - TW + 1] - cfa[o + TW - 1]) + bt_abs(cfa[o - TW + 1] - cfa[o - w3 + 3]) + bt_abs(g - rgb1[o - w2 + 2]);
-    const float SW_G = eps + bt_abs(cfa[o - TW + 1] - cfa[o + TW - 1]) + bt_abs(cfa[o + TW - 1] - cfa[o + w3 - 3]) + bt_abs(g - rgb1[o + w2 - 2]);
+    // HW: P33-3 — the diagonal gradient pairs share their opening |A - B| term exactly as the
+    // HW: Green step's pairs do, so each diagonal difference is subtracted and abs'd once.
+    const float d_nwse = bt_abs(cfa[o - TW - 1] - cfa[o + TW + 1]);
+    const float d_nesw = bt_abs(cfa[o - TW + 1] - cfa[o + TW - 1]);
+    const float NW_G = eps + d_nwse + bt_abs(cfa[o - TW - 1] - cfa[o - w3 - 3]) + bt_abs(g - rgb1[o - w2 - 2]);
+    const float SE_G = eps + d_nwse + bt_abs(cfa[o + TW + 1] - cfa[o + w3 + 3]) + bt_abs(g - rgb1[o + w2 + 2]);
+    const float NE_G = eps + d_nesw + bt_abs(cfa[o - TW + 1] - cfa[o - w3 + 3]) + bt_abs(g - rgb1[o - w2 + 2]);
+    const float SW_G = eps + d_nesw + bt_abs(cfa[o + TW - 1] - cfa[o + w3 - 3]) + bt_abs(g - rgb1[o + w2 - 2]);
     const float P_Est = (SE_G * NW + NW_G * SE) / (NW_G + SE_G);
     const float Q_Est = (SW_G * NE + NE_G * SW) / (NE_G + SW_G);
     tmp[o] = bt_max(0.0f, g + bt_mix(P_Est, Q_Est, bt_clamp(pqd, 0.0f, 1.0f)));
@@ -955,7 +998,9 @@ extern "C" __global__ void toneequal_filter_q4_h(const float* src, float* dst, T
   dst[row + gid.x] = sum / bt_max(wsum, 1e-6f);
 }
 
-extern "C" __global__ void toneequal_filter_q4_v(const float* src, float4* dst_tex, ToneEqUniforms u) {
+// WHY: the vertical pass feeds toneequal_apply_f4's flat one-float-per-texel map through
+// WHY: bt_bilerp_clamp1, so it stores lum_ev as a scalar instead of a float4 texel.
+extern "C" __global__ void toneequal_filter_q4_v(const float* src, float* dst_map, ToneEqUniforms u) {
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
 
   if (gid.x >= u.map_w || gid.y >= u.map_h) return;
@@ -973,7 +1018,7 @@ extern "C" __global__ void toneequal_filter_q4_v(const float* src, float4* dst_t
     wsum += w;
   }
   float lum_ev = bt_clamp(sum / bt_max(wsum, 1e-6f), -8.0f, 0.0f);
-  dst_tex[gid.y * u.map_w + gid.x] = float4(lum_ev, 0.0f, 0.0f, 1.0f);
+  dst_map[gid.y * u.map_w + gid.x] = lum_ev;
 }
 
 extern "C" __global__ void toneequal_apply_f4(const float4* src, float4* dst, const float* te_map, uint te_w, uint te_h, ToneEqApplyF32Uniforms u, const float* mask_buf) {
@@ -1678,11 +1723,11 @@ extern "C" int bt_hip_launch_toneequal_filter_q4_h(
 }
 
 extern "C" int bt_hip_launch_toneequal_filter_q4_v(
-    const float* src, float4* dst_tex, const ToneEqUniforms* u, hipStream_t stream) {
+    const float* src, float* dst_map, const ToneEqUniforms* u, hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->map_w, u->map_h);
   hipLaunchKernelGGL(toneequal_filter_q4_v, bt_hip_grid(u->map_w, u->map_h), bt_hip_blocks(), 0,
-                     stream, src, dst_tex, *u);
+                     stream, src, dst_map, *u);
   return int(hipGetLastError());
 }
 

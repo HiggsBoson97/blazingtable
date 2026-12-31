@@ -126,7 +126,7 @@ extern "C" int bt_hip_launch_sigmoid_f4(const float4* src, float4* dst, const bt
 extern "C" int bt_hip_launch_filmicrgb_f4(const float4* src, float4* dst, const bt::FilmicUniforms* u, hipStream_t stream);
 extern "C" int bt_hip_launch_toneequal_q4_extract_f4(const float4* src, float* map_out, const bt::SpatialF32Uniforms* u, hipStream_t stream);
 extern "C" int bt_hip_launch_toneequal_filter_q4_h(const float* src, float* dst, const bt::ToneEqUniforms* u, hipStream_t stream);
-extern "C" int bt_hip_launch_toneequal_filter_q4_v(const float* src, float4* dst_tex, const bt::ToneEqUniforms* u, hipStream_t stream);
+extern "C" int bt_hip_launch_toneequal_filter_q4_v(const float* src, float* dst_map, const bt::ToneEqUniforms* u, hipStream_t stream);
 extern "C" int bt_hip_launch_toneequal_apply_f4(const float4* src, float4* dst, const float* te_map, uint32_t te_w, uint32_t te_h,
                                                 const bt::ToneEqApplyF32Uniforms* u, const float* mask_buf, hipStream_t stream);
 extern "C" int bt_hip_launch_denoise_dual_sram_f4(const float4* src, float4* dst, const bt::SpatialF32Uniforms* u, hipStream_t stream);

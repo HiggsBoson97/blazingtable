@@ -181,7 +181,6 @@ struct HipEngine::Impl {
   Buf raw_hot;     // raw_width x raw_height u16 (hot-pixel scratch)
   Buf te_a;        // quarter-res float map
   Buf te_b;        // quarter-res float map
-  Buf te_v;        // quarter-res float4 map (toneequal_filter_q4_v output)
   Buf te_map;      // quarter-res float map fed to toneequal_apply_f4
   Buf dng_hsm;     // baked DNG HueSatMap (float4 per entry)
   Buf dng_look;    // baked DNG LookTable
@@ -232,7 +231,7 @@ struct HipEngine::Impl {
 
   void release_all() {
     Buf* all[] = {&raw_dev, &demosaic, &ping, &pong, &orig, &borders, &raw_hot, &te_a, &te_b,
-                  &te_v, &te_map, &dng_hsm, &dng_look, &dng_tc, &lut, &dag_layers, &dag_masks,
+                  &te_map, &dng_hsm, &dng_look, &dng_tc, &lut, &dag_layers, &dag_masks,
                   &dag_shapes, &dag_verts, &dag_curves, &dag_aux, &dummy, &audit_dev, &audit_host,
                   &hist_dev, &hist_host, &out_pack, &hdr_linear, &stage_a, &stage_b,
                   &stage_tbl};
@@ -1487,9 +1486,6 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
         return false;
       if (!d.reserve(d.te_b, map_bytes, false, d.ram_floor_mb, "ToneEqualizer map", err))
         return false;
-      if (!d.reserve(d.te_v, size_t(te_w) * te_h * sizeof(float) * 4u, false, d.ram_floor_mb,
-                     "ToneEqualizer map", err))
-        return false;
       if (!d.reserve(d.te_map, map_bytes, false, d.ram_floor_mb, "ToneEqualizer map", err))
         return false;
       SpatialF32Uniforms tu{};
@@ -1515,20 +1511,14 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
                                                  d.stream),
              "toneequal_filter_q4_h"))
         return false;
+      // WHY: toneequal_filter_q4_v writes the flat one-float-per-texel map directly, which
+      // WHY: toneequal_apply_f4 reads through bt_bilerp_clamp1 exactly like Metal's R32Float
+      // WHY: texture: no .x de-interleave copy stands between the filter and the sampler.
       if (!K(bt_hip_launch_toneequal_filter_q4_v(reinterpret_cast<const float*>(d.te_b.ptr),
-                                                 reinterpret_cast<float4*>(d.te_v.ptr), &tbu,
+                                                 reinterpret_cast<float*>(d.te_map.ptr), &tbu,
                                                  d.stream),
              "toneequal_filter_q4_v"))
         return false;
-      // WHY: toneequal_filter_q4_v writes the R32Float map the Metal path samples as a
-      // WHY: texture (lum_ev in .x, 4 floats per texel); toneequal_apply_f4 samples a flat
-      // WHY: one-float-per-texel map, so the red channel is packed with one pitched copy.
-      if (hipMemcpy2DAsync(d.te_map.ptr, size_t(te_w) * sizeof(float), d.te_v.ptr,
-                           size_t(te_w) * sizeof(float) * 4u, size_t(te_w) * sizeof(float), te_h,
-                           hipMemcpyDeviceToDevice, d.stream) != hipSuccess) {
-        err = "[HIP_COPY_FAILED] ToneEqualizer map pack";
-        return false;
-      }
       // HW: the bilinear apply is STAGE_TONEEQUAL inside the fused segment, which samples
       // HW: the packed quarter-res map exactly the way toneequal_apply_f4 did.
       if (!begin_stage(uint64_t(STAGE_TONEEQUAL))) return false;
