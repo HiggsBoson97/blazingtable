@@ -43,6 +43,11 @@ id<MTLComputePipelineState> ShaderGraphFuser::compile_variant(uint32_t stage_bit
     // writes the quarter-res highlight extraction as a side output.
     bool hal_extract = (stage_bits & (1u << 29u)) != 0u;
     [fcv setConstantValue:&hal_extract type:MTLDataTypeBool atIndex:32];
+    // WHY: P33-1 — action bit 30 (not a stage, the twin of STAGE_HAL_EXTRACT's bit 29 at index
+    // WHY: 32): the pass that owns the graded frame also merges the threadgroup 1024-bin scope
+    // WHY: histogram, so the live scopes never read the plane twice.
+    bool pack_scopes = (stage_bits & (1u << 30u)) != 0u;
+    [fcv setConstantValue:&pack_scopes type:MTLDataTypeBool atIndex:33];
 
     NSError* err = nil;
     id<MTLFunction> fn = [library_ newFunctionWithName:kernel_name constantValues:fcv error:&err];
@@ -67,8 +72,11 @@ id<MTLComputePipelineState> ShaderGraphFuser::get_fused_pipeline(uint32_t stage_
                                                                  uint32_t& out_ops_fused) {
   constexpr uint32_t kColorOutMask =
       STAGE_COLOROUT_PACK16 | STAGE_COLOROUT_PACK8 | STAGE_COLOROUT_BLIT;
-  const uint32_t total_stages = uint32_t(__builtin_popcount(stage_bits));
-  const uint32_t op_count = uint32_t(__builtin_popcount(stage_bits & ~kColorOutMask));
+  // WHY: P33-1 — the scope-histogram action bit rides the stage word (like STAGE_HAL_EXTRACT)
+  // WHY: but is not an op: neither the fused-op census nor the op count may see it.
+  const uint32_t stage_word = stage_bits & ~(1u << 30u);
+  const uint32_t total_stages = uint32_t(__builtin_popcount(stage_word));
+  const uint32_t op_count = uint32_t(__builtin_popcount(stage_word & ~kColorOutMask));
   out_ops_fused = (total_stages >= 2u) ? op_count : 0u;
 
   const uint64_t key = (uint64_t(stage_bits) << 8) | uint64_t(mask_bits & 0xFFu);

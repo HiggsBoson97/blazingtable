@@ -19,6 +19,34 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `integ-p29a`, `integ-p29b`, `integ-p28b`, and `issue-60`.
 - **Open package:** `issue-98` (`P32-2`, on `main @ b3b4f2a`) — clean decisional state packet.
 
+## P33-1 M4 Metal 4 Fused Pack+Scopes (`issue-100`, base `main @ a124e1a`)
+
+- **Mirror of the P31-1 HIP win (`#93`) on Apple M4:** `fused_pointwise_f4`,
+  `fused_pointwise_pack8` and `fused_pointwise_pack16` accumulate the 1024-bin R/G/B/luma
+  histogram in a `threadgroup atomic_uint scope_bins[1024]` array and merge it with ONE atomic
+  per non-empty bin per threadgroup — through the very `scope_bins4` / `scope_sample_pixel`
+  helpers `compute_scopes_f4` calls, so the fused and standalone histograms cannot drift by a
+  bin. Gated by the `fc_pack_scopes` function constant (index 33) fed from the new
+  `STAGE_FUSED_SCOPES` action bit (`1u << 30`), with the histogram bound at buffer index 16;
+  the action bit is masked out of the fuser op census, so `fused_ops` never moves.
+- **Engine:** the drawable/preview path clears `buf_scopes_hist_` on the host and skips the
+  standalone `compute_scopes_f4` dispatch whenever the fused grade pass owns the graded frame
+  (fusion on, no borders/enlarge, no neural upscale, no scene-linear HDR, no soft proof); the
+  standalone pass stays intact for soft-proof, borders/upscale, HDR readback and `--no-fusion`.
+  The full-res export path populates the same histogram inside the fused pack, and
+  `copy_scopes_histogram` refuses stale bins via `scopes_hist_valid_`.
+- **Measured (M4, interleaved 5-pair medians, synthetic DNGs):** preview path `7` dispatches
+  vs `9` unfused (`8` with the soft-proof fallback, i.e. the fused grade replaces exactly the
+  standalone scopes dispatch), `diff_bins=0` (one `hist_hash` for the fused grade, the fused
+  export pack and standalone `compute_scopes_f4`: `963` nonzero bins, `sum=307200`), `0`
+  differing pixel bytes (drawable `tex_hash` plus 24.24 MP and 60.2 MP PNG `sha256` identical
+  to `a124e1a`), `nan=0, inf=0`. Export medians unchanged within noise: 24.24 MP `torture`
+  `75.26 -> 72.04 ms` (`4` dispatches), 60.2 MP `bare` `90.84 -> 91.22 ms` (`3`),
+  `torture` `176.46 -> 175.03 ms` (`4`), `full_res_fused` `168.73 -> 169.33 ms` (`4`),
+  `retina_2560` `2.03 -> 2.03 ms`, `4K` `3.41 -> 3.41 ms`, RSS within `0.7 MB`.
+- **Tests:** new `tests/test_p33_m4_pack_scopes.py` (wired into `PY_SUITES_FAST`): source
+  contract plus a live Metal probe proving bin parity, pixel parity and the dispatch saving.
+
 ## P32-2 Clean Decisional State Packet (`issue-98`, base `main @ b3b4f2a`)
 
 - **Root cause (second one, after `#96`):** `decisional_state_json` in `src/cli/main.mm` and

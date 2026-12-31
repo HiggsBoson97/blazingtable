@@ -1173,6 +1173,20 @@ kernel void colorout_blit_f4(device const float4* src [[buffer(0)]],
   dst.write(float4(out, 1.0f), gid);
 }
 
+// WHY: P33-1 — one scope bin per channel for a sampled display pixel. compute_scopes_f4 and
+// WHY: the fused pointwise entry points both call THIS helper, so the fused histogram and the
+// WHY: standalone reference cannot drift by a single bin.
+static inline uint4 scope_bins4(float3 s) {
+  const float luma = 0.2126f * s.r + 0.7152f * s.g + 0.0722f * s.b;
+  return uint4(uint(clamp(s.r * 255.0f, 0.0f, 255.0f)),
+               uint(clamp(s.g * 255.0f, 0.0f, 255.0f)),
+               uint(clamp(s.b * 255.0f, 0.0f, 255.0f)),
+               uint(clamp(luma * 255.0f, 0.0f, 255.0f)));
+}
+
+// WHY: P33-1 — the 2x2 sampled grid the live scopes walk: one pixel in four, anchored at (0,0).
+static inline bool scope_sample_pixel(uint2 gid) { return ((gid.x | gid.y) & 1u) == 0u; }
+
 // Live 120 Hz GPU Scopes Kernel: 256-bin R/G/B/Luma Histogram (1024 uints)
 kernel void compute_scopes_f4(device const float4* src [[buffer(0)]],
                               device atomic_uint* hist4 [[buffer(1)]],
@@ -1185,16 +1199,17 @@ kernel void compute_scopes_f4(device const float4* src [[buffer(0)]],
                               u.row0.xyz, u.row1.xyz, u.row2.xyz,
                               u.ox0.xyz, u.ox1.xyz, u.ox2.xyz,
                               u.ix0.xyz, u.ix1.xyz, u.ix2.xyz, 0u);
-  float luma = 0.2126f * s.r + 0.7152f * s.g + 0.0722f * s.b;
-  uint br = uint(clamp(s.r * 255.0f, 0.0f, 255.0f));
-  uint bg = uint(clamp(s.g * 255.0f, 0.0f, 255.0f));
-  uint bb = uint(clamp(s.b * 255.0f, 0.0f, 255.0f));
-  uint bl = uint(clamp(luma * 255.0f, 0.0f, 255.0f));
-  atomic_fetch_add_explicit(&hist4[br], 1u, memory_order_relaxed);
-  atomic_fetch_add_explicit(&hist4[256u + bg], 1u, memory_order_relaxed);
-  atomic_fetch_add_explicit(&hist4[512u + bb], 1u, memory_order_relaxed);
-  atomic_fetch_add_explicit(&hist4[768u + bl], 1u, memory_order_relaxed);
+  const uint4 b = scope_bins4(s);
+  atomic_fetch_add_explicit(&hist4[b.x], 1u, memory_order_relaxed);
+  atomic_fetch_add_explicit(&hist4[256u + b.y], 1u, memory_order_relaxed);
+  atomic_fetch_add_explicit(&hist4[512u + b.z], 1u, memory_order_relaxed);
+  atomic_fetch_add_explicit(&hist4[768u + b.w], 1u, memory_order_relaxed);
 }
+
+// WHY: P33-1 — action constant (not a stage): the fused pass that owns the graded frame also
+// WHY: carries the 1024-bin scope histogram, so the live scopes cost no second full-plane read.
+// WHY: Index 33 sits right after the P18 Track B constants (0..32) declared in pointwise_math.h.
+constant bool fc_pack_scopes            [[function_constant(33)]];
 
 // Precompiled Function-Constant Fused Pointwise Graph Entry Points (Zero MSL JIT!)
 kernel void fused_pointwise_f4(device const float4* src [[buffer(0)]],
@@ -1213,14 +1228,28 @@ kernel void fused_pointwise_f4(device const float4* src [[buffer(0)]],
                                device float4* pc_hal_q4 [[buffer(13)]],
                                device float4* pc_bloom_q4 [[buffer(14)]],
                                device const float* pc_mask_hal [[buffer(15)]],
+                               device atomic_uint* scope_hist [[buffer(16)]],
                                texture2d<float, access::sample> te_map [[texture(0)]],
                                uint2 gid [[thread_position_in_grid]],
                                uint2 tid [[thread_position_in_threadgroup]],
-                               uint2 tg [[threadgroup_position_in_grid]]) {
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint2 tgs [[threads_per_threadgroup]]) {
   (void)audit;
   // P18 Track B: this pass may be the one that ends just before the halation
   // blur, in which case it also fills the quarter-res extract (fc_hal_extract).
   threadgroup float pc_hal_ex[256];
+  // WHY: P33-1 — workgroup-local 1024-bin scope histogram, the Metal twin of the HIP
+  // WHY: fused_pointwise_pack* LDS histogram: every sampled pixel accumulates in threadgroup
+  // WHY: memory and the workgroup merges ONE atomic per non-empty bin, so the graded frame, its
+  // WHY: packed surface and the live scopes come out of a single dispatch.
+  threadgroup atomic_uint scope_bins[1024];
+  const uint ltid = tid.y * tgs.x + tid.x;
+  const uint lsize = tgs.x * tgs.y;
+  if (fc_pack_scopes) {
+    for (uint b = ltid; b < 1024u; b += lsize)
+      atomic_store_explicit(&scope_bins[b], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   float pc_excess = 0.0f;
   if (gid.x < u.width && gid.y < u.height) {
     const uint idx = gid.y * u.width + gid.x;
@@ -1230,10 +1259,28 @@ kernel void fused_pointwise_f4(device const float4* src [[buffer(0)]],
                                              pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
                                              pc_hal_q4, pc_bloom_q4, pc_mask_hal);
     dst[idx] = float4(rgb, 1.0f);
+    // WHY: P33-1 — the bins always use the plain (mode 0) output transform over the exact
+    // WHY: graded float3 this pass just stored, which is what compute_scopes_f4 re-reads.
+    if (fc_pack_scopes && scope_sample_pixel(gid)) {
+      const uint4 sb = scope_bins4(pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
+                                                    u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
+                                                    u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, 0u));
+      atomic_fetch_add_explicit(&scope_bins[sb.x], 1u, memory_order_relaxed);
+      atomic_fetch_add_explicit(&scope_bins[256u + sb.y], 1u, memory_order_relaxed);
+      atomic_fetch_add_explicit(&scope_bins[512u + sb.z], 1u, memory_order_relaxed);
+      atomic_fetch_add_explicit(&scope_bins[768u + sb.w], 1u, memory_order_relaxed);
+    }
     if (fc_hal_extract) pc_excess = pc_hal_excess(rgb, u);
   }
   if (fc_hal_extract) {
     pc_hal_extract_blocks(pc_hal_ex, tid, tg, pc_excess, u, pc_hal_q4, pc_bloom_q4);
+  }
+  if (fc_pack_scopes) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = ltid; b < 1024u; b += lsize) {
+      const uint v = atomic_load_explicit(&scope_bins[b], memory_order_relaxed);
+      if (v != 0u) atomic_fetch_add_explicit(&scope_hist[b], v, memory_order_relaxed);
+    }
   }
 }
 
@@ -1253,33 +1300,70 @@ kernel void fused_pointwise_pack16(device const float4* src [[buffer(0)]],
                                device float4* pc_hal_q4 [[buffer(13)]],
                                device float4* pc_bloom_q4 [[buffer(14)]],
                                device const float* pc_mask_hal [[buffer(15)]],
+                                   device atomic_uint* scope_hist [[buffer(16)]],
                                    texture2d<float, access::sample> te_map [[texture(0)]],
                                    uint2 gid [[thread_position_in_grid]],
                                    uint2 tid [[thread_position_in_threadgroup]],
-                                   uint2 tg [[threadgroup_position_in_grid]]) {
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint2 tgs [[threads_per_threadgroup]]) {
   threadgroup float pc_hal_ex[256];
+  // WHY: P33-1 — Metal twin of the P31 HIP pack+scopes win: the 1024-bin histogram
+  // WHY: accumulates in threadgroup memory inside the pack dispatch and each workgroup merges
+  // WHY: ONE atomic per non-empty bin into VRAM instead of a full-plane compute_scopes_f4 read
+  // WHY: plus one atomic per sampled pixel.
+  threadgroup atomic_uint scope_bins[1024];
+  const uint ltid = tid.y * tgs.x + tid.x;
+  const uint lsize = tgs.x * tgs.y;
+  if (fc_pack_scopes) {
+    for (uint b = ltid; b < 1024u; b += lsize)
+      atomic_store_explicit(&scope_bins[b], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   float pc_excess = 0.0f;
   if (gid.x < u.width && gid.y < u.height) {
-  const uint idx = gid.y * u.width + gid.x;
-  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+    const uint idx = gid.y * u.width + gid.x;
+    const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
   float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
-                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map,
-                                           pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
-                                           pc_hal_q4, pc_bloom_q4, pc_mask_hal);
+                                             mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map,
+                                             pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
+                                             pc_hal_q4, pc_bloom_q4, pc_mask_hal);
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
-  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
-  float3 o = clamp(pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
-                                    u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
-                                    u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, u.transfer_mode),
-                   0.0f, 1.0f);
+    if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  // WHY: P33-1 — the bins always use the plain (mode 0) output transform, so they reuse the
+  // WHY: pack's own evaluation whenever that is the mode the pack itself applies: one
+  // WHY: evaluation, both outputs; any other transfer pays the second call instead.
+  const float3 s0 = fc_pack_scopes
+        ? pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
+                           u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
+                           u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, 0u)
+      : float3(0.0f);
+  const float3 o = clamp((fc_pack_scopes && u.transfer_mode == 0u)
+        ? s0 : pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
+                                u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
+                                u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, u.transfer_mode),
+        0.0f, 1.0f);
   dst[idx] = ushort4(ushort(o.r * 65535.0f + 0.5f),
-                     ushort(o.g * 65535.0f + 0.5f),
-                     ushort(o.b * 65535.0f + 0.5f),
-                     65535);
+                    ushort(o.g * 65535.0f + 0.5f),
+                    ushort(o.b * 65535.0f + 0.5f),
+                    65535);
+  if (fc_pack_scopes && scope_sample_pixel(gid)) {
+    const uint4 sb = scope_bins4(s0);
+    atomic_fetch_add_explicit(&scope_bins[sb.x], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&scope_bins[256u + sb.y], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&scope_bins[512u + sb.z], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&scope_bins[768u + sb.w], 1u, memory_order_relaxed);
+  }
   if (fc_hal_extract) pc_excess = pc_hal_excess(rgb, u);
   }
   if (fc_hal_extract) {
     pc_hal_extract_blocks(pc_hal_ex, tid, tg, pc_excess, u, pc_hal_q4, pc_bloom_q4);
+  }
+  if (fc_pack_scopes) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = ltid; b < 1024u; b += lsize) {
+      const uint v = atomic_load_explicit(&scope_bins[b], memory_order_relaxed);
+      if (v != 0u) atomic_fetch_add_explicit(&scope_hist[b], v, memory_order_relaxed);
+    }
   }
 }
 
@@ -1299,33 +1383,70 @@ kernel void fused_pointwise_pack8(device const float4* src [[buffer(0)]],
                                device float4* pc_hal_q4 [[buffer(13)]],
                                device float4* pc_bloom_q4 [[buffer(14)]],
                                device const float* pc_mask_hal [[buffer(15)]],
+                                  device atomic_uint* scope_hist [[buffer(16)]],
                                   texture2d<float, access::sample> te_map [[texture(0)]],
-                                  uint2 gid [[thread_position_in_grid]],
+                                   uint2 gid [[thread_position_in_grid]],
                                    uint2 tid [[thread_position_in_threadgroup]],
-                                   uint2 tg [[threadgroup_position_in_grid]]) {
+                                   uint2 tg [[threadgroup_position_in_grid]],
+                                   uint2 tgs [[threads_per_threadgroup]]) {
   threadgroup float pc_hal_ex[256];
+  // WHY: P33-1 — Metal twin of the P31 HIP pack+scopes win: the 1024-bin histogram
+  // WHY: accumulates in threadgroup memory inside the pack dispatch and each workgroup merges
+  // WHY: ONE atomic per non-empty bin into VRAM instead of a full-plane compute_scopes_f4 read
+  // WHY: plus one atomic per sampled pixel.
+  threadgroup atomic_uint scope_bins[1024];
+  const uint ltid = tid.y * tgs.x + tid.x;
+  const uint lsize = tgs.x * tgs.y;
+  if (fc_pack_scopes) {
+    for (uint b = ltid; b < 1024u; b += lsize)
+      atomic_store_explicit(&scope_bins[b], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   float pc_excess = 0.0f;
   if (gid.x < u.width && gid.y < u.height) {
-  const uint idx = gid.y * u.width + gid.x;
-  const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
+    const uint idx = gid.y * u.width + gid.x;
+    const float2 uv = (float2(gid) + 0.5f) / float2(float(u.width), float(u.height));
   float3 rgb = eval_fused_pointwise_stages(src[idx].rgb, idx, gid, uv, u,
-                                           mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map,
-                                           pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
-                                           pc_hal_q4, pc_bloom_q4, pc_mask_hal);
+                                             mask_exp, mask_cb, dng_hsm, dng_look, dng_tc, te_map,
+                                             pc_lut, pc_mask_curves, pc_mask_slice, pc_mask_skin,
+                                             pc_hal_q4, pc_bloom_q4, pc_mask_hal);
   if (any(isnan(rgb))) atomic_fetch_add_explicit(&audit[0], 1u, memory_order_relaxed);
-  if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
-  float3 o = clamp(pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
-                                    u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
-                                    u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, u.transfer_mode),
-                   0.0f, 1.0f);
+    if (any(isinf(rgb))) atomic_fetch_add_explicit(&audit[1], 1u, memory_order_relaxed);
+  // WHY: P33-1 — the bins always use the plain (mode 0) output transform, so they reuse the
+  // WHY: pack's own evaluation whenever that is the mode the pack itself applies: one
+  // WHY: evaluation, both outputs; any other transfer pays the second call instead.
+  const float3 s0 = fc_pack_scopes
+      ? pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
+                         u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
+                         u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, 0u)
+      : float3(0.0f);
+  const float3 o = clamp((fc_pack_scopes && u.transfer_mode == 0u)
+        ? s0 : pw_colorout_oetf(rgb, u.out_r0.xyz, u.out_r1.xyz, u.out_r2.xyz,
+                                u.out_ox0.xyz, u.out_ox1.xyz, u.out_ox2.xyz,
+                                u.out_ix0.xyz, u.out_ix1.xyz, u.out_ix2.xyz, u.transfer_mode),
+        0.0f, 1.0f);
   dst[idx] = uchar4(uchar(o.r * 255.0f + 0.5f),
-                    uchar(o.g * 255.0f + 0.5f),
-                    uchar(o.b * 255.0f + 0.5f),
-                    255);
+                     uchar(o.g * 255.0f + 0.5f),
+                     uchar(o.b * 255.0f + 0.5f),
+                     255);
+  if (fc_pack_scopes && scope_sample_pixel(gid)) {
+    const uint4 sb = scope_bins4(s0);
+    atomic_fetch_add_explicit(&scope_bins[sb.x], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&scope_bins[256u + sb.y], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&scope_bins[512u + sb.z], 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&scope_bins[768u + sb.w], 1u, memory_order_relaxed);
+  }
   if (fc_hal_extract) pc_excess = pc_hal_excess(rgb, u);
   }
   if (fc_hal_extract) {
     pc_hal_extract_blocks(pc_hal_ex, tid, tg, pc_excess, u, pc_hal_q4, pc_bloom_q4);
+  }
+  if (fc_pack_scopes) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = ltid; b < 1024u; b += lsize) {
+      const uint v = atomic_load_explicit(&scope_bins[b], memory_order_relaxed);
+      if (v != 0u) atomic_fetch_add_explicit(&scope_hist[b], v, memory_order_relaxed);
+    }
   }
 }
 
