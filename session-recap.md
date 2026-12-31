@@ -4,9 +4,9 @@ Updated at the end of every merged package. It is the one file a new agent reads
 
 ## Current state
 
-- **Engine version:** `0.9.8` (`integ-p31` stacked on `main @ 448e5e2` / `P30` PR `#92`, bundling
-  `#93` and `#94` for `catherine` `gfx1103` demosaic, scopes-in-VRAM/LDS-fusion, and spatial
-  `%SOL` verified on Mac M4 + `catherine` `gfx1103`).
+- **Engine version:** `0.9.8` (`integ-p33` stacked on `main @ a124e1a` / `P32`, bundling
+  `#100`, `#101`, `#102`, and `#103` for cross-platform `%SOL` and `catherine` `gfx1103` spatial
+  + `toneequal` parity verified on Mac M4 + `catherine` `gfx1103`).
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.8)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
@@ -31,15 +31,17 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Fix:** `toneequal_filter_q4_v` now writes `dst_map[gid.y * u.map_w + gid.x] = lum_ev;`
   directly into `d.te_map` (matching Metal's `R32Float` write), deleting the `te_v` scratch buffer
   and the `hipMemcpy2DAsync` copy.
-- **Verified integrated `integ-p33` parity (`24.0 MP t24.dng`, M4 Metal 4 vs `catherine` `gfx1103`):**
-  `bare` (`93.41 ms` vs `36.91 ms`), `bilat` (`129.09 ms` vs `54.18 ms`), `spatial` (`200.75 ms`
-  vs `88.56 ms`), `toneequal` (`101.40 ms` vs `41.76 ms`), `8op` (`281.91 ms` vs `66.48 ms`,
-  `max_lsb=1`), and `9op` (`326.87 ms` vs `92.13 ms`, `max_lsb=1`) ALL pass
-  **`ΔE2000 p50=p95=p99=0.000000`** (`mean=0.000013–0.000121`, `nan=0, inf=0`).
+- **Verified integrated `integ-p33` parity (`24.0 MP t24.dng`, `catherine` `gfx1103` vs M4 Metal 4):**
+  `bare` (`93.41 ms` vs `36.91 ms`), `bilat` (`129.09 ms` vs `54.18 ms`), `spatial`
+  (`denoise+lens+bilat`: `200.75 ms` vs `88.56 ms`), `toneequal` (`101.40 ms` vs `41.76 ms`),
+  `8op` (`281.91 ms` vs `66.48 ms`, `max_lsb=1`), and `9op` (`326.87 ms` vs `92.13 ms`,
+  `max_lsb=1`) ALL pass **`ΔE2000 p50=p95=p99=0.000000`** (`mean=0.000013–0.000121`, `nan=0, inf=0`).
   Live probe `tests/test_p33_hip_toneequal_parity.py --live-hip` passes (`max_abs_diff=2.38e-7`,
   `dE2000 p50=0.000000, p95=0.000003, p99=0.000004`, `legacy_bad=180` rejected);
   `tests/test_p30_hip_elf_spills.py --live-hip` `99/0` (`TOTAL_SPILLS=0`, `priv=0 B`);
-  `FORBIDDEN_LIBS=0`; `AirDisk 512` untouched.
+  `FORBIDDEN_LIBS=0`. (Note: P33-3's `spatial` `155.33 -> 150.46 ms` below measured its
+  isolated pre-`#101` two-op `spatial` fixture, whereas the `200.75 ms` integrated run matches
+  P31's full 3-op `denoise+lens+bilat` stack.)
 
 ## P33-1 M4 Metal 4 Fused Pack+Scopes (`issue-100`, base `main @ a124e1a`)
 
