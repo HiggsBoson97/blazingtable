@@ -79,12 +79,13 @@ MAX_LIVE_TEXT_TOKENS = 365
 MIN_TEXT_TOKEN_CUT = 0.11
 MAX_KEEPER_MEAN_DELTA = 0.6
 MIN_KEEPER_SPEARMAN = 0.85
-# WHY: the compact packet matches the verbose P21 replay on blur / exposure / highlight
-# WHY: cues; the noisy head moves on purpose because the P32-2 packet withholds iso, and the
-# WHY: unresolved-band routing still agrees frame for frame.
+# WHY: compaction parity is measured against the verbose P21 replay with the four P32-2
+# WHY: withdrawn fields already removed, so the bar stays the original 0.06 for every cue.
 MAX_NOUL_MEAN_DELTA = 0.06
-MAX_NOUL_MEAN_DELTA_BY_ID = {"blur": 0.06, "underexposed": 0.06, "highlights_clipped": 0.06,
-                             "noisy": 0.18}
+# WHY: the noisy head is the one the P32-2 withdrawal moves (the packet no longer hands the
+# WHY: model iso), so against the old P21 packet it gets its own pinned allowance; that shift
+# WHY: is the intended change, not compaction drift, and the band routing must still agree.
+P32_WITHDRAWAL_NOISY_DRIFT_MAX = 0.18
 LIVE_AB_FRAMES = 6
 
 # WHY: P21 baseline record for the 32 real Sony .ARW frames the compaction was measured on
@@ -140,7 +141,8 @@ P21_BASELINE_RECORD = {
 # WHY: the compact end-to-end result on those same 32 frames (CLI cull --json --decisional
 # WHY: --fast against the record above) plus the paired-prompt A/B token and latency
 # WHY: numbers; these are the numbers the issue's quality bar is read against. The P32-2
-# WHY: packet is 38 chars shorter again, so the live gate below re-measures text tokens.
+# WHY: packet drops 72 of those state chars (229 -> 157), so the live gate below re-measures
+# WHY: the text tokens and the kept-field parity.
 COMPACT_E2E = {
     "count": 32,
     "text_tokens_per_img": 401.1,
@@ -184,6 +186,11 @@ P21_STATE_ORDER = [
     ("highlight_clip_pct", "clip_hi_pct"), ("shadow_clip_pct", "clip_lo_pct"),
     ("iso", "iso"), ("horizon_angle_deg", "horizon_angle_deg"),
 ]
+
+# WHY: the verbose P21 replay with the four P32-2 withdrawn fields removed, so the live A/B
+# WHY: tests compaction alone instead of compaction plus the deliberate field withdrawal.
+P32_CLEAN_VERBOSE_ORDER = [row for row in P21_STATE_ORDER
+                           if row[1] not in WITHHELD_FIELDS]
 P21_QUESTIONS = {
     "blur": {"type": "noul",
              "instructions": "Is the photo blurred by camera shake or missed focus? Judge "
@@ -579,9 +586,9 @@ def build_request_from_prompt(prompt: dict, png_b64: str) -> dict:
     }
 
 
-def p21_baseline_request(item: dict, png_b64: str) -> dict:
+def verbose_request(order, item: dict, png_b64: str) -> dict:
     state = {"frame": "frame-0"}
-    for key, field in P21_STATE_ORDER:
+    for key, field in order:
         if field.startswith("const:"):
             state[key] = field[len("const:"):]
             continue
@@ -594,6 +601,14 @@ def p21_baseline_request(item: dict, png_b64: str) -> dict:
             state[key] = round(float(value), 3)
     return {"state": state, "questions": P21_QUESTIONS,
             "assets": {"frame-0": {"type": "image", "data_base64": png_b64}}}
+
+
+def p21_baseline_request(item: dict, png_b64: str) -> dict:
+    return verbose_request(P21_STATE_ORDER, item, png_b64)
+
+
+def p32_clean_verbose_request(item: dict, png_b64: str) -> dict:
+    return verbose_request(P32_CLEAN_VERBOSE_ORDER, item, png_b64)
 
 
 class Helper:
@@ -702,7 +717,7 @@ def test_live_prompt_ab(studio: dict, helper: Helper) -> None:
         work = Path(tmp)
         shoot = work / "shoot"
         shoot.mkdir()
-        pairs = []
+        triples = []
         for frame in frames:
             local = shoot / frame.name
             shutil.copy2(frame, local)
@@ -719,41 +734,59 @@ def test_live_prompt_ab(studio: dict, helper: Helper) -> None:
                     "focus_sharpness": 70.406, "face_count": 0, "eyes_open": True,
                     "eye_closed_confidence": 0.0, "mean_luma": 0.461, "clip_hi_pct": 0.001,
                     "clip_lo_pct": 0.018, "iso": 200, "horizon_angle_deg": 0.0}
-            verbose = helper.infer(p21_baseline_request(item, b64))
+            p21 = helper.infer(p21_baseline_request(item, b64))
+            clean_verbose = helper.infer(p32_clean_verbose_request(item, b64))
             compact = helper.infer(build_request_from_prompt(studio, b64))
-            if not (verbose.get("ok") and compact.get("ok")):
-                check("live_ab_infer_ok", False, f"{verbose.get('error')} {compact.get('error')}")
+            if not (p21.get("ok") and clean_verbose.get("ok") and compact.get("ok")):
+                check("live_ab_infer_ok", False,
+                      f"{p21.get('error')} {clean_verbose.get('error')} {compact.get('error')}")
                 return
-            pairs.append((verbose, compact))
-        check("live_ab_infer_ok", len(pairs) == LIVE_AB_FRAMES, f"{len(pairs)} pairs")
+            triples.append((p21, clean_verbose, compact))
+        check("live_ab_infer_ok", len(triples) == LIVE_AB_FRAMES, f"{len(triples)} triples")
 
-    verbose_text = sum(p[0]["usage"]["text_tokens"] for p in pairs) / len(pairs)
-    compact_text = sum(p[1]["usage"]["text_tokens"] for p in pairs) / len(pairs)
+    verbose_text = sum(t[0]["usage"]["text_tokens"] for t in triples) / len(triples)
+    compact_text = sum(t[2]["usage"]["text_tokens"] for t in triples) / len(triples)
     check("live_ab_text_token_cut",
           compact_text <= BASELINE_TEXT_TOKENS * (1 - MIN_TEXT_TOKEN_CUT),
           f"{verbose_text:.1f} -> {compact_text:.1f} text tokens "
           f"(-{(1 - compact_text / verbose_text) * 100:.1f}%)")
     check("live_ab_image_tokens_unchanged",
-          all(p[0]["usage"]["image_tokens"] == p[1]["usage"]["image_tokens"] == 96
-              for p in pairs))
-    vk = [float(p[0]["answers"]["keeper"]["score"]) for p in pairs]
-    ck = [float(p[1]["answers"]["keeper"]["score"]) for p in pairs]
-    deltas = [abs(x - y) for x, y in zip(vk, ck)]
+          all(t[0]["usage"]["image_tokens"] == t[1]["usage"]["image_tokens"]
+              == t[2]["usage"]["image_tokens"] == 96 for t in triples))
+
+    # WHY: compaction parity against the verbose packet that carries the same fields, so the
+    # WHY: only thing measured here is the P29 compaction (prose, precision, key count).
+    sk = [float(t[1]["answers"]["keeper"]["score"]) for t in triples]
+    ck = [float(t[2]["answers"]["keeper"]["score"]) for t in triples]
+    deltas = [abs(x - y) for x, y in zip(sk, ck)]
     mean_delta = sum(deltas) / len(deltas)
-    rho = spearman(vk, ck)
+    rho = spearman(sk, ck)
     check("live_ab_keeper_spearman", rho >= MIN_KEEPER_SPEARMAN, f"{rho:.3f}")
     check("live_ab_keeper_mean_delta", mean_delta <= MAX_KEEPER_MEAN_DELTA,
           f"{mean_delta:.3f} <= {MAX_KEEPER_MEAN_DELTA}")
     for qid in NOUL_IDS:
-        vn = [float(pair[0]["answers"][qid]["noul"]) for pair in pairs]
-        cn = [float(pair[1]["answers"][qid]["noul"]) for pair in pairs]
-        drift = sum(abs(x - y) for x, y in zip(vn, cn)) / len(vn)
-        flips = sum(1 for verbose, compact in pairs
-                    if verbose["routes"][qid]["unresolved"]
+        sn = [float(t[1]["answers"][qid]["noul"]) for t in triples]
+        cn = [float(t[2]["answers"][qid]["noul"]) for t in triples]
+        drift = sum(abs(x - y) for x, y in zip(sn, cn)) / len(sn)
+        flips = sum(1 for clean_verbose, compact in ((t[1], t[2]) for t in triples)
+                    if clean_verbose["routes"][qid]["unresolved"]
                     != compact["routes"][qid]["unresolved"])
-        check(f"live_ab_noul_drift_{qid}",
-              drift <= MAX_NOUL_MEAN_DELTA_BY_ID.get(qid, MAX_NOUL_MEAN_DELTA),
-              f"mean|d|={drift:.3f} band_flips={flips}/{len(vn)}")
+        check(f"live_ab_noul_drift_{qid}", drift <= MAX_NOUL_MEAN_DELTA,
+              f"mean|d|={drift:.3f} band_flips={flips}/{len(sn)}")
+
+    # WHY: the P32-2 withdrawal itself, pinned explicitly: only the noisy head carries the
+    # WHY: withdrawn iso cue, and its unresolved-band routing must not move.
+    pn = [float(t[0]["answers"]["noisy"]["noul"]) for t in triples]
+    cn = [float(t[2]["answers"]["noisy"]["noul"]) for t in triples]
+    noisy_drift = sum(abs(x - y) for x, y in zip(pn, cn)) / len(pn)
+    noisy_flips = sum(1 for p21, compact in ((t[0], t[2]) for t in triples)
+                      if p21["routes"]["noisy"]["unresolved"]
+                      != compact["routes"]["noisy"]["unresolved"])
+    check("live_ab_p21_withdrawal_noisy_drift",
+          noisy_drift <= P32_WITHDRAWAL_NOISY_DRIFT_MAX,
+          f"mean|d|={noisy_drift:.3f} <= {P32_WITHDRAWAL_NOISY_DRIFT_MAX}")
+    check("live_ab_p21_withdrawal_noisy_band_flips", noisy_flips == 0,
+          f"{noisy_flips}/{len(pn)} flips")
 
 
 def test_live_cli() -> None:
