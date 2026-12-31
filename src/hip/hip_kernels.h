@@ -86,6 +86,7 @@ struct BtHipFusedLaunchArgs {
   uint32_t te_w;
   uint32_t te_h;
   uint64_t stage_mask;
+  unsigned int* scope_hist;
 };
 struct DiffGradeUniforms;
 struct Sam31JbfTapF32;

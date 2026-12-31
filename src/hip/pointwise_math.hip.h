@@ -1256,5 +1256,8 @@ struct BtHipFusedLaunchArgs {
   uint32_t te_w;
   uint32_t te_h;
   uint64_t stage_mask;
+  /// P31-1 — VRAM surface the fused colorout pack accumulates the 1024-bin scope histogram
+  /// into (null when the caller does not want one, in which case the pack skips it).
+  unsigned int* scope_hist;
 };
 

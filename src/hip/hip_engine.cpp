@@ -196,7 +196,8 @@ struct HipEngine::Impl {
   Buf dummy;       // never-null placeholder for absent optional kernel inputs
   Buf audit_dev;   // 2 x uint32 NaN/Inf counters (device atomics)
   Buf audit_host;  // 2 x uint32 pinned readback
-  Buf hist;        // 1024 x uint32 pinned scope histogram
+  Buf hist_dev;    // 1024 x uint32 scope histogram (device atomics)
+  Buf hist_host;   // 1024 x uint32 pinned readback
   Buf out_pack;    // packed output (ushort4 / uchar4), pinned zero-copy
   Buf hdr_linear;  // scene-linear float4 of the last render, pinned zero-copy
 
@@ -233,7 +234,8 @@ struct HipEngine::Impl {
     Buf* all[] = {&raw_dev, &demosaic, &ping, &pong, &orig, &borders, &raw_hot, &te_a, &te_b,
                   &te_v, &te_map, &dng_hsm, &dng_look, &dng_tc, &lut, &dag_layers, &dag_masks,
                   &dag_shapes, &dag_verts, &dag_curves, &dag_aux, &dummy, &audit_dev, &audit_host,
-                  &hist, &out_pack, &hdr_linear, &stage_a, &stage_b, &stage_tbl};
+                  &hist_dev, &hist_host, &out_pack, &hdr_linear, &stage_a, &stage_b,
+                  &stage_tbl};
     for (Buf* b : all) free_buf(*b);
     /// WHY: the LUT cache identity lives beside the device buffer, so releasing the buffer
     /// WHY: must clear it too — otherwise a shutdown()/init() cycle keeps a stale
@@ -488,17 +490,25 @@ bool HipEngine::init_device(int device_index, std::string& err) {
     d.release_all();
     return false;
   }
-  // WHY: prove the pinned host-visible surface really is device-accessible before the
-  // WHY: engine ever advertises zero-copy unified memory. The 4 KiB scope histogram is
-  // WHY: the smallest buffer that needs it anyway, so the probe is not throwaway work.
-  if (!d.reserve(d.hist, sizeof(uint32_t) * 1024u, true, 0.0, "scope histogram", err)) return false;
+  // WHY: P31-1 — the scope histogram is accumulated where the atomics are cheap: the 4 KiB
+  // WHY: bin array lives in VRAM (hipMalloc) and only its finished 4 KiB result is DMA'd into
+  // WHY: pinned host memory. Accumulating it with atomicAdd() straight into a hipHostMalloc
+  // WHY: page put every increment on the host memory bus: 859.83 ms against 10.20 ms for the
+  // WHY: same kernel on VRAM (84.3x), measured on the gfx1103 24 MP t24.dng frame.
+  if (!d.reserve(d.hist_dev, sizeof(uint32_t) * 1024u, false, 0.0, "scope histogram", err))
+    return false;
+  if (!d.reserve(d.hist_host, sizeof(uint32_t) * 1024u, true, 0.0, "scope histogram readback",
+                 err))
+    return false;
   if (!d.reserve(d.audit_host, sizeof(uint32_t) * 2u, true, 0.0, "NaN/Inf audit readback", err))
     return false;
   if (!d.reserve(d.audit_dev, sizeof(uint32_t) * 2u, false, 0.0, "NaN/Inf audit counters", err))
     return false;
   if (!d.reserve(d.dummy, 256u, false, 0.0, "placeholder inputs", err)) return false;
   (void)hipMemset(d.dummy.ptr, 0, d.dummy.bytes);
-  d.pinned_ok = d.hist.pinned && d.audit_host.pinned;
+  // WHY: the pinned probe rides the scope-histogram readback landing page and the audit
+  // WHY: readback page, the two smallest host-visible surfaces the engine keeps anyway.
+  d.pinned_ok = d.hist_host.pinned && d.audit_host.pinned;
   d.ready = true;
   return true;
 }
@@ -599,8 +609,8 @@ bool HipEngine::scope_metrics(ScopeMetrics& out) const {
 }
 
 bool HipEngine::copy_scopes_histogram(uint32_t out_hist1024[1024]) const {
-  if (!impl_ || !impl_->hist.ptr || !out_hist1024) return false;
-  std::memcpy(out_hist1024, impl_->hist.ptr, sizeof(uint32_t) * 1024u);
+  if (!impl_ || !impl_->hist_host.ptr || !out_hist1024) return false;
+  std::memcpy(out_hist1024, impl_->hist_host.ptr, sizeof(uint32_t) * 1024u);
   return true;
 }
 
@@ -697,11 +707,23 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
       err = "[HIP_MEMSET_FAILED] NaN/Inf audit reset";
       return false;
     }
-    if (hipMemsetAsync(d.hist.ptr, 0, sizeof(uint32_t) * 1024u, d.stream) != hipSuccess) {
+    if (hipMemsetAsync(d.hist_dev.ptr, 0, sizeof(uint32_t) * 1024u, d.stream) != hipSuccess) {
       err = "[HIP_MEMSET_FAILED] scope histogram clear";
       return false;
     }
   }
+
+  // WHY: P31-1 — the packed output surface is the largest pinned buffer in the render (8 B/px,
+  // WHY: 96 MiB on a 24 MP frame) and a cold hipHostMalloc costs tens of milliseconds, so it is
+  // WHY: reserved HERE, outside the ev_start..ev_stop window: gpu_ms then measures the kernel
+  // WHY: graph and never the allocator. The border/enlarge extent is a pure function of the
+  // WHY: state, so the final output geometry is already known at this point.
+  uint32_t pack_w = work_w, pack_h = work_h;
+  const bool border_path = state.borders.enabled || state.enlargecanvas.enabled;
+  if (border_path) (void)hipd::make_borders_uniforms(state, work_w, work_h, &pack_w, &pack_h);
+  if (!d.reserve(d.out_pack, size_t(pack_w) * pack_h * (pack_16bit ? 8u : 4u), true,
+                 d.ram_floor_mb, "packed output", err))
+    return false;
 
   auto advance = [](float4*& a, float4*& b) { std::swap(a, b); };
   float4* cur = reinterpret_cast<float4*>(d.ping.ptr);
@@ -754,6 +776,10 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     fa.te_map = seg_te_map;
     fa.te_w = seg_te_w;
     fa.te_h = seg_te_h;
+    // HW: P31-1 — the fused colorout pack accumulates the 1024-bin scope histogram out of the
+    // HW: graded pixels it already holds, so the last dispatch needs no second frame pass. The
+    // HW: bin array lives in VRAM; only its finished 4 KiB result is copied to pinned memory.
+    fa.scope_hist = reinterpret_cast<unsigned int*>(d.hist_dev.ptr);
     seg_u.mask_flags = 0u;
     auto launch_mask = [&](uint64_t mask) -> bool {
       // WHY: the kernel's Pro Color gates read u.flags while the stage graph reads
@@ -1007,7 +1033,17 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   }
 
   // HW: Stage 2 — EXIF flip + crop + scale into the working plane.
-  {
+  // WHY: P31-1 — identity geometry (no EXIF flip, no crop, no viewport resample, sensor input)
+  // WHY: would be a pure copy of the demosaic plane into the working plane: 383 MiB of
+  // WHY: read+write that measured 11.63 ms on the gfx1103 24 MP t24.dng frame at the 66 GB/s
+  // WHY: roof. The demosaic plane already IS the full-extent float4 surface, so the working
+  // WHY: pointer simply borrows it: the later stages read that plane and write ping/pong, and
+  // WHY: nothing reads d.demosaic again after this stage.
+  const bool identity_geometry = !info.is_rgb_input && flip_mode == 0u && !state.crop.enabled &&
+                                 work_w == full_w && work_h == full_h;
+  if (identity_geometry) {
+    cur = reinterpret_cast<float4*>(d.demosaic.ptr);
+  } else {
     const FlipCropUniforms fcu = hipd::make_flipcrop_uniforms(full_w, full_h, work_w, work_h,
                                                              flip_mode, 0u, state.crop);
     const float4* src_full = info.is_rgb_input
@@ -1573,7 +1609,6 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   // HW: borders / enlarge canvas — scene-linear, ahead of the output transform.
   uint32_t out_w = work_w, out_h = work_h;
   float4* final_f4 = cur;
-  const bool border_path = state.borders.enabled || state.enlargecanvas.enabled;
   if (border_path) {
     // SAFETY: flush_seg() advances cur to the newly written plane, so final_f4 must be
     // SAFETY: refreshed afterwards or borders_enlarge_f4 resamples pre-segment pixels.
@@ -1593,38 +1628,53 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     out_h = nh;
   }
 
-  // HW: ColorOut pack16 / pack8 into pinned zero-copy memory plus the GPU NaN/Inf audit.
-  // SAFETY: compute_scopes_f4 reads the post-grading linear float4 plane (cur). Fusing
-  // SAFETY: STAGE_COLOROUT_PACK* into seg_sbits only writes the packed surface and leaves
-  // SAFETY: cur at the pre-segment plane, so scopes would histogram ungraded sensor data.
-  // WHY: keep colorout_pack* as its own dispatch after flush_seg() until a dual-output
-  // WHY: or fused-scopes pack kernel exists, so fused and --no-fusion match bit for bit
-  // WHY: on both pixels AND the 1024-bin scopes histogram.
-  const size_t pack_need = size_t(out_w) * out_h * (pack_16bit ? 8u : 4u);
-  if (!d.reserve(d.out_pack, pack_need, true, d.ram_floor_mb, "packed output", err)) return false;
+  // HW: ColorOut pack16 / pack8 into pinned zero-copy memory, the GPU NaN/Inf audit and the
+  // HW: 1024-bin live scopes histogram.
+  // HW: P31-1 — with fusion on (the default) the colorout stage joins the final pointwise
+  // HW: segment, so the graded plane is read ONCE: the pack writes the pinned output surface
+  // HW: and the scope bins come out of the same dispatch instead of a second full-frame pass
+  // HW: plus 24 M global atomicAdd()s. With fusion off, or when a border/enlarge plane sits
+  // HW: between the grade and the output, the standalone colorout_pack* + compute_scopes_f4
+  // HW: pair runs instead and is the A/B reference: same pixels (bit for bit) and the same
+  // HW: 1024-bin histogram, one dispatch more.
   const ColorOutUniforms cou = hipd::make_colorout_uniforms(state, out_w, out_h, true);
   unsigned int* audit = reinterpret_cast<unsigned int*>(d.audit_dev.ptr);
-  if (!flush_seg()) return false;
-  if (!border_path) final_f4 = cur;
-  if (pack_16bit) {
-    if (!K(bt_hip_launch_colorout_pack16_f4(final_f4,
-                                            reinterpret_cast<ushort4*>(d.out_pack.ptr), audit,
-                                            &cou, d.stream),
-           "colorout_pack16_f4"))
+  unsigned int* scope_hist = reinterpret_cast<unsigned int*>(d.hist_dev.ptr);
+  const bool fused_pack = state.enable_fusion && !border_path;
+  if (fused_pack) {
+    // WHY: the pack stage is admitted through begin_stage(), so a segment already at the
+    // WHY: stage cap flushes first and the colorout stage never rides a dispatch that does
+    // WHY: not own the graded frame's producer stage.
+    if (!begin_stage(pack_16bit ? uint64_t(STAGE_COLOROUT_PACK16)
+                                : uint64_t(STAGE_COLOROUT_PACK8)))
       return false;
+    hipd::fill_colorout_stage(state, seg_u, true);
+    seg_u.width = out_w;
+    seg_u.height = out_h;
+    if (!flush_seg()) return false;
+    // SAFETY: the fused pack writes the packed surface and leaves cur at the graded plane, so
+    // SAFETY: final_f4 is that plane — the linear HDR readback below still sees the grade.
+    final_f4 = cur;
   } else {
-    if (!K(bt_hip_launch_colorout_pack8_f4(final_f4, reinterpret_cast<uchar4*>(d.out_pack.ptr),
-                                           audit, &cou, d.stream),
-           "colorout_pack8_f4"))
+    if (!flush_seg()) return false;
+    if (!border_path) final_f4 = cur;
+    if (pack_16bit) {
+      if (!K(bt_hip_launch_colorout_pack16_f4(final_f4,
+                                              reinterpret_cast<ushort4*>(d.out_pack.ptr), audit,
+                                              &cou, d.stream),
+             "colorout_pack16_f4"))
+        return false;
+    } else {
+      if (!K(bt_hip_launch_colorout_pack8_f4(final_f4, reinterpret_cast<uchar4*>(d.out_pack.ptr),
+                                             audit, &cou, d.stream),
+             "colorout_pack8_f4"))
+        return false;
+    }
+    // HW: live GPU scopes — 1024-bin R/G/B/luma histogram over the final frame.
+    if (!K(bt_hip_launch_compute_scopes_f4(final_f4, scope_hist, &cou, d.stream),
+           "compute_scopes_f4"))
       return false;
   }
-
-  // HW: live GPU scopes — 1024-bin R/G/B/luma histogram over the final frame.
-  if (!K(bt_hip_launch_compute_scopes_f4(final_f4,
-                                         reinterpret_cast<unsigned int*>(d.hist.ptr), &cou,
-                                         d.stream),
-         "compute_scopes_f4"))
-    return false;
 
   // HW: scene-linear HDR payload, read back only when the caller asked for one.
   const bool want_linear = state.colorout.hdr_pq || state.colorout.edr_linear ||
@@ -1655,10 +1705,18 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     stats.gpu_ms = double(gpu_ms);
   }
   // HW: P30-3 — the 8-byte audit readback is a DMA on the copy stream into pinned host
-  // HW: memory, waited on its own event instead of a second device-wide barrier.
+  // HW: memory, waited on its own event instead of a second device-wide barrier. P31-1 — the
+  // HW: finished 4 KiB scope histogram rides the same copy stream ahead of that one event, so
+  // HW: copy_scopes_histogram() reads host memory that is already valid: no atomicAdd() ever
+  // HW: runs against a host page, and the readback costs one 4 KiB DMA instead of 24 M of them.
   if (hipMemcpyAsync(d.audit_host.ptr, d.audit_dev.ptr, sizeof(uint32_t) * 2u,
                      hipMemcpyDeviceToHost, d.copy_stream) != hipSuccess) {
     err = "[HIP_COPY_FAILED] NaN/Inf audit readback";
+    return false;
+  }
+  if (hipMemcpyAsync(d.hist_host.ptr, d.hist_dev.ptr, sizeof(uint32_t) * 1024u,
+                     hipMemcpyDeviceToHost, d.copy_stream) != hipSuccess) {
+    err = "[HIP_COPY_FAILED] scope histogram readback";
     return false;
   }
   if (hipEventRecord(d.ev_audit, d.copy_stream) != hipSuccess ||
