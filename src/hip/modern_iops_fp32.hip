@@ -253,10 +253,14 @@ constexpr int kLensTileW = 128;
 constexpr int kLensTileH = 2;
 constexpr int kLensTileCols = kLensTileW + 2 * kLensHalo;
 constexpr int kLensVBlkX = 32;
-constexpr int kLensVBlkY = 16;
+constexpr int kLensVBlkY = 32;
 constexpr int kLensVWin = 2;
 constexpr int kLensVTileRows = kLensVBlkY + 2 * kLensHalo;
 constexpr int kLensVTileCols = kLensVBlkX + 2 * kLensVWin;
+// WHY: the vertical pass recomputes the centre luma from src, so it stages its own
+// WHY: rec2020_y tile of just the 5x5 range window's reach (kLensVWin rows/cols each way).
+constexpr int kLensVY0Rows = kLensVBlkY + 2 * kLensVWin;
+constexpr int kLensVY0Cols = kLensVBlkX + 2 * kLensVWin;
 
 extern "C" __global__ void lens_radial_blur_h_f4(const float4* src, float4* tmp_luma, LensSharpUniforms u) {
   // HW: the pass reads +/- 7 luma samples of its own row for every output pixel, so a
@@ -270,14 +274,15 @@ extern "C" __global__ void lens_radial_blur_h_f4(const float4* src, float4* tmp_
   const int h = int(u.height);
   const int tile_x = int(blockIdx.x) * kLensTileW;
   const int tile_y = int(blockIdx.y) * kLensTileH;
-  for (int i = int(threadIdx.y) * kLensTileW + int(threadIdx.x); i < kLensTileH * kLensTileCols;
-       i += kLensTileW * kLensTileH) {
-    const int r = i / kLensTileCols;
-    const int c = i - r * kLensTileCols;
-    const int gy = tile_y + r;
-    if (gy < h) {
+  // HW: the strip is staged as (row, col) walks rather than a flat index whose row
+  // HW: comes from a divide by the non-power-of-two kLensTileCols.
+  const int r = int(threadIdx.y);
+  const int gy = tile_y + r;
+  if (gy < h) {
+    const uint row = uint(gy) * u.width;
+    for (int c = int(threadIdx.x); c < kLensTileCols; c += kLensTileW) {
       const uint gx = uint(bt_clamp(tile_x - kLensHalo + c, 0, w - 1));
-      sh_y[i] = rec2020_y(bt_xyz(src[uint(gy) * u.width + gx]));
+      sh_y[r * kLensTileCols + c] = rec2020_y(bt_xyz(src[row + gx]));
     }
   }
   __syncthreads();
@@ -299,7 +304,18 @@ extern "C" __global__ void lens_radial_blur_h_f4(const float4* src, float4* tmp_
     if (k <= 4) yf += ys * wf[k];
     yc += ys * wc[k];
   }
-  tmp_luma[uint(y) * u.width + uint(x)] = float4(y0, yf, yc, 1.0f);
+  // WHY: P33-2 — the horizontal pass only has to hand the vertical pass what it cannot
+  // WHY: recompute cheaply: the fine and coarse row blurs (yf, yc). The centre luma y0
+  // WHY: is rec2020_y of a src pixel the vertical pass already stages for the 5x5 range
+  // WHY: window, so it is derived there instead of being shipped through DRAM. That
+  // WHY: leaves two FP32 planes (8 B/px) inside the caller's W*H float4 scratch
+  // WHY: (16 B/px): the pair writes 192 MB where P31-2 wrote 384 MB, with both launcher
+  // WHY: ABIs frozen and the exact same bits.
+  float* tmp = reinterpret_cast<float*>(tmp_luma);
+  const uint idx = uint(y) * u.width + uint(x);
+  const uint plane = uint(w) * uint(h);
+  tmp[idx] = yf;
+  tmp[plane + idx] = yc;
 }
 
 extern "C" __global__ void lens_radial_sharpen_v_f4(const float4* src, const float4* tmp_luma, float4* dst,
@@ -309,7 +325,9 @@ extern "C" __global__ void lens_radial_sharpen_v_f4(const float4* src, const flo
   // HW: tmp_luma: 40 float4 loads per output pixel. A tile stages its kLensVTileRows x
   // HW: kLensVTileCols neighbourhood once in LDS as three float planes, so each tap
   // HW: reads 4 B instead of 16 B and the tmp_luma row is fetched once per tile.
-  __shared__ float sh_y0[kLensVTileRows * kLensVTileCols];
+  // WHY: P33-2 — the centre luma plane is staged from src (just the 5x5 range window's
+  // WHY: reach) instead of being read back from the horizontal pass.
+  __shared__ float sh_y0[kLensVY0Rows * kLensVY0Cols];
   __shared__ float sh_yf[kLensVTileRows * kLensVTileCols];
   __shared__ float sh_yc[kLensVTileRows * kLensVTileCols];
   if (int(blockDim.x) != kLensVBlkX || int(blockDim.y) != kLensVBlkY) return;
@@ -317,16 +335,34 @@ extern "C" __global__ void lens_radial_sharpen_v_f4(const float4* src, const flo
   const int w = int(u.width);
   const int tile_x = int(blockIdx.x) * kLensVBlkX;
   const int tile_y = int(blockIdx.y) * kLensVBlkY;
-  for (int i = int(threadIdx.y) * kLensVBlkX + int(threadIdx.x); i < kLensVTileRows * kLensVTileCols;
-       i += kLensVBlkX * kLensVBlkY) {
-    const int r = i / kLensVTileCols;
-    const int c = i - r * kLensVTileCols;
+  // WHY: P33-2 — the horizontal pass hands over only two tightly packed FP32 planes
+  // WHY: (yf, yc), 8 B/px of the 16 B/px float4 scratch the caller owns, and walks
+  // WHY: (row, col) directly so no thread divides by the non-power-of-two tile width.
+  // WHY: The centre luma y0 the transfer and the 5x5 range window need is rec2020_y of
+  // WHY: the src pixel in that window, so it is staged from src instead: the same
+  // WHY: expression on the same clamped samples, one plane less across DRAM.
+  const float* tmp = reinterpret_cast<const float*>(tmp_luma);
+  const uint plane = uint(w) * uint(h);
+  const int tx0 = int(threadIdx.x);
+  const int ty0 = int(threadIdx.y);
+  for (int r = ty0; r < kLensVTileRows; r += kLensVBlkY) {
     const uint gy = uint(bt_clamp(tile_y - kLensHalo + r, 0, h - 1));
-    const uint gx = uint(bt_clamp(tile_x - kLensVWin + c, 0, w - 1));
-    const float4 t = tmp_luma[gy * u.width + gx];
-    sh_y0[i] = t.x;
-    sh_yf[i] = t.y;
-    sh_yc[i] = t.z;
+    const uint row = gy * u.width;
+    for (int c = tx0; c < kLensVTileCols; c += kLensVBlkX) {
+      const uint gx = uint(bt_clamp(tile_x - kLensVWin + c, 0, w - 1));
+      const int i = r * kLensVTileCols + c;
+      const uint idx = row + gx;
+      sh_yf[i] = tmp[idx];
+      sh_yc[i] = tmp[plane + idx];
+    }
+  }
+  for (int r = ty0; r < kLensVY0Rows; r += kLensVBlkY) {
+    const uint gy = uint(bt_clamp(tile_y - kLensVWin + r, 0, h - 1));
+    const uint row = gy * u.width;
+    for (int c = tx0; c < kLensVY0Cols; c += kLensVBlkX) {
+      const uint gx = uint(bt_clamp(tile_x - kLensVWin + c, 0, w - 1));
+      sh_y0[r * kLensVY0Cols + c] = rec2020_y(bt_xyz(src[row + gx]));
+    }
   }
   __syncthreads();
   if (gid.x >= u.width || gid.y >= u.height) return;
@@ -341,7 +377,8 @@ extern "C" __global__ void lens_radial_sharpen_v_f4(const float4* src, const flo
   // WHY: columns to the 5x5 window span), so ci holds the centre sample and the taps
   // WHY: walk the identical samples in the identical order.
   const int ci = (int(threadIdx.y) + kLensHalo) * kLensVTileCols + int(threadIdx.x) + kLensVWin;
-  const float y_orig = sh_y0[ci];
+  const int c0i = (int(threadIdx.y) + kLensVWin) * kLensVY0Cols + int(threadIdx.x) + kLensVWin;
+  const float y_orig = sh_y0[c0i];
   float yf = sh_yf[ci] * wf[0];
   float yc = sh_yc[ci] * wc[0];
   for (int k = 1; k <= 7; ++k) {
@@ -353,7 +390,7 @@ extern "C" __global__ void lens_radial_sharpen_v_f4(const float4* src, const flo
   float y_min5 = y_orig;
   float y_max5 = y_orig;
   for (int dy = -2; dy <= 2; ++dy) {
-    const int rowc = ci + dy * kLensVTileCols;
+    const int rowc = c0i + dy * kLensVY0Cols;
     for (int dx = -2; dx <= 2; ++dx) {
       const float yv = sh_y0[rowc + dx];
       y_min5 = bt_min(y_min5, yv);
@@ -564,6 +601,8 @@ static __device__ inline float4 bilat_finish_px(float3 c, float3 bacc, float bw,
 struct BilatRowPair {
   float4 lo;
   float4 hi;
+  float3 c0;
+  float3 c1;
 };
 
 static __device__ inline BilatRowPair bilat_row_pair(const float4* src, uint width, int W, int H,
@@ -617,7 +656,29 @@ static __device__ inline BilatRowPair bilat_row_pair(const float4* src, uint wid
   BilatRowPair out;
   out.lo = bt_f4(a0 / bt_max(w0, 1e-6f), 1.0f);
   out.hi = bt_f4(a1 / bt_max(w1, 1e-6f), 1.0f);
+  out.c0 = c0;
+  out.c1 = c1;
   return out;
+}
+
+// WHY: the tile ring is six FP32 planes of kBilatTileRows x kBilatTileW: planes 0..2
+// WHY: hold the row-filter ratio (m) the column pass accumulates, planes 3..5 the raw
+// WHY: src pixel (v) its range gate differences against the centre.
+static __device__ inline float3 bilat_ring_m(const float* dyn, int R, int i) {
+  return float3(dyn[i], dyn[R + i], dyn[2 * R + i]);
+}
+
+static __device__ inline float3 bilat_ring_v(const float* dyn, int R, int i) {
+  return float3(dyn[3 * R + i], dyn[4 * R + i], dyn[5 * R + i]);
+}
+
+static __device__ inline void bilat_ring_put(float* dyn, int R, int i, float4 m, float3 v) {
+  dyn[i] = m.x;
+  dyn[R + i] = m.y;
+  dyn[2 * R + i] = m.z;
+  dyn[3 * R + i] = v.x;
+  dyn[4 * R + i] = v.y;
+  dyn[5 * R + i] = v.z;
 }
 
 // HW: the fused bilat tile (pass selector above 2) keeps kBilatTileRows x kBilatTileW
@@ -626,6 +687,13 @@ static __device__ inline BilatRowPair bilat_row_pair(const float4* src, uint wid
 constexpr int kBilatTileW = 32;
 constexpr int kBilatTileH = 32;
 constexpr int kBilatTileRows = kBilatTileH + 24;
+// WHY: P33-2 — the ring carries two pixel rows per slot: the row-filter ratio the
+// WHY: column pass accumulates (m.rgb) and the raw src pixel its range gate reads
+// WHY: (v.rgb). Both are three FP32 channels, so the ring is six float planes; the
+// WHY: float4 quad it replaced spent its fourth channel on a constant 1.0 while the
+// WHY: column pass re-read src from cache 26 rows per output pair.
+constexpr int kBilatRingPlane = kBilatTileRows * kBilatTileW;
+constexpr int kBilatRingBytes = 6 * kBilatRingPlane * int(sizeof(float));
 
 // Range-guided separable bilateral (two 25-tap passes instead of 625 gated taps).
 // WHY: the exact 2D joint bilateral needs one exp2 + one dot per tap, 625 gated
@@ -655,7 +723,8 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
   constexpr int kTileW = kBilatTileW;
   constexpr int kTileH = kBilatTileH;
   constexpr int kTileRows = kBilatTileRows;
-  extern __shared__ float4 m_ring[];
+  constexpr int kPlane = kBilatRingPlane;
+  extern __shared__ float m_dyn[];
   if (u.mode <= 1u) {
     const uint gy = gid.y;
     const uint gx0 = gx * 2u;
@@ -739,8 +808,8 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
         if (cx < W) {
           const BilatRowPair pr = bilat_row_pair(src, u.width, W, H, vrow, cx, rs, inv2ss_l2, inv2sr_l2);
           const int slot = (vrow + kTileRows) % kTileRows;
-          m_ring[slot * kTileW + 2 * cpair] = pr.lo;
-          if (cx + 1 < W) m_ring[slot * kTileW + 2 * cpair + 1] = pr.hi;
+          bilat_ring_put(m_dyn, kPlane, slot * kTileW + 2 * cpair, pr.lo, pr.c0);
+          if (cx + 1 < W) bilat_ring_put(m_dyn, kPlane, slot * kTileW + 2 * cpair + 1, pr.hi, pr.c1);
         }
       }
       for (int chunk = 0; chunk < chunks; ++chunk) {
@@ -753,8 +822,8 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
           if (cx < W) {
             const BilatRowPair pr = bilat_row_pair(src, u.width, W, H, vrow, cx, rs, inv2ss_l2, inv2sr_l2);
             const int slot = (vrow + kTileRows) % kTileRows;
-            m_ring[slot * kTileW + 2 * cpair] = pr.lo;
-            if (cx + 1 < W) m_ring[slot * kTileW + 2 * cpair + 1] = pr.hi;
+            bilat_ring_put(m_dyn, kPlane, slot * kTileW + 2 * cpair, pr.lo, pr.c0);
+            if (cx + 1 < W) bilat_ring_put(m_dyn, kPlane, slot * kTileW + 2 * cpair + 1, pr.hi, pr.c1);
           }
         }
         __syncthreads();
@@ -762,18 +831,25 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
           const int col = x0 + tx;
           const int ya = chunk_y + 2 * ty;
           if (col < W && ya < H) {
-            const int yb = bt_min(ya + 1, H - 1);
             const uint orow = uint(ya) * u.width;
-            const float3 c0 = bt_xyz(src[orow + uint(col)]);
-            const float3 c1 = bt_xyz(src[uint(yb) * u.width + uint(col)]);
+            // WHY: P33-2 — the ring now stages the raw src pixel of every row-filter
+            // WHY: slot as well, so the column pass reads its 26 taps out of LDS instead
+            // WHY: of re-reading src through L1/L2 (measured the dominant traffic of the
+            // WHY: kernel: 26 float4 per output pair on top of the row-filter taps).
+            const int slot_c = (ya + kTileRows) % kTileRows;
+            const float3 c0 = bilat_ring_v(m_dyn, kPlane, slot_c * kTileW + tx);
+            int slot_n = slot_c + 1;
+            if (slot_n >= kTileRows) slot_n -= kTileRows;
+            const float3 c1 = bilat_ring_v(m_dyn, kPlane, slot_n * kTileW + tx);
             float3 b0 = bt_splat3(0.0f), b1 = bt_splat3(0.0f);
             float w0 = 0.0f, w1 = 0.0f;
             int slot = (ya - rs + kTileRows) % kTileRows;
             if (ya >= rs && ya + rs + 1 < H) {
               const float rs2 = float(rs * rs) * inv2ss_l2;
               {
-                const float3 m = bt_xyz(m_ring[slot * kTileW + tx]);
-                const float3 v = bt_xyz(src[uint(ya - rs) * u.width + uint(col)]);
+                const int ri = slot * kTileW + tx;
+                const float3 m = bilat_ring_m(m_dyn, kPlane, ri);
+                const float3 v = bilat_ring_v(m_dyn, kPlane, ri);
                 const float3 d = v - c0;
                 const float k = exp2(-rs2 - bt_dot(d, d) * inv2sr_l2);
                 b0 += m * k; w0 += k;
@@ -781,8 +857,9 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
               slot += 1;
               if (slot >= kTileRows) slot -= kTileRows;
               for (int sy = -rs + 1; sy <= rs + 1; ++sy) {
-                const float3 v = bt_xyz(src[uint(ya + sy) * u.width + uint(col)]);
-                const float3 m = bt_xyz(m_ring[slot * kTileW + tx]);
+                const int ri = slot * kTileW + tx;
+                const float3 v = bilat_ring_v(m_dyn, kPlane, ri);
+                const float3 m = bilat_ring_m(m_dyn, kPlane, ri);
                 const float ndy1 = -float((sy - 1) * (sy - 1)) * inv2ss_l2;
                 const float3 d1 = v - c1;
                 const float k1 = exp2(ndy1 - bt_dot(d1, d1) * inv2sr_l2);
@@ -798,15 +875,18 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
               }
             } else {
               for (int dy = -rs; dy <= rs + 1; ++dy) {
-                const float3 v = bt_xyz(src[uint(bt_clamp(ya + dy, 0, H - 1)) * u.width + uint(col)]);
+                const int ri = slot * kTileW + tx;
+                // WHY: the ring stages bt_clamp(vrow, 0, H - 1) rows, so a border tap
+                // WHY: walks the same slot index the direct read clamped to.
+                const float3 v = bilat_ring_v(m_dyn, kPlane, ri);
                 if (dy <= rs) {
-                  const float3 m = bt_xyz(m_ring[slot * kTileW + tx]);
+                  const float3 m = bilat_ring_m(m_dyn, kPlane, ri);
                   const float3 d0 = v - c0;
                   const float k0 = exp2(-float(dy * dy) * inv2ss_l2 - bt_dot(d0, d0) * inv2sr_l2);
                   b0 += m * k0; w0 += k0;
                 }
                 if (dy >= -rs + 1) {
-                  const float3 m = bt_xyz(m_ring[slot * kTileW + tx]);
+                  const float3 m = bilat_ring_m(m_dyn, kPlane, ri);
                   const float3 d1 = v - c1;
                   const float k1 = exp2(-float((dy - 1) * (dy - 1)) * inv2ss_l2 - bt_dot(d1, d1) * inv2sr_l2);
                   b1 += m * k1; w1 += k1;
@@ -1304,8 +1384,10 @@ extern "C" int bt_hip_launch_bilat_l1_1x2_f4(
     // HW: count from the grid's y extent, so the host only picks how many row
     // HW: blocks to spend (1024 rows each), exactly like the Metal dispatch.
     const uint32_t row_blocks = (u->height + 1023u) / 1024u;
-    const uint32_t ring_bytes =
-        uint32_t(kBilatTileRows) * uint32_t(kBilatTileW) * uint32_t(sizeof(float4));
+    // WHY: the ring is six float planes (row ratio + src pixel of every slot), so the
+    // WHY: reservation is the kernel's kBilatRingBytes: 6 * 56 * 32 * 4 = 43 KB, still
+    // WHY: inside the 48 KB dynamic LDS a launch may request without an opt-in.
+    const uint32_t ring_bytes = uint32_t(kBilatRingBytes);
     hipLaunchKernelGGL(bilat_l1_1x2_f4, bt_hip_grid(u->width, row_blocks * 16u, 32u, 16u),
                        bt_hip_blocks(32u, 16u), ring_bytes, stream, src, src, dst, uf);
     return int(hipGetLastError());
