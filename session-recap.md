@@ -4,19 +4,47 @@ Updated at the end of every merged package. It is the one file a new agent reads
 
 ## Current state
 
-- **Engine version:** `0.9.8` (`integ-p30` stacked on `main @ 7d720a8`, bundling `#89`, `#90`, and
-  `#91` with two round-3 HIP correctness fixes verified on Mac M4 + `catherine` `gfx1103`).
+- **Engine version:** `0.9.8` (`integ-p31` stacked on `main @ 448e5e2` / `P30` PR `#92`, bundling
+  `#93` and `#94` for `catherine` `gfx1103` demosaic, scopes-in-VRAM/LDS-fusion, and spatial
+  `%SOL` verified on Mac M4 + `catherine` `gfx1103`).
 - **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.8)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p30` (built on `main @ 7d720a8`), closing `#89`
-  (M4 Metal transpose/denoise fold + GPU/ANE async overlap), `#90` (`gfx1103` `.hsaco` ELF
-  `TOTAL_SPILLS=0` & `private_segment_fixed_size=0` gate across all 87 kernels), and `#91` (`gfx1103`
-  SDMA async staging, fused pointwise segment, TMU 3D LUT cache, plus `borders` `final_f4` refresh
-  and post-segment linear plane preservation for `compute_scopes_f4`).
-- **Earlier package:** `integ-v098` (PR `#85` + PR `#88`), wrapping `v0.9.8` release prep and
-  `test_p23` stress-flake fix on top of `integ-p29c`, `integ-p29a`, `integ-p29b`, `integ-p28b`, and
-  `issue-60`.
+- **Branch/worktree for this package:** `integ-p31` (built on `main @ 448e5e2`), closing `#93`
+  (`hist_dev` VRAM split killing the `84.3×` coherent-host atomic bug, LDS scopes fused into
+  `fused_pointwise_pack*`, `d.out_pack` reserved outside `ev_start..ev_stop`, identity
+  `flip_crop_scale` bypass, `denoise_dual_sram_f4` 32×16/38×22 tile, shared RCD 9-tap window) and
+  `#94` (`bilat_l1_1x2_f4` fused LDS ring dispatch, LDS-staged `lens_radial_blur_h/sharpen_v`).
+- **Earlier package:** `integ-p30` (PR `#92`), `integ-v098` (PR `#85` + PR `#88`), `integ-p29c`,
+  `integ-p29a`, `integ-p29b`, `integ-p28b`, and `issue-60`.
+
+## P31 — `catherine` `gfx1103` Demosaic & Spatial `%SOL` (`integ-p31`, base `main @ 448e5e2`)
+
+- **Root cause & fusion (`#93`, `P31-1`):** Splits `d.hist` into device-local `hist_dev` (VRAM,
+  4 KiB cleared on compute stream) + pinned `hist_host` (4 KiB D2H on `copy_stream`), removing the
+  `84.3×` coherent-host `atomicAdd()` stall (`859.83 -> 10.20 ms`). Fuses `compute_scopes_f4` into
+  `fused_pointwise_pack8/16` via a 1024-bin LDS histogram (`14.49 ms` fused vs `24.22 ms` pair,
+  `diff_bins=0`, `403` bins, `2400 == 2400`, `0` differing pixel bytes), reserves `d.out_pack`
+  before `ev_start`, skips identity `flip_crop_scale_f4`, and tightens `denoise_dual_sram_f4` to a
+  32×16 core / 38×22 tile (`30.07 -> 28.57 ms`, `max_rel=3.32e-07`). `rawprepare_rcd_singlepass_sram_f4`
+  shares one 9-tap LDS window (bit-identical, `27.57 ms`). Scene-linear readbacks (`hdr_pq`,
+  `edr_linear`, `hdr_gainmap`) stay on the standalone unfused pack path.
+- **Spatial `%SOL` (`#94`, `P31-2`):** Mirrors the fused `u.mode 3` LDS ring dispatch in
+  `bilat_l1_1x2_f4` (`78.49 -> 37.43 ms`, **`2.10×`** on `6000×4000`, `rs=12`, bit-exact) and adds
+  LDS staging to `lens_radial_blur_h_f4` (`24.59 -> 23.66 ms`) and `lens_radial_sharpen_v_f4`
+  (`46.16 -> 44.96 ms`).
+- **Measured `catherine` `gfx1103` `24.0 MP t24.dng` scoreboard (interleaved A/B, Default-ON, `0` forbidden libs):**
+  - `bare`: `418.69 -> 97.81 ms` (**`4.28×`**, `-76.6%`, `disp 5 -> 2`, `fused 2 -> 3`)
+  - `batch` (`3× t24.dng` warm): `avg_gpu 412.96 -> 95.41 ms` (**`4.33×`**), wall `1844.5 -> 914.7 ms`, `1.63 -> 3.28 p/s` (**`2.02×`**)
+  - `bilat` (`rs=12`): `482.95 -> 138.12 ms` (**`3.50×`**, `-71.4%`, `disp 6 -> 3`; isolated delta `64.26 -> 40.31 ms`, `1.59×`)
+  - `spatial` (`denoise+lens+bilat`): `640.43 -> 225.18 ms` (**`2.84×`**, `-64.8%`, `disp 9 -> 6`)
+  - `8-op` fused chain: `588.03 -> 239.97 ms` (**`2.45×`**, `-59.2%`, `disp 7 -> 5`)
+  - `9-op` chain (`+borders`): `629.01 -> 269.53 ms` (**`2.33×`**, `-57.1%`, `disp 8 -> 7`)
+- **Verification & parity:** `P31` vs `P30` on `catherine` is bit-exact (`0/72M ch`, `max_lsb=0`)
+  on `bare`, `bilat`, and `8-op`; `borders` centre vs `bare` is `0` nonzero ch / `0` LSB. Cross-SoC
+  M4 Metal vs `catherine` `gfx1103` full 24 MP `ΔE2000` holds **`p50=p95=p99=0.000000`** across all
+  5 workloads (`mean=0.000011–0.000074`, `nan=0, inf=0`). ELF spill gate `127/0` (**87/87** kernels
+  `TOTAL_SPILLS=0`, `priv=0 B`), `P31-1` `89/0`, `P31-2` `51/0`.
 
 ## P30 — Cross-Platform `%SOL` Optimization (`integ-p30`, base `main @ 7d720a8`)
 

@@ -103,7 +103,10 @@ uint32_t fill_view_tail_stages(const PipeState& state, bool allow_tonemappers,
                                FusedPointwiseUniforms& u);
 void fill_grain_dither_stage(const PipeState& state, bool pack_16bit,
                              FusedPointwiseUniforms& u);
-void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u);
+// WHY: allow_hdr_pq must match the plan make_colorout_uniforms() builds for the STANDALONE
+// WHY: pack kernel, so a fused colorout stage produces the same pixels and the same scope
+// WHY: bins as the unfused pair on every output mode, HDR included.
+void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u, bool allow_hdr_pq);
 
 FlipCropUniforms make_flipcrop_uniforms(uint32_t src_w, uint32_t src_h, uint32_t dst_w,
                                         uint32_t dst_h, uint32_t flip_mode, uint32_t aa_mode,
@@ -171,7 +174,9 @@ class HipEngine : public ComputeEngine {
   /// of pretending to present.
   bool supports_drawable_present() const noexcept override { return false; }
   /// HW: the GPU scope surface this backend really runs is the 1024-bin R/G/B/luma
-  /// HW: histogram of `compute_scopes_f4` (read back through copy_scopes_histogram).
+  /// HW: histogram the final colorout pack accumulates (the fused pointwise pack by
+  /// HW: default, `compute_scopes_f4` on the --no-fusion and border paths), landed in
+  /// HW: pinned host memory and read through copy_scopes_histogram.
   /// HW: The borrowed vectorscope/waveform/parade textures do not exist on a headless
   /// HW: host, so scope_texture() returns nullptr and scope_metrics() returns false.
   bool supports_gpu_scopes() const noexcept override { return true; }

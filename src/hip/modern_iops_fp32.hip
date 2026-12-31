@@ -243,35 +243,93 @@ static __device__ inline float rec2020_y(float3 rgb) {
   return bt_dot(bt_max(rgb, 0.0f), float3(0.2627f, 0.6780f, 0.0593f));
 }
 
+// HW: lens radial tiles. The horizontal pass stages kLensTileCols luma samples per
+// HW: row (its kLensHalo-column halo included); the vertical pass stages a
+// HW: kLensVBlkX x kLensVBlkY output tile with the kLensHalo-row luma halo and the
+// HW: kLensVWin-column span of its 5x5 min/max window. Both block shapes travel with
+// HW: these constants and the launchers size their grids from them.
+constexpr int kLensHalo = 7;
+constexpr int kLensTileW = 128;
+constexpr int kLensTileH = 2;
+constexpr int kLensTileCols = kLensTileW + 2 * kLensHalo;
+constexpr int kLensVBlkX = 32;
+constexpr int kLensVBlkY = 16;
+constexpr int kLensVWin = 2;
+constexpr int kLensVTileRows = kLensVBlkY + 2 * kLensHalo;
+constexpr int kLensVTileCols = kLensVBlkX + 2 * kLensVWin;
+
 extern "C" __global__ void lens_radial_blur_h_f4(const float4* src, float4* tmp_luma, LensSharpUniforms u) {
-  const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
-  if (gid.x >= u.width || gid.y >= u.height) return;
+  // HW: the pass reads +/- 7 luma samples of its own row for every output pixel, so a
+  // HW: direct implementation loads 15 float4 and evaluates rec2020_y 15 times per
+  // HW: pixel and over-reads each row by a 14-pixel halo per 16-pixel block. Staging
+  // HW: the row strip in LDS evaluates rec2020_y once per src pixel and reads the row
+  // HW: once (a 14-pixel halo per 128-column block).
+  __shared__ float sh_y[kLensTileH * kLensTileCols];
+  if (int(blockDim.x) != kLensTileW || int(blockDim.y) != kLensTileH) return;
   const int w = int(u.width);
-  const uint row = gid.y * u.width;
-  const int x = int(gid.x);
+  const int h = int(u.height);
+  const int tile_x = int(blockIdx.x) * kLensTileW;
+  const int tile_y = int(blockIdx.y) * kLensTileH;
+  for (int i = int(threadIdx.y) * kLensTileW + int(threadIdx.x); i < kLensTileH * kLensTileCols;
+       i += kLensTileW * kLensTileH) {
+    const int r = i / kLensTileCols;
+    const int c = i - r * kLensTileCols;
+    const int gy = tile_y + r;
+    if (gy < h) {
+      const uint gx = uint(bt_clamp(tile_x - kLensHalo + c, 0, w - 1));
+      sh_y[i] = rec2020_y(bt_xyz(src[uint(gy) * u.width + gx]));
+    }
+  }
+  __syncthreads();
+  const int x = tile_x + int(threadIdx.x);
+  const int y = tile_y + int(threadIdx.y);
+  if (x >= w || y >= h) return;
 
   constexpr float wf[5] = {0.2957f, 0.2248f, 0.0989f, 0.0252f, 0.0037f};
   constexpr float wc[8] = {0.1404f, 0.1320f, 0.1098f, 0.0807f, 0.0525f, 0.0302f, 0.0154f, 0.0069f};
 
-  const float y0 = rec2020_y(bt_xyz(src[row + gid.x]));
+  const float* row_y = &sh_y[int(threadIdx.y) * kLensTileCols + kLensHalo + int(threadIdx.x)];
+  const float y0 = row_y[0];
   float yf = y0 * wf[0];
   float yc = y0 * wc[0];
+  // WHY: the clamp of the direct reads is folded into the stage, so row_y[-k] and
+  // WHY: row_y[k] are the same clamped samples; the accumulation order is unchanged.
   for (int k = 1; k <= 7; ++k) {
-    const int xl = bt_max(0, x - k);
-    const int xr = bt_min(w - 1, x + k);
-    const float ys = rec2020_y(bt_xyz(src[row + uint(xl)])) + rec2020_y(bt_xyz(src[row + uint(xr)]));
+    const float ys = row_y[-k] + row_y[k];
     if (k <= 4) yf += ys * wf[k];
     yc += ys * wc[k];
   }
-  tmp_luma[row + gid.x] = float4(y0, yf, yc, 1.0f);
+  tmp_luma[uint(y) * u.width + uint(x)] = float4(y0, yf, yc, 1.0f);
 }
 
 extern "C" __global__ void lens_radial_sharpen_v_f4(const float4* src, const float4* tmp_luma, float4* dst,
                                                     LensSharpUniforms u) {
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
-  if (gid.x >= u.width || gid.y >= u.height) return;
+  // HW: the vertical luma taps read 15 rows and the clamp window 5x5 samples of
+  // HW: tmp_luma: 40 float4 loads per output pixel. A tile stages its kLensVTileRows x
+  // HW: kLensVTileCols neighbourhood once in LDS as three float planes, so each tap
+  // HW: reads 4 B instead of 16 B and the tmp_luma row is fetched once per tile.
+  __shared__ float sh_y0[kLensVTileRows * kLensVTileCols];
+  __shared__ float sh_yf[kLensVTileRows * kLensVTileCols];
+  __shared__ float sh_yc[kLensVTileRows * kLensVTileCols];
+  if (int(blockDim.x) != kLensVBlkX || int(blockDim.y) != kLensVBlkY) return;
   const int h = int(u.height);
   const int w = int(u.width);
+  const int tile_x = int(blockIdx.x) * kLensVBlkX;
+  const int tile_y = int(blockIdx.y) * kLensVBlkY;
+  for (int i = int(threadIdx.y) * kLensVBlkX + int(threadIdx.x); i < kLensVTileRows * kLensVTileCols;
+       i += kLensVBlkX * kLensVBlkY) {
+    const int r = i / kLensVTileCols;
+    const int c = i - r * kLensVTileCols;
+    const uint gy = uint(bt_clamp(tile_y - kLensHalo + r, 0, h - 1));
+    const uint gx = uint(bt_clamp(tile_x - kLensVWin + c, 0, w - 1));
+    const float4 t = tmp_luma[gy * u.width + gx];
+    sh_y0[i] = t.x;
+    sh_yf[i] = t.y;
+    sh_yc[i] = t.z;
+  }
+  __syncthreads();
+  if (gid.x >= u.width || gid.y >= u.height) return;
   const int x = int(gid.x);
   const int y = int(gid.y);
   const uint idx = gid.y * u.width + gid.x;
@@ -279,25 +337,25 @@ extern "C" __global__ void lens_radial_sharpen_v_f4(const float4* src, const flo
   constexpr float wf[5] = {0.2957f, 0.2248f, 0.0989f, 0.0252f, 0.0037f};
   constexpr float wc[8] = {0.1404f, 0.1320f, 0.1098f, 0.0807f, 0.0525f, 0.0302f, 0.0154f, 0.0069f};
 
-  const float4 c_tmp = tmp_luma[idx];
-  const float y_orig = c_tmp.x;
-  float yf = c_tmp.y * wf[0];
-  float yc = c_tmp.z * wc[0];
+  // WHY: the stage folds both bt_clamp bounds of the direct reads (rows to the frame,
+  // WHY: columns to the 5x5 window span), so ci holds the centre sample and the taps
+  // WHY: walk the identical samples in the identical order.
+  const int ci = (int(threadIdx.y) + kLensHalo) * kLensVTileCols + int(threadIdx.x) + kLensVWin;
+  const float y_orig = sh_y0[ci];
+  float yf = sh_yf[ci] * wf[0];
+  float yc = sh_yc[ci] * wc[0];
   for (int k = 1; k <= 7; ++k) {
-    const uint yu = uint(bt_max(0, y - k)) * u.width + gid.x;
-    const uint yd = uint(bt_min(h - 1, y + k)) * u.width + gid.x;
-    const float4 tu = tmp_luma[yu];
-    const float4 td = tmp_luma[yd];
-    if (k <= 4) yf += (tu.y + td.y) * wf[k];
-    yc += (tu.z + td.z) * wc[k];
+    const int ofs = k * kLensVTileCols;
+    if (k <= 4) yf += (sh_yf[ci - ofs] + sh_yf[ci + ofs]) * wf[k];
+    yc += (sh_yc[ci - ofs] + sh_yc[ci + ofs]) * wc[k];
   }
 
   float y_min5 = y_orig;
   float y_max5 = y_orig;
   for (int dy = -2; dy <= 2; ++dy) {
-    const uint yy = uint(bt_clamp(y + dy, 0, h - 1)) * u.width;
+    const int rowc = ci + dy * kLensVTileCols;
     for (int dx = -2; dx <= 2; ++dx) {
-      const float yv = tmp_luma[yy + uint(bt_clamp(x + dx, 0, w - 1))].x;
+      const float yv = sh_y0[rowc + dx];
       y_min5 = bt_min(y_min5, yv);
       y_max5 = bt_max(y_max5, yv);
     }
@@ -562,6 +620,13 @@ static __device__ inline BilatRowPair bilat_row_pair(const float4* src, uint wid
   return out;
 }
 
+// HW: the fused bilat tile (pass selector above 2) keeps kBilatTileRows x kBilatTileW
+// HW: row-ratio pairs in LDS, so the launcher must reserve exactly that ring as its
+// HW: dynamic shared memory; the numbers live here so host and kernel cannot drift.
+constexpr int kBilatTileW = 32;
+constexpr int kBilatTileH = 32;
+constexpr int kBilatTileRows = kBilatTileH + 24;
+
 // Range-guided separable bilateral (two 25-tap passes instead of 625 gated taps).
 // WHY: the exact 2D joint bilateral needs one exp2 + one dot per tap, 625 gated
 // WHY: taps per output pixel, and measured 67% of a 24 MP render. The 2D range
@@ -587,9 +652,9 @@ extern "C" __global__ void bilat_l1_1x2_f4(const float4* src, const float4* mid,
   constexpr float kLog2E = 1.4426950408889634f;
   const float inv2ss_l2 = kLog2E / (2.0f * sig_s * sig_s);
   const float inv2sr_l2 = kLog2E / (2.0f * sig_r * sig_r);
-  constexpr int kTileW = 32;
-  constexpr int kTileH = 32;
-  constexpr int kTileRows = kTileH + 24;
+  constexpr int kTileW = kBilatTileW;
+  constexpr int kTileH = kBilatTileH;
+  constexpr int kTileRows = kBilatTileRows;
   extern __shared__ float4 m_ring[];
   if (u.mode <= 1u) {
     const uint gy = gid.y;
@@ -948,8 +1013,8 @@ extern "C" int bt_hip_launch_lens_radial_blur_h_f4(
     const float4* src, float4* tmp_luma, const LensSharpUniforms* u, hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->width, u->height);
-  hipLaunchKernelGGL(lens_radial_blur_h_f4, bt_hip_grid(u->width, u->height), bt_hip_blocks(), 0, stream,
-                     src, tmp_luma, *u);
+  hipLaunchKernelGGL(lens_radial_blur_h_f4, bt_hip_grid(u->width, u->height, kLensTileW, kLensTileH),
+                     bt_hip_blocks(kLensTileW, kLensTileH), 0, stream, src, tmp_luma, *u);
   return int(hipGetLastError());
 }
 
@@ -958,8 +1023,8 @@ extern "C" int bt_hip_launch_lens_radial_sharpen_v_f4(
     hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->width, u->height);
-  hipLaunchKernelGGL(lens_radial_sharpen_v_f4, bt_hip_grid(u->width, u->height), bt_hip_blocks(),
-                     0, stream, src, tmp_luma, dst, *u);
+  hipLaunchKernelGGL(lens_radial_sharpen_v_f4, bt_hip_grid(u->width, u->height, kLensVBlkX, kLensVBlkY),
+                     bt_hip_blocks(kLensVBlkX, kLensVBlkY), 0, stream, src, tmp_luma, dst, *u);
   return int(hipGetLastError());
 }
 
@@ -1227,6 +1292,24 @@ extern "C" int bt_hip_launch_bilat_l1_1x2_f4(
     const float4* src, float4* dst, const LocalContrastUniforms* u, hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->width, u->height);
+  // WHY: P31-2 — the fused tile reads src once and writes dst once, keeping the
+  // WHY: 56 row-filter rows of a 32-column tile in LDS. The two-pass path below
+  // WHY: read src twice and moved five 24.24 MP planes (1.94 GB, 78.0 ms on
+  // WHY: gfx1103), so it now serves sub-tile frames only: a frame smaller than one
+  // WHY: tile would spend more row taps on the ring's halo than the plane it saves.
+  if (u->width >= uint32_t(kBilatTileW) && u->height >= uint32_t(kBilatTileH)) {
+    LocalContrastUniforms uf = *u;
+    uf.mode = 3u;
+    // HW: 32x16 workgroups over one 32-column tile; the kernel derives its chunk
+    // HW: count from the grid's y extent, so the host only picks how many row
+    // HW: blocks to spend (1024 rows each), exactly like the Metal dispatch.
+    const uint32_t row_blocks = (u->height + 1023u) / 1024u;
+    const uint32_t ring_bytes =
+        uint32_t(kBilatTileRows) * uint32_t(kBilatTileW) * uint32_t(sizeof(float4));
+    hipLaunchKernelGGL(bilat_l1_1x2_f4, bt_hip_grid(u->width, row_blocks * 16u, 32u, 16u),
+                       bt_hip_blocks(32u, 16u), ring_bytes, stream, src, src, dst, uf);
+    return int(hipGetLastError());
+  }
   // WHY: range-guided separable bilateral = row pass, then column pass that
   // WHY: gates by the raw column pixel and applies the detail transfer. Two
   // WHY: 25-tap passes replace the 625-tap joint loop; see the kernel comment.

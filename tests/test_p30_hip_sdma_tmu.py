@@ -180,9 +180,12 @@ def test_fusion_parity_surface() -> None:
     check("engine_refreshes_final_f4_after_borders_flush",
           "if (!flush_seg()) return false;\n    final_f4 = cur;\n    uint32_t nw = 0, nh = 0;"
           in code)
-    check("engine_flushes_before_colorout_and_scopes",
-          "const bool fuse_colorout" not in code
-          and "if (!flush_seg()) return false;\n  if (!border_path) final_f4 = cur;\n  if (pack_16bit)"
+    # HW: P31-1 — the colorout pack is now a stage of the final pointwise segment (it carries
+    # HW: the 1024-bin scope histogram with it), so the A/B pair only survives as the fallback.
+    check("engine_fuses_colorout_and_scopes_into_the_last_segment",
+          "const bool fused_pack = state.enable_fusion && !border_path && !want_linear;" in code
+          and "fa.scope_hist = reinterpret_cast<unsigned int*>(d.hist_dev.ptr);" in code
+          and "if (!flush_seg()) return false;\n    if (!border_path) final_f4 = cur;\n    if (pack_16bit)"
           in code)
     helpers_code = strip_comments(HELPERS_CPP.read_text(encoding="utf-8"))
     fused_colorout = helpers_code[helpers_code.index("void fill_colorout_stage"):]

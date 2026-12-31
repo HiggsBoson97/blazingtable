@@ -671,8 +671,8 @@ void fill_grain_dither_stage(const PipeState& state, bool pack_16bit,
   u.dither_amp = pack_16bit ? (1.0f / 65535.0f) : (1.0f / 255.0f);
 }
 
-void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u) {
-  const ColorOutPlan plan = plan_colorout(state, false);
+void fill_colorout_stage(const PipeState& state, FusedPointwiseUniforms& u, bool allow_hdr_pq) {
+  const ColorOutPlan plan = plan_colorout(state, allow_hdr_pq);
   set_mat3_rows(u.out_r0, u.out_r1, u.out_r2, plan.out_rgb_to_display);
   set_mat3_rows(u.out_ox0, u.out_ox1, u.out_ox2, plan.gamut_out);
   set_mat3_rows(u.out_ix0, u.out_ix1, u.out_ix2, plan.gamut_in);

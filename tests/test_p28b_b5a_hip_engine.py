@@ -1181,9 +1181,11 @@ def test_live_hip(host: str) -> None:
         check("neutral_output_dims",
               num(doc, "neutral_w") == FIXTURE_W and num(doc, "neutral_h") == FIXTURE_H,
               f"{doc.get('neutral_w')}x{doc.get('neutral_h')}")
-        # HW: P30-3 — the bare render fuses colorin + view transform + colorout pack into one
-        # HW: dispatch, so the count is demosaic, geometry, fused, scopes.
-        check("neutral_dispatch_count", num(doc, "neutral_dispatch") >= 4,
+        # HW: P31-1 — a neutral render is demosaic plus ONE fused dispatch: the identity
+        # HW: geometry borrows the demosaic plane instead of copying it, and the colorout pack
+        # HW: carries the 1024-bin scope histogram, so neither the flip nor a standalone
+        # HW: compute_scopes_f4 dispatch exists any more. Two is the floor, never one.
+        check("neutral_dispatch_count", num(doc, "neutral_dispatch") >= 2,
               doc.get("neutral_dispatch", ""))
         check("neutral_nan_zero", num(doc, "neutral_nan") == 0, doc.get("neutral_nan", ""))
         check("neutral_inf_zero", num(doc, "neutral_inf") == 0, doc.get("neutral_inf", ""))

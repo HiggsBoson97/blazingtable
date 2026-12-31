@@ -170,16 +170,24 @@ extern "C" __global__ void rawprepare_rcd_singlepass_sram_f4(const ushort* raw_i
     const int lx = int(k % kDirW) + 4;
     const int ly = int(k / kDirW) + 4;
     const int o = ly * TW + lx;
-    auto vd = [&](int p) -> float {
-      return sqf(cfa[p - 3 * TW] - cfa[p - TW] - cfa[p + TW] + cfa[p + 3 * TW]
-                 - 3.0f * (cfa[p - 2 * TW] + cfa[p + 2 * TW]) + 6.0f * cfa[p]);
-    };
-    auto hd = [&](int p) -> float {
-      return sqf(cfa[p - 3] - cfa[p - 1] - cfa[p + 1] + cfa[p + 3]
-                 - 3.0f * (cfa[p - 2] + cfa[p + 2]) + 6.0f * cfa[p]);
-    };
-    const float V_Stat = bt_max(epssq, vd(o - TW) + vd(o) + vd(o + TW));
-    const float H_Stat = bt_max(epssq, hd(o - 1) + hd(o) + hd(o + 1));
+    // P31-1 — the three vertical high-pass differences share most of their taps: reading the
+    // 9-row window once (and the 9-column window once) turns 42 LDS loads into 18. Same terms
+    // in the same order, so the IEEE result is bit-identical: this is the LDS-bandwidth half
+    // of the 27.49 ms RCD kernel (16.2 GB/s against the 66 GB/s roof), not a filter change.
+    const float wm4 = cfa[o - 4 * TW], wm3 = cfa[o - 3 * TW], wm2 = cfa[o - 2 * TW];
+    const float wm1 = cfa[o - TW], wc0 = cfa[o], wp1 = cfa[o + TW];
+    const float wp2 = cfa[o + 2 * TW], wp3 = cfa[o + 3 * TW], wp4 = cfa[o + 4 * TW];
+    const float V_Stat = bt_max(epssq,
+                                sqf(wm4 - wm2 - wc0 + wp2 - 3.0f * (wm3 + wp1) + 6.0f * wm1) +
+                                sqf(wm3 - wm1 - wp1 + wp3 - 3.0f * (wm2 + wp2) + 6.0f * wc0) +
+                                sqf(wm2 - wc0 - wp2 + wp4 - 3.0f * (wm1 + wp3) + 6.0f * wp1));
+    const float km4 = cfa[o - 4], km3 = cfa[o - 3], km2 = cfa[o - 2];
+    const float km1 = cfa[o - 1], kc0 = cfa[o], kp1 = cfa[o + 1];
+    const float kp2 = cfa[o + 2], kp3 = cfa[o + 3], kp4 = cfa[o + 4];
+    const float H_Stat = bt_max(epssq,
+                                sqf(km4 - km2 - kc0 + kp2 - 3.0f * (km3 + kp1) + 6.0f * km1) +
+                                sqf(km3 - km1 - kp1 + kp3 - 3.0f * (km2 + kp2) + 6.0f * kc0) +
+                                sqf(km2 - kc0 - kp2 + kp4 - 3.0f * (km1 + kp3) + 6.0f * kp1));
     vh[o] = V_Stat / (V_Stat + H_Stat);
   }
   __syncthreads();
@@ -984,18 +992,25 @@ extern "C" __global__ void denoise_dual_sram_f4(const float4* src, float4* dst, 
   const uint2 tgid = uint2(blockIdx.x, blockIdx.y);
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
 
-  // 3-plane SOA tile (13.5 KB SRAM -> 2x occupancy on Apple M4 32 KB TG memory!)
-  __shared__ float tAr[576], tAg[576], tAb[576];
-  __shared__ float tBr[576], tBg[576], tBb[576];
+  // P31-1 — 32x16 core over a 38x22 SOA tile (512 threads, 20.1 KB SRAM, 2 workgroups per
+  // CU). The stencil reach is exactly the tile: pass 2 (st=2) covers the 36x20 pass-1 region
+  // and pass 1 (st=1) covers the whole tile, so no margin row is loaded and thrown away. The
+  // global over-read drops from 576/256 = 2.25x to 836/512 = 1.63x, and the core-relative
+  // geometry of both stencils is unchanged, so every output pixel is bit-identical.
+  constexpr uint DTW = 38u, DTH = 22u;
+  constexpr uint DTN = DTW * DTH;  // 836
+  constexpr uint DCORE_X = 3u, DCORE_Y = 3u;
+  __shared__ float tAr[DTN], tAg[DTN], tAb[DTN];
+  __shared__ float tBr[DTN], tBg[DTN], tBb[DTN];
   const int W = int(u.width), H = int(u.height);
-  const int bx = int(tgid.x * 16) - 4, by = int(tgid.y * 16) - 4;
-  const uint ltid = tid.y * 16u + tid.x;
+  const int bx = int(tgid.x * 32u) - int(DCORE_X), by = int(tgid.y * 16u) - int(DCORE_Y);
+  const uint ltid = tid.y * 32u + tid.x;
   constexpr float kLog2E = 1.4426950408889634f;
   const float inv_s_l2 = kLog2E / bt_max(u.f0, 1e-5f);
   const uint src_flip = u.param0;
-  for (uint k = ltid; k < 576u; k += 256u) {
-    int gx = bt_clamp(bx + int(k % 24u), 0, W - 1);
-    int gy = bt_clamp(by + int(k / 24u), 0, H - 1);
+  for (uint k = ltid; k < DTN; k += 512u) {
+    int gx = bt_clamp(bx + int(k % DTW), 0, W - 1);
+    int gy = bt_clamp(by + int(k / DTW), 0, H - 1);
     const uint idx = (src_flip == 0u) ? (uint(gy) * u.width + uint(gx))
                    : (src_flip == 6u) ? (uint(W - 1 - gx) * u.height + uint(gy))
                                       : (uint(gx) * u.height + uint(H - 1 - gy));
@@ -1005,7 +1020,7 @@ extern "C" __global__ void denoise_dual_sram_f4(const float4* src, float4* dst, 
   __syncthreads();
   auto step = [&](const float* rT, const float* gT, const float* bT,
                   int lx, int ly, int st, float thr) -> float3 {
-    const int cidx = ly * 24 + lx;
+    const int cidx = ly * int(DTW) + lx;
     const float3 c = float3(rT[cidx], gT[cidx], bT[cidx]);
     // HW: P30-3 — the 3x3 range stencil is unrolled with the bilinear tap weights folded
     // HW: into compile-time constants, so the eight exp2/dot pairs issue back to back with
@@ -1013,14 +1028,14 @@ extern "C" __global__ void denoise_dual_sram_f4(const float4* src, float4* dst, 
     // HW: so every output is bit-identical to the looped form.
     float3 acc = c * 0.25f;
     float ws = 0.25f;
-    const int n00 = (ly - st) * 24 + lx - st;
-    const int n01 = (ly - st) * 24 + lx;
-    const int n02 = (ly - st) * 24 + lx + st;
-    const int n10 = ly * 24 + lx - st;
-    const int n12 = ly * 24 + lx + st;
-    const int n20 = (ly + st) * 24 + lx - st;
-    const int n21 = (ly + st) * 24 + lx;
-    const int n22 = (ly + st) * 24 + lx + st;
+    const int n00 = (ly - st) * int(DTW) + lx - st;
+    const int n01 = (ly - st) * int(DTW) + lx;
+    const int n02 = (ly - st) * int(DTW) + lx + st;
+    const int n10 = ly * int(DTW) + lx - st;
+    const int n12 = ly * int(DTW) + lx + st;
+    const int n20 = (ly + st) * int(DTW) + lx - st;
+    const int n21 = (ly + st) * int(DTW) + lx;
+    const int n22 = (ly + st) * int(DTW) + lx + st;
     {
       const float3 p = float3(rT[n00], gT[n00], bT[n00]);
       const float3 d = p - c;
@@ -1074,15 +1089,18 @@ extern "C" __global__ void denoise_dual_sram_f4(const float4* src, float4* dst, 
     const float3 shrunk = bt_sign(det) * bt_max(bt_abs(det) - bt_splat3(thr), 0.0f);
     return base + shrunk;
   };
-  for (uint k = ltid; k < 400u; k += 256u) {
-    const int lx = int(k % 20u) + 2, ly = int(k / 20u) + 2;
+  constexpr uint DP1W = DTW - 2u, DP1H = DTH - 2u;
+  for (uint k = ltid; k < DP1W * DP1H; k += 512u) {
+    const int lx = int(k % DP1W) + 1, ly = int(k / DP1W) + 1;
     const float3 o1 = step(tAr, tAg, tAb, lx, ly, 1, u.f1);
-    const int di = ly * 24 + lx;
+    const int di = ly * int(DTW) + lx;
     tBr[di] = o1.x; tBg[di] = o1.y; tBb[di] = o1.z;
   }
   __syncthreads();
   if (gid.x >= u.width || gid.y >= u.height) return;
-  dst[gid.y * u.width + gid.x] = bt_f4(step(tBr, tBg, tBb, int(tid.x) + 4, int(tid.y) + 4, 2, u.f2), 1.0f);
+  dst[gid.y * u.width + gid.x] =
+      bt_f4(step(tBr, tBg, tBb, int(tid.x) + int(DCORE_X), int(tid.y) + int(DCORE_Y), 2, u.f2),
+            1.0f);
 }
 
 // `mask_buf` (buffer 3) is the generic blendop v14 mask weight produced by
@@ -1204,6 +1222,22 @@ extern "C" __global__ void colorout_blit_f4(const float4* src, float4* dst, uint
   dst[gid.y * dst_w + gid.x] = bt_f4(out, 1.0f);
 }
 
+// P31-1 — one scope bin per channel for a sampled display pixel. compute_scopes_f4 and the
+// fused colorout pack entry points both call THIS helper, so the fused histogram and the
+// standalone reference cannot drift by a single bin.
+__device__ __forceinline__ uint4 scope_bins4(float3 s) {
+  const float luma = 0.2126f * s.x + 0.7152f * s.y + 0.0722f * s.z;
+  return uint4(uint(bt_clamp(s.x * 255.0f, 0.0f, 255.0f)),
+               uint(bt_clamp(s.y * 255.0f, 0.0f, 255.0f)),
+               uint(bt_clamp(s.z * 255.0f, 0.0f, 255.0f)),
+               uint(bt_clamp(luma * 255.0f, 0.0f, 255.0f)));
+}
+
+// P31-1 — the 2x2 sampled grid the live scopes walk: one pixel in four, anchored at (0,0).
+__device__ __forceinline__ bool scope_sample_pixel(uint2 gid) {
+  return ((gid.x | gid.y) & 1u) == 0u;
+}
+
 // Live 120 Hz GPU Scopes Kernel: 256-bin R/G/B/Luma Histogram (1024 uints)
 extern "C" __global__ void compute_scopes_f4(const float4* src, unsigned int* hist4, ColorOutUniforms u) {
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
@@ -1215,15 +1249,11 @@ extern "C" __global__ void compute_scopes_f4(const float4* src, unsigned int* hi
                               bt_xyz(u.row0), bt_xyz(u.row1), bt_xyz(u.row2),
                               bt_xyz(u.ox0), bt_xyz(u.ox1), bt_xyz(u.ox2),
                               bt_xyz(u.ix0), bt_xyz(u.ix1), bt_xyz(u.ix2), 0u);
-  float luma = 0.2126f * s.x + 0.7152f * s.y + 0.0722f * s.z;
-  uint br = uint(bt_clamp(s.x * 255.0f, 0.0f, 255.0f));
-  uint bg = uint(bt_clamp(s.y * 255.0f, 0.0f, 255.0f));
-  uint bb = uint(bt_clamp(s.z * 255.0f, 0.0f, 255.0f));
-  uint bl = uint(bt_clamp(luma * 255.0f, 0.0f, 255.0f));
-  atomicAdd(&hist4[br], 1u);
-  atomicAdd(&hist4[256u + bg], 1u);
-  atomicAdd(&hist4[512u + bb], 1u);
-  atomicAdd(&hist4[768u + bl], 1u);
+  const uint4 b = scope_bins4(s);
+  atomicAdd(&hist4[b.x], 1u);
+  atomicAdd(&hist4[256u + b.y], 1u);
+  atomicAdd(&hist4[512u + b.z], 1u);
+  atomicAdd(&hist4[768u + b.w], 1u);
 }
 
 // Precompiled Function-Constant Fused Pointwise Graph Entry Points (Zero MSL JIT!)
@@ -1253,12 +1283,22 @@ extern "C" __global__ void fused_pointwise_f4(const float4* src, float4* dst, Fu
   }
 }
 
-extern "C" __global__ void fused_pointwise_pack16(const float4* src, ushort4* dst, FusedPointwiseUniforms u, const float* mask_exp, const float* mask_cb, unsigned int* audit, const float4* dng_hsm, const float4* dng_look, const float* dng_tc, const float* pc_lut, const float* pc_mask_curves, const float* pc_mask_slice, const float* pc_mask_skin, float4* pc_hal_q4, float4* pc_bloom_q4, const float* pc_mask_hal, const float* te_map, uint te_w, uint te_h, uint64_t stage_mask) {
+extern "C" __global__ void fused_pointwise_pack16(const float4* src, ushort4* dst, FusedPointwiseUniforms u, const float* mask_exp, const float* mask_cb, unsigned int* audit, const float4* dng_hsm, const float4* dng_look, const float* dng_tc, const float* pc_lut, const float* pc_mask_curves, const float* pc_mask_slice, const float* pc_mask_skin, float4* pc_hal_q4, float4* pc_bloom_q4, const float* pc_mask_hal, const float* te_map, uint te_w, uint te_h, uint64_t stage_mask, unsigned int* scope_hist) {
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
   const uint2 tid = uint2(threadIdx.x, threadIdx.y);
   const uint2 tg = uint2(blockIdx.x, blockIdx.y);
 
   __shared__ float pc_hal_ex[256];
+  // P31-1 — the 1024-bin scope histogram accumulates in LDS for the whole workgroup and is
+  // merged into VRAM with ONE atomic per non-empty bin instead of one per sampled pixel, so
+  // the final frame is read, graded, packed and histogrammed in a single dispatch.
+  __shared__ unsigned int scope_bins[1024];
+  const uint ltid = tid.y * blockDim.x + tid.x;
+  const uint lsize = blockDim.x * blockDim.y;
+  if (scope_hist != nullptr) {
+    for (uint b = ltid; b < 1024u; b += lsize) scope_bins[b] = 0u;
+    __syncthreads();
+  }
   float pc_excess = 0.0f;
   if (gid.x < u.width && gid.y < u.height) {
   const uint idx = gid.y * u.width + gid.x;
@@ -1270,27 +1310,58 @@ extern "C" __global__ void fused_pointwise_pack16(const float4* src, ushort4* ds
         stage_mask, u.mask_flags);
   if (bt_any_nan(rgb)) atomicAdd(&audit[0], 1u);
   if (bt_any_inf(rgb)) atomicAdd(&audit[1], 1u);
-  float3 o = bt_clamp(pw_colorout_oetf(rgb, bt_xyz(u.out_r0), bt_xyz(u.out_r1), bt_xyz(u.out_r2),
-                                    bt_xyz(u.out_ox0), bt_xyz(u.out_ox1), bt_xyz(u.out_ox2),
-                                    bt_xyz(u.out_ix0), bt_xyz(u.out_ix1), bt_xyz(u.out_ix2), u.transfer_mode),
-                   0.0f, 1.0f);
+  // P31-1 — the scope bins always use the plain (mode 0) output transform, so they reuse the
+  // pack transform whenever that is the mode the pack itself applies: one evaluation, both
+  // outputs. Any other transfer pays for the second call rather than sharing a wrong one.
+  const float3 s0 = pw_colorout_oetf(rgb, bt_xyz(u.out_r0), bt_xyz(u.out_r1), bt_xyz(u.out_r2),
+                                     bt_xyz(u.out_ox0), bt_xyz(u.out_ox1), bt_xyz(u.out_ox2),
+                                     bt_xyz(u.out_ix0), bt_xyz(u.out_ix1), bt_xyz(u.out_ix2), 0u);
+  float3 o = bt_clamp(u.transfer_mode == 0u ? s0
+          : pw_colorout_oetf(rgb, bt_xyz(u.out_r0), bt_xyz(u.out_r1), bt_xyz(u.out_r2),
+                             bt_xyz(u.out_ox0), bt_xyz(u.out_ox1), bt_xyz(u.out_ox2),
+                             bt_xyz(u.out_ix0), bt_xyz(u.out_ix1), bt_xyz(u.out_ix2), u.transfer_mode),
+                    0.0f, 1.0f);
   dst[idx] = ushort4(ushort(o.x * 65535.0f + 0.5f),
                      ushort(o.y * 65535.0f + 0.5f),
                      ushort(o.z * 65535.0f + 0.5f),
                      65535);
+  if (scope_hist != nullptr && scope_sample_pixel(gid)) {
+    const uint4 sb = scope_bins4(s0);
+    atomicAdd(&scope_bins[sb.x], 1u);
+    atomicAdd(&scope_bins[256u + sb.y], 1u);
+    atomicAdd(&scope_bins[512u + sb.z], 1u);
+    atomicAdd(&scope_bins[768u + sb.w], 1u);
+  }
   if ((stage_mask & STAGE_HAL_EXTRACT) != 0ull) pc_excess = pc_hal_excess(rgb, u);
   }
   if ((stage_mask & STAGE_HAL_EXTRACT) != 0ull) {
     pc_hal_extract_blocks(pc_hal_ex, tid, tg, pc_excess, u, pc_hal_q4, pc_bloom_q4);
   }
+  if (scope_hist != nullptr) {
+    __syncthreads();
+    for (uint b = ltid; b < 1024u; b += lsize) {
+      const unsigned int v = scope_bins[b];
+      if (v != 0u) atomicAdd(&scope_hist[b], v);
+    }
+  }
 }
 
-extern "C" __global__ void fused_pointwise_pack8(const float4* src, uchar4* dst, FusedPointwiseUniforms u, const float* mask_exp, const float* mask_cb, unsigned int* audit, const float4* dng_hsm, const float4* dng_look, const float* dng_tc, const float* pc_lut, const float* pc_mask_curves, const float* pc_mask_slice, const float* pc_mask_skin, float4* pc_hal_q4, float4* pc_bloom_q4, const float* pc_mask_hal, const float* te_map, uint te_w, uint te_h, uint64_t stage_mask) {
+extern "C" __global__ void fused_pointwise_pack8(const float4* src, uchar4* dst, FusedPointwiseUniforms u, const float* mask_exp, const float* mask_cb, unsigned int* audit, const float4* dng_hsm, const float4* dng_look, const float* dng_tc, const float* pc_lut, const float* pc_mask_curves, const float* pc_mask_slice, const float* pc_mask_skin, float4* pc_hal_q4, float4* pc_bloom_q4, const float* pc_mask_hal, const float* te_map, uint te_w, uint te_h, uint64_t stage_mask, unsigned int* scope_hist) {
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
   const uint2 tid = uint2(threadIdx.x, threadIdx.y);
   const uint2 tg = uint2(blockIdx.x, blockIdx.y);
 
   __shared__ float pc_hal_ex[256];
+  // P31-1 — workgroup-local 1024-bin scope histogram: one VRAM atomic per non-empty bin per
+  // workgroup instead of one per sampled pixel, accumulated inside the same dispatch that
+  // grades and packs the final frame.
+  __shared__ unsigned int scope_bins[1024];
+  const uint ltid = tid.y * blockDim.x + tid.x;
+  const uint lsize = blockDim.x * blockDim.y;
+  if (scope_hist != nullptr) {
+    for (uint b = ltid; b < 1024u; b += lsize) scope_bins[b] = 0u;
+    __syncthreads();
+  }
   float pc_excess = 0.0f;
   if (gid.x < u.width && gid.y < u.height) {
   const uint idx = gid.y * u.width + gid.x;
@@ -1302,18 +1373,38 @@ extern "C" __global__ void fused_pointwise_pack8(const float4* src, uchar4* dst,
         stage_mask, u.mask_flags);
   if (bt_any_nan(rgb)) atomicAdd(&audit[0], 1u);
   if (bt_any_inf(rgb)) atomicAdd(&audit[1], 1u);
-  float3 o = bt_clamp(pw_colorout_oetf(rgb, bt_xyz(u.out_r0), bt_xyz(u.out_r1), bt_xyz(u.out_r2),
-                                    bt_xyz(u.out_ox0), bt_xyz(u.out_ox1), bt_xyz(u.out_ox2),
-                                    bt_xyz(u.out_ix0), bt_xyz(u.out_ix1), bt_xyz(u.out_ix2), u.transfer_mode),
-                   0.0f, 1.0f);
+  // P31-1 — the bins always use the plain (mode 0) output transform, so they share the pack's
+  // own evaluation whenever the pack applies that same transform.
+  const float3 s0 = pw_colorout_oetf(rgb, bt_xyz(u.out_r0), bt_xyz(u.out_r1), bt_xyz(u.out_r2),
+                                     bt_xyz(u.out_ox0), bt_xyz(u.out_ox1), bt_xyz(u.out_ox2),
+                                     bt_xyz(u.out_ix0), bt_xyz(u.out_ix1), bt_xyz(u.out_ix2), 0u);
+  float3 o = bt_clamp(u.transfer_mode == 0u ? s0
+          : pw_colorout_oetf(rgb, bt_xyz(u.out_r0), bt_xyz(u.out_r1), bt_xyz(u.out_r2),
+                             bt_xyz(u.out_ox0), bt_xyz(u.out_ox1), bt_xyz(u.out_ox2),
+                             bt_xyz(u.out_ix0), bt_xyz(u.out_ix1), bt_xyz(u.out_ix2), u.transfer_mode),
+                    0.0f, 1.0f);
   dst[idx] = uchar4(uchar(o.x * 255.0f + 0.5f),
                     uchar(o.y * 255.0f + 0.5f),
                     uchar(o.z * 255.0f + 0.5f),
                     255);
+  if (scope_hist != nullptr && scope_sample_pixel(gid)) {
+    const uint4 sb = scope_bins4(s0);
+    atomicAdd(&scope_bins[sb.x], 1u);
+    atomicAdd(&scope_bins[256u + sb.y], 1u);
+    atomicAdd(&scope_bins[512u + sb.z], 1u);
+    atomicAdd(&scope_bins[768u + sb.w], 1u);
+  }
   if ((stage_mask & STAGE_HAL_EXTRACT) != 0ull) pc_excess = pc_hal_excess(rgb, u);
   }
   if ((stage_mask & STAGE_HAL_EXTRACT) != 0ull) {
     pc_hal_extract_blocks(pc_hal_ex, tid, tg, pc_excess, u, pc_hal_q4, pc_bloom_q4);
+  }
+  if (scope_hist != nullptr) {
+    __syncthreads();
+    for (uint b = ltid; b < 1024u; b += lsize) {
+      const unsigned int v = scope_bins[b];
+      if (v != 0u) atomicAdd(&scope_hist[b], v);
+    }
   }
 }
 
@@ -1609,8 +1700,8 @@ extern "C" int bt_hip_launch_denoise_dual_sram_f4(
     const float4* src, float4* dst, const SpatialF32Uniforms* u, hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->width, u->height);
-  hipLaunchKernelGGL(denoise_dual_sram_f4, bt_hip_grid(u->width, u->height), bt_hip_blocks(), 0,
-                     stream, src, dst, *u);
+  hipLaunchKernelGGL(denoise_dual_sram_f4, bt_hip_grid(u->width, u->height, 32u, 16u),
+                     bt_hip_blocks(32u, 16u), 0, stream, src, dst, *u);
   return int(hipGetLastError());
 }
 
@@ -1692,7 +1783,7 @@ extern "C" int bt_hip_launch_fused_pointwise_pack16(
                      a->pc_lut, a->pc_mask_curves, a->pc_mask_slice, a->pc_mask_skin,
                      reinterpret_cast<float4*>(a->pc_hal_q4),
                      reinterpret_cast<float4*>(a->pc_bloom_q4), a->pc_mask_hal, a->te_map,
-                     a->te_w, a->te_h, a->stage_mask);
+                     a->te_w, a->te_h, a->stage_mask, a->scope_hist);
   return int(hipGetLastError());
 }
 
@@ -1708,7 +1799,7 @@ extern "C" int bt_hip_launch_fused_pointwise_pack8(
                      a->pc_lut, a->pc_mask_curves, a->pc_mask_slice, a->pc_mask_skin,
                      reinterpret_cast<float4*>(a->pc_hal_q4),
                      reinterpret_cast<float4*>(a->pc_bloom_q4), a->pc_mask_hal, a->te_map,
-                     a->te_w, a->te_h, a->stage_mask);
+                     a->te_w, a->te_h, a->stage_mask, a->scope_hist);
   return int(hipGetLastError());
 }
 
