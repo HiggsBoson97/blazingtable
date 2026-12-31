@@ -24,6 +24,7 @@ import base64
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,14 @@ FRAMEWORKS = ("Foundation", "Metal", "MetalPerformanceShaders", "MetalKit", "Cor
               "UniformTypeIdentifiers", "QuartzCore", "AppKit")
 
 API_KEY = "sk-jev-p32-harness-SECRET-91c4de"
+
+# WHY: P32-2 withholds these four uncalibrated telemetry proxies from the decisional state
+# WHY: packet: the policy already blends 0.20 * telemetry on its own, and sending them
+# WHY: anchored d1-2B against its own pixels (keeper 4.33 -> 5.26, blur 0.76 -> 0.37 on 100
+# WHY: real ARW frames once dropped).
+POISON_STATE_KEYS = ("raw_sharpness", "focus_sharpness", "mean_luma", "iso")
+KEPT_STATE_KEYS = ("frame", "thumb_w", "thumb_h", "face_count", "eyes_open",
+                   "eye_closed_confidence", "highlight_clip_pct", "shadow_clip_pct")
 
 # WHY: the ten-level cull ladder distribution measured on the template path; its expected
 # WHY: level is exactly 6.0 while decide-engine reports the integer 8 beside it.
@@ -213,6 +222,15 @@ def envelope(answers: dict, metrics: dict | None = None) -> bytes:
 
 
 def response_for(case: str) -> bytes:
+    if case == "poison":
+        answers = {"blur": {"noul": 0.06},
+                   "keeper": {"score": KEEPER_WIRE_SCORE, "confidence": 0.87,
+                              "probabilities": {str(level): value
+                                                for level, value in enumerate(KEEPER_EV_PROBS)}},
+                   "underexposed": {"noul": 0.12},
+                   "highlights_clipped": {"noul": 0.04},
+                   "noisy": {"noul": 0.09}}
+        return envelope(answers, {"multimodal": True, "total_ms": 42.5})
     if case == "vision":
         return envelope(keeper_base_answers(), {"multimodal": True, "total_ms": 42.5})
     if case == "blind":
@@ -347,6 +365,16 @@ def test_source_contract() -> None:
           "expected_level" in cpp and "0.98" in cpp and "1.02" in cpp)
     check("worker_reports_expected_level", "def expected_level(" in worker)
     check("makefile_wires_p32_suite", "tests/test_p32_jev_assets_multimodal.py" in makefile)
+
+    for name, path in (("cli", ROOT / "src/cli/main.mm"),
+                       ("studio", ROOT / "src/studio/studio_handlers_core.mm")):
+        text = path.read_text(encoding="utf-8")
+        start = text.index("std::string decisional_state_json(")
+        body = text[start:text.index("return os.str();", start)]
+        leaked = [key for key in POISON_STATE_KEYS if f'\\"{key}\\"' in body]
+        missing = [key for key in KEPT_STATE_KEYS if f'\\"{key}\\"' not in body]
+        check(f"{name}_state_builder_withholds_poison_telemetry", not leaked, ",".join(leaked))
+        check(f"{name}_state_builder_keeps_pixel_cues", not missing, ",".join(missing))
 
 
 def test_assets_wire_shape(probe: Path) -> None:
@@ -635,6 +663,29 @@ def test_live() -> None:
               f"keeper_ev={['%.3f' % value for value in evs]}")
 
 
+def test_cli_state_withholds_poison_telemetry(tmp: Path) -> None:
+    """The shipped CLI's outbound jev_http body carries the clean, poison-free state."""
+    if not CLI.is_file():
+        skip("cli_clean_state_on_wire", "blazingtable binary not built")
+        return
+    frame = solid_png(tmp / "clean_state.png", 512, 341, (96, 128, 160))
+    env = base_env()
+    env.update(jev_env("poison"))
+    proc = subprocess.run([str(CLI), "cull", str(frame), "--json", "--decisional", "--fast"],
+                          capture_output=True, text=True, timeout=900, env=env)
+    check("cli_clean_state_exit0", proc.returncode == 0, (proc.stderr or proc.stdout)[-200:])
+    records = requests_for("poison")
+    check("cli_clean_state_one_post", len(records) == 1, str(len(records)))
+    if not records:
+        return
+    state = (json.loads(records[0]["body"]) or {}).get("state") or {}
+    check("cli_clean_state_poison_absent",
+          not any(key in state for key in POISON_STATE_KEYS), json.dumps(state))
+    check("cli_clean_state_keeps_pixel_cues",
+          sorted(state) == sorted(KEPT_STATE_KEYS), json.dumps(sorted(state)))
+    check("cli_clean_state_frame_bound", state.get("frame") == "frame-0", json.dumps(state))
+
+
 def main() -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     test_source_contract()
@@ -656,6 +707,8 @@ def main() -> int:
         if probe is None:
             skip("live_jev_assets_multimodal", "probe did not build")
         else:
+            with tempfile.TemporaryDirectory(prefix="bt_p32_state_") as td:
+                test_cli_state_withholds_poison_telemetry(Path(td))
             test_live()
     finally:
         server.shutdown()

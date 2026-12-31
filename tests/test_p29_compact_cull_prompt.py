@@ -58,9 +58,12 @@ REFERENCE_ITEM = {
     "clip_hi_pct": 0.001, "clip_lo_pct": 0.018, "iso": 200, "horizon_angle_deg": 0.0,
 }
 INT_FIELDS = {"thumb_w", "thumb_h", "face_count", "iso"}
-CUE_FIELDS = ("thumb_w", "thumb_h", "raw_sharpness", "focus_sharpness", "face_count",
-              "eyes_open", "eye_closed_confidence", "mean_luma", "clip_hi_pct",
-              "clip_lo_pct", "iso")
+CUE_FIELDS = ("thumb_w", "thumb_h", "face_count", "eyes_open", "eye_closed_confidence",
+              "clip_hi_pct", "clip_lo_pct")
+# WHY: P32-2 withholds the four uncalibrated telemetry proxies from the state packet: the
+# WHY: policy already blends 0.20 * telemetry, and sending them anchored the VLM against its
+# WHY: own pixels (d1-2B on 100 ARW: keeper 4.33 -> 5.26, blur 0.76 -> 0.37 once dropped).
+WITHHELD_FIELDS = ("raw_sharpness", "focus_sharpness", "mean_luma", "iso")
 
 # WHY: the verbose P21 packet measured on this exact telemetry item was 313 state chars,
 # WHY: 591 question chars, 904 prompt chars and 462.7 text tokens against 96 image tokens.
@@ -69,14 +72,19 @@ BASELINE_QUESTION_CHARS = 591
 BASELINE_PROMPT_CHARS = 904
 BASELINE_TEXT_TOKENS = 463
 BASELINE_INPUT_TOKENS = 559
-MAX_STATE_CHARS = 245
+MAX_STATE_CHARS = 165
 MAX_QUESTION_CHARS = 470
-MAX_PROMPT_CHARS = 690
-MAX_LIVE_TEXT_TOKENS = 405
+MAX_PROMPT_CHARS = 620
+MAX_LIVE_TEXT_TOKENS = 365
 MIN_TEXT_TOKEN_CUT = 0.11
 MAX_KEEPER_MEAN_DELTA = 0.6
 MIN_KEEPER_SPEARMAN = 0.85
+# WHY: the compact packet matches the verbose P21 replay on blur / exposure / highlight
+# WHY: cues; the noisy head moves on purpose because the P32-2 packet withholds iso, and the
+# WHY: unresolved-band routing still agrees frame for frame.
 MAX_NOUL_MEAN_DELTA = 0.06
+MAX_NOUL_MEAN_DELTA_BY_ID = {"blur": 0.06, "underexposed": 0.06, "highlights_clipped": 0.06,
+                             "noisy": 0.18}
 LIVE_AB_FRAMES = 6
 
 # WHY: P21 baseline record for the 32 real Sony .ARW frames the compaction was measured on
@@ -131,7 +139,8 @@ P21_BASELINE_RECORD = {
 
 # WHY: the compact end-to-end result on those same 32 frames (CLI cull --json --decisional
 # WHY: --fast against the record above) plus the paired-prompt A/B token and latency
-# WHY: numbers; these are the numbers the issue's quality bar is read against.
+# WHY: numbers; these are the numbers the issue's quality bar is read against. The P32-2
+# WHY: packet is 38 chars shorter again, so the live gate below re-measures text tokens.
 COMPACT_E2E = {
     "count": 32,
     "text_tokens_per_img": 401.1,
@@ -475,6 +484,9 @@ def test_prompt_shape() -> None:
               "builder.add_choice(" not in prompt["request_body"])
         check(f"{name}_every_cue_kept", all(field in prompt["fields"] for field in CUE_FIELDS),
               ",".join(f for f in CUE_FIELDS if f not in prompt["fields"]))
+        check(f"{name}_telemetry_poison_withheld",
+              not any(field in prompt["fields"] for field in WITHHELD_FIELDS),
+              ",".join(f for f in WITHHELD_FIELDS if f in prompt["fields"]))
         check(f"{name}_telemetry_two_decimals", prompt["precision"] == 2,
               str(prompt["precision"]))
 
@@ -739,7 +751,8 @@ def test_live_prompt_ab(studio: dict, helper: Helper) -> None:
         flips = sum(1 for verbose, compact in pairs
                     if verbose["routes"][qid]["unresolved"]
                     != compact["routes"][qid]["unresolved"])
-        check(f"live_ab_noul_drift_{qid}", drift <= MAX_NOUL_MEAN_DELTA,
+        check(f"live_ab_noul_drift_{qid}",
+              drift <= MAX_NOUL_MEAN_DELTA_BY_ID.get(qid, MAX_NOUL_MEAN_DELTA),
               f"mean|d|={drift:.3f} band_flips={flips}/{len(vn)}")
 
 

@@ -17,6 +17,63 @@ Updated at the end of every merged package. It is the one file a new agent reads
   `#94` (`bilat_l1_1x2_f4` fused LDS ring dispatch, LDS-staged `lens_radial_blur_h/sharpen_v`).
 - **Earlier package:** `integ-p30` (PR `#92`), `integ-v098` (PR `#85` + PR `#88`), `integ-p29c`,
   `integ-p29a`, `integ-p29b`, `integ-p28b`, and `issue-60`.
+- **Open package:** `issue-98` (`P32-2`, on `main @ b3b4f2a`) — clean decisional state packet.
+
+## P32-2 Clean Decisional State Packet (`issue-98`, base `main @ b3b4f2a`)
+
+- **Root cause (second one, after `#96`):** `decisional_state_json` in `src/cli/main.mm` and
+  `src/studio/studio_handlers_core.mm` sent `raw_sharpness`, `focus_sharpness`, `mean_luma` and
+  `iso` to the decisional VLM. Those are uncalibrated telemetry proxies the model cannot verify
+  against its own pixels, and `cull_policy.cpp` already blends `0.20 * telemetry`, so sending them
+  double-counted telemetry and anchored `d1-2B@catherine` against the frame it was looking at. A
+  leave-one-in ablation on the 100-ARW burst put the whole skew on those four fields
+  (`ONLY_FRAME_ID` keeper `6.99` on `_DSC0502.ARW` vs `ALL_FIELDS` `4.46`).
+- **Fix:** both callers now emit the identical clean packet — `frame`, `thumb_w`, `thumb_h`,
+  `face_count`, `eyes_open`, `eye_closed_confidence`, `highlight_clip_pct`,
+  `shadow_clip_pct` (`157` state chars, was `195`; `356` live text tokens, was `401`).
+  `cull_policy.cpp` thresholds, the local M4 `hs-decide-1-flash` Q8 default,
+  `decide-engine.service` and the model catalog are untouched.
+- **Measured A/B, read-only `bench/corpus/sony-a7ii-random-100` (100 real `.ARW`, `--decisional
+  --fast --json`, `0` errors, `100/100` frames answered, `multimodal=true`):**
+  - `d1-2B@catherine` (`jev_http`):
+
+    | state | blur | under | noisy | keeper | `decision_score_100` | `policy_summary` | wall |
+    |---|---|---|---|---|---|---|---|
+    | before (all fields) | `0.762` | `0.508` | `0.630` | `4.326` | `1.152` (max `26.71`) | `0/77/23`, `unres 77` | `60.3 s` |
+    | `strip_4` (shipped) | `0.369` | `0.297` | `0.270` | `5.255` | `22.630` (max `68.59`) | `9/82/9`, `unres 71` | `55.5 s` |
+    | `frame_thumb` (not taken) | `0.335` | `0.311` | `0.314` | `5.412` | `24.805` (max `69.61`) | `8/84/8`, `unres 68` | `55.5 s` |
+  - local M4 `hs-decide-1-flash` Q8:
+
+    | state | blur | under | noisy | keeper | `decision_score_100` | `policy_summary` | wall |
+    |---|---|---|---|---|---|---|---|
+    | before (all fields) | `0.279` | `0.376` | `0.288` | `5.699` | `24.236` (max `43.36`) | `0/98/2`, `unres 70` | `30.6 s` |
+    | `strip_4` (shipped) | `0.244` | `0.331` | `0.106` | `5.875` | `30.010` (max `49.56`) | `0/99/1`, `unres 53` | `27.7 s` |
+    | `frame_thumb` (not taken) | `0.264` | `0.315` | `0.112` | `5.833` | `29.411` (max `49.22`) | `0/97/3`, `unres 47` | `27.6 s` |
+  - `strip_4` is taken because it removes exactly the four ablation-proven poison fields and keeps
+    the face / eye / clipping cues the policy mirrors itself; `frame_thumb` sits at parity on the
+    remote oracle (`9` vs `8` picks, keeper `5.255` vs `5.412`, `unres 71` vs `68`) while dropping
+    those cues.
+  - Spearman rho vs ground-truth telemetry (before → after): `d1-2B` blur`~``-focus` `+0.597` →
+    `+0.106`, under`~``-luma` `+0.504` → `+0.490`, hiclip`~``clip_hi` `-0.387` → `-0.372`,
+    noisy`~``iso` `+0.471` → `-0.103`; local blur`~``-focus` `-0.025` → `+0.040`, under`~``-luma`
+    `+0.704` → `+0.608`, hiclip`~``clip_hi` `+0.172` → `+0.227`, noisy`~``iso` `+0.204` → `+0.177`.
+    The pre-fix high blur/iso correlations were the anchoring artifact (the model echoing the
+    numbers it was handed); post-fix the answers track pixels and the exposure head still tracks
+    `mean_luma` at `+0.49/+0.61`.
+  - Local Q8 `picks=0` stays `0` under every state variant (`all`, `strip_4`, `frame_thumb`,
+    frame-id only): its keeper spread is `5.06..6.49` and its composite tops out at `57.1` against
+    the moderate `pick_min = 58`, so it is a keeper-scale calibration gap, not a state defect —
+    thresholds stay untouched.
+- **Tests (`0` failures):** `tests/test_p29_compact_cull_prompt.py` (64 passed live with the local
+  Q8 helper, weights + corpus) pins the eight kept cues, the four withheld fields, the tighter
+  budgets (`state <= 165` chars, `prompt <= 620` chars, `356 <= 365` live text tokens) and a
+  documented `noisy` drift allowance (`0.123`, `0/6` band flips); `tests/test_p29b_cli_decision_backend.py`
+  (`78` passed offline, `82` live) requires the wire state to carry the frame box and the kept cues
+  and to withhold the four fields; `tests/test_p32_jev_assets_multimodal.py` (`73` passed offline,
+  `88` live with `multimodal=true`, black `under 0.975` > white `0.128`) adds the source-contract
+  check on both state builders plus a shipped-CLI outbound `jev_http` state regression.
+  `tests/test_p28_decision_backend.py` `325` passed, `scripts/check_repo_parity.py` `failures=0`,
+  `make forbidden-libs` `0` forbidden libraries on the CLI and the app bundle.
 
 ## P32-1 Jev `"assets"` Wire Format, Blind-Answer Guard & Keeper EV (`issue-96`)
 
