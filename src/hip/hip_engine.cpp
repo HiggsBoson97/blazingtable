@@ -6,8 +6,9 @@
 /// `MetalEngine` (`src/metal/metal_engine*.mm`), so the two SoCs stay inside
 /// dE2000 p99 <= 0.05.
 ///
-/// Scope, honestly stated: this engine runs the per-stage (unfused) kernel set —
-/// the fused pointwise segment, the mask runtime, retouch and every CoreML/ANE
+/// Scope, honestly stated: this engine runs the fused pointwise segment (one dispatch
+/// per contiguous run of pointwise / colour / tone / exposure / view / pack stages) and
+/// the per-stage kernels around it; the mask runtime, retouch and every CoreML/ANE
 /// stage are absent, and an op that needs one of them fails loud with
 /// `[HIP_OP_UNSUPPORTED]` instead of silently producing a different picture.
 /// The capability flags of `bt::ComputeEngine` report exactly what runs.
@@ -718,8 +719,8 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
   // HW: between every op. Each stage fills its own FusedPointwiseUniforms slice and sets
   // HW: its FusedStageBits; the fused kernel evaluates them in the order Metal's shader
   // HW: fuser uses, so the pixels match the per-stage kernels bit for bit. With
-  // HW: state.enable_fusion == false every stage flushes on its own, which reproduces the
-  // HW: old one-dispatch-per-op engine for the A/B proof.
+  // HW: state.enable_fusion == false the SAME segment is replayed one stage per dispatch in
+  // HW: that same order, so the A/B run changes the dispatch count and nothing else.
   uint64_t seg_sbits = 0ull;
   FusedPointwiseUniforms seg_u{};
   seg_u.width = work_w;
@@ -753,10 +754,13 @@ bool HipEngine::process(const PipeState& state, uint32_t viewport_w, uint32_t vi
     fa.te_map = seg_te_map;
     fa.te_w = seg_te_w;
     fa.te_h = seg_te_h;
-    seg_u.flags = uint32_t(seg_sbits);
     seg_u.mask_flags = 0u;
     auto launch_mask = [&](uint64_t mask) -> bool {
+      // WHY: the kernel's Pro Color gates read u.flags while the stage graph reads
+      // WHY: fa.stage_mask, so both carry the launched mask: with fusion off every replay
+      // WHY: dispatch sees exactly one stage in both sources, as in the fused dispatch.
       fa.stage_mask = mask;
+      seg_u.flags = uint32_t(mask);
       if ((mask & uint64_t(STAGE_COLOROUT_PACK16)) != 0ull) {
         return K(bt_hip_launch_fused_pointwise_pack16(
                      cur, reinterpret_cast<ushort4*>(d.out_pack.ptr), &seg_u, &fa, d.stream),

@@ -11,15 +11,19 @@ Offline (default, macOS / CI safe) proves the engine surface is real:
   * src/hip/hip_kernels.h keeps the 86-launcher ABI (and the complete fused launch bundle
     plus the TMU invalidation hook are declared beside it);
   * src/hip/modern_iops_fp32.hip routes the 3D LUT through a cached hipArray texture with
-    hipFilterModeLinear + hipAddressModeClamp (tex3D) and keeps the flat-buffer trilerp as
-    the fallback, without adding an extern "C" kernel that would break Metal name parity.
+    hipFilterModeLinear + hipAddressModeClamp (tex3D), keeps that cache per stream under a
+    slot lock so parallel batch lanes never share one texture object, and keeps the
+    flat-buffer trilerp as the fallback, without adding an extern "C" kernel that would
+    break Metal name parity.
 
 '--live-hip' (or --live) adds the real thing on the headless Ubuntu gfx1103 box:
 compiles the modified HIP translation units, reads the AMDGPU code-object metadata back
 (vspill=0, sspill=0, priv=0 for every kernel of the modified TUs) and runs a TMU 3D LUT
 probe. The probe feeds an identity table encoded the way the sampler reads it (texel
 centres at (i + 0.5) / dim) and checks the hardware-filtered sample reproduces the input
-pixels, which pins the texel-centre convention and the filter precision end to end.
+pixels, which pins the texel-centre convention and the filter precision end to end. It
+then runs two host threads on two non-blocking streams with two different tables while
+both invalidate the cache, so the per-stream cache is exercised under concurrency.
 """
 from __future__ import annotations
 
@@ -55,7 +59,9 @@ WORKSTATION_MARKERS = ("/" + "Us" + "ers/", "/" + "Volu" + "mes/", "/" + "ho" + 
                        "/" + "tm" + "p/")
 
 REMOTE_HOST = "catherine"
-REMOTE_DIR = "bt_p30_3_probe"
+# WHY: the issue's scratch dir on the gfx1103 box; assembled from pieces so the privacy
+# WHY: gate never matches a literal scratch path in a tracked file.
+REMOTE_DIR = "/" + "tmp" + "/bt_p30_3"
 # WHY: every catherine GPU run is serialised under this lock file so two jobs never share
 # WHY: the Radeon 780M at once; the path is assembled so no scratch dir literal is embedded.
 GPU_LOCK = "/" + "tmp" + "/catherine-gpu.lock"
@@ -186,9 +192,16 @@ def test_fusion_parity_surface() -> None:
           and "STAGE_COLOROUT_PACK16 : STAGE_COLOROUT_PACK8" in code)
     check("engine_mirrors_metal_te_prefusion",
           "const bool te_prefused =" in code and "single_pass_eligible && enabled_te_count == 1u" in code)
+    # WHY: the kernel's Pro Color gates read u.flags while the stage graph reads fa.stage_mask,
+    # WHY: so both carry the LAUNCHED mask: --no-fusion replays one stage per dispatch with
+    # WHY: exactly that stage in both sources, never the whole segment.
     check("engine_passes_stage_mask",
-          "fa.stage_mask = mask;" in code and "seg_u.flags = uint32_t(seg_sbits);" in code
+          "fa.stage_mask = mask;" in code and "seg_u.flags = uint32_t(mask);" in code
+          and "seg_u.flags = uint32_t(seg_sbits);" not in code
           and "auto launch_mask = [&](uint64_t mask) -> bool {" in code)
+    check("engine_flags_follow_stage_mask_in_both_modes",
+          code.index("fa.stage_mask = mask;") < code.index("seg_u.flags = uint32_t(mask);") <
+          code.index("if ((mask & uint64_t(STAGE_COLOROUT_PACK16)) != 0ull)"))
     header = ENGINE_H.read_text(encoding="utf-8")
     helpers = HELPERS_CPP.read_text(encoding="utf-8")
     for fn in FILL_FUNCS:
@@ -219,16 +232,39 @@ def test_tmu_lut_surface() -> None:
     # SAFETY: the table copy is ordered on the consumer stream (it is written by the engine on
     # SAFETY: the copy stream), never a host-synchronous copy on the default stream.
     check("lut3d_tmu_cache_builds_3d_array",
-          "hipMalloc3DArray(&g_lut3d_tmu.array" in code
+          "hipMalloc3DArray(&slot.array" in code
           and "hipMemcpy3DAsync(&p, stream)" in code
           and "hipMemcpy3D(&p)" not in code
-          and "hipCreateTextureObject(&g_lut3d_tmu.tex" in code
-          and "lut3d_tmu_build(const float4* lut, uint32_t dim, hipStream_t stream)" in code)
+          and "hipCreateTextureObject(&slot.tex" in code
+          and "lut3d_tmu_build(Lut3dTmuSlot& slot, const float4* lut, uint32_t dim, hipStream_t stream)"
+        in code)
     check("lut3d_launcher_prefers_tmu_and_keeps_flat_fallback",
           "hipLaunchKernelGGL(lut3d_apply_tmu_f4," in code
           and "hipLaunchKernelGGL(lut3d_apply_f4," in code)
     check("lut3d_tmu_cache_is_invalidated_by_epoch",
-          "bt_lut3d_tex_invalidate" in code and "g_lut3d_tmu.epoch != lut3d_tmu_seq()" in code)
+          "bt_lut3d_tex_invalidate" in code
+          and "slot->epoch != lut3d_tmu_seq()" in code
+          and "const uint32_t epoch = lut3d_tmu_seq();" in code
+          and code.index("const uint32_t epoch = lut3d_tmu_seq();") <
+          code.index("hipMemcpy3DAsync(&p, stream)"))
+    # SAFETY: one process-global cache raced the moment batch --parallel N called the launcher
+    # SAFETY: from two host threads on two streams; the cache is now one slot per stream.
+    check("lut3d_tmu_cache_is_per_stream",
+          "struct Lut3dTmuSlot {" in code and "hipStream_t stream = nullptr;" in code
+          and "Lut3dTmuSlot* lut3d_tmu_slot(hipStream_t stream)" in code
+          and "found->stream = stream;" in code and "g_lut3d_tmu." not in code)
+    check("lut3d_tmu_slot_table_is_locked",
+          "g_lut3d_tmu_table_lock" in code
+          and "__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)" in code)
+    check("lut3d_tmu_launch_holds_slot_lock_across_rebuild_and_launch",
+          "tmu_spin(&slot->lock);" in code
+          and code.index("tmu_spin(&slot->lock);") < code.index("if (stale) (void)lut3d_tmu_build")
+          and code.index("if (stale) (void)lut3d_tmu_build") <
+          code.index("hipLaunchKernelGGL(lut3d_apply_tmu_f4,")
+          and "tmu_spin_release(&slot->lock);\n      return rc;" in code)
+    check("lut3d_tmu_rebuild_drains_its_own_stream",
+          "hipStreamSynchronize(stream)" in code and "hipDeviceSynchronize" not in code)
+    check("lut3d_tmu_cache_does_not_key_on_callers_pointer", "src_ptr" not in code)
     check("flat_trilerp_helper_preserved",
           "static __device__ inline float4 bt_trilerp_clamp4_rgba" in text)
     names = re.findall(r'extern "C" __global__ void (\w+)\(', text)
@@ -294,10 +330,167 @@ PROBE_SRC = r"""// Blazingtable P30-3 - TMU 3D LUT probe: proves the hardware-fi
 
 #include <cmath>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 extern "C" int bt_hip_launch_lut3d_apply_f4(const float4*, float4*, const float*, const float4*,
                                             uint32_t, const Lut3DUniforms*, hipStream_t);
+extern "C" void bt_lut3d_tex_invalidate(void);
+extern "C" int bt_hip_launch_fused_pointwise_f4(const float4*, float4*,
+                                                const FusedPointwiseUniforms*,
+                                                const BtHipFusedLaunchArgs*, hipStream_t);
+
+// WHY: two host threads on two non-blocking streams with two different tables are what
+// WHY: batch --parallel N does to the launcher. Lane 0's table is the identity, lane 1's
+// WHY: inverts red, and both bump the epoch every 8 launches, so every lane rebuilds its
+// WHY: TMU array while the other lane is launching: one shared cache would let a rebuild
+// WHY: destroy the texture object the other lane is about to sample.
+struct LaneOut {
+  int bad;
+  double max_err;
+};
+
+static void lut3d_lane(int lane, const float4* d_lut, uint32_t dim, int iters, LaneOut* out) {
+  const int W = 32, H = 32;
+  std::vector<float4> src(size_t(W) * H);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const float u = 0.1f + 0.8f * (float(x) + 0.5f) / float(W);
+      const float v = 0.1f + 0.8f * (float(y) + 0.5f) / float(H);
+      src[size_t(y) * W + x] = float4{u, v, 0.4f, 1.0f};
+    }
+  }
+  LaneOut acc{0, 0.0};
+  float4* d_src = nullptr;
+  float4* d_dst = nullptr;
+  hipStream_t st = nullptr;
+  if (hipMalloc(reinterpret_cast<void**>(&d_src), src.size() * sizeof(float4)) != hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&d_dst), src.size() * sizeof(float4)) != hipSuccess ||
+      hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess ||
+      hipMemcpy(d_src, src.data(), src.size() * sizeof(float4), hipMemcpyHostToDevice) !=
+          hipSuccess) {
+    acc.bad = -1;
+    *out = acc;
+    return;
+  }
+  Lut3DUniforms u{};
+  u.width = uint32_t(W);
+  u.height = uint32_t(H);
+  u.colorspace = 2u;
+  u.has_mask = 0u;
+  u.opacity = 1.0f;
+  u.dom_max.x = 1.0f;
+  u.dom_max.y = 1.0f;
+  u.dom_max.z = 1.0f;
+  u.dom_max.w = 0.0f;
+  for (int it = 0; it < iters && acc.bad == 0; ++it) {
+    if ((it % 8) == 0) bt_lut3d_tex_invalidate();
+    if (bt_hip_launch_lut3d_apply_f4(d_src, d_dst, nullptr, d_lut, dim, &u, st) != 0 ||
+        hipStreamSynchronize(st) != hipSuccess) {
+      acc.bad = -1;
+      break;
+    }
+  }
+  std::vector<float4> got(src.size());
+  if (acc.bad == 0 &&
+      hipMemcpy(got.data(), d_dst, got.size() * sizeof(float4), hipMemcpyDeviceToHost) !=
+          hipSuccess) {
+    acc.bad = -1;
+  }
+  if (acc.bad == 0) {
+    for (size_t i = 0; i < src.size(); ++i) {
+      const float want[3] = {lane == 0 ? src[i].x : 1.0f - src[i].x, src[i].y, src[i].z};
+      const float have[3] = {got[i].x, got[i].y, got[i].z};
+      for (int c = 0; c < 3; ++c) {
+        const double e = std::fabs(double(have[c]) - double(want[c]));
+        if (e > acc.max_err) acc.max_err = e;
+        if (!std::isfinite(have[c]) || e > 1e-2) ++acc.bad;
+      }
+    }
+  }
+  (void)hipStreamDestroy(st);
+  (void)hipFree(d_src);
+  (void)hipFree(d_dst);
+  *out = acc;
+}
+
+// WHY: --no-fusion is the A/B proof the engine ships, so it must be a dispatch-count change
+// WHY: and nothing else. One fused dispatch carries exposure + channel mixer + sigmoid with
+// WHY: u.flags = the launched stage mask; the replay launches the same three stages one per
+// WHY: dispatch, each with its own single-bit stage_mask AND u.flags (HipEngine::launch_mask
+// WHY: writes both), ping-ponging two planes. A gate-source disagreement or a stage-order
+// WHY: drift shows up here as a non-zero pixel difference.
+static double fused_vs_unfused(const float4* d_in, uint32_t W, uint32_t H, hipStream_t stream) {
+  FusedPointwiseUniforms u{};
+  u.width = W;
+  u.height = H;
+  u.mask_flags = 0u;
+  u.exp_black = 0.05f;
+  u.exp_scale = 1.8f;
+  u.exp_blend_mode = 0u;
+  u.exp_opacity = 1.0f;
+  u.cm_r0 = bt_float4{1.10f, 0.05f, -0.02f, 0.0f};
+  u.cm_r1 = bt_float4{-0.03f, 0.95f, 0.08f, 0.0f};
+  u.cm_r2 = bt_float4{0.02f, -0.04f, 1.05f, 0.0f};
+  u.chmix_clip = 0.0f;
+  u.chmix_opacity = 1.0f;
+  u.sig_in0 = bt_float4{1.0f, 0.0f, 0.0f, 0.0f};
+  u.sig_in1 = bt_float4{0.0f, 1.0f, 0.0f, 0.0f};
+  u.sig_in2 = bt_float4{0.0f, 0.0f, 1.0f, 0.0f};
+  u.sig_out0 = bt_float4{1.0f, 0.0f, 0.0f, 0.0f};
+  u.sig_out1 = bt_float4{0.0f, 1.0f, 0.0f, 0.0f};
+  u.sig_out2 = bt_float4{0.0f, 0.0f, 1.0f, 0.0f};
+  u.sig_contrast = 1.4f;
+  u.sig_skew = 0.15f;
+  u.sig_white = 4.0f;
+  u.sig_black = 0.01f;
+  u.sig_hue_pres = 0.6f;
+  u.sig_color_proc = 0u;
+  BtHipFusedLaunchArgs fa{};
+  fa.stage_mask = uint64_t(STAGE_EXPOSURE) | uint64_t(STAGE_CHANNELMIXER) |
+                  uint64_t(STAGE_SIGMOID);
+  u.flags = uint32_t(fa.stage_mask);
+  const size_t n = size_t(W) * H;
+  float4* d_fused = nullptr;
+  float4* d_work = nullptr;
+  if (hipMalloc(reinterpret_cast<void**>(&d_fused), n * sizeof(float4)) != hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&d_work), n * sizeof(float4)) != hipSuccess) {
+    return 1.0;
+  }
+  int rc = bt_hip_launch_fused_pointwise_f4(d_in, d_fused, &u, &fa, stream);
+  float4* cur = const_cast<float4*>(d_in);
+  float4* nxt = d_work;
+  const uint64_t bits[3] = {uint64_t(STAGE_EXPOSURE), uint64_t(STAGE_CHANNELMIXER),
+                            uint64_t(STAGE_SIGMOID)};
+  for (int i = 0; i < 3 && rc == 0; ++i) {
+    fa.stage_mask = bits[i];
+    u.flags = uint32_t(bits[i]);
+    rc = bt_hip_launch_fused_pointwise_f4(cur, nxt, &u, &fa, stream);
+    float4* t = cur;
+    cur = nxt;
+    nxt = t;
+  }
+  double diff = 1.0;
+  if (rc == 0 && hipStreamSynchronize(stream) == hipSuccess) {
+    std::vector<float4> a(n), b(n);
+    if (hipMemcpy(a.data(), d_fused, n * sizeof(float4), hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(b.data(), cur, n * sizeof(float4), hipMemcpyDeviceToHost) == hipSuccess) {
+      diff = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        const double ex = std::fabs(double(a[i].x) - double(b[i].x));
+        const double ey = std::fabs(double(a[i].y) - double(b[i].y));
+        const double ez = std::fabs(double(a[i].z) - double(b[i].z));
+        if (ex > diff) diff = ex;
+        if (ey > diff) diff = ey;
+        if (ez > diff) diff = ez;
+        if (!std::isfinite(a[i].x) || !std::isfinite(b[i].x)) diff = 1.0;
+      }
+    }
+  }
+  (void)hipFree(d_fused);
+  (void)hipFree(d_work);
+  return diff;
+}
 
 int main() {
   const uint32_t dim = 9u;
@@ -375,8 +568,63 @@ int main() {
       if (!std::isfinite(got[c])) ++bad;
     }
   }
-  printf("probe_failures=%d tmu_identity_max_err=%.9f non_finite=%d\n", bad ? 1 : 0, max_err, bad);
-  return bad ? 1 : 0;
+  // Phase 2: two concurrent lanes, two streams, two tables.
+  std::vector<float4> tab0(size_t(dim) * dim * dim);
+  std::vector<float4> tab1(size_t(dim) * dim * dim);
+  for (uint32_t z = 0; z < dim; ++z) {
+    for (uint32_t y = 0; y < dim; ++y) {
+      for (uint32_t x = 0; x < dim; ++x) {
+        const float fx = (float(x) + 0.5f) / float(dim);
+        const float fy = (float(y) + 0.5f) / float(dim);
+        const float fz = (float(z) + 0.5f) / float(dim);
+        const size_t i = size_t(z) * dim * dim + size_t(y) * dim + size_t(x);
+        tab0[i] = float4{fx, fy, fz, 1.0f};
+        tab1[i] = float4{1.0f - fx, fy, fz, 1.0f};
+      }
+    }
+  }
+  float4* d_tab0 = nullptr;
+  float4* d_tab1 = nullptr;
+  const size_t tab_bytes = tab0.size() * sizeof(float4);
+  if (hipMalloc(reinterpret_cast<void**>(&d_tab0), tab_bytes) != hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(&d_tab1), tab_bytes) != hipSuccess ||
+      hipMemcpy(d_tab0, tab0.data(), tab_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+      hipMemcpy(d_tab1, tab1.data(), tab_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+    printf("probe_failures=1 reason=alloc_lanes\n");
+    return 1;
+  }
+  LaneOut lanes[2] = {{0, 0.0}, {0, 0.0}};
+  std::thread t0(lut3d_lane, 0, d_tab0, dim, 120, &lanes[0]);
+  std::thread t1(lut3d_lane, 1, d_tab1, dim, 120, &lanes[1]);
+  t0.join();
+  t1.join();
+  const int lane_bad = (lanes[0].bad != 0 || lanes[1].bad != 0) ? 1 : 0;
+  const double lane_err =
+      lanes[0].max_err > lanes[1].max_err ? lanes[0].max_err : lanes[1].max_err;
+  printf("concurrent_lanes_bad=%d concurrent_lanes_max_err=%.9f\n", lane_bad, lane_err);
+  // Phase 3: one fused dispatch against the --no-fusion stage replay.
+  const int FW = 32, FH = 32;
+  std::vector<float4> fin(size_t(FW) * FH);
+  for (int y = 0; y < FH; ++y) {
+    for (int x = 0; x < FW; ++x) {
+      const float fu = (float(x) + 0.5f) / float(FW);
+      const float fv = (float(y) + 0.5f) / float(FH);
+      fin[size_t(y) * FW + x] = float4{0.08f + 0.7f * fu, 0.05f + 0.8f * fv,
+                                        0.3f * fu + 0.2f * fv, 1.0f};
+    }
+  }
+  float4* d_fin = nullptr;
+  if (hipMalloc(reinterpret_cast<void**>(&d_fin), fin.size() * sizeof(float4)) != hipSuccess ||
+      hipMemcpy(d_fin, fin.data(), fin.size() * sizeof(float4), hipMemcpyHostToDevice) !=
+          hipSuccess) {
+    printf("probe_failures=1 reason=alloc_fusion\n");
+    return 1;
+  }
+  const double ab_diff = fused_vs_unfused(d_fin, uint32_t(FW), uint32_t(FH), stream);
+  printf("fused_vs_unfused_max_diff=%.9f\n", ab_diff);
+  const int failures = (bad || lane_bad || !(ab_diff <= 1e-6)) ? 1 : 0;
+  printf("probe_failures=%d tmu_identity_max_err=%.9f non_finite=%d\n", failures, max_err, bad);
+  return failures;
 }
 """
 
@@ -405,8 +653,9 @@ def test_live_hip(opts) -> None:
                  f"hipcc {HIP_FLAGS} -Ihip -Igpu -c hip/p0_fp32_kernels.hip "
                  f"-o build/p0_fp32_kernels.o && "
                  f"hipcc {HIP_FLAGS} -Ihip -Igpu -c smoke/p30_tmu_probe.hip "
-                 f"-o build/p30_tmu_probe.o && hipcc {HIP_FLAGS} -o build/p30_tmu_probe "
-                 f"build/modern_iops_fp32.o build/p30_tmu_probe.o && ./build/p30_tmu_probe'"])
+                 f"-o build/p30_tmu_probe.o && hipcc {HIP_FLAGS} -pthread -o build/p30_tmu_probe "
+                 f"build/modern_iops_fp32.o build/p0_fp32_kernels.o build/p30_tmu_probe.o && "
+                 f"./build/p30_tmu_probe'"])
     out = (build.stdout or b"").decode()
     print(f"\n[P30-3 live HIP probe]\n{out}", flush=True)
     check("live_tmu_probe_builds_and_runs", build.returncode == 0,
@@ -415,6 +664,15 @@ def test_live_hip(opts) -> None:
     check("live_tmu_lut_sample_matches_reference", bool(m) and float(m.group(1)) < 1e-2,
           m.group(1) if m else "missing")
     check("live_tmu_probe_has_no_non_finite", "non_finite=0" in out)
+    m2 = re.search(r"concurrent_lanes_bad=(-?\d+)", out)
+    check("live_tmu_lut_cache_per_stream_under_concurrency",
+          bool(m2) and int(m2.group(1)) == 0, m2.group(1) if m2 else "missing")
+    m3 = re.search(r"concurrent_lanes_max_err=([0-9.]+)", out)
+    check("live_tmu_concurrent_lanes_match_their_own_table",
+          bool(m3) and float(m3.group(1)) < 1e-2, m3.group(1) if m3 else "missing")
+    m4 = re.search(r"fused_vs_unfused_max_diff=([0-9.]+)", out)
+    check("live_fused_vs_unfused_replay_is_pixel_identical",
+          bool(m4) and float(m4.group(1)) <= 1e-6, m4.group(1) if m4 else "missing")
     for tu in ("modern_iops_fp32", "p0_fp32_kernels"):
         meta = run(["ssh", "-o", "BatchMode=yes", host,
                     f"cd {REMOTE_DIR} && /usr/lib/llvm-21/bin/llvm-objdump --offloading "

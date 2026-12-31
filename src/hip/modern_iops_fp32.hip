@@ -973,59 +973,94 @@ extern "C" int bt_hip_launch_hazeremoval_f4(
 }
 
 namespace {
-// P30-3 — one cached TMU table per device table identity. The engine re-uploads d.lut when
-// a different .cube arrives, so the cache is keyed on (device pointer, edge dimension) and
-// invalidated explicitly by bt_lut3d_tex_invalidate() (called by the engine whenever it
-// replaces the table). The TU may only include pointwise_math.hip.h, so this is plain
-// host state plus a compiler atomic sequence counter rather than std containers.
-struct Lut3dTmuCache {
+// P30-3 — the TMU table cache is keyed per STREAM, like the bilat mid plane below:
+// HipEngine owns one non-blocking stream per engine and `batch --parallel N` calls this
+// launcher from N host threads at once, so one process-global cache would let a lane
+// destroy the texture object another lane is about to sample. Nodes are never moved or
+// freed (intrusive heap list under an atomic spin lock, no std containers because this TU
+// may only include pointwise_math.hip.h), so a slot handed out under the table lock stays
+// valid after it is dropped and there is no fixed stream cap.
+struct Lut3dTmuSlot {
+  hipStream_t stream = nullptr;
   hipArray_t array = nullptr;
   hipTextureObject_t tex = nullptr;
-  const void* src_ptr = nullptr;
   uint32_t dim = 0u;
   uint32_t epoch = 0u;
+  int lock = 0;
+  Lut3dTmuSlot* next = nullptr;
 };
-Lut3dTmuCache g_lut3d_tmu;
+
+Lut3dTmuSlot* g_lut3d_tmu_head = nullptr;
+int g_lut3d_tmu_table_lock = 0;
 int g_lut3d_tmu_seq_lock = 0;
 uint32_t g_lut3d_tmu_seq = 1u;
 
-uint32_t lut3d_tmu_seq() { return __atomic_load_n(&g_lut3d_tmu_seq, __ATOMIC_ACQUIRE); }
-
-void lut3d_tmu_release() {
-  if (g_lut3d_tmu.tex) {
-    (void)hipDestroyTextureObject(g_lut3d_tmu.tex);
-    g_lut3d_tmu.tex = nullptr;
+void tmu_spin(int* lock) {
+  while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) != 0) {
+    while (__atomic_load_n(lock, __ATOMIC_RELAXED) != 0) {}
   }
-  if (g_lut3d_tmu.array) {
-    (void)hipFreeArray(g_lut3d_tmu.array);
-    g_lut3d_tmu.array = nullptr;
-  }
-  g_lut3d_tmu.src_ptr = nullptr;
-  g_lut3d_tmu.dim = 0u;
 }
 
-// SAFETY: rebuilding frees the array and texture object a previously launched lut3d pass
-// SAFETY: may still be sampling, so an existing pair is released only after the device is
-// SAFETY: drained; a rebuild happens only when the table identity really changed (once per
+void tmu_spin_release(int* lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); }
+
+uint32_t lut3d_tmu_seq() { return __atomic_load_n(&g_lut3d_tmu_seq, __ATOMIC_ACQUIRE); }
+
+// SAFETY: nodes are never moved or freed, so the pointer returned under the table lock
+// SAFETY: stays valid after it is dropped, every distinct stream gets its own table, and
+// SAFETY: no destructor runs after the HIP runtime is torn down at process exit.
+Lut3dTmuSlot* lut3d_tmu_slot(hipStream_t stream) {
+  tmu_spin(&g_lut3d_tmu_table_lock);
+  Lut3dTmuSlot* found = g_lut3d_tmu_head;
+  while (found && found->stream != stream) found = found->next;
+  if (!found) {
+    found = new Lut3dTmuSlot();
+    found->stream = stream;
+    found->next = g_lut3d_tmu_head;
+    g_lut3d_tmu_head = found;
+  }
+  tmu_spin_release(&g_lut3d_tmu_table_lock);
+  return found;
+}
+
+void lut3d_tmu_release(Lut3dTmuSlot& slot) {
+  if (slot.tex) {
+    (void)hipDestroyTextureObject(slot.tex);
+    slot.tex = nullptr;
+  }
+  if (slot.array) {
+    (void)hipFreeArray(slot.array);
+    slot.array = nullptr;
+  }
+  slot.dim = 0u;
+  slot.epoch = 0u;
+}
+
+// SAFETY: rebuilding frees the array and texture object a previously launched lut3d pass on
+// SAFETY: THIS stream may still be sampling, so that stream is drained first; the caller
+// SAFETY: holds the slot lock, so no other launch on this stream can be queued while the
+// SAFETY: pair is replaced. A rebuild happens only when the table really changed (once per
 // SAFETY: .cube), never per frame.
 // SAFETY: the table copy is hipMemcpy3DAsync on the SAME stream the sampling kernel launches
 // SAFETY: on, so it is ordered behind the producer of the table (the engine uploads it on its
 // SAFETY: copy stream and orders the compute stream after that upload by event); a
 // SAFETY: host-synchronous hipMemcpy3D on the default stream could read the table before the
 // SAFETY: upload landed.
-bool lut3d_tmu_build(const float4* lut, uint32_t dim, hipStream_t stream) {
-  if (g_lut3d_tmu.tex || g_lut3d_tmu.array) {
-    (void)hipDeviceSynchronize();
-    lut3d_tmu_release();
+// SAFETY: the epoch is read BEFORE the copy, so a concurrent table replacement in another
+// SAFETY: lane can only make this slot look newer than its contents and force one rebuild,
+// SAFETY: never let a stale table hide behind the current epoch.
+bool lut3d_tmu_build(Lut3dTmuSlot& slot, const float4* lut, uint32_t dim, hipStream_t stream) {
+  if (slot.tex || slot.array) {
+    (void)hipStreamSynchronize(stream);
+    lut3d_tmu_release(slot);
   }
+  const uint32_t epoch = lut3d_tmu_seq();
   hipChannelFormatDesc desc = hipCreateChannelDesc<float4>();
   hipExtent extent;
   extent.width = size_t(dim);
   extent.height = size_t(dim);
   extent.depth = size_t(dim);
-  if (hipMalloc3DArray(&g_lut3d_tmu.array, &desc, extent, hipArrayDefault) != hipSuccess ||
-      !g_lut3d_tmu.array) {
-    g_lut3d_tmu.array = nullptr;
+  if (hipMalloc3DArray(&slot.array, &desc, extent, hipArrayDefault) != hipSuccess || !slot.array) {
+    slot.array = nullptr;
     return false;
   }
   hipMemcpy3DParms p{};
@@ -1037,15 +1072,15 @@ bool lut3d_tmu_build(const float4* lut, uint32_t dim, hipStream_t stream) {
   p.srcPtr.pitch = size_t(dim) * sizeof(float4);
   p.srcPtr.xsize = size_t(dim);
   p.srcPtr.ysize = size_t(dim);
-  p.dstArray = g_lut3d_tmu.array;
+  p.dstArray = slot.array;
   if (hipMemcpy3DAsync(&p, stream) != hipSuccess) {
-    (void)hipFreeArray(g_lut3d_tmu.array);
-    g_lut3d_tmu.array = nullptr;
+    (void)hipFreeArray(slot.array);
+    slot.array = nullptr;
     return false;
   }
   hipResourceDesc rd{};
   rd.resType = hipResourceTypeArray;
-  rd.res.array.array = g_lut3d_tmu.array;
+  rd.res.array.array = slot.array;
   hipTextureDesc td{};
   td.addressMode[0] = hipAddressModeClamp;
   td.addressMode[1] = hipAddressModeClamp;
@@ -1053,16 +1088,14 @@ bool lut3d_tmu_build(const float4* lut, uint32_t dim, hipStream_t stream) {
   td.filterMode = hipFilterModeLinear;
   td.readMode = hipReadModeElementType;
   td.normalizedCoords = 1;
-  if (hipCreateTextureObject(&g_lut3d_tmu.tex, &rd, &td, nullptr) != hipSuccess ||
-      !g_lut3d_tmu.tex) {
-    g_lut3d_tmu.tex = nullptr;
-    (void)hipFreeArray(g_lut3d_tmu.array);
-    g_lut3d_tmu.array = nullptr;
+  if (hipCreateTextureObject(&slot.tex, &rd, &td, nullptr) != hipSuccess || !slot.tex) {
+    slot.tex = nullptr;
+    (void)hipFreeArray(slot.array);
+    slot.array = nullptr;
     return false;
   }
-  g_lut3d_tmu.src_ptr = lut;
-  g_lut3d_tmu.dim = dim;
-  g_lut3d_tmu.epoch = lut3d_tmu_seq();
+  slot.dim = dim;
+  slot.epoch = epoch;
   return true;
 }
 }  // namespace
@@ -1085,18 +1118,26 @@ extern "C" int bt_hip_launch_lut3d_apply_f4(
     const Lut3DUniforms* u, hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->width, u->height);
-  // HW: P30-3 — route the 3D LUT through the texture unit when the table is bound to the
-  // HW: cached TMU array (hardware trilinear + clamp-to-edge), and keep the flat-buffer
-  // HW: trilerp as the fallback whenever the array/texture cannot be created.
+  // HW: P30-3 — route the 3D LUT through the texture unit when the table is bound to this
+  // HW: stream's cached TMU array (hardware trilinear + clamp-to-edge), and keep the flat
+  // HW: buffer trilerp as the fallback whenever the array/texture cannot be created.
+  // SAFETY: the slot lock is held across the stale check, the rebuild AND the launch, so a
+  // SAFETY: rebuild can never free the texture object this thread is about to sample; it
+  // SAFETY: serialises only launches that already share one stream, never two engines.
   if (lut && lut_dim >= 2u) {
-    const bool stale = g_lut3d_tmu.tex == nullptr || g_lut3d_tmu.src_ptr != (const void*)lut ||
-                       g_lut3d_tmu.dim != lut_dim || g_lut3d_tmu.epoch != lut3d_tmu_seq();
-    if (stale) (void)lut3d_tmu_build(lut, lut_dim, stream);
-    if (g_lut3d_tmu.tex) {
+    Lut3dTmuSlot* slot = lut3d_tmu_slot(stream);
+    tmu_spin(&slot->lock);
+    const bool stale = slot->tex == nullptr || slot->dim != lut_dim ||
+                       slot->epoch != lut3d_tmu_seq();
+    if (stale) (void)lut3d_tmu_build(*slot, lut, lut_dim, stream);
+    if (slot->tex) {
       hipLaunchKernelGGL(lut3d_apply_tmu_f4, bt_hip_grid(u->width, u->height), bt_hip_blocks(), 0,
-                         stream, src, dst, mask_buf, g_lut3d_tmu.tex, *u);
-      return int(hipGetLastError());
+                         stream, src, dst, mask_buf, slot->tex, *u);
+      const int rc = int(hipGetLastError());
+      tmu_spin_release(&slot->lock);
+      return rc;
     }
+    tmu_spin_release(&slot->lock);
   }
   hipLaunchKernelGGL(lut3d_apply_f4, bt_hip_grid(u->width, u->height), bt_hip_blocks(), 0, stream,
                      src, dst, mask_buf, lut, lut_dim, *u);
