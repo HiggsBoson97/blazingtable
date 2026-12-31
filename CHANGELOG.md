@@ -3,6 +3,51 @@
 All notable changes to Blazingtable are recorded here. Entries cover only merged pull requests, so
 every line traces to a commit on the release branch.
 
+## v0.9.9 — 2026-12-31
+
+The release wraps the 5 merged PRs since `v0.9.8` — `P30` through `P33`: cross-platform `%SOL` on
+Apple M4 Metal 4 and AMD CLI ROCm/HIP `gfx1103`, the canonical Jev wire format, and the clean
+decisional state packet.
+
+### Added and changed
+
+- **P30 — cross-platform `%SOL` optimization on M4 Metal 4 and `gfx1103` HIP** (`448e5e2`, PR #92):
+  M4 folds identity / EXIF 5-6 full-res transposes into `denoise_dual_sram_f4` and submits the
+  sensor-only command buffer before blocking CoreML ANE inference (`full_res_fused`
+  `42.57 -> 35.86 ms`, `torture` `82.19 -> 74.69 ms`, ANE overlap `serial_delta`
+  `1.3–13.98 ms`); HIP removes every `.hsaco` register spill and private segment across **87/87**
+  kernels (`TOTAL_SPILLS=0`, `priv=0 B`), adds dedicated `copy_stream` SDMA staging and a fused
+  pointwise segment (24.0 MP `t24.dng` 9-op chain `1.55×–1.82×` faster).
+- **P31 — `catherine` `gfx1103` VRAM scopes, LDS pack+scopes fusion and spatial `%SOL`**
+  (`a2e811b`, PR #95): splits the scopes histogram into VRAM + pinned host (the `84.3×`
+  coherent-host `atomicAdd` stall goes, `859.83 -> 10.20 ms`), fuses `compute_scopes_f4` into
+  `fused_pointwise_pack8/16` (`14.49 ms` vs `24.22 ms` for the pair, `diff_bins=0`), and mirrors
+  the fused `bilat` LDS ring (`78.49 -> 37.43 ms`, `2.10×`, bit-exact). On 24.0 MP `t24.dng`:
+  `bare` `418.69 -> 97.81 ms` (`4.28×`), `bilat` `3.50×`, `spatial` `2.84×`, 9-op chain `2.33×`.
+- **P32-1 — canonical Jev `"assets"` wire format, fail-loud blind-answer guard and keeper EV parity**
+  (`b3b4f2a`, PR #97): `jev_request_json` emits the typed `"assets"` map the engine, helper and
+  oracle actually read, and a response whose `engine_metrics.multimodal` is explicitly `false` for
+  an image request is rejected instead of answering blind.
+- **P32-2 — clean decisional state packet** (`a124e1a`, PR #99): strips the uncalibrated telemetry
+  anchors (`raw_sharpness`, `focus_sharpness`, `mean_luma`, `iso`) from `decisional_state_json`
+  in both callers (`356` live text tokens, `-22.9 %`); `d1-2B@catherine` reaches calibrated culling
+  (`policy_summary` `9 / 82 / 9 / 71`, was `0 / 77 / 23 / 77`), while local M4 Q8
+  `hs-decide-1-flash` stays the offline default.
+- **P33 — M4 Metal 4 fused `pack+scopes`, `catherine` `gfx1103` spatial `%SOL` and HIP
+  `toneequal` parity fix** (`22bfdca`, PR #104): the M4 fused pointwise passes accumulate the
+  1024-bin scopes histogram (`9 -> 7` preview / `5 -> 1` export dispatches, `diff_bins=0`, output
+  pixels identical); `catherine` gains packed two-plane `lens_radial` (`68.2 -> 51.9 ms`), the
+  six-plane `bilat` LDS ring (`36.4 -> 32.7 ms`) and a `float4` LDS sliding-window RCD LPF
+  (`27.3 -> 25.7 ms`); `toneequal_filter_q4_v` writes the map scalar directly, so all 6 workloads
+  hold `ΔE2000 p50=p95=p99=0.000000` between M4 Metal 4 and `catherine` `gfx1103`.
+
+### Version parity
+
+The engine version is bumped to `0.9.9` across `CMakeLists.txt`, `src/core/version.h`,
+`README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb` (the tag archive URL
+moves to `v0.9.9.tar.gz` and the `sha256` line is dropped here for the follow-up commit right after
+the `v0.9.9` tag is cut).
+
 ## v0.9.8 — 2026-12-30
 
 The release wraps the 5 merged PRs since `v0.9.7` plus the P23 stress-probe fix bundled in this

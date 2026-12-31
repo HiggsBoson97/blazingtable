@@ -4,23 +4,52 @@ Updated at the end of every merged package. It is the one file a new agent reads
 
 ## Current state
 
-- **Engine version:** `0.9.8` (`integ-p33` stacked on `main @ a124e1a` / `P32`, bundling
-  `#100`, `#101`, `#102`, and `#103` for cross-platform `%SOL` and `catherine` `gfx1103` spatial
-  + `toneequal` parity verified on Mac M4 + `catherine` `gfx1103`).
-- **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.8)` — mirrored in
+- **Engine version:** `0.9.9` (release prep on `issue-105` off `main @ 22bfdca`, bundling
+  the 5 merged PRs since `v0.9.8`: `#92` `P30`, `#95` `P31`, `#97` `P32-1`, `#99` `P32-2` and
+  `#104` `P33`).
+- **Single source of truth:** `CMakeLists.txt` `project(blazingtable VERSION 0.9.9)` — mirrored in
   `src/core/version.h`, `README.md`, `skills/blazingtable/SKILL.md` and `Formula/blazingtable.rb`.
   `scripts/check_repo_parity.py` fails `make audit` when any of them drifts.
-- **Branch/worktree for this package:** `integ-p33` (built on `main @ a124e1a`), closing `#100`
-  (M4 Metal 4 fused `pack+scopes`, removing the standalone `compute_scopes_f4` dispatch on the
-  drawable/preview path), `#101` (`catherine` `gfx1103` six-plane `bilat` LDS ring + packed two-plane
-  `lens_radial` `32×32` tile), `#102` (`catherine` `gfx1103` `float4` LDS sliding-window RCD
-  LPF + shared `|A-B|` gradients + real `~33 GB/s` copy-ceiling accounting), and `#103` (removing
-  the pre-existing HIP `toneequal_filter_q4_v` `float4` / `hipMemcpy2DAsync` de-interleave bug so
-  `8op`/`9op` hold `ΔE2000 p50=p95=p99=0.000000` across M4 Metal 4 vs `catherine` `gfx1103`).
-- **Earlier package:** `P32` (`issue-96` + `issue-98`, `main @ a124e1a`), `integ-p31` (`#93` + `#94`),
+- **Branch/worktree for this package:** `issue-105` (`v0.9.9` release prep) — version parity
+  `0.9.8 -> 0.9.9`, `CHANGELOG.md` `## v0.9.9 — 2026-12-31`, and the new `impossible/AGENTS.md`
+  living-walls index. No git tag is cut on this branch.
+- **Latest merged package:** `P33` (PR `#104`, `main @ 22bfdca`) — M4 Metal 4 fused `pack+scopes`
+  (`9 -> 7` preview / `5 -> 1` export dispatches, `diff_bins=0`), `catherine` `gfx1103` spatial
+  `%SOL` (`lens_radial` `68.2 -> 51.9 ms`, `bilat` `36.4 -> 32.7 ms`, `rcd` `27.3 -> 25.7 ms`)
+  and the `toneequal_filter_q4_v` scalar map fix (`ΔE2000 p50=p95=p99=0.000000` across all 6
+  workloads, M4 Metal 4 vs `catherine` `gfx1103`).
+- **Earlier packages:** `P32` (`issue-96` + `issue-98`, `main @ a124e1a`), `integ-p31` (PR `#95`),
   `integ-p30` (PR `#92`), `integ-v098` (PR `#85` + PR `#88`), `integ-p29c`, `integ-p29a`,
   `integ-p29b`, `integ-p28b`, and `issue-60`.
-- **Release status:** `v0.9.9` held until `integ-p33` merges so one clean release bundles `P30–P33`.
+- **Release status:** `v0.9.9` ready to tag once this release-prep PR merges; the Homebrew `sha256`
+  pin follows the tag.
+
+## v0.9.9 Release Prep (`issue-105`, base `main @ 22bfdca`)
+
+- **Version parity `0.9.8 -> 0.9.9`:** `CMakeLists.txt`, `src/core/version.h`,
+  `skills/blazingtable/SKILL.md`, `README.md` (engine-version line now summarizes `P30–P33`),
+  `Formula/blazingtable.rb` (tag archive URL moved to `v0.9.9.tar.gz`; the `sha256` line is dropped
+  here and pinned in the follow-up commit right after the `v0.9.9` tag is cut) and
+  `tests/test_p28b_b6b_linux_cli.py` (probe-compile `-DBLAZINGTABLE_VERSION` literal only, no logic
+  or tolerance touched).
+- **`CHANGELOG.md`:** prepends `## v0.9.9 — 2026-12-31`, documenting only the 5 verified merged PRs
+  since `v0.9.8` (`#92` `P30`, `#95` `P31`, `#97` `P32-1`, `#99` `P32-2`, `#104` `P33`).
+- **New `impossible/AGENTS.md` living-walls index:** one row per closed wall with its trigger
+  condition (today: `ane-full-hs-decide-1-flash.md` — re-open only when all four numbered conditions
+  hold), the rules that keep this folder to walls (append, never delete the closing measurement; a
+  wall never softens `[MODEL_NOT_INSTALLED]` exit `4`), and a pointer from the `AGENTS.md` folder
+  map. `impossible/ane-full-hs-decide-1-flash.md` is untouched.
+- **Verification:** `make build NATIVE=OFF`, `make package`, `make check-fast NATIVE=OFF` and
+  `make audit` pass (71/71 `PY_SUITES_FAST` — the full Makefile list, 66 under `tests/` plus 5
+  under `bench/` — `REPO_PARITY failures=0`, 0 forbidden libs, 0 tracked absolute paths,
+  `bench-smoke` PASS: render 47.1 ms, replay 40.8 ms, scrub p50 2.23 ms, export 5.5 ms). The
+  unpacked `dist/blazingtable-v0.9.9-macos-arm64.tar.gz` (`sha256 7ba36fa3…`) was checked in a
+  clean temp directory with an empty `HOME`: `--version` and `version` = `0.9.9`,
+  `otool -L` 0 forbidden libs on both the CLI and the app binary, 0 absolute local path strings,
+  `models verify --model hs-decide-1-flash` exit `4` `[MODEL_NOT_INSTALLED]`, synthetic 800x600 DNG
+  render exit `0` with `nan_count == 0` and `inf_count == 0`, and the render log `software` plus
+  `agent --describe` both report `0.9.9`. `git grep "0\.9\.8"` now matches only the historical
+  `CHANGELOG.md`/`session-recap.md` entries plus the v0.9.8 -> v0.9.9 transition prose.
 
 ## P33-4 HIP `toneequal_filter_q4_v` Scalar Map Parity (`issue-103`, base `main @ a124e1a`)
 

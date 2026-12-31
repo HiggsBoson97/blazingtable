@@ -567,7 +567,7 @@ BASE_DEFINES = [r'-DBT_COMPUTE_BACKEND_NAME=\"HIP\"',
                 r'-DBT_HIP_ARCH_NAME=\"gfx1103\"',
                 '-DBT_BUILD_GUI_ENABLED=0',
                 '-DBT_COREML_ENABLED=0',
-                r'-DBLAZINGTABLE_VERSION=\"0.9.8\"']
+                r'-DBLAZINGTABLE_VERSION=\"0.9.9\"']
 
 
 def ssh(host: str, cmd: str, stdin: bytes | None = None, timeout: int = 3600):

@@ -7,7 +7,7 @@ Engine, and `hs-decide-1-flash` (MLX Q8, 0 generated tokens, resident helper `to
 path is blocked — see `impossible/ane-full-hs-decide-1-flash.md`) — with zero third-party editor code, zero cheap
 fallbacks, zero legacy UI toolkits, and zero ONNX Runtime.
 
-- **Engine version:** `0.9.8` (P28-A–P29-C on top of the v0.9.7 P16–P27-A engine: pluggable `DecisionBackend` with a BYOK TypeSafe Jev transport, the AMD CLI ROCm/HIP `gfx1103` backend and cross-SoC parity, separable 25-tap bilateral, the compact `shoot.cull` prompt, zero-copy LibRaw plane + bounded SSD read-ahead, Q4 `shoot.cull` eval that keeps `Q8` the default, and the fused tiled 24 MP `bilat` pass)
+- **Engine version:** `0.9.9` (P30–P33 on top of the P28-A–P29-C engine: cross-platform `%SOL` wins on Apple M4 Metal 4 and the AMD CLI ROCm/HIP `gfx1103` backend — all 87 HIP kernels spill-free (`TOTAL_SPILLS=0`, `priv=0 B`), VRAM scopes and fused LDS `pack+scopes` on both SoCs, the fused `bilat` LDS ring plus `lens_radial` and RCD `%SOL` on `gfx1103`, the canonical Jev `"assets"` wire format with a fail-loud blind-answer guard, and the clean `decisional_state_json` packet)
 - **Target:** macOS on Apple Silicon (arm64, M1/M2/M3/M4+), Metal 4
 - **Surface:** one binary — `blazingtable` — plus the native `Blazingtable.app` darkroom
 - **Sidecar:** `.btgrade` (JSON, versioned, diffable) is the authoritative native sidecar; `--sidecar btgrade|xmp|both` adds an optional portable `.xmp` interoperability subset (rating, label, keywords, crs develop fields) that never replaces it and never encodes the op array
