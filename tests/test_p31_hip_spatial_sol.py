@@ -156,7 +156,9 @@ def test_bilat_fused_tile_dispatch() -> None:
           "constexpr int kTileH = kBilatTileH;" in kernel and
           "constexpr int kTileRows = kBilatTileRows;" in kernel,
           "the launcher must reserve the ring the kernel declares")
-    check("kernel_ring_is_dynamic_lds", "extern __shared__ float4 m_ring[];" in kernel)
+    # WHY: P33-2 superseded the float4 ring — it now stages six float planes (row
+    # WHY: ratio + raw src pixel per slot), still as dynamic LDS the launcher reserves.
+    check("kernel_ring_is_dynamic_lds", "extern __shared__ float m_dyn[];" in kernel)
     check("kernel_guards_threadgroup_shape",
           "if (int(blockDim.x) != kTileW || int(blockDim.y) != kTileH / 2) return;" in kernel)
     launch = launcher_code("bilat_l1_1x2_f4")
@@ -164,8 +166,10 @@ def test_bilat_fused_tile_dispatch() -> None:
           "uf.mode = 3u;" in launch and
           "bt_hip_grid(u->width, row_blocks * 16u, 32u, 16u)" in launch and
           "bt_hip_blocks(32u, 16u)" in launch, launch[:400])
+    # WHY: P33-2 keeps the reservation derived from the tile constants, now as the
+    # WHY: six-plane kBilatRingBytes the kernel declares.
     check("launcher_reserves_the_ring_lds",
-          "uint32_t(kBilatTileRows) * uint32_t(kBilatTileW) * uint32_t(sizeof(float4))" in launch,
+          "const uint32_t ring_bytes = uint32_t(kBilatRingBytes);" in launch,
           "ring bytes must be derived from the tile constants")
     check("launcher_row_blocks_mirror_metal",
           "row_blocks = (u->height + 1023u) / 1024u;" in launch and
@@ -195,11 +199,17 @@ def test_lens_kernels_stage_lds() -> None:
           "0.2957f" in blur and "0.2248f" in blur and "0.0037f" in blur and "0.0069f" in blur and
           "const float ys = row_y[-k] + row_y[k];" in blur and
           "if (k <= 4) yf += ys * wf[k];" in blur and "yc += ys * wc[k];" in blur)
-    check("blur_h_writes_the_same_luma_quad",
-          "tmp_luma[uint(y) * u.width + uint(x)] = float4(y0, yf, yc, 1.0f);" in blur)
+    # WHY: P33-2 trades the two luma fields the vertical pass cannot recompute (yf,
+    # WHY: yc) as tightly packed float planes (8 B/px) inside the caller's float4
+    # WHY: scratch instead of a 16 B/px quad; y0 is rec2020_y of the staged src tile.
+    check("blur_h_writes_the_same_luma_fields_packed",
+          "tmp[idx] = yf;" in blur and "tmp[plane + idx] = yc;" in blur and
+          "const uint plane = uint(w) * uint(h);" in blur)
     sharpen = kernel_code("lens_radial_sharpen_v_f4")
+    # WHY: P33-2 stages the centre luma from src over just the 5x5 range window's reach,
+    # WHY: so the y0 tile is kLensVY0Rows x kLensVY0Cols instead of the tap tiles' span.
     check("sharpen_v_stages_three_planes_in_lds",
-          "__shared__ float sh_y0[kLensVTileRows * kLensVTileCols];" in sharpen and
+          "__shared__ float sh_y0[kLensVY0Rows * kLensVY0Cols];" in sharpen and
           "__shared__ float sh_yf[kLensVTileRows * kLensVTileCols];" in sharpen and
           "__shared__ float sh_yc[kLensVTileRows * kLensVTileCols];" in sharpen and
           "if (int(blockDim.x) != kLensVBlkX || int(blockDim.y) != kLensVBlkY) return;" in sharpen)
