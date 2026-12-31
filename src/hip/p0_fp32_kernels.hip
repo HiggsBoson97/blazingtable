@@ -998,7 +998,9 @@ extern "C" __global__ void toneequal_filter_q4_h(const float* src, float* dst, T
   dst[row + gid.x] = sum / bt_max(wsum, 1e-6f);
 }
 
-extern "C" __global__ void toneequal_filter_q4_v(const float* src, float4* dst_tex, ToneEqUniforms u) {
+// WHY: the vertical pass feeds toneequal_apply_f4's flat one-float-per-texel map through
+// WHY: bt_bilerp_clamp1, so it stores lum_ev as a scalar instead of a float4 texel.
+extern "C" __global__ void toneequal_filter_q4_v(const float* src, float* dst_map, ToneEqUniforms u) {
   const uint2 gid = uint2(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y);
 
   if (gid.x >= u.map_w || gid.y >= u.map_h) return;
@@ -1016,7 +1018,7 @@ extern "C" __global__ void toneequal_filter_q4_v(const float* src, float4* dst_t
     wsum += w;
   }
   float lum_ev = bt_clamp(sum / bt_max(wsum, 1e-6f), -8.0f, 0.0f);
-  dst_tex[gid.y * u.map_w + gid.x] = float4(lum_ev, 0.0f, 0.0f, 1.0f);
+  dst_map[gid.y * u.map_w + gid.x] = lum_ev;
 }
 
 extern "C" __global__ void toneequal_apply_f4(const float4* src, float4* dst, const float* te_map, uint te_w, uint te_h, ToneEqApplyF32Uniforms u, const float* mask_buf) {
@@ -1721,11 +1723,11 @@ extern "C" int bt_hip_launch_toneequal_filter_q4_h(
 }
 
 extern "C" int bt_hip_launch_toneequal_filter_q4_v(
-    const float* src, float4* dst_tex, const ToneEqUniforms* u, hipStream_t stream) {
+    const float* src, float* dst_map, const ToneEqUniforms* u, hipStream_t stream) {
   if (!u) return int(hipErrorInvalidValue);
   BT_HIP_EMPTY_EXTENT(u->map_w, u->map_h);
   hipLaunchKernelGGL(toneequal_filter_q4_v, bt_hip_grid(u->map_w, u->map_h), bt_hip_blocks(), 0,
-                     stream, src, dst_tex, *u);
+                     stream, src, dst_map, *u);
   return int(hipGetLastError());
 }
 
