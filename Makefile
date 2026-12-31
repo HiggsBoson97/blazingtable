@@ -90,7 +90,8 @@ PY_SUITES_FAST := \
 	tests/test_p30_hip_sdma_tmu.py \
 	tests/test_p31_hip_demosaic_pack.py \
 	tests/test_p31_hip_spatial_sol.py \
-	tests/test_p32_jev_assets_multimodal.py
+	tests/test_p32_jev_assets_multimodal.py \
+	tests/test_p33_hip_spatial_parity.py
 
 PY_SUITES_AI := \
 	bench/edit_contract.py \

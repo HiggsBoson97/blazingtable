@@ -5,16 +5,20 @@ Offline (macOS / CI safe) pins the contract of this pass:
   * the 12-kernel / 12-launcher surface of src/hip/modern_iops_fp32.hip and its Metal
     name parity stay untouched, the bilat launcher ABI stays 4 params and the two lens
     launchers keep their signatures (the caller still hands them a W*H float4 scratch);
-  * lens_radial_blur_h_f4 and lens_radial_sharpen_v_f4 trade three FP32 luma fields per
-    pixel (y0, yf, yc) as tightly packed row-major float planes inside that float4
-    scratch (12 B/px of the 16 B/px the allocation gives), so the pair stops writing and
-    re-reading a constant 1.0 alpha channel;
+  * lens_radial_blur_h_f4 and lens_radial_sharpen_v_f4 trade two FP32 luma planes per
+    pixel (yf, yc) as tightly packed row-major floats inside that float4 scratch
+    (8 B/px of the 16 B/px the allocation gives), so the pair stops writing and
+    re-reading a constant 1.0 alpha channel; the vertical pass derives the centre luma
+    y0 as rec2020_y of the src tile it already stages for the 5x5 range window
+    (kLensVY0Rows x kLensVY0Cols, the window's own reach) on the same clamped samples;
   * both lens stages walk their LDS tile as (row, col) instead of a flat index that
-    divides by the non-power-of-two tile width, and keep the exact weight tables, tap
-    order and rec2020_y transform;
+    divides by the non-power-of-two tile width, keep the exact weight tables, tap order
+    and rec2020_y transform, and the vertical block tile is 32x32 (halo amplification
+    2.11 -> 1.62);
   * bilat_l1_1x2_f4 keeps the fused tiled path (pass selector 3) with the 32x16
-    threadgroup, the 28 KB LDS row ring and the two-pass plane fallback for sub-tile
-    frames;
+    threadgroup, a six-plane LDS ring (kBilatRingBytes = 43008 B: row-filter ratio and
+    raw src pixel of every slot, so the column pass reads its 26 taps from LDS) and the
+    two-pass plane fallback for sub-tile frames;
   * the pass has zero env switches and no fast-math token.
 
 '--live-hip' (ssh to the gfx1103 box, default catherine) builds the pre-change TU
@@ -30,6 +34,10 @@ HW: identity box (cw = ch = 1) the same kernel runs 24.28 ms = 31.6 GB/s, and a 
 HW: 16x16 float4 copy kernel 24.20 ms = 31.7 GB/s, matching hipMemcpyAsync D2D 30.9
 HW: GB/s on this 64-bit / 2400 MHz memory system (~38 GB/s peak). GB_s below is
 HW: reported against both: the wave-1 nominal 66.0 and the measured 31.7.
+HW: base_gbs/new_gbs count nominal 16 B/px planes (2 for the horizontal pass, 3 for the
+HW: vertical one) so both revisions stay comparable; the working tree's real traffic is
+HW: smaller: 16 B/px read + 8 B/px written for the horizontal pass, and the vertical pass
+HW: reads two 8 B/px planes instead of one 16 B/px quad.
 """
 from __future__ import annotations
 
@@ -685,9 +693,15 @@ int main() {
   std::vector<float4> host(px);
   fill_image(host, W, H);
 
-  float4 *d_src = nullptr, *d_tmp = nullptr, *d_a = nullptr, *d_b = nullptr;
-  if (hipMalloc(&d_src, px * 16) != hipSuccess || hipMalloc(&d_tmp, px * 16) != hipSuccess ||
-      hipMalloc(&d_a, px * 16) != hipSuccess || hipMalloc(&d_b, px * 16) != hipSuccess) {
+  // WHY: each kernel set gets its OWN W*H scratch plane. The horizontal pass writes a
+  // WHY: float4 quad in the baseline TU and packed FP32 planes in the working tree, so a
+  // WHY: shared plane would time one revision's vertical pass against the other
+  // WHY: revision's bytes; two planes keep base-h/base-v and new-h/new-v self-contained.
+  float4 *d_src = nullptr, *d_tmp_base = nullptr, *d_tmp_new = nullptr;
+  float4 *d_a = nullptr, *d_b = nullptr;
+  if (hipMalloc(&d_src, px * 16) != hipSuccess || hipMalloc(&d_tmp_base, px * 16) != hipSuccess ||
+      hipMalloc(&d_tmp_new, px * 16) != hipSuccess || hipMalloc(&d_a, px * 16) != hipSuccess ||
+      hipMalloc(&d_b, px * 16) != hipSuccess) {
     std::printf("P33_2 probe_failures=1 reason=alloc\n");
     return 1;
   }
@@ -703,16 +717,16 @@ int main() {
   const LocalContrastUniforms lcu = mk_bilat(uint(W), uint(H));
 
   const float t_lsh_base = time_ms(s, [&] {
-    bt_hip_launch_lens_radial_blur_h_f4_base(d_src, d_tmp, &lsu, s);
-  }, failures);
-  const float t_lsh_new = time_ms(s, [&] {
-    bt_hip_launch_lens_radial_blur_h_f4(d_src, d_tmp, &lsu, s);
+    bt_hip_launch_lens_radial_blur_h_f4_base(d_src, d_tmp_base, &lsu, s);
   }, failures);
   const float t_lsv_base = time_ms(s, [&] {
-    bt_hip_launch_lens_radial_sharpen_v_f4_base(d_src, d_tmp, d_a, &lsu, s);
+    bt_hip_launch_lens_radial_sharpen_v_f4_base(d_src, d_tmp_base, d_a, &lsu, s);
+  }, failures);
+  const float t_lsh_new = time_ms(s, [&] {
+    bt_hip_launch_lens_radial_blur_h_f4(d_src, d_tmp_new, &lsu, s);
   }, failures);
   const float t_lsv_new = time_ms(s, [&] {
-    bt_hip_launch_lens_radial_sharpen_v_f4(d_src, d_tmp, d_b, &lsu, s);
+    bt_hip_launch_lens_radial_sharpen_v_f4(d_src, d_tmp_new, d_b, &lsu, s);
   }, failures);
   const float t_bil_base = time_ms(s, [&] {
     bt_hip_launch_bilat_l1_1x2_f4_base(d_src, d_a, &lcu, s);
@@ -730,7 +744,8 @@ int main() {
               t_bil_base, t_bil_new, 2.0 * plane * 1e3 / t_bil_base,
               2.0 * plane * 1e3 / t_bil_new);
   (void)hipStreamSynchronize(s);
-  (void)hipFree(d_tmp);
+  (void)hipFree(d_tmp_base);
+  (void)hipFree(d_tmp_new);
   (void)hipFree(d_a);
   (void)hipFree(d_b);
 
