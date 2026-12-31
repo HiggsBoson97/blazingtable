@@ -13,12 +13,33 @@ Updated at the end of every merged package. It is the one file a new agent reads
 - **Branch/worktree for this package:** `integ-p33` (built on `main @ a124e1a`), closing `#100`
   (M4 Metal 4 fused `pack+scopes`, removing the standalone `compute_scopes_f4` dispatch on the
   drawable/preview path), `#101` (`catherine` `gfx1103` six-plane `bilat` LDS ring + packed two-plane
-  `lens_radial` `32×32` tile), and `#102` (`catherine` `gfx1103` `float4` LDS sliding-window RCD
-  LPF + shared `|A-B|` gradients + real `~33 GB/s` copy-ceiling accounting).
+  `lens_radial` `32×32` tile), `#102` (`catherine` `gfx1103` `float4` LDS sliding-window RCD
+  LPF + shared `|A-B|` gradients + real `~33 GB/s` copy-ceiling accounting), and `#103` (removing
+  the pre-existing HIP `toneequal_filter_q4_v` `float4` / `hipMemcpy2DAsync` de-interleave bug so
+  `8op`/`9op` hold `ΔE2000 p50=p95=p99=0.000000` across M4 Metal 4 vs `catherine` `gfx1103`).
 - **Earlier package:** `P32` (`issue-96` + `issue-98`, `main @ a124e1a`), `integ-p31` (`#93` + `#94`),
   `integ-p30` (PR `#92`), `integ-v098` (PR `#85` + PR `#88`), `integ-p29c`, `integ-p29a`,
   `integ-p29b`, `integ-p28b`, and `issue-60`.
 - **Release status:** `v0.9.9` held until `integ-p33` merges so one clean release bundles `P30–P33`.
+
+## P33-4 HIP `toneequal_filter_q4_v` Scalar Map Parity (`issue-103`, base `main @ a124e1a`)
+
+- **Root cause:** `toneequal_filter_q4_v` wrote `float4(lum_ev, ...)` while `hip_engine.cpp`
+  ran a pitched `hipMemcpy2DAsync` trying to de-interleave `.x` into `d.te_map`; off column 0 the
+  layout diverged (`max_diff=8.17` on the `16×12` probe, `dE2000 p99=2.89` on `8op`/`2.84` on
+  `9op` vs M4 Metal 4).
+- **Fix:** `toneequal_filter_q4_v` now writes `dst_map[gid.y * u.map_w + gid.x] = lum_ev;`
+  directly into `d.te_map` (matching Metal's `R32Float` write), deleting the `te_v` scratch buffer
+  and the `hipMemcpy2DAsync` copy.
+- **Verified integrated `integ-p33` parity (`24.0 MP t24.dng`, M4 Metal 4 vs `catherine` `gfx1103`):**
+  `bare` (`93.41 ms` vs `36.91 ms`), `bilat` (`129.09 ms` vs `54.18 ms`), `spatial` (`200.75 ms`
+  vs `88.56 ms`), `toneequal` (`101.40 ms` vs `41.76 ms`), `8op` (`281.91 ms` vs `66.48 ms`,
+  `max_lsb=1`), and `9op` (`326.87 ms` vs `92.13 ms`, `max_lsb=1`) ALL pass
+  **`ΔE2000 p50=p95=p99=0.000000`** (`mean=0.000013–0.000121`, `nan=0, inf=0`).
+  Live probe `tests/test_p33_hip_toneequal_parity.py --live-hip` passes (`max_abs_diff=2.38e-7`,
+  `dE2000 p50=0.000000, p95=0.000003, p99=0.000004`, `legacy_bad=180` rejected);
+  `tests/test_p30_hip_elf_spills.py --live-hip` `99/0` (`TOTAL_SPILLS=0`, `priv=0 B`);
+  `FORBIDDEN_LIBS=0`; `AirDisk 512` untouched.
 
 ## P33-1 M4 Metal 4 Fused Pack+Scopes (`issue-100`, base `main @ a124e1a`)
 
