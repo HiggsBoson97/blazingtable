@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -345,6 +346,13 @@ def write_suite(directory: Path, name: str, body: str) -> str:
     return str(target)
 
 
+def pid_is_alive(pid: int) -> bool:
+    """Return True while pid is still running; a zombie already counts as gone."""
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    state = stat.stdout.strip()
+    return stat.returncode == 0 and bool(state) and not state.startswith("Z")
+
+
 class ParallelSuiteRunnerTests(unittest.TestCase):
     """run_suites_parallel.py: LPT order, shard packing, TMPDIR isolation, buffering."""
 
@@ -460,6 +468,72 @@ class ParallelSuiteRunnerTests(unittest.TestCase):
         self.assertIsNone(run_suites_parallel.next_to_start([solo], [other], 4))
         self.assertIsNone(run_suites_parallel.next_to_start([other], [other, other, other, other], 4))
         self.assertEqual(run_suites_parallel.next_to_start([other, solo], [other], 4), other)
+
+    def test_solo_gate_is_bare_metal_only_and_keeps_the_free_slots_busy(self):
+        solo = "tests/test_p29_bilat_perf_parity.py"
+        solo2 = "tests/test_p29c_bilat_15ms.py"
+        other = "tests/test_ci_and_comment_gate.py"
+        held = "tests/test_p25_survey_reliability.py"
+        saved = os.environ.pop("GITHUB_ACTIONS", None)
+        try:
+            self.assertTrue(run_suites_parallel.solo_gate_active())
+            # WHY: a held solo suite must not idle the machine; the next legal suite runs.
+            self.assertEqual(run_suites_parallel.next_to_start([solo, other, held], [held], 4), other)
+            # WHY: two solo suites still never share the machine.
+            self.assertIsNone(run_suites_parallel.next_to_start([solo, solo2], [held], 4))
+            os.environ["GITHUB_ACTIONS"] = "true"
+            self.assertFalse(run_suites_parallel.solo_gate_active())
+            # WHY: GITHUB_ACTIONS relaxes the ms budgets, so CI keeps the pool full and FIFO.
+            self.assertEqual(run_suites_parallel.next_to_start([solo, other], [held], 4, solo=False),
+                             solo)
+        finally:
+            os.environ.pop("GITHUB_ACTIONS", None)
+            if saved is not None:
+                os.environ["GITHUB_ACTIONS"] = saved
+
+    def test_dry_run_reports_the_scheduler_mode_and_keeps_the_shard_plan(self):
+        args = ["--dry-run", "--shard", "0/4", "--suites-from-makefile", "PY_SUITES_FAST"]
+        bare = run_cli(ROOT, "scripts/run_suites_parallel.py", *args, env={"GITHUB_ACTIONS": ""})
+        ci = run_cli(ROOT, "scripts/run_suites_parallel.py", *args, env={"GITHUB_ACTIONS": "true"})
+        for proc in (bare, ci):
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("solo-gate=on", bare.stdout)
+        self.assertIn("solo-gate=off", ci.stdout)
+        self.assertEqual(self.planned(bare), self.planned(ci))
+
+    def test_bogus_ci_suite_jobs_falls_back_to_four_workers(self):
+        for value in ("", "  ", "many", "0", "-2"):
+            proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--dry-run", "--",
+                           "tests/test_ci_and_comment_gate.py", env={"CI_SUITE_JOBS": value})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("(jobs=4", proc.stdout)
+
+    def test_timeout_kills_the_children_the_suite_spawned(self):
+        pidfile = self.dir / "child.pid"
+        body = ("import subprocess\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+                "time.sleep(120)\n")
+        slow = write_suite(self.dir, "slow_suite.py", body)
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--jobs", "1", "--timeout", "3",
+                       "--", slow)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("timeout after 3", proc.stdout)
+        pid = int(pidfile.read_text())
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and pid_is_alive(pid):
+            time.sleep(0.1)
+        self.assertFalse(pid_is_alive(pid), f"child {pid} survived the suite timeout")
+
+    def test_wall_clock_suites_stay_in_the_solo_set(self):
+        # WHY: absolute ms budgets (120 Hz scrub, warm ARW decode) and GPU micro-benchmark
+        # WHY: ratios only relax on GITHUB_ACTIONS=true; sharing a bare-metal GPU made
+        # WHY: test_p29_zerocopy_libraw and test_p21_120hz_and_ui_wiring flake at --jobs 4.
+        for suite in ("tests/test_p18_track_b_color.py",
+                      "tests/test_p21_120hz_and_ui_wiring.py",
+                      "tests/test_p29_bilat_perf_parity.py",
+                      "tests/test_p29_zerocopy_libraw.py"):
+            self.assertIn(suite, run_suites_parallel.MACHINE_SOLO_SUITES)
 
     def test_every_solo_suite_is_wired_into_the_fast_list(self):
         wired = set(run_suites_parallel.read_makefile_variable("PY_SUITES_FAST"))

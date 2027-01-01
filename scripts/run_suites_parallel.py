@@ -4,8 +4,9 @@
 Pure Python stdlib. Replaces the serial `for s in $(PY_SUITES_FAST)` loop with
 a bounded worker pool that schedules the slowest suites first, isolates every
 suite in its own TMPDIR, buffers each suite's output so logs never interleave,
-gives wall-clock-gated suites the machine to themselves, and can bin-pack the
-same suite list deterministically across CI shards.
+gives wall-clock-gated suites the machine to themselves on bare metal (CI relaxes
+those budgets, so there the pool stays full), and can bin-pack the same suite
+list deterministically across CI shards.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,10 +54,11 @@ MEASURED_SECONDS: dict[str, float] = {
 DEFAULT_SECONDS = 7.0
 SUITE_RE = re.compile(r"(?:tests|bench)/[A-Za-z0-9_]+\.py")
 
-# WHY: these suites assert bare-metal wall-clock budgets (<= 8.33 ms 120 Hz scrub,
-# WHY: <= 9.5 ms 4K scrub, bilat sigma_s tap-growth ratios) that only relax when
-# WHY: GITHUB_ACTIONS=true, so on a developer machine they must never share the GPU
-# WHY: with another suite; every other suite still fills all the worker slots.
+# WHY: these suites assert bare-metal wall-clock budgets that relax or skip when
+# WHY: GITHUB_ACTIONS=true (<= 8.33 ms 120 Hz scrub, <= 9.5 ms 4K scrub, bilat sigma_s
+# WHY: tap-growth ratios, <= 19 ms warm 24 MP ARW decode) or GPU micro-benchmark ratios
+# WHY: (async vs sync p50 pipelining), so on a developer machine they must never share
+# WHY: the GPU with another suite; every other suite still fills all the worker slots.
 MACHINE_SOLO_SUITES: frozenset[str] = frozenset({
     "tests/test_p18_integrated.py",
     "tests/test_p18_track_b_color.py",
@@ -63,7 +66,9 @@ MACHINE_SOLO_SUITES: frozenset[str] = frozenset({
     "tests/test_p19_track_b_layer_dag.py",
     "tests/test_p19_track_c_diff_grading.py",
     "tests/test_p20_multi_instance_fusion.py",
+    "tests/test_p21_120hz_and_ui_wiring.py",
     "tests/test_p29_bilat_perf_parity.py",
+    "tests/test_p29_zerocopy_libraw.py",
     "tests/test_p29c_bilat_15ms.py",
 })
 
@@ -104,15 +109,35 @@ def plan_shards(suites: list[str], shards: int) -> tuple[list[list[str]], list[f
     return bins, loads
 
 
-def next_to_start(queue: list[str], inflight: list[str], jobs: int) -> str | None:
+def solo_gate_active() -> bool:
+    """Return True when wall-clock-gated suites must own the machine.
+
+    WHY: the ms budgets of MACHINE_SOLO_SUITES only relax under GITHUB_ACTIONS=true, so
+    WHY: the solo gate is a bare-metal rule; on CI it would only idle half of a shard's
+    WHY: worker slots and stretch the very wall-clock it is meant to protect.
+    """
+    return os.environ.get("GITHUB_ACTIONS") != "true"
+
+
+def next_to_start(queue: list[str], inflight: list[str], jobs: int,
+                  solo: bool = True) -> str | None:
     """Return the next suite to submit, holding a solo suite until the machine is idle."""
     if not queue or len(inflight) >= jobs:
         return None
+    if not solo:
+        return queue[0]
     if any(suite in MACHINE_SOLO_SUITES for suite in inflight):
         return None
-    if queue[0] in MACHINE_SOLO_SUITES and inflight:
-        return None
-    return queue[0]
+    if queue[0] not in MACHINE_SOLO_SUITES:
+        return queue[0]
+    if not inflight:
+        return queue[0]
+    # WHY: a held solo suite must not idle the free slots; start the next suite that may
+    # WHY: legally share the machine and leave the solo suite at its LPT place.
+    for suite in queue[1:]:
+        if suite not in MACHINE_SOLO_SUITES:
+            return suite
+    return None
 
 
 def isolated_env(tmp_root: pathlib.Path, suite: str) -> dict[str, str]:
@@ -126,18 +151,37 @@ def isolated_env(tmp_root: pathlib.Path, suite: str) -> dict[str, str]:
     return env
 
 
+def kill_group(proc: subprocess.Popen) -> None:
+    """Kill the suite and every engine it spawned, not just the Python parent."""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def run_suite(suite: str, tmp_root: pathlib.Path, timeout: float | None) -> tuple[str, int, float, str]:
     """Run one suite in its own TMPDIR with captured output; never raises on failure."""
-    env = isolated_env(tmp_root, suite)
     started = time.monotonic()
+    out = ""
+    err = ""
     try:
-        proc = subprocess.run([sys.executable, suite], cwd=str(ROOT), env=env, timeout=timeout,
-                              capture_output=True, text=True, errors="replace")
-        rc, out, err = proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        rc = 124
-        out = exc.stdout if isinstance(exc.stdout, str) else ""
-        err = (exc.stderr if isinstance(exc.stderr, str) else "") + f"\ntimeout after {timeout}s"
+        env = isolated_env(tmp_root, suite)
+        # WHY: start_new_session puts the suite in its own process group so a timeout can
+        # WHY: reap the studio kernel / bench probes it spawned instead of leaking them.
+        proc = subprocess.Popen([sys.executable, suite], cwd=str(ROOT), env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                errors="replace", start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            out, err = proc.communicate()
+            rc = 124
+            err = (err or "") + f"\ntimeout after {timeout}s"
     except OSError as exc:
         rc, out, err = 127, "", f"could not start {suite}: {exc}"
     return suite, rc, time.monotonic() - started, (out or "") + (err or "")
@@ -155,7 +199,7 @@ def report(suite: str, rc: int, elapsed: float, output: str) -> bool:
 
 
 def summarise(scope: str, planned: int, executed: int, passed: int, failures: int,
-              elapsed: float, jobs: int) -> int:
+              elapsed: float, jobs: int, solo: bool = True) -> int:
     """Print the run subtotal and return the process exit code."""
     if executed == 0:
         print(f"FAIL 0 suites executed{scope}", flush=True)
@@ -164,13 +208,23 @@ def summarise(scope: str, planned: int, executed: int, passed: int, failures: in
     ok = failures == 0 and skipped == 0
     detail = f" ({failures} failed, {skipped} skipped)" if not ok else ""
     print(f"{'PASS' if ok else 'FAIL'} {passed}/{planned} suites{scope} in {elapsed:.1f}s"
-          f" (jobs={jobs}){detail}", flush=True)
+          f" (jobs={jobs}, solo-gate={'on' if solo else 'off'}){detail}", flush=True)
     return 0 if ok else 1
+
+
+def default_jobs() -> int:
+    """Return the worker count from CI_SUITE_JOBS, tolerating an empty or bogus value."""
+    raw = os.environ.get("CI_SUITE_JOBS", "").strip()
+    try:
+        jobs = int(raw) if raw else 4
+    except ValueError:
+        jobs = 4
+    return jobs if jobs > 0 else 4
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Parallel LPT runner for the Blazingtable suite lists")
-    parser.add_argument("--jobs", type=int, default=int(os.environ.get("CI_SUITE_JOBS", "4")),
+    parser.add_argument("--jobs", type=int, default=default_jobs(),
                         help="worker count (default: CI_SUITE_JOBS or 4)")
     parser.add_argument("--shard", metavar="I/N", default="",
                         help="run only shard I of N deterministic LPT bins")
@@ -223,11 +277,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     planned = lpt_order(suites)
+    solo = solo_gate_active()
     if args.dry_run:
         for suite in planned:
             print(f"PLAN {suite_weight(suite):6.1f}s {suite}", flush=True)
         total = sum(suite_weight(s) for s in planned)
-        print(f"DRY-RUN {len(planned)} suites{scope} planned {total:.1f}s (jobs={args.jobs})", flush=True)
+        print(f"DRY-RUN {len(planned)} suites{scope} planned {total:.1f}s"
+              f" (jobs={args.jobs}, solo-gate={'on' if solo else 'off'})", flush=True)
         return 0
 
     timeout = args.timeout if args.timeout > 0 else None
@@ -246,10 +302,10 @@ def main(argv: list[str] | None = None) -> int:
                 # WHY: submitting only jobs-many futures keeps a failure from starting new
                 # WHY: suites, so --fail-fast really stops the run instead of racing the pool.
                 while True:
-                    nxt = next_to_start(queue, list(inflight.values()), args.jobs)
+                    nxt = next_to_start(queue, list(inflight.values()), args.jobs, solo)
                     if nxt is None:
                         return
-                    queue.pop(0)
+                    queue.remove(nxt)
                     inflight[pool.submit(run_suite, nxt, tmp_root, timeout)] = nxt
 
             refill()
@@ -277,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     if failures and args.fail_fast and executed < len(planned):
         print(f"FAIL --fail-fast: skipped {len(planned) - executed} suite(s)", flush=True)
     return summarise(scope, len(planned), executed, passed, failures,
-                     time.monotonic() - started, args.jobs)
+                     time.monotonic() - started, args.jobs, solo)
 
 
 if __name__ == "__main__":
