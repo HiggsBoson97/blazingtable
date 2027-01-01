@@ -449,6 +449,23 @@ class ParallelSuiteRunnerTests(unittest.TestCase):
         self.assertIn("STDERR-MARKER", block)
         self.assertIn("FAIL 0/1 suites", out)
 
+
+    def test_machine_solo_suites_never_share_the_pool(self):
+        solo = "tests/test_p29_bilat_perf_parity.py"
+        other = "tests/test_ci_and_comment_gate.py"
+        self.assertIn(solo, run_suites_parallel.MACHINE_SOLO_SUITES)
+        self.assertNotIn(other, run_suites_parallel.MACHINE_SOLO_SUITES)
+        self.assertEqual(run_suites_parallel.next_to_start([solo, other], [], 4), solo)
+        self.assertIsNone(run_suites_parallel.next_to_start([other], [solo], 4))
+        self.assertIsNone(run_suites_parallel.next_to_start([solo], [other], 4))
+        self.assertIsNone(run_suites_parallel.next_to_start([other], [other, other, other, other], 4))
+        self.assertEqual(run_suites_parallel.next_to_start([other, solo], [other], 4), other)
+
+    def test_every_solo_suite_is_wired_into_the_fast_list(self):
+        wired = set(run_suites_parallel.read_makefile_variable("PY_SUITES_FAST"))
+        missing = sorted(run_suites_parallel.MACHINE_SOLO_SUITES - wired)
+        self.assertEqual(missing, [], "MACHINE_SOLO_SUITES names suites outside PY_SUITES_FAST")
+
     def test_fail_fast_stops_scheduling_and_exits_nonzero(self):
         failing = write_suite(self.dir, "a_fail_suite.py", "print('BOOM-MARKER')\nsys.exit(3)\n")
         passing = write_suite(self.dir, "b_pass_suite.py", "print('never reached')\n")
@@ -473,6 +490,7 @@ class CIGateWiringTests(unittest.TestCase):
         self.assertIn("make package REUSE_BUILD=1",
                       (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("for s in $(PY_SUITES_FAST)", makefile)
         self.assertIn("check-fast-no-build: audit native-smoke", makefile)
         self.assertIn("check-fast: build check-fast-no-build", makefile)
         self.assertIn("PACKAGE_BUILD := $(if $(filter 1,$(REUSE_BUILD)),$(BUILD),$(BUILD)-release)", makefile)

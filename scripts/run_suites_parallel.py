@@ -4,7 +4,8 @@
 Pure Python stdlib. Replaces the serial `for s in $(PY_SUITES_FAST)` loop with
 a bounded worker pool that schedules the slowest suites first, isolates every
 suite in its own TMPDIR, buffers each suite's output so logs never interleave,
-and can bin-pack the same suite list deterministically across CI shards.
+gives wall-clock-gated suites the machine to themselves, and can bin-pack the
+same suite list deterministically across CI shards.
 """
 
 from __future__ import annotations
@@ -51,6 +52,21 @@ MEASURED_SECONDS: dict[str, float] = {
 DEFAULT_SECONDS = 7.0
 SUITE_RE = re.compile(r"(?:tests|bench)/[A-Za-z0-9_]+\.py")
 
+# WHY: these suites assert bare-metal wall-clock budgets (<= 8.33 ms 120 Hz scrub,
+# WHY: <= 9.5 ms 4K scrub, bilat sigma_s tap-growth ratios) that only relax when
+# WHY: GITHUB_ACTIONS=true, so on a developer machine they must never share the GPU
+# WHY: with another suite; every other suite still fills all the worker slots.
+MACHINE_SOLO_SUITES: frozenset[str] = frozenset({
+    "tests/test_p18_integrated.py",
+    "tests/test_p18_track_b_color.py",
+    "tests/test_p18_track_c_scopes_softproof.py",
+    "tests/test_p19_track_b_layer_dag.py",
+    "tests/test_p19_track_c_diff_grading.py",
+    "tests/test_p20_multi_instance_fusion.py",
+    "tests/test_p29_bilat_perf_parity.py",
+    "tests/test_p29c_bilat_15ms.py",
+})
+
 
 def suite_weight(path: str) -> float:
     """Return the LPT scheduling weight in seconds for one suite path."""
@@ -86,6 +102,17 @@ def plan_shards(suites: list[str], shards: int) -> tuple[list[list[str]], list[f
         bins[target].append(path)
         loads[target] += suite_weight(path)
     return bins, loads
+
+
+def next_to_start(queue: list[str], inflight: list[str], jobs: int) -> str | None:
+    """Return the next suite to submit, holding a solo suite until the machine is idle."""
+    if not queue or len(inflight) >= jobs:
+        return None
+    if any(suite in MACHINE_SOLO_SUITES for suite in inflight):
+        return None
+    if queue[0] in MACHINE_SOLO_SUITES and inflight:
+        return None
+    return queue[0]
 
 
 def isolated_env(tmp_root: pathlib.Path, suite: str) -> dict[str, str]:
@@ -213,20 +240,25 @@ def main(argv: list[str] | None = None) -> int:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             queue = list(planned)
             holding = False
-            inflight: set[concurrent.futures.Future] = set()
+            inflight: dict[concurrent.futures.Future, str] = {}
 
             def refill() -> None:
                 # WHY: submitting only jobs-many futures keeps a failure from starting new
                 # WHY: suites, so --fail-fast really stops the run instead of racing the pool.
-                while queue and len(inflight) < args.jobs:
-                    inflight.add(pool.submit(run_suite, queue.pop(0), tmp_root, timeout))
+                while True:
+                    nxt = next_to_start(queue, list(inflight.values()), args.jobs)
+                    if nxt is None:
+                        return
+                    queue.pop(0)
+                    inflight[pool.submit(run_suite, nxt, tmp_root, timeout)] = nxt
 
             refill()
             while inflight:
-                done, inflight = concurrent.futures.wait(
-                    inflight, return_when=concurrent.futures.FIRST_COMPLETED)
+                done, _ = concurrent.futures.wait(
+                    set(inflight), return_when=concurrent.futures.FIRST_COMPLETED)
                 for future in done:
                     suite, rc, elapsed, output = future.result()
+                    inflight.pop(future, None)
                     executed += 1
                     if report(suite, rc, elapsed, output):
                         passed += 1

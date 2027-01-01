@@ -207,8 +207,14 @@ native-smoke:
 	rm -rf /tmp/bt_capi_store /tmp/bt_draw_store /tmp/bt_capi_probe.dng
 
 # Same gate without the build step, for CI jobs that already own the build artifact.
+# WHY: SUITE_JOBS=1 keeps the original serial loop (and its contract pin in
+# WHY: bench/test_v092_qa_polish.py M7) reachable without a shard flag.
 check-fast-no-build: audit native-smoke
-	python3 scripts/run_suites_parallel.py --jobs $(SUITE_JOBS) $(SUITE_SHARD_FLAG) --fail-fast -- $(PY_SUITES_FAST)
+	@if [ "$(SUITE_JOBS)" = "1" ] && [ -z "$(strip $(SUITE_SHARD))" ]; then \
+	  for s in $(PY_SUITES_FAST); do echo "== $$s"; python3 "$$s" || exit 1; done; \
+	else \
+	  python3 scripts/run_suites_parallel.py --jobs $(SUITE_JOBS) $(SUITE_SHARD_FLAG) --fail-fast -- $(PY_SUITES_FAST); \
+	fi
 	$(MAKE) bench-smoke
 
 # Full local gate: check-fast plus every CoreML AI suite.
