@@ -174,7 +174,7 @@ jobs:
 
       - name: Tier 2 — Fast suites, shard ${{ matrix.shard }}/5
         run: |
-          python3 scripts/run_suites_parallel.py --jobs 1 --shard ${{ matrix.shard }}/5 \
+          python3 scripts/run_suites_parallel.py --jobs 2 --shard ${{ matrix.shard }}/5 \
             --fail-fast --suites-from-makefile PY_SUITES_FAST --timeout 300
 
   build-and-check:
