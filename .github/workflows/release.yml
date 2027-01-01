@@ -16,20 +16,37 @@ concurrency:
 jobs:
   release-macos-arm64:
     runs-on: macos-15
+    env:
+      CCACHE_MAXSIZE: 500M
+      CCACHE_COMPILERCHECK: content
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v5
 
       - name: Install native dependencies
-        run: brew install cmake ninja jpeg-turbo
+        run: brew install cmake ninja jpeg-turbo ccache
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/**', 'third_party/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
 
       - name: Build
         run: make build NATIVE=OFF
 
       - name: Audit & fast contract gate
-        run: make check-fast NATIVE=OFF
+        run: make check-fast-no-build
+
+      - name: ccache statistics
+        run: ccache --show-stats || true
 
       - name: Package macOS arm64 release tarball
-        run: make package
+        run: make package REUSE_BUILD=1
 
       - name: Verify Homebrew formula checksum
         if: startsWith(github.ref, 'refs/tags/v')

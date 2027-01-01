@@ -12,8 +12,16 @@ permissions:
   contents: read
 
 jobs:
-  build-and-check:
+  build:
     runs-on: macos-15
+    outputs:
+      tier: ${{ steps.tier.outputs.tier }}
+    env:
+      CCACHE_MAXSIZE: 500M
+      CCACHE_COMPILERCHECK: content
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
     steps:
       - uses: actions/checkout@v5
         with:
@@ -95,12 +103,97 @@ jobs:
 
       - name: Tier 2 — Install native dependencies
         if: steps.tier.outputs.tier == '2'
-        run: brew install cmake ninja jpeg-turbo
+        run: brew install cmake ninja jpeg-turbo ccache
+
+      - name: Tier 2 — Cache ccache
+        if: steps.tier.outputs.tier == '2'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'src/**', 'third_party/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
 
       - name: Tier 2 — Build
         if: steps.tier.outputs.tier == '2'
         run: make build NATIVE=OFF
 
-      - name: Tier 2 — Fast contract gate
+      - name: Tier 2 — Audit, CLI smoke and Studio C++ proofs
         if: steps.tier.outputs.tier == '2'
-        run: make check-fast NATIVE=OFF
+        run: make audit native-smoke
+
+      - name: Tier 2 — Bench smoke
+        if: steps.tier.outputs.tier == '2'
+        run: make bench-smoke
+
+      - name: Tier 2 — ccache statistics
+        if: steps.tier.outputs.tier == '2'
+        run: ccache --show-stats || true
+
+      - name: Tier 2 — Upload the build tree for the suite shards
+        if: steps.tier.outputs.tier == '2'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-tree
+          path: build
+          retention-days: 1
+          if-no-files-found: error
+
+  suites:
+    needs: build
+    if: needs.build.outputs.tier == '2'
+    runs-on: macos-15
+    name: suites (shard ${{ matrix.shard }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install native dependencies
+        run: brew install cmake ninja jpeg-turbo
+
+      - name: Download the build tree
+        uses: actions/download-artifact@v4
+        with:
+          name: build-tree
+          path: build
+
+      - name: Restore executable bits on the build artifact
+        run: |
+          for f in build/blazingtable build/gen_torture_dng build/test_studio_core \
+                   build/test_studio_capi build/test_studio_drawable; do
+            if [ ! -f "$f" ]; then echo "::error::missing $f in the build artifact"; exit 1; fi
+            chmod +x "$f"
+          done
+          app="build/Blazingtable.app/Contents/MacOS/Blazingtable"
+          if [ -f "$app" ]; then chmod +x "$app"; fi
+
+      - name: Tier 2 — Fast suites, shard ${{ matrix.shard }}/4
+        run: |
+          python3 scripts/run_suites_parallel.py --jobs 2 --shard ${{ matrix.shard }}/4 \
+            --fail-fast --suites-from-makefile PY_SUITES_FAST
+
+  build-and-check:
+    if: always()
+    needs: [build, suites]
+    runs-on: macos-15
+    steps:
+      - name: Aggregate gate result
+        env:
+          TIER: ${{ needs.build.outputs.tier }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          SUITES_RESULT: ${{ needs.suites.result }}
+        run: |
+          if [ "${BUILD_RESULT}" != "success" ]; then
+            echo "FAIL gate: build job result=${BUILD_RESULT}"
+            exit 1
+          fi
+          if [ "${TIER}" = "2" ] && [ "${SUITES_RESULT}" != "success" ]; then
+            echo "FAIL gate: suite matrix result=${SUITES_RESULT}"
+            exit 1
+          fi
+          echo "PASS gate: tier=${TIER} build=${BUILD_RESULT} suites=${SUITES_RESULT}"
