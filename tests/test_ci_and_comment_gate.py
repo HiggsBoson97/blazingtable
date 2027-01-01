@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import check_ci_tier  # noqa: E402
 import check_comment_gate  # noqa: E402
+import run_suites_parallel  # noqa: E402
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "CI Test",
@@ -335,6 +337,237 @@ class ColdReviewRegressionTests(unittest.TestCase):
         commit(self.repo, {"scripts/cookie.py": "# -*- coding: utf-8 -*-\nx = 1\n"}, "cookie")
         result = self.gate("--base", "main")
         self.assertEqual(result.returncode, 0, result.stdout)
+
+
+def write_suite(directory: Path, name: str, body: str) -> str:
+    """Create a throwaway suite file and return its absolute path."""
+    target = directory / name
+    target.write_text("import os, sys, time\n" + body, encoding="utf-8")
+    return str(target)
+
+
+def pid_is_alive(pid: int) -> bool:
+    """Return True while pid is still running; a zombie already counts as gone."""
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    state = stat.stdout.strip()
+    return stat.returncode == 0 and bool(state) and not state.startswith("Z")
+
+
+class ParallelSuiteRunnerTests(unittest.TestCase):
+    """run_suites_parallel.py: LPT order, shard packing, TMPDIR isolation, buffering."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def planned(self, proc) -> list[str]:
+        return [line.split()[-1] for line in proc.stdout.splitlines() if line.startswith("PLAN ")]
+
+    def test_lpt_orders_longest_suite_first(self):
+        suites = ["tests/test_p33_m4_pack_scopes.py", "tests/test_p19_track_b_layer_dag.py",
+                  "tests/test_new_unknown.py", "bench/test_p2_studio_kernel.py"]
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--dry-run", "--", *suites)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.planned(proc),
+                         ["tests/test_p19_track_b_layer_dag.py", "bench/test_p2_studio_kernel.py",
+                          "tests/test_new_unknown.py", "tests/test_p33_m4_pack_scopes.py"])
+        self.assertIn("DRY-RUN 4 suites", proc.stdout)
+        self.assertIn("planned 185.8s", proc.stdout)
+
+    def test_unknown_suite_keeps_default_weight(self):
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--dry-run", "--",
+                       "tests/test_some_future_suite.py")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.planned(proc), ["tests/test_some_future_suite.py"])
+        self.assertIn(f"{run_suites_parallel.DEFAULT_SECONDS:.1f}s", proc.stdout)
+
+    def test_four_shards_are_disjoint_complete_deterministic_and_balanced(self):
+        suites = run_suites_parallel.read_makefile_variable("PY_SUITES_FAST")
+        self.assertGreaterEqual(len(suites), 60)
+        seen: list[str] = []
+        loads: list[float] = []
+        for shard in range(4):
+            args = ["--dry-run", "--jobs", "2", "--shard", f"{shard}/4",
+                    "--suites-from-makefile", "PY_SUITES_FAST"]
+            first = run_cli(ROOT, "scripts/run_suites_parallel.py", *args)
+            second = run_cli(ROOT, "scripts/run_suites_parallel.py", *args)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            plan = self.planned(first)
+            self.assertEqual(plan, self.planned(second))
+            seen.extend(plan)
+            loads.append(sum(run_suites_parallel.suite_weight(path) for path in plan))
+        self.assertEqual(len(seen), len(suites))
+        self.assertEqual(len(set(seen)), len(suites))
+        self.assertEqual(set(seen), set(suites))
+        self.assertLess(max(loads) - min(loads), 30.0, loads)
+
+    def test_out_of_range_shard_and_empty_shard_fail(self):
+        bad = run_cli(ROOT, "scripts/run_suites_parallel.py", "--dry-run", "--shard", "4/4", "--",
+                      "tests/test_ci_and_comment_gate.py")
+        self.assertNotEqual(bad.returncode, 0)
+        empty = run_cli(ROOT, "scripts/run_suites_parallel.py", "--dry-run", "--shard", "3/4", "--",
+                        "tests/test_ci_and_comment_gate.py")
+        self.assertNotEqual(empty.returncode, 0)
+        self.assertIn("has no suites", empty.stdout + empty.stderr)
+
+    def test_no_suites_is_an_error(self):
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--jobs", "2")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("no suites", proc.stdout + proc.stderr)
+
+    def test_suites_get_isolated_tmpdirs_cleaned_on_exit(self):
+        sink = self.dir / "tmpdirs.txt"
+        body = ("sink = os.environ['BT_PROBE_SINK']\n"
+                "import tempfile\n"
+                "with open(sink, 'a') as fh:\n"
+                "    fh.write(os.environ['TMPDIR'] + '|' + tempfile.gettempdir() + '\\n')\n"
+                "time.sleep(0.3)\n"
+                "open(os.path.join(os.environ['TMPDIR'], 'probe'), 'w').write('x')\n")
+        first = write_suite(self.dir, "a_probe_suite.py", body)
+        second = write_suite(self.dir, "b_probe_suite.py", body)
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--jobs", "2", "--", first, second,
+                       env={"BT_PROBE_SINK": str(sink)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = [line.split("|") for line in sink.read_text().splitlines() if line]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row[0] for row in rows], [row[1] for row in rows])
+        self.assertNotEqual(rows[0][0], rows[1][0])
+        for row in rows:
+            self.assertFalse(Path(row[0]).exists(), row[0])
+
+    def test_passing_suite_output_is_buffered_into_one_summary_line(self):
+        noisy = write_suite(self.dir, "noisy_suite.py",
+                            "for i in range(50): print('noise-%d' % i)\n")
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--jobs", "1", "--", noisy)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("noise-", proc.stdout)
+        self.assertIn("PASS 1/1 suites", proc.stdout)
+
+    def test_failed_suite_output_is_dumped_between_markers(self):
+        bad = write_suite(self.dir, "bad_dump_suite.py",
+                          "for i in range(5): print('err-line-%d' % i)\n"
+                          "print('STDERR-MARKER', file=sys.stderr)\nsys.exit(2)\n")
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--jobs", "1", "--", bad)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        out = proc.stdout
+        block = out[out.index("--- output of " + bad):out.index("--- end " + bad)]
+        for i in range(5):
+            self.assertIn(f"err-line-{i}", block)
+        self.assertIn("STDERR-MARKER", block)
+        self.assertIn("FAIL 0/1 suites", out)
+
+
+    def test_machine_solo_suites_never_share_the_pool(self):
+        solo = "tests/test_p29_bilat_perf_parity.py"
+        other = "tests/test_ci_and_comment_gate.py"
+        self.assertIn(solo, run_suites_parallel.MACHINE_SOLO_SUITES)
+        self.assertNotIn(other, run_suites_parallel.MACHINE_SOLO_SUITES)
+        self.assertEqual(run_suites_parallel.next_to_start([solo, other], [], 4), solo)
+        self.assertIsNone(run_suites_parallel.next_to_start([other], [solo], 4))
+        self.assertIsNone(run_suites_parallel.next_to_start([solo], [other], 4))
+        self.assertIsNone(run_suites_parallel.next_to_start([other], [other, other, other, other], 4))
+        self.assertEqual(run_suites_parallel.next_to_start([other, solo], [other], 4), other)
+
+    def test_solo_gate_is_bare_metal_only_and_keeps_the_free_slots_busy(self):
+        solo = "tests/test_p29_bilat_perf_parity.py"
+        solo2 = "tests/test_p29c_bilat_15ms.py"
+        other = "tests/test_ci_and_comment_gate.py"
+        held = "tests/test_p25_survey_reliability.py"
+        saved = os.environ.pop("GITHUB_ACTIONS", None)
+        try:
+            self.assertTrue(run_suites_parallel.solo_gate_active())
+            # WHY: a held solo suite must not idle the machine; the next legal suite runs.
+            self.assertEqual(run_suites_parallel.next_to_start([solo, other, held], [held], 4), other)
+            # WHY: two solo suites still never share the machine.
+            self.assertIsNone(run_suites_parallel.next_to_start([solo, solo2], [held], 4))
+            os.environ["GITHUB_ACTIONS"] = "true"
+            self.assertFalse(run_suites_parallel.solo_gate_active())
+            # WHY: GITHUB_ACTIONS relaxes the ms budgets, so CI keeps the pool full and FIFO.
+            self.assertEqual(run_suites_parallel.next_to_start([solo, other], [held], 4, solo=False),
+                             solo)
+        finally:
+            os.environ.pop("GITHUB_ACTIONS", None)
+            if saved is not None:
+                os.environ["GITHUB_ACTIONS"] = saved
+
+    def test_dry_run_reports_the_scheduler_mode_and_keeps_the_shard_plan(self):
+        args = ["--dry-run", "--shard", "0/4", "--suites-from-makefile", "PY_SUITES_FAST"]
+        bare = run_cli(ROOT, "scripts/run_suites_parallel.py", *args, env={"GITHUB_ACTIONS": ""})
+        ci = run_cli(ROOT, "scripts/run_suites_parallel.py", *args, env={"GITHUB_ACTIONS": "true"})
+        for proc in (bare, ci):
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("solo-gate=on", bare.stdout)
+        self.assertIn("solo-gate=off", ci.stdout)
+        self.assertEqual(self.planned(bare), self.planned(ci))
+
+    def test_bogus_ci_suite_jobs_falls_back_to_four_workers(self):
+        for value in ("", "  ", "many", "0", "-2"):
+            proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--dry-run", "--",
+                           "tests/test_ci_and_comment_gate.py", env={"CI_SUITE_JOBS": value})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("(jobs=4", proc.stdout)
+
+    def test_timeout_kills_the_children_the_suite_spawned(self):
+        pidfile = self.dir / "child.pid"
+        body = ("import subprocess\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+                "time.sleep(120)\n")
+        slow = write_suite(self.dir, "slow_suite.py", body)
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--jobs", "1", "--timeout", "3",
+                       "--", slow)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("timeout after 3", proc.stdout)
+        pid = int(pidfile.read_text())
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and pid_is_alive(pid):
+            time.sleep(0.1)
+        self.assertFalse(pid_is_alive(pid), f"child {pid} survived the suite timeout")
+
+    def test_wall_clock_suites_stay_in_the_solo_set(self):
+        # WHY: absolute ms budgets (120 Hz scrub, warm ARW decode) and GPU micro-benchmark
+        # WHY: ratios only relax on GITHUB_ACTIONS=true; sharing a bare-metal GPU made
+        # WHY: test_p29_zerocopy_libraw and test_p21_120hz_and_ui_wiring flake at --jobs 4.
+        for suite in ("tests/test_p18_track_b_color.py",
+                      "tests/test_p21_120hz_and_ui_wiring.py",
+                      "tests/test_p29_bilat_perf_parity.py",
+                      "tests/test_p29_zerocopy_libraw.py"):
+            self.assertIn(suite, run_suites_parallel.MACHINE_SOLO_SUITES)
+
+    def test_every_solo_suite_is_wired_into_the_fast_list(self):
+        wired = set(run_suites_parallel.read_makefile_variable("PY_SUITES_FAST"))
+        missing = sorted(run_suites_parallel.MACHINE_SOLO_SUITES - wired)
+        self.assertEqual(missing, [], "MACHINE_SOLO_SUITES names suites outside PY_SUITES_FAST")
+
+    def test_fail_fast_stops_scheduling_and_exits_nonzero(self):
+        failing = write_suite(self.dir, "a_fail_suite.py", "print('BOOM-MARKER')\nsys.exit(3)\n")
+        passing = write_suite(self.dir, "b_pass_suite.py", "print('never reached')\n")
+        proc = run_cli(ROOT, "scripts/run_suites_parallel.py", "--jobs", "1", "--fail-fast", "--",
+                       failing, passing)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("FAIL", proc.stdout)
+        self.assertIn("BOOM-MARKER", proc.stdout)
+        self.assertNotIn("never reached", proc.stdout)
+        self.assertIn("skipped 1 suite", proc.stdout)
+
+
+class CIGateWiringTests(unittest.TestCase):
+    """The workflows and Makefile must wire the runner and the reused build together."""
+
+    def test_ci_runs_four_shards_over_the_makefile_suite_list(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("shard: [0, 1, 2, 3, 4]", ci)
+        self.assertIn("--shard ${{ matrix.shard }}/5", ci)
+        self.assertIn("--fail-fast --suites-from-makefile PY_SUITES_FAST", ci)
+        self.assertIn("make check-fast-no-build", (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        self.assertIn("make package REUSE_BUILD=1",
+                      (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("for s in $(PY_SUITES_FAST)", makefile)
+        self.assertIn("check-fast-no-build: audit native-smoke", makefile)
+        self.assertIn("check-fast: build check-fast-no-build", makefile)
+        self.assertIn("PACKAGE_BUILD := $(if $(filter 1,$(REUSE_BUILD)),$(BUILD),$(BUILD)-release)", makefile)
 
 if __name__ == "__main__":
     unittest.main()

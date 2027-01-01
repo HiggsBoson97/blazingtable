@@ -5,6 +5,11 @@ BUILD      ?= build
 NATIVE     ?= ON
 JOBS       ?= $(shell n=$$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 2); if [ $$n -gt 1 ]; then echo $$((n - 1)); else echo 1; fi)
 BUILD_JOBS := -j$(JOBS)
+# WHY: the parallel suite runner defaults to 4 workers so a local `make check-fast`
+# WHY: stops paying the serial 71-suite wall; SUITE_SHARD=<i>/<n> runs one balanced bin.
+SUITE_JOBS ?= 4
+SUITE_SHARD ?=
+SUITE_SHARD_FLAG := $(if $(strip $(SUITE_SHARD)),--shard $(SUITE_SHARD),)
 
 BT   := ./$(BUILD)/blazingtable
 GEN  := ./$(BUILD)/gen_torture_dng
@@ -122,7 +127,7 @@ PY_SUITES_AI := \
 
 PY_SUITES := $(PY_SUITES_FAST) $(PY_SUITES_AI)
 
-.PHONY: all build install install-app install-skill forbidden-libs privacy no-legacy-fallbacks parity audit check-fast test bench-smoke package clean
+.PHONY: all build install install-app install-skill forbidden-libs privacy no-legacy-fallbacks parity audit native-smoke check-fast check-fast-no-build test bench-smoke package clean
 
 all: build
 
@@ -184,7 +189,11 @@ parity:
 audit: forbidden-libs privacy no-legacy-fallbacks parity
 
 # CI-safe gate (no CoreML weights): build + audit + C++ Studio proofs + fast suites.
-check-fast: build audit
+check-fast: build check-fast-no-build
+
+# WHY: one CI build job owns the CLI smoke + Studio C++ proofs, so the sharded suite
+# WHY: jobs download the binaries and never reconfigure or rebuild the tree.
+native-smoke:
 	$(BT) version
 	$(BT) help > /dev/null
 	$(BT) schema all > /dev/null
@@ -196,7 +205,16 @@ check-fast: build audit
 	rm -rf /tmp/bt_capi_store && $(BUILD)/test_studio_capi /tmp/bt_capi_store /tmp/bt_capi_probe.dng
 	rm -rf /tmp/bt_draw_store && $(BUILD)/test_studio_drawable /tmp/bt_draw_store /tmp/bt_capi_probe.dng
 	rm -rf /tmp/bt_capi_store /tmp/bt_draw_store /tmp/bt_capi_probe.dng
-	for s in $(PY_SUITES_FAST); do echo "== $$s"; python3 "$$s" || exit 1; done
+
+# Same gate without the build step, for CI jobs that already own the build artifact.
+# WHY: SUITE_JOBS=1 keeps the original serial loop (and its contract pin in
+# WHY: bench/test_v092_qa_polish.py M7) reachable without a shard flag.
+check-fast-no-build: audit native-smoke
+	@if [ "$(SUITE_JOBS)" = "1" ] && [ -z "$(strip $(SUITE_SHARD))" ]; then \
+	  for s in $(PY_SUITES_FAST); do echo "== $$s"; python3 "$$s" || exit 1; done; \
+	else \
+	  python3 scripts/run_suites_parallel.py --jobs $(SUITE_JOBS) $(SUITE_SHARD_FLAG) --fail-fast -- $(PY_SUITES_FAST); \
+	fi
 	$(MAKE) bench-smoke
 
 # Full local gate: check-fast plus every CoreML AI suite.
@@ -214,11 +232,21 @@ bench-smoke:
 	$(BT) bench "$$tmp/smoke.dng" "$$tmp/smoke.btgrade" --frames 8 --out-dir "$$tmp" --json > "$$tmp/bench.json" || exit 1; \
 	python3 -c "import json; r=json.load(open('$$tmp/render.json')); p=json.load(open('$$tmp/replay.json')); b=json.load(open('$$tmp/bench.json')); assert r['ok'] and p['ok'], (r, p); assert r['audit']['nan_count'] == 0 and p['audit']['nan_count'] == 0; print('PASS bench-smoke: render %.1f ms, replay %.1f ms, scrub p50 %.2f ms, export %.1f ms' % (r['timing_ms']['total'], p['timing_ms']['total'], b['retina_2560_fused']['p50_ms'], b['full_res_fused']['gpu_ms']))"
 
+# WHY: REUSE_BUILD=1 packages the tree the gate just built instead of paying a second
+# WHY: cold -DBLAZINGTABLE_NATIVE_CPU=OFF build into build-release/ (release.yml saves ~200 s).
+PACKAGE_BUILD := $(if $(filter 1,$(REUSE_BUILD)),$(BUILD),$(BUILD)-release)
+
 package:
-	rm -rf "$(BUILD)-release" dist/stage "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz"*
-	cmake -S . -B "$(BUILD)-release" -DBLAZINGTABLE_NATIVE_CPU=OFF
-	cmake --build "$(BUILD)-release" $(BUILD_JOBS)
-	cmake --install "$(BUILD)-release" --prefix "$(CURDIR)/dist/stage"
+	rm -rf dist/stage "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz"*
+	@if [ "$(REUSE_BUILD)" = "1" ] && [ -f "$(PACKAGE_BUILD)/CMakeCache.txt" ]; then \
+	  echo "REUSE_BUILD=1: packaging the existing $(PACKAGE_BUILD) tree"; \
+	else \
+	  echo "package: clean $(PACKAGE_BUILD) build (NATIVE=OFF)"; \
+	  rm -rf "$(PACKAGE_BUILD)"; \
+	  cmake -S . -B "$(PACKAGE_BUILD)" -DBLAZINGTABLE_NATIVE_CPU=OFF; \
+	  cmake --build "$(PACKAGE_BUILD)" $(BUILD_JOBS); \
+	fi
+	cmake --install "$(PACKAGE_BUILD)" --prefix "$(CURDIR)/dist/stage"
 	@mkdir -p dist
 	tar -C dist/stage -czf "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz" .
 	shasum -a 256 "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz" > "dist/blazingtable-v$(VERSION)-macos-arm64.tar.gz.sha256"

@@ -23,16 +23,103 @@ Tests:
 """
 
 import json
+import os
 import shutil
 import struct
 import sys
 import tempfile
 import unittest
+import zlib
+from array import array
+from concurrent.futures import ThreadPoolExecutor
+from itertools import accumulate
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bench"))
 import btio  # noqa: E402
+
+PARALLEL_RENDERS = min(4, os.cpu_count() or 2)
+_PIXEL_CACHE = {}
+_FAST_DECODE_CROSSCHECKS = 1
+
+
+def par_map(fn, items, workers=PARALLEL_RENDERS):
+    """Run `fn` over `items` with bounded in-flight renders, re-raising the first failure."""
+    if workers <= 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(fn, item) for item in items]
+    return [f.result() for f in futures]
+
+
+def _fast_png16(blob):
+    """Decode a 16-bit PNG with a C-level Sub/None unfilter; None for any other layout.
+
+    WHY: btio.png_pixels16 unfilters every byte in Python (~250 ms for a 640x480 frame),
+    which cost more than the renders themselves and repeated the same fixtures.
+    """
+    if blob[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    w = h = bd = ct = 0
+    idat = bytearray()
+    while pos + 8 <= len(blob):
+        ln = struct.unpack(">I", blob[pos:pos + 4])[0]
+        tag = blob[pos + 4:pos + 8]
+        body = blob[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if tag == b"IHDR":
+            w, h, bd, ct = struct.unpack(">IIBB", body[:10])
+        elif tag == b"IDAT":
+            idat += body
+        elif tag == b"IEND":
+            break
+    if bd != 16 or ct not in (0, 2, 4, 6):
+        return None
+    chans = {0: 1, 2: 3, 4: 2, 6: 4}[ct]
+    bpp = chans * 2
+    stride = w * bpp
+    raw = zlib.decompress(bytes(idat))
+    recon = bytearray(h * stride)
+    for y in range(h):
+        head = y * (stride + 1)
+        ftype = raw[head]
+        row = raw[head + 1:head + 1 + stride]
+        base = y * stride
+        if ftype == 0:
+            recon[base:base + stride] = row
+        elif ftype == 1:
+            for k in range(bpp):
+                acc = array("I", accumulate(row[k::bpp]))
+                recon[base + k:base + stride:bpp] = acc.tobytes()[0::4]
+        else:
+            return None
+    n = w * h * chans
+    samples = array("H")
+    samples.frombytes(bytes(recon[:n * 2]))
+    if sys.byteorder == "little":
+        samples.byteswap()
+    return w, h, chans, samples
+
+
+def pixels16(path):
+    """`btio.png_pixels16` result, memoised by PNG content and decoded by `_fast_png16`."""
+    blob = Path(path).read_bytes()
+    hit = _PIXEL_CACHE.get(blob)
+    if hit is not None:
+        return hit
+    out = _fast_png16(blob)
+    if out is None:
+        w, h, ch, samples = btio.png_pixels16(path)
+        out = (w, h, ch, array("H", samples))
+    elif _FAST_DECODE_CROSSCHECKS > 0:
+        globals()["_FAST_DECODE_CROSSCHECKS"] = _FAST_DECODE_CROSSCHECKS - 1
+        w, h, ch, samples = btio.png_pixels16(path)
+        assert (w, h, ch, tuple(samples)) == (w, h, ch, tuple(out[3])), \
+            f"fast PNG16 decode drifted on {path}"
+    _PIXEL_CACHE[blob] = out
+    return out
 
 
 def parse_jpeg_markers(raw: bytes) -> dict:
@@ -94,15 +181,15 @@ def agent_rpc_batch(store_dir: Path, calls: list) -> list:
 
 
 def pixel_brightened_fraction(base_png: Path, graded_png: Path, thresh_16: int = 1200) -> float:
-    w1, h1, ch1, s1 = btio.png_pixels16(base_png)
-    w2, h2, ch2, s2 = btio.png_pixels16(graded_png)
+    w1, h1, ch1, s1 = pixels16(base_png)
+    w2, h2, ch2, s2 = pixels16(graded_png)
     assert (w1, h1, ch1) == (w2, h2, ch2)
     bright = 0
     total = w1 * h1
-    for px in range(total):
-        b = px * ch1
-        y1 = (s1[b] + s1[b + 1] + s1[b + 2]) / 3.0
-        y2 = (s2[b] + s2[b + 1] + s2[b + 2]) / 3.0
+    for a, b, c, d, e, f in zip(s1[0::ch1], s1[1::ch1], s1[2::ch1],
+                                s2[0::ch1], s2[1::ch1], s2[2::ch1]):
+        y1 = (a + b + c) / 3.0
+        y2 = (d + e + f) / 3.0
         if (y2 - y1) > thresh_16:
             bright += 1
     return bright / max(1, total)
@@ -247,6 +334,10 @@ class MaskValidationAndPerfTests(unittest.TestCase):
         rc = btio.run_plain([btio.GEN, str(cls.dng), "640", "480"]).returncode
         if rc != 0:
             raise RuntimeError("gen_torture_dng failed")
+        cls.small = cls.tmp / "tiny.dng"
+        rc = btio.run_plain([btio.GEN, str(cls.small), "128", "96"]).returncode
+        if rc != 0:
+            raise RuntimeError("gen_torture_dng tiny failed")
 
     @classmethod
     def tearDownClass(cls):
@@ -381,27 +472,35 @@ class MaskValidationAndPerfTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
 
         # Valid shape ops, combines & blend modes
-        for op_mode in ("union", "intersect", "intersection", "diff", "difference"):
-            for combine in ("exclusive", "inclusive"):
-                for blend_mode in ("normal", "multiply", "luminance", "lightness", "chroma"):
-                    out_p = self.tmp / f"valid_{op_mode}_{combine}_{blend_mode}.png"
-                    ops = [{
-                        "op": "exposure",
-                        "params": {"exposure": 1.2},
-                        "mask": {
-                            "combine": combine,
-                            "blend_mode": blend_mode,
-                            "shapes": [
-                                {"type": "circle", "cx": 0.5, "cy": 0.5, "rx": 0.25, "op": "union"},
-                                {"type": "ellipse", "cx": 0.55, "cy": 0.5, "rx": 0.15, "ry": 0.2, "op": op_mode},
-                            ],
-                        },
-                    }]
-                    rc, out, err, _ = btio.render_with_ops(self.dng, out_p, ops, "--bpp", "16", "--log-json")
-                    self.assertEqual(rc, 0, f"{op_mode}/{combine}/{blend_mode}: {err}")
-                    rep = json.loads(out)
-                    self.assertTrue(rep["ok"], rep)
-                    self.assertEqual(rep["audit"]["nan_count"], 0)
+        combos = [(op_mode, combine, blend_mode)
+                  for op_mode in ("union", "intersect", "intersection", "diff", "difference")
+                  for combine in ("exclusive", "inclusive")
+                  for blend_mode in ("normal", "multiply", "luminance", "lightness", "chroma")]
+
+        def render_combo(combo):
+            """Wiring probe: only exit code, ok and NaN audit are asserted, so the tiny DNG suffices."""
+            op_mode, combine, blend_mode = combo
+            ops = [{
+                "op": "exposure",
+                "params": {"exposure": 1.2},
+                "mask": {
+                    "combine": combine,
+                    "blend_mode": blend_mode,
+                    "shapes": [
+                        {"type": "circle", "cx": 0.5, "cy": 0.5, "rx": 0.25, "op": "union"},
+                        {"type": "ellipse", "cx": 0.55, "cy": 0.5, "rx": 0.15, "ry": 0.2, "op": op_mode},
+                    ],
+                },
+            }]
+            out_p = self.tmp / f"valid_{op_mode}_{combine}_{blend_mode}.png"
+            return btio.render_with_ops(self.small, out_p, ops, "--bpp", "16", "--log-json")
+
+        for (op_mode, combine, blend_mode), (rc, out, err, _) in zip(combos,
+                                                                     par_map(render_combo, combos)):
+            self.assertEqual(rc, 0, f"{op_mode}/{combine}/{blend_mode}: {err}")
+            rep = json.loads(out)
+            self.assertTrue(rep["ok"], rep)
+            self.assertEqual(rep["audit"]["nan_count"], 0)
 
         # Brush width comparison: default 0.01 vs wide rx=0.08 vs width=0.16 vs radius=0.08
         stroke_pts = [[0.2, 0.5], [0.8, 0.5]]
@@ -410,13 +509,16 @@ class MaskValidationAndPerfTests(unittest.TestCase):
         wide_rx_png = self.tmp / "brush_rx_008.png"
         wide_rad_png = self.tmp / "brush_rad_008.png"
 
-        for target, shape_extra in [
+        brush_jobs = [
             (thin_png, {}),
             (wide_width_png, {"width": 0.16}),
             (wide_rx_png, {"rx": 0.08}),
             (wide_rad_png, {"radius": 0.08}),
-        ]:
-            rc, _, err, _ = btio.render_with_ops(
+        ]
+
+        def render_brush(job):
+            target, shape_extra = job
+            return btio.render_with_ops(
                 self.dng,
                 target,
                 [{
@@ -426,6 +528,8 @@ class MaskValidationAndPerfTests(unittest.TestCase):
                 }],
                 "--bpp", "16",
             )
+
+        for rc, _out, err, _ms in par_map(render_brush, brush_jobs):
             self.assertEqual(rc, 0, err)
 
         frac_thin = pixel_brightened_fraction(base_png, thin_png)
