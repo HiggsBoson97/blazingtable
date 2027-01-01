@@ -24,10 +24,15 @@ import math
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
+from array import array
+from concurrent.futures import ThreadPoolExecutor
+from itertools import accumulate
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bench"))
@@ -45,6 +50,89 @@ LUMAS = {
     "a": [0.0, 0.055, 0.15, 0.315, 0.5, 0.685, 0.85, 0.945, 1.0],
     "b": [0.0, 0.08, 0.2, 0.38, 0.55, 0.72, 0.86, 0.95, 1.0],
 }
+
+
+PARALLEL_RENDERS = min(4, os.cpu_count() or 2)
+_PIXEL_CACHE = {}
+_FAST_DECODE_CROSSCHECKS = 1
+
+
+def par_map(fn, items, workers=PARALLEL_RENDERS):
+    """Run `fn` over `items` with bounded in-flight renders, re-raising the first failure."""
+    if workers <= 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(fn, item) for item in items]
+    return [f.result() for f in futures]
+
+
+def _fast_png16(blob):
+    """Decode a 16-bit PNG with a C-level Sub/None unfilter; None for any other layout.
+
+    WHY: btio.png_pixels16 unfilters every byte in Python (~57 ms for a 320x220 frame),
+    which was 42% of this suite's wall clock across ~86 decodes of the same renders.
+    """
+    if blob[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    w = h = bd = ct = 0
+    idat = bytearray()
+    while pos + 8 <= len(blob):
+        ln = struct.unpack(">I", blob[pos:pos + 4])[0]
+        tag = blob[pos + 4:pos + 8]
+        body = blob[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if tag == b"IHDR":
+            w, h, bd, ct = struct.unpack(">IIBB", body[:10])
+        elif tag == b"IDAT":
+            idat += body
+        elif tag == b"IEND":
+            break
+    if bd != 16 or ct not in (0, 2, 4, 6):
+        return None
+    chans = {0: 1, 2: 3, 4: 2, 6: 4}[ct]
+    bpp = chans * 2
+    stride = w * bpp
+    raw = zlib.decompress(bytes(idat))
+    recon = bytearray(h * stride)
+    for y in range(h):
+        head = y * (stride + 1)
+        ftype = raw[head]
+        row = raw[head + 1:head + 1 + stride]
+        base = y * stride
+        if ftype == 0:
+            recon[base:base + stride] = row
+        elif ftype == 1:
+            for k in range(bpp):
+                acc = array("I", accumulate(row[k::bpp]))
+                recon[base + k:base + stride:bpp] = acc.tobytes()[0::4]
+        else:
+            return None
+    n = w * h * chans
+    samples = array("H")
+    samples.frombytes(bytes(recon[:n * 2]))
+    if sys.byteorder == "little":
+        samples.byteswap()
+    return w, h, chans, samples
+
+
+def pixels16(path):
+    """`btio.png_pixels16` output, memoised by PNG content and decoded by `_fast_png16`."""
+    blob = pathlib.Path(path).read_bytes()
+    hit = _PIXEL_CACHE.get(blob)
+    if hit is not None:
+        return hit
+    out = _fast_png16(blob)
+    if out is None:
+        w, h, ch, samples = btio.png_pixels16(path)
+        out = (w, h, ch, array("H", samples))
+    elif _FAST_DECODE_CROSSCHECKS > 0:
+        globals()["_FAST_DECODE_CROSSCHECKS"] = _FAST_DECODE_CROSSCHECKS - 1
+        w, h, ch, samples = btio.png_pixels16(path)
+        assert (w, h, ch, tuple(samples)) == (w, h, ch, tuple(out[3])), \
+            f"fast PNG16 decode drifted on {path}"
+    _PIXEL_CACHE[blob] = out
+    return out
 
 
 def write_cube(path, swap):
@@ -157,14 +245,14 @@ class TrackBLayerDagTest(unittest.TestCase):
         cmd += list(extra)
         rc, so, se, _ = btio.run(cmd, timeout=300)
         self.assertEqual(rc, 0, f"render failed: {se[-600:]}")
-        return btio.png_pixels16(out), json.loads(so), out
+        return pixels16(out), json.loads(so), out
 
     def replay(self, grade, tag="rp"):
         out = self.tmp / f"out_{tag}.png"
         rc, _so, se, _ = btio.run([BT, "render", str(self.dng), str(grade), str(out),
                                    "--overwrite", "--no-grade-autoload", "--log-json"], timeout=300)
         self.assertEqual(rc, 0, f"replay failed: {se[-600:]}")
-        return btio.png_pixels16(out)
+        return pixels16(out)
 
     def dump(self, grade):
         rc, so, se, _ = btio.run([BT, "render", "--dump-grade-json", str(grade)], timeout=120)
@@ -208,9 +296,10 @@ class TrackBLayerDagTest(unittest.TestCase):
                 {"op": "agx", "params": {}},
             ],
         }
-        for name, ops in legacy_docs.items():
+        def legacy_round_trip(item):
+            name, ops = item
             if ops is None:
-                continue
+                return
             grade = self.tmp / f"legacy_{name}.btgrade"
             direct, log, out_png = self.render(ops, tag=f"legacy_{name}", grade_out=grade)
             self.assertEqual(log["audit"]["nan_count"], 0, name)
@@ -227,8 +316,10 @@ class TrackBLayerDagTest(unittest.TestCase):
                              f"{name}: canonical dump is not a fixpoint")
             self.assertEqual(log2["audit"]["nan_count"], 0, name)
 
+        par_map(legacy_round_trip, list(legacy_docs.items()))
+
     def test_03_legacy_single_op_documents_emit_one_canonical_row(self):
-        for op in LAYER_OPS:
+        def single_op_round_trip(op):
             p0, _p1 = op_two_param_sets(op, self.cube_a, self.cube_b)
             grade = self.tmp / f"single_{op}.btgrade"
             direct, log, _ = self.render([{"op": op, "params": p0}], tag=f"single_{op}", grade_out=grade)
@@ -241,9 +332,10 @@ class TrackBLayerDagTest(unittest.TestCase):
             replay = self.replay(grade, tag=f"single_{op}_rp")
             self.assertEqual(direct[3], replay[3], f"{op}: single-op .btgrade replay drifted")
 
+        par_map(single_op_round_trip, LAYER_OPS)
 
     def test_04_multi_instance_round_trip_across_all_nine_ops(self):
-        for op in LAYER_OPS:
+        def two_instance_round_trip(op):
             p0, p1 = op_two_param_sets(op, self.cube_a, self.cube_b)
             one, log1, _ = self.render([{"op": op, "instance": 0, "params": p0}],
                                        tag=f"mi1_{op}")
@@ -267,6 +359,8 @@ class TrackBLayerDagTest(unittest.TestCase):
             self.assertEqual(log2["audit"]["nan_count"], 0, op)
             self.assertEqual(direct[3], recompiled[3],
                              f"{op}: multi-instance canonical JSON recompile drifted")
+
+        par_map(two_instance_round_trip, LAYER_OPS)
 
     def test_05_multi_instance_mask_carries_per_layer(self):
         p0 = {"exposure": -1.2}
@@ -371,33 +465,17 @@ class TrackBLayerDagTest(unittest.TestCase):
             {"op": "exposure", "instance": 0, "params": {"exposure": -1.2}},
             {"op": "curves", "instance": 0, "params": {"luma": LUMAS["a"]}},
         ]
-        a_img, loga, _ = self.render(base_ops, tag="ord_a")
-        b_img, logb, _ = self.render(list(reversed(base_ops)), tag="ord_b")
-        self.assertEqual(loga["audit"]["nan_count"], 0)
-        self.assertNotEqual(a_img[3], b_img[3], "layer ordering did not affect pixels")
-
         neutral = [
             {"op": "exposure", "instance": 0, "params": {"exposure": 0.0}},
             {"op": "curves", "instance": 0, "params": {"luma": LUMAS["a"]}},
             {"op": "exposure", "instance": 1, "params": {"exposure": 0.0}},
         ]
-        base, _l, _ = self.render(neutral, tag="mask_base")
         masked = [
             {"op": "exposure", "instance": 0, "params": {"exposure": 0.0}},
             {"op": "curves", "instance": 0, "params": {"luma": LUMAS["a"]}},
             {"op": "exposure", "instance": 1, "params": {"exposure": -1.0},
              "mask": ellipse(0.5, 0.5, 0.3, 0.28, 0.05)},
         ]
-        mk, logm, _ = self.render(masked, tag="mask_ellipse")
-        self.assertEqual(logm["audit"]["nan_count"], 0)
-        w, h = base[0], base[1]
-        for yy in range(2, 8):
-            for xx in range(2, 8):
-                self.assertEqual(self.px(base, xx, yy), self.px(mk, xx, yy),
-                                 f"ellipse mask leaked into corner pixel ({xx},{yy})")
-        self.assertNotEqual(self.px(base, w // 2, h // 2), self.px(mk, w // 2, h // 2),
-                            "ellipse mask did not act at its centre")
-
         gradient = {"shapes": [{"kind": 2, "cx": 0.5, "cy": 0.5, "rx": 0.5, "ry": 0.5,
                                 "rotation": 0.0, "feather": 0.25, "opacity": 1.0, "state": 3}]}
         path = {"shapes": [{"kind": 4, "cx": 0.5, "cy": 0.5, "rx": 0.3, "ry": 0.3,
@@ -407,13 +485,31 @@ class TrackBLayerDagTest(unittest.TestCase):
                    "shapes": [{"kind": 0, "cx": 0.5, "cy": 0.5, "rx": 0.3, "ry": 0.28,
                                "feather": 0.08, "opacity": 1.0, "state": 3}],
                    "blend": {"blur_radius": 6.0}}
-        for name, mask in (("gradient", gradient), ("path", path), ("blurred", blurred)):
-            ops = [
+        shape_jobs = [
+            (name, [
                 {"op": "exposure", "instance": 0, "params": {"exposure": 0.0}},
                 {"op": "curves", "instance": 0, "params": {"luma": LUMAS["a"]}},
                 {"op": "exposure", "instance": 1, "params": {"exposure": -0.8}, "mask": mask},
-            ]
-            img, log, _ = self.render(ops, tag=f"mask_{name}")
+            ], f"mask_{name}")
+            for name, mask in (("gradient", gradient), ("path", path), ("blurred", blurred))
+        ]
+        rendered = par_map(lambda job: self.render(job[0], tag=job[1]), [
+            (base_ops, "ord_a"), (list(reversed(base_ops)), "ord_b"),
+            (neutral, "mask_base"), (masked, "mask_ellipse"),
+        ] + [(ops, tag) for _name, ops, tag in shape_jobs])
+        (a_img, loga, _), (b_img, logb, _), (base, _l, _), (mk, logm, _) = rendered[:4]
+        self.assertEqual(loga["audit"]["nan_count"], 0)
+        self.assertNotEqual(a_img[3], b_img[3], "layer ordering did not affect pixels")
+        self.assertEqual(logm["audit"]["nan_count"], 0)
+        w, h = base[0], base[1]
+        for yy in range(2, 8):
+            for xx in range(2, 8):
+                self.assertEqual(self.px(base, xx, yy), self.px(mk, xx, yy),
+                                 f"ellipse mask leaked into corner pixel ({xx},{yy})")
+        self.assertNotEqual(self.px(base, w // 2, h // 2), self.px(mk, w // 2, h // 2),
+                            "ellipse mask did not act at its centre")
+
+        for (name, _ops, _tag), (img, log, _) in zip(shape_jobs, rendered[4:]):
             self.assertEqual(log["audit"]["nan_count"], 0, name)
             self.assertEqual(log["audit"]["inf_count"], 0, name)
             self.assertNotEqual(base[3], img[3], f"{name} mask had no effect")
@@ -440,8 +536,9 @@ class TrackBLayerDagTest(unittest.TestCase):
                                  "feather": 0.05, "opacity": 1.0, "state": 3}],
                      "blend": {"blur_radius": 0.5}},
         }
-        img_single, log_s, _ = self.render(single, tag="sp_single")
-        img_multi, log_m, _ = self.render(single + [force_multipass_layer], tag="sp_multi")
+        (img_single, log_s, _), (img_multi, log_m, _) = par_map(
+            lambda job: self.render(job[0], tag=job[1]),
+            [(single, "sp_single"), (single + [force_multipass_layer], "sp_multi")])
         self.assertEqual(log_s["audit"]["nan_count"], 0)
         self.assertEqual(log_m["audit"]["nan_count"], 0)
         self.assertEqual(img_single[3], img_multi[3],
@@ -591,7 +688,7 @@ class TrackBLayerDagTest(unittest.TestCase):
         self.assertEqual(rc, 0, se[-600:])
         log = json.loads(so)
         self.assertEqual(log["audit"]["nan_count"], 0)
-        patched = btio.png_pixels16(out)
+        patched = pixels16(out)
         direct, _ld, _ = self.render([
             {"op": "curves", "instance": 0, "params": {}},
             {"op": "curves", "instance": 1, "params": {"luma": LUMAS["a"]}},
