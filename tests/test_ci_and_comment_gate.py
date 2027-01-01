@@ -557,8 +557,8 @@ class CIGateWiringTests(unittest.TestCase):
 
     def test_ci_runs_four_shards_over_the_makefile_suite_list(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("shard: [0, 1, 2, 3]", ci)
-        self.assertIn("--shard ${{ matrix.shard }}/4", ci)
+        self.assertIn("shard: [0, 1, 2, 3, 4]", ci)
+        self.assertIn("--shard ${{ matrix.shard }}/5", ci)
         self.assertIn("--fail-fast --suites-from-makefile PY_SUITES_FAST", ci)
         self.assertIn("make check-fast-no-build", (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         self.assertIn("make package REUSE_BUILD=1",

@@ -143,11 +143,11 @@ jobs:
     needs: build
     if: needs.build.outputs.tier == '2'
     runs-on: macos-15
-    name: suites (shard ${{ matrix.shard }}/4)
+    name: suites (shard ${{ matrix.shard }}/5)
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -172,15 +172,15 @@ jobs:
           app="build/Blazingtable.app/Contents/MacOS/Blazingtable"
           if [ -f "$app" ]; then chmod +x "$app"; fi
 
-      - name: Tier 2 — Fast suites, shard ${{ matrix.shard }}/4
+      - name: Tier 2 — Fast suites, shard ${{ matrix.shard }}/5
         run: |
-          python3 scripts/run_suites_parallel.py --jobs 2 --shard ${{ matrix.shard }}/4 \
+          python3 scripts/run_suites_parallel.py --jobs 1 --shard ${{ matrix.shard }}/5 \
             --fail-fast --suites-from-makefile PY_SUITES_FAST --timeout 300
 
   build-and-check:
     if: always()
     needs: [build, suites]
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - name: Aggregate gate result
         env:
